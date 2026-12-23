@@ -8,6 +8,7 @@ use crate::sched::KERNEL_STACK_BYTES;
 use crate::sched::{BootMode, boot_mode, cells, now, object_tables_empty, pipes, stats, table};
 use crate::serial;
 use crate::vm;
+use core::fmt::Write;
 
 #[cfg(feature = "test-init")]
 #[path = "suite_fpu.rs"]
@@ -34,11 +35,37 @@ pub(crate) fn arm_restart() {
 /// otherwise the halt (QEMU's debug-exit with the success code). A failed
 /// boot never restarts; it halts with its failure code.
 fn end_boot() -> ! {
-    if unsafe { core::ptr::read_volatile(core::ptr::addr_of!(RESTART_ARMED)) } {
+    let restart = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(RESTART_ARMED)) };
+    if restart {
         serial::write("MACHINE RESTART\n");
-        crate::machine_reset()
     }
-    crate::exit_qemu(0)
+    #[cfg(target_arch = "x86_64")]
+    crate::orderly_end(restart);
+    #[cfg(not(target_arch = "x86_64"))]
+    if restart {
+        crate::machine_reset()
+    } else {
+        crate::exit_qemu(0)
+    }
+}
+
+fn report_workload_success(label: &str, inspection_shutdown: bool) {
+    let report = || {
+        serial::write(label);
+        serial::write(" WORKLOAD OK\n");
+        #[cfg(feature = "test-init")]
+        if boot_mode() == BootMode::SmpLifecycle {
+            serial::write("SMP STOP max_fence_ticks=");
+            serial::decimal(crate::smp_fixture::max_stop_fence_ticks());
+            serial::write(" samples=4\n");
+        }
+        serial::write("ABSD BOOT OK\n");
+    };
+    if inspection_shutdown {
+        serial::record_only(report);
+    } else {
+        report();
+    }
 }
 
 /// Generous per-process frame ceiling used only to bound the stress check.
@@ -126,10 +153,6 @@ pub unsafe fn finish_process_suite() -> ! {
     crate::smp_user::pressure_finish();
 
     unsafe {
-        #[cfg(target_arch = "x86_64")]
-        let operator = crate::smp_operator::enabled();
-        #[cfg(not(target_arch = "x86_64"))]
-        let operator = false;
         crate::sched::flush_rt_trace();
         let stats = stats();
         let frames = vm::frames();
@@ -174,6 +197,8 @@ pub unsafe fn finish_process_suite() -> ! {
             BootMode::RtTest | BootMode::RtClass => true,
             _ => false,
         } {
+            let inspection_shutdown = boot_mode() == BootMode::Durable
+                && stats.init_status == Some(absd_abi::program::INIT_INSPECTION_SHUTDOWN_STATUS);
             let label = match boot_mode() {
                 BootMode::Durable => "DURABLE",
                 BootMode::NetProbe => "NET",
@@ -219,6 +244,15 @@ pub unsafe fn finish_process_suite() -> ! {
                 serial::decimal(now());
             }
             serial::write("\n");
+            if boot_mode() == BootMode::Durable {
+                let block = crate::block::stats();
+                let _ = writeln!(
+                    serial::Serial,
+                    "BLOCK REQUEST STATS long_read_refusals={} first_error={:?}",
+                    block.long_read_refusals,
+                    block.first_error,
+                );
+            }
             if let Some(nic) = crate::nic_device::info() {
                 serial::write("NIC STATS rx_frames=");
                 serial::decimal(nic.rx_frames);
@@ -240,14 +274,13 @@ pub unsafe fn finish_process_suite() -> ! {
                 != Some(match boot_mode() {
                     #[cfg(feature = "test-init")]
                     BootMode::SmpCreatedStop => -1,
+                    _ if inspection_shutdown => absd_abi::program::INIT_INSPECTION_SHUTDOWN_STATUS,
                     _ => 0,
                 })
-                || allocated != stats.frame_baseline
+                || allocated != stats.reclamation_frame_target()
                 || table.occupied_count() != 0
                 || !object_tables_empty()
-                || (crate::kernel_lock::active()
-                    && !operator
-                    && crate::smp_fixture::wait_cases() != 5)
+                || crate::smp_fixture::wait_sites_failed()
                 || {
                     #[cfg(feature = "test-init")]
                     {
@@ -273,15 +306,10 @@ pub unsafe fn finish_process_suite() -> ! {
             }
             #[cfg(target_arch = "x86_64")]
             crate::smp_operator::retire();
-            serial::write(label);
-            serial::write(" WORKLOAD OK\n");
-            #[cfg(feature = "test-init")]
-            if boot_mode() == BootMode::SmpLifecycle {
-                serial::write("SMP STOP max_fence_ticks=");
-                serial::decimal(crate::smp_fixture::max_stop_fence_ticks());
-                serial::write(" samples=4\n");
+            report_workload_success(label, inspection_shutdown);
+            if inspection_shutdown {
+                crate::exit_after_inspection();
             }
-            serial::write("ABSD BOOT OK\n");
             end_boot();
         }
         #[cfg(feature = "test-init")]
@@ -314,7 +342,7 @@ pub unsafe fn finish_process_suite() -> ! {
             serial::decimal(serial::input_dropped());
             serial::write("\n");
             if stats.init_status != Some(0)
-                || allocated != stats.frame_baseline
+                || allocated != stats.reclamation_frame_target()
                 || table.occupied_count() != 0
                 || !object_tables_empty()
                 || stats.console_waits == 0
@@ -423,7 +451,7 @@ pub unsafe fn finish_process_suite() -> ! {
             serial::write(" on=");
             serial::decimal(stats.crash_capture.on);
             serial::write("\n");
-            let reclaimed = allocated == stats.frame_baseline
+            let reclaimed = allocated == stats.reclamation_frame_target()
                 && table.occupied_count() == 0
                 && object_tables_empty();
             // The suite has one process fill its whole heap window on purpose.

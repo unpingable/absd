@@ -184,7 +184,7 @@ allowed = [
   "BSD-3-Clause",      # curve25519/ed25519/x25519-dalek, subtle, encoding_rs; kernel src/i219.rs (Intel)
   "BSD-2-Clause",      # Picolibc headers and sources linked into the userland ports (c/picolibc/PROVENANCE.tsv)
   "ISC",               # ring (with Apache-2.0), rustls-webpki, untrusted, is_ci
-  "0BSD",              # smoltcp, managed, sunset; Toybox diff and hexdump
+  "0BSD",              # sunset; Toybox diff and hexdump
   "Zlib",              # foldhash, zlib-rs
   "blessing",          # SQLite 3.54.0 core and carried clock context; owner 2026-11-05
   "Unicode-3.0",       # icu_* and the zerovec family
@@ -471,7 +471,7 @@ reason = "one reviewed test comment saying why the real device trees are not in 
 peer_required = true
 
 [shared_tools.sha256]
-"scripts/provenance.py" = "05cf88f15ec389188ff020de6c075cdfda3f7aa6ae660dbeb8f1de847626c8d1"
+"scripts/provenance.py" = "c2f2bfee0653493df68a62ed74200d7c1c98c5c717409f5acd21be8c0e9175dd"
 "scripts/spdx-check.py" = "c2f2d8e1d7d6af4b1bc0fe6cad0ce2b361a0e53186c087b85cbb6cc746211c93"
 "scripts/provenance-counterexamples.toml" = "39a72947d8a004595bd8892345c9a23fccc327a87ffafcf846639b4c0a1c9f34"
-"scripts/test_provenance.py" = "8dbae21cf4d97c6ded01f9920ff82a17729ed60c96d79fb7444a495068179e23"
+"scripts/test_provenance.py" = "309f2902a97994ac3254408efd5dd0ee48c7a225627cb236d33080cf7f2985ce"

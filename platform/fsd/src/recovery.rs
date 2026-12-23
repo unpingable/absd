@@ -12,7 +12,9 @@
 //! init, through the file server run once more in its finalize mode after
 //! the orderly end completed, leaves the last (`served-completed`). The
 //! next generation reads them, all tied to the previous boot id; the
-//! streak clears only when all four are there.
+//! orderly-end clear requires all four. During a ready boot, the file
+//! server can also age out the carried charges after a full period of
+//! this boot's monotonic time, supplied by init's restart policy.
 //!
 //! The canonical ledger and facts are created once, at the first boot with this contract, in a
 //! staging directory renamed into place (one commit), and has a fixed
@@ -501,6 +503,18 @@ pub fn charge<D: Device>(fs: &mut Fs<D>, boot: &Boot) -> Result<(Ledger, Previou
     Ok((ledger, how))
 }
 
+/// Age the carried count in place, preserving the boot, sequence and
+/// readiness fact. The caller owns this ledger and has measured a full
+/// period in this boot. It must sync before reporting the new count.
+pub fn stage_budget_age<D: Device>(fs: &mut Fs<D>, ledger: &Ledger) -> Result<bool, Error> {
+    if ledger.streak == 0 || !fact_matches(fs, SERVED_READY, &ledger.boot) {
+        return Ok(false);
+    }
+    let aged = Ledger { streak: 0, ..*ledger };
+    overwrite(fs, LEDGER, &padded(format_ledger(&aged), LEDGER_BYTES))?;
+    Ok(true)
+}
+
 /// Publish the exact committed ledger bytes before serving this generation.
 /// A missing projection is created once; later starts overwrite its fixed
 /// allocation. Wrong-shaped objects at this diagnostic-owned path are
@@ -676,6 +690,32 @@ mod tests {
 
     fn read(fs: &mut Fs<Disk>, path: &[u8]) -> Vec<u8> {
         small_file(fs, path, LEDGER_BYTES).unwrap().unwrap()
+    }
+
+    #[test]
+    fn budget_age_needs_current_readiness_and_survives_the_next_boot() {
+        let disk = image();
+        let mut fs = mount(&disk);
+        let (first, _) = charge(&mut fs, &boot(1)).unwrap();
+        fact(&mut fs, SERVED_READY, &first.boot, None);
+        let (second, _) = charge(&mut fs, &boot(2)).unwrap();
+        assert_eq!(second.streak, 1);
+        fact(&mut fs, SERVED_READY, &first.boot, None);
+        assert!(!stage_budget_age(&mut fs, &second).unwrap());
+        assert_eq!(parse_ledger(&read(&mut fs, LEDGER)), Some(second));
+        fact(&mut fs, SERVED_READY, &second.boot, None);
+        assert!(stage_budget_age(&mut fs, &second).unwrap());
+        // This disk writes through. The running server publishes the age
+        // receipt only after sync, regardless of earlier write visibility.
+        fs.sync().unwrap();
+        drop(fs);
+        let mut next = mount(&disk);
+        assert_eq!(history(&mut next).unwrap(), History {
+            ledger: Some(Ledger { streak: 0, ..second }),
+            previous: Previous::Failed,
+        });
+        let (third, how) = charge(&mut next, &boot(3)).unwrap();
+        assert_eq!((third.seq, third.streak, how), (3, 1, Previous::Failed));
     }
 
     #[test]

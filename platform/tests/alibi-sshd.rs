@@ -2,7 +2,7 @@
 mod acquire;
 #[path = "../src/alibi.rs"]
 mod model;
-#[path = "../src/alibi_sshd_collect.rs"]
+#[path = "../src/alibi_worker_collect.rs"]
 mod sshd_acquire;
 use model::*;
 use serde_json::Value;

@@ -7,14 +7,14 @@ use absd_kernel::process::{FpuState, SAVED_FRAME_WORDS};
 use core::arch::asm;
 use core::mem::offset_of;
 
-pub const MAX_CPUS: usize = 6;
+pub const MAX_CPUS: usize = absd_kernel::run_queue::MAX_CPUS;
 #[unsafe(no_mangle)]
 pub static AP_CPU_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(2);
 pub fn count() -> usize {
     AP_CPU_COUNT.load(core::sync::atomic::Ordering::Acquire) as usize
 }
 pub fn mask() -> u8 {
-    (1u8 << count()) - 1
+    absd_kernel::run_queue::online_mask(count())
 }
 static COUNT_CONFIGURED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
@@ -24,9 +24,34 @@ pub fn configure_count(count: usize) {
             && (cfg!(feature = "smp-scheduler-test") || crate::smp_operator::enabled())
             && raw_is_bootstrap_processor()
     );
-    assert!(matches!(count, 2 | 4 | 6));
+    assert!((2..=MAX_CPUS).contains(&count));
     assert!(!COUNT_CONFIGURED.swap(true, core::sync::atomic::Ordering::AcqRel));
     AP_CPU_COUNT.store(count as u32, core::sync::atomic::Ordering::Release);
+}
+/// Logical CPU index to xAPIC ID (index 0 is the BSP). Identity unless an
+/// operator boot published the MADT plan; every site that addresses or
+/// recognises a processor by APIC ID goes through this table, and
+/// `ap_operator_park` (src/ap_user.S) indexes it as bytes.
+#[unsafe(no_mangle)]
+pub static CPU_APIC_IDS: absd_kernel::smp_plan::ApicMap<MAX_CPUS> =
+    absd_kernel::smp_plan::ApicMap::identity();
+static APIC_IDS_PUBLISHED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+/// BSP only, once, before any AP is started: one ID per configured CPU.
+pub fn publish_apic_ids(ids: &[u8]) {
+    assert!(crate::smp_operator::enabled() && raw_is_bootstrap_processor());
+    assert_eq!(ids.len(), count());
+    assert!(!APIC_IDS_PUBLISHED.swap(true, core::sync::atomic::Ordering::AcqRel));
+    assert!(CPU_APIC_IDS.publish(ids), "invalid APIC ID plan");
+}
+/// The xAPIC ID that addresses logical CPU `index`.
+pub fn apic_id(index: u8) -> u8 {
+    CPU_APIC_IDS.apic(index as usize)
+}
+/// The logical index of the executing processor from its hardware xAPIC
+/// ID alone, or `None` when it is not one of the configured CPUs.
+pub fn raw_index() -> Option<u8> {
+    CPU_APIC_IDS.index((core::arch::x86_64::__cpuid(1).ebx >> 24) as u8, count())
 }
 pub const LOCAL_BYTES: usize = core::mem::size_of::<CpuLocal>();
 pub const NO_TASK: usize = usize::MAX;
@@ -234,11 +259,10 @@ pub fn raw_id() -> u8 {
     if raw_is_bootstrap_processor() {
         0
     } else {
-        let id = (core::arch::x86_64::__cpuid(1).ebx >> 24) as u8;
-        if id == 0 || id as usize >= count() {
-            invalid_identity();
+        match raw_index() {
+            Some(id) if id != 0 => id,
+            _ => invalid_identity(),
         }
-        id
     }
 }
 

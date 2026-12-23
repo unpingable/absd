@@ -225,6 +225,16 @@ class ArtifactControls(unittest.TestCase):
         self.refuse("preassigned-conflict", lambda f,n,p:f.pop())
         self.refuse("preassigned-conflict", lambda f,n,p:f.append(echo()))
 
+    def test_worker_failure_matches_the_only_generation_and_phase(self):
+        for case in ("no-reply", "preassigned-conflict"):
+            old = b"init: FAILED at durable worker outcome"
+            current = old + b" generation=1 phase=mode-6"
+            raw = serial(case).replace(old, current)
+            m.native_output(raw, 7, case)
+            for wrong in (current.replace(b"=1", b"=2"), current[:-1]+b"7", current+b"\n"+old):
+                with self.assertRaises(AssertionError):
+                    m.native_output(raw.replace(current, wrong), 7, case)
+
     def test_no_reply_requires_one_request_and_actual_ignore_sysctl(self):
         self.assertEqual(self.inspect("no-reply")["by_kind"]["echo-reply"], [])
         self.refuse("no-reply", lambda f,n,p:p["sysctls"].update({"net.ipv6.icmp.echo_ignore_all":"0"}))

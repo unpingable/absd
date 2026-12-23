@@ -11,7 +11,7 @@ p=argparse.ArgumentParser(description=__doc__);p.add_argument('--work',type=Path
 host=ROOT/'src/sh_host.rs';source=host.read_text();fixture=ROOT/'tests/fixtures/pipeline_cleanup.rs.in'
 code=fixture.read_text().replace('@CONSTRUCTION@',str(ROOT/'runtime/src/construction.rs'))
 authority=ROOT/'runtime/src/authority_trace.rs';code=code.replace('@AUTHORITY_BODY@',authority.read_text().replace('../../target/absd-utils-source/src/authpath.rs',str(ROOT/'target/absd-utils-source/src/authpath.rs')))
-methods='\n'.join(item(source,marker)for marker in ['fn append_cleanup_error(','fn strict_end_children(','fn capture_child(','fn awaiting_end(','fn capture_until_end('])
+methods='\n'.join(item(source,marker)for marker in ['fn append_cleanup_error(','fn submit_end_children(','fn reap_ended_children(','fn strict_end_children(','fn capture_child(','fn awaiting_end(','fn capture_until_end('])
 code=code.replace('@METHODS@',methods)
 code=code.replace('@RUN_TRACED@',item(source,'fn run_traced('))
 code=code.replace('const END_OBSERVATION_TICKS:u64=5000;',next(line for line in source.splitlines()if line.startswith('const END_OBSERVATION_TICKS:')))

@@ -4,7 +4,7 @@
 # the host's /usr/bin/ssh against fixtures on this Linux host. Needs a
 # kernel with the served boot mode in ABSD_KERNEL_RUN and a built tree
 # (prepare-and-build.sh and build-ports.sh, or ABSD_SKIP_BUILD=1 after a
-# crow build); net-fetch.elf is the client it uploads.
+# development-host build); net-fetch.elf is the client it uploads.
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)

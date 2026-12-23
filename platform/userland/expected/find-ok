@@ -1,4 +1,10 @@
-status 1
+status 0
 --- stdout
+b
+a
+a
+c
+c
+c
 --- stderr
-/bin/find: -ok: cannot run commands on this system: Function not implemented
+cat: words.txt ? 

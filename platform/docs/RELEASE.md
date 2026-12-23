@@ -1,5 +1,15 @@
 # ABSD releases: identity, install, update, rollback, backup, restore
 
+For a stopped guided VM disk, see [attended installed upgrades](INSTALLED-UPGRADE.md).
+
+The operator build selects ABSD networking for the SSH and local-only
+workers. Keep the adjacent `.elf.provenance` file when moving the SSH
+worker. Verify it with `python3 -I scripts/check-native-netstack-elf.py
+absd-served.elf sshd.elf`. This check covers the worker. The operator commands also
+build without the reference engine. The build still stages smoltcp for reference work. It
+builds the separate `netd_probe` with `--features native-netd-probe` for the
+network matrix. Keep its evidence separate from the installed worker.
+
 The successor heap counterexample, attribution and bounded allocator repair
 are recorded in [SSH-HEAP.md](SSH-HEAP.md). That qualification does not by
 itself accept or seal a successor pair.
@@ -16,9 +26,21 @@ release. KVM/NVMe needs its own qualification. Nothing here
 claims a physical machine; see `docs/MATURITY-BACKLOG.md` (kernel) items
 4, 7, 9, 14, 15, and 17 for what this gate decides and what it leaves.
 
+Release kernels include `frame-admission-v0,smp-operator,low-region`. The installed
+`smp-operator=auto` request selects CPUs at boot. Without a boot request
+the kernel stays on one CPU. The legacy build flag `--operator-smp` is
+redundant for release builds.
+
+Release and served feature sets exclude test and rehearsal features even
+for a dev release ID. The private fault and containment matrices use
+separate explicit test modes. Neither can be combined with `--release`.
+The installer rejects prebuilt kernels bearing the lifecycle rehearsal banner.
+
 With frame-admission-v0, served QEMU boots require at least **256 MiB guest
 RAM**. Platform launchers use `scripts/served_ram.py` beside the build-time
-feature policy in `scripts/served_kernel.py`. The default is `-m 256M`;
+feature policy in `scripts/served_kernel.py`. The shared default is `-m 256M`.
+`boot-operator.sh` defaults to 512 MiB when no size was supplied because
+the operator image can reserve more frames than a 256 MiB guest provides.
 `ABSD_GUEST_RAM=512M`, a launcher's explicit memory argument, or an existing
 larger QEMU `-m` can raise it. Every supplied size below 256M is refused on
 the host; larger existing sizes are preserved. This is the runner floor,
@@ -42,6 +64,22 @@ from the compiler environment. Reuse the same verified C ports when changing a
 release label. The running `release` command asks the file server's VERSION
 operation, while the release manifest records the C artifacts' exact hashes.
 See [C interface](C-INTERFACE.md) for the kit's protocol and ABI checks.
+
+Before publishing a source preview, run the documentation check against both
+component exports after exclusions and check-input restoration. Run each
+command from its corresponding source checkout.
+
+```sh
+python3 -I scripts/check-public-docs.py --tree "$EXPORTED_KERNEL"    # Kernel
+python3 -I scripts/check-public-docs.py --tree "$EXPORTED_PLATFORM"  # Platform
+```
+
+Both checks must exit 0. Review the exported text for private material in
+context as well.
+
+The platform's full `scripts/check-all.sh` gate scans its source tree when
+run from a plain export. Set `ABSD_PUBLIC_DOCS_TREE` to the platform export
+when using the gate from a development checkout for publication.
 
 ## 1. The release unit
 
@@ -220,7 +258,9 @@ copy of `fixture-import.elf`. Release build embeds the worker in stage's
 `importer.iso` and the `import-create.iso`, `import-add.iso` and
 `import-append.iso` variants for the legacy plan. The manifest records these
 ISOs, their kernel sidecars, `durable-boot.sh` and the selection ISO
-variants. Stage checks private copies of the media it uses before any boot.
+variants. These product images use the quiet console and stage checks private
+copies of them before boot. Release staging captures the import record over
+serial. For a framebuffer-only rehearsal, build a separate diagnostic image.
 Every copy of the boot image into the operator directory is checked
 after copying, and a mismatching copy is removed. A file that differs, a file
 the manifest does not list, a listed file that is gone, a malformed digest, or
@@ -255,6 +295,41 @@ Every one of these fails closed with one reason line, repairs nothing by
 guessing, and keeps the previously bootable release where one exists, except that a `RELEASE REFUSED` boot leaves the disk dirty (above). A
 pre-ready failure never resets, so there is no reboot loop and the console
 evidence survives.
+
+### SSH loss after boot (known limits)
+
+An unexpected SSH transport loss after the machine is ready does not
+reset the machine when the file server answers. If the file server does
+not confirm release of the old sessions in time, SSH is held offline
+(`svc status sshd` shows `state=held`, pid zero, deadline zero) while the
+machine, local console and files keep running. Known limits of this
+release (svc(8)):
+
+- During settlement the worker first reconciles a late CONTROL reply.
+  If the channel is permanently fenced, an accounted boot can switch to
+  its standby pair on the same file server. Only inventory and receipt
+  reads of the original cut are repeated. The worker still needs the
+  sealed release and process evidence. Legacy boots have no standby.
+  An unavailable pair or an unverifiable switch can leave SSH offline
+  indefinitely. The worker's own file operations, notices and configuration
+  calls can fail while CONTROL is unavailable.
+- While held, `svc start`, `stop` and `kill` of `sshd` are refused with
+  `custody_unknown`. If cleanup cannot finish, the operator remedy is a
+  halt or reboot. A halt or reboot while
+  held is clean only when the file server can retire every old session row
+  within its stop limit. A row it cannot retire (a refused kernel lease
+  close, or a row still pinned under a seal) ends the file server uncleanly
+  (`lease cleanup incomplete`), and the next boot may then refuse writable
+  storage.
+- The hold's qualification evidence uses a simulated settlement-read fence
+  (a build-time fault in a qualification sshd that fails the settlement
+  reads), not a real failed file server channel. The effects of a real
+  permanent channel failure on sshd's other file server traffic, and halt
+  with a row the file server cannot retire, are not covered by that
+  evidence.
+- An unconfirmed reap of the transport still takes bounded machine
+  recovery, and the boot after a machine recovery may refuse writable
+  storage (`RECOVERY WRITABLE REFUSED reason=storage_fence previous=failed`).
 
 ## 5. Install, update, acceptance, rollback
 
@@ -304,9 +379,8 @@ identified explicitly (section 9). The release's own fixture importer writes the
 commits separately after read-back. A batch-capable source pair normally
 uses one importer boot, in addition to building the separate selection
 cache ISO.
-The default disk is 128 MiB; `--disk-profile 512m` or `--disk-profile 2g`
-explicitly selects a fresh 512 MiB or 2 GiB disk. This option does not resize
-an existing installation (section 6).
+The default disk is 256 MiB. Use `--disk-profile 128m`, `512m` or `2g`
+to create an image of a different size (section 6).
 
 **Update** (`scripts/release.py stage`, `select`): with release A selected
 and accepted, B's tree is staged into `/releases/B/` by B's importer (B's
@@ -504,31 +578,31 @@ or the old guard is neither absent nor fresh. It does
 not provide the explicit new-device conversion rule needed for those inputs;
 preserve them rather than clearing history or resetting recovery state.
 
-**Operator image size.** Fresh operator disks have three explicit profiles
-(absd-coord #28): `128m`, the unchanged 128 MiB default, and opt-in `512m`
-(512 MiB) and `2g` (2 GiB). Select `--disk-profile 512m` or `--disk-profile 2g`
-with `build-operator-image.sh`,
-`operator_image.py build`, or `release.py install`. Their filesystem regions
-are 64 MiB, 256 MiB and 1 GiB respectively; metadata and installed files
-consume part of that space. The filesystem, the disk's second half, must hold the installed release
+**Operator image size.** Fresh operator disks offer `128m`, `256m` (the
+default), `512m` and `2g`. Select a profile with `--disk-profile` on
+`build-operator-image.sh`, `operator_image.py build`, or
+`release.py install`. The filesystem occupies half the disk. Metadata
+and installed files consume part of that space. It must hold the installed release
 and stage a complete successor of the same composition beside it, with a
 quarter of the successor's peak allocation to spare. `operator_image.py`
 and `release.py install` refuse a composition that loses that headroom
-(`successor_headroom`). A profile selects only a fresh image's size; the tool reads
-every disk at the disk's own size, which the layout descriptor must match.
+(`successor_headroom`). Stage refuses an import that exceeds the free blocks
+on its target and reports the peak blocks needed and the blocks available.
+The layout descriptor must match the disk's own size.
 A 64 MiB disk (RC1 and earlier) can therefore be identified, inspected
 (`status`), backed up, and restored unchanged as a 64 MiB disk. The tool
-writes only to validated 128 MiB, 512 MiB or 2 GiB operator disks: `stage`
+writes only to validated 128 MiB, 256 MiB, 512 MiB or 2 GiB operator disks. `stage`
 refuses a 64 MiB disk before writing anything (`image_size`, with the blocks staging would need and the
 blocks free; the canonical composition, with `/bin/https-document`, does
 not fit), the other mutating commands refuse it at the recovery boundary
 (`image_size`), and `restore --clone`, which boots the copy writably,
-refuses a backup outside those three sizes. Pinned recovery retains the
+refuses a backup outside those profiles. Pinned recovery retains the
 previous bound for images at most 128 MiB and separately admits exact
-512 MiB and 2 GiB images; other larger sizes are not admitted.
-No conversion or in-place resize
-exists; the layout and filesystem bind their geometry to the device size.
-A 128 MiB descriptor padded to 2 GiB is invalid. Migration keeps its existing
+256 MiB, 512 MiB and 2 GiB images. An existing 128 MiB image can stay in
+service while the payload fits. To grow a copy, use an ordinary backup and
+`restore --clone --disk-profile 256m`. The clone relocates the disk regions
+for the larger size and regenerates the SSH host key. Padding the old
+image file leaves the layout descriptor invalid. Format migration keeps its existing
 format and recovery-history restrictions and still creates the default size.
 Host readers and pinned recovery materialize the whole image in memory;
 budget at least the backing size for each snapshot, plus parsing and file
@@ -652,6 +726,9 @@ and the build flags and target specification; the SHA-256 of every
 artifact that belongs together (the ISO, the kernel ELF inside it, the
 services, the commands, the manual); the filesystem format accepted; the
 support envelope; the qualification receipts; the known limitations.
+The boot ISOs (served, selection, importer) are recorded under the digest
+their producer validated, never under a fresh hash of the release directory
+([VALIDATED-ARTIFACTS.md](VALIDATED-ARTIFACTS.md)).
 `docs/RELEASE.md` (this file) and the operator pages render it; they do not
 duplicate it.
 
@@ -819,6 +896,12 @@ call; see `wait_readable(2)` and [readable waits](WAIT-READABLE.md).
 Staged executable construction (48–51) requires kernel ABI 2. Every runtime
 checks it before startup, prints `ABI REFUSED kernel=1 required=2` and exits
 103 on a generation-1 kernel. This prevents per-spawn `-38` failures.
+
+### Foreground PCM
+
+The default x86-64 profile includes [foreground PCM](SOUND.md) on the QEMU
+virtual development envelope. Record native, Linux and DOS audio evidence
+separately for the candidate. Bare metal: audio NOT IMPLEMENTED (no HDA driver).
 
 ### Boot ELF and full debug custody
 

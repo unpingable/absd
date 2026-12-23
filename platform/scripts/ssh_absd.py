@@ -226,7 +226,7 @@ def _entropy_verdict(lines, complete, text, captured, status, unchanged):
 def file_server_storage(text, slots=FILE_SERVER_SLOTS):
     """Exact current control mounts, rights and profile session pool capacity."""
     expected = ("SSH STORAGE VIA FILE SERVER OK block=none control=/ssh:ro,/bin:ro,/etc:ro,/var/log:rw,"
-                "/var/log/journal:ro,/var/log/journal-health:ro,/var/state:ro,/var/state/facts:rw "
+                "/var/log/journal:ro,/var/log/journal-health:ro,/var/state:ro,/var/state/facts:rw,/home/operator/Services/bin/notebook-a:ro,/home/operator/Services/bin/notebook-b:ro,/home/operator/Services/bin/absd_publish:ro "
                 f"slots={slots}")
     records = [line for line in text.splitlines() if line.startswith("SSH STORAGE VIA FILE SERVER ")]
     return records == [expected]
@@ -272,7 +272,7 @@ class AbsdTarget:
         (b"ls\r", b"ls\r\n\x1b[?2004lhostname\r\nmotd\r\nnet-access.conf\r\nnetwork.conf\r\nsshd.conf\r\n\x1b[?2004habsd$ "),
         (b"cat motd\r", b"cat motd\r\n\x1b[?2004l" + MOTD.replace(b"\n", b"\r\n") + b"\x1b[?2004habsd$ "),
         (b"sshtest exit 5\r", b"sshtest exit 5\r\n\x1b[?2004labsd-sh: sshtest: exit status 5\r\n\x1b[?2004habsd$ "),
-        (b"status\r", b"status\r\n\x1b[?2004l5\r\n\x1b[?2004habsd$ "),
+        (b"echo $?\r", b"echo $?\r\n\x1b[?2004l5\r\n\x1b[?2004habsd$ "),
         # ^C cancels the read and discards the line. The shell then pauses and
         # drains its input in mode 0 (5a2794a7), so sshd turns bracketed paste
         # off before the regenerated prompt turns it back on. The matrix
@@ -284,18 +284,24 @@ class AbsdTarget:
         # printenv and pwd: commands/ entries this image always installs. The C
         # ports (diff, dirname) live in ports/, which this matrix does not load.
         (b"ifc\t --help\r", b"ifconfig --help\r\n\x1b[?2004lusage: ifconfig [-a] | --help\r\nRead-only observations; supported changes belong to config(8).\r\n\x1b[?2004habsd$ "),
-        # Ctrl-U erases the whole line (absd-sh(1)): from mid-line the cursor
-        # first moves over the suffix, so that X is shown again before the erases.
-        (b"ifcX\x1b[D\t\x15", b"ifcX\x08onfigX\x08X" + b"\x08 \x08" * 9),
-        (b"pX\x1b[D\t", b"pX\x08\r\nprintenv\r\npwd\r\nabsd$ pX\x08"),
-        (b"w\x15", b"wX\x08X" + b"\x08 \x08" * 3),
-        # Outside command-name position Tab is literal input, echoed as ^I. Unquoted,
-        # it only separates words (absd-sh(1)), so echo has no argument to print.
-        (b"echo \t\r", b"echo ^I\r\n\x1b[?2004l\r\n\x1b[?2004habsd$ "),
-        # A continuation prompt is a prompt: sshd turns bracketed paste on for it too.
-        (b"echo 'ifc\t\r", b"echo 'ifc^I\r\n\x1b[?2004h> "),
-        (b"' \r", b"' \r\n\x1b[?2004lifc\t\r\n\r\n\x1b[?2004habsd$ "),
-        (b"\x1b[200~ifc\t\x1b[201~\r", b"ifc^I\r\n\x1b[?2004labsd-sh: ifc: not found\r\n\x1b[?2004habsd$ "),
+        # 1c37743d0, absd-sh(1): PATH completion requires a word boundary.
+        # Inside a word Tab rings. At a boundary keep Ctrl-U in the same
+        # batch as Tab: it must erase the completed draft, suffix included.
+        (b"ifcX\x1b[D\t\x15", b"ifcX\x08\x07X" + b"\x08 \x08" * 4),
+        (b"ifc X\x1b[D\x1b[D\t\x15", b"ifc X\x08\x08onfig X\x08\x08 X" + b"\x08 \x08" * 10),
+        # A first ambiguous reply rings. A second Tab lists the matches,
+        # restores the cursor before the suffix and leaves it editable.
+        (b"p X\x1b[D\x1b[D\t", b"p X\x08\x08\x07"),
+        (b"\t", b"\r\nprintenv\r\npwd\r\nabsd$ p X\x08\x08"),
+        (b"w\x15", b"w X\x08\x08 X" + b"\x08 \x08" * 4),
+        # The shell cannot look up a name under its unmounted /ssh. Wait
+        # for the asynchronous no-match result before submitting the line.
+        (b"echo /ssh/p5-missing\t", b"echo /ssh/p5-missing\x07"),
+        (b"\r", b"\r\n\x1b[?2004l/ssh/p5-missing\r\n\x1b[?2004habsd$ "),
+        # A continuation prompt enables bracketed paste and inserts a literal Tab.
+        (b"echo 'ifc\r", b"echo 'ifc\r\n\x1b[?2004h> "),
+        (b"\t' \r", b"^I' \r\n\x1b[?2004lifc\r\n\t\r\n\x1b[?2004habsd$ "),
+        (b"\x1b[200~ifc\t\x1b[201~\r", b"ifc^I\r\n\x1b[?2004labsd-sh: ifc: not found (PATH=/bin)\r\n\x1b[?2004habsd$ "),
         (b"cat\r", b"cat\r\n\x1b[?2004l"),
         (b"ifc\t\r", b"ifc^I\r\nifc\t\r\n"),
         # Cancelling a foreground command crosses modes 1 and 0 before the
@@ -336,8 +342,8 @@ class AbsdTarget:
 
     def pty_banner(self):
         """The login banner before an interactive shell's first prompt
-        (e431270b, ssh/src/motd.rs): the static art, then this release."""
-        art = (self.root / "ssh" / "motd.txt").read_bytes()
+        (ssh/src/motd.rs): the static art, then this release."""
+        art = (self.root / "served-core" / "motd.txt").read_bytes()
         text = art + f"Release: {self.release_id}\nAuthority is not ambient.\n\n".encode()
         return text.replace(b"\n", b"\r\n")
 
@@ -492,13 +498,21 @@ class AbsdTarget:
         raise Failed("the host reader never found a committed image")
 
     def host_public_from_image(self):
-        from cryptography.hazmat.primitives import serialization
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
         seed = self.tree().get(SEED_PATH)
         if seed is None or len(seed) != 32:
             raise Failed(f"image holds no 32-byte host key seed at {SEED_PATH}")
-        return Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes(
-            serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH).decode()
+        private = bytes.fromhex("302e020100300506032b657004220420") + seed
+        try:
+            public = subprocess.run(
+                ["openssl", "pkey", "-inform", "DER", "-pubout", "-outform", "DER"],
+                input=private, capture_output=True, check=True,
+            ).stdout
+        except (OSError, subprocess.CalledProcessError) as error:
+            raise Failed(f"OpenSSL could not derive the host public key: {error}") from error
+        if len(public) != 44 or public[:12].hex() != "302a300506032b6570032100":
+            raise Failed("OpenSSL returned an unexpected Ed25519 public key")
+        encoded = base64.b64encode(b"\0\0\0\x0bssh-ed25519\0\0\0\x20" + public[12:]).decode()
+        return "ssh-ed25519 " + encoded
 
     # -- running sshd ----------------------------------------------------------
 
@@ -519,7 +533,7 @@ class AbsdTarget:
         server = self.root / ("absd-fsd-regenerate.elf" if regenerate else "absd-fsd.elf")
         return self.iso(0, self.root / "sshd.elf", options="net fsd", server=server)
 
-    def start(self, fresh=False, regenerate=False, qemu_extra=None, expect_sweep=False, expect_nic_fault=False):
+    def start(self, fresh=False, regenerate=False, qemu_extra=None, expect_sweep=False, expect_nic_fault=False, netdump=None):
         """`expect_sweep`: the previous generation ended by a fault or a
         stop with a session bound, so the file server removes its scratch
         before serving (`FSD SWEEP`); that removal, and nothing else, may
@@ -533,6 +547,8 @@ class AbsdTarget:
         before = self.system_objects()
         qemu = qemu_extra if qemu_extra is not None else self.qemu
         netdev = f"-netdev user,id=n0,net=10.0.2.0/24,hostfwd=tcp:127.0.0.1:{self.port}-:22 -device e1000,netdev=n0"
+        if netdump is not None:
+            netdev += f" -object filter-dump,id=pcap,netdev=n0,file={netdump}"
         end_boots_on_signal()
         self.proc = subprocess.Popen(
             [str(self.kernel / "scripts" / "durable-boot.sh"), str(iso), str(self.image), str(self.log),
@@ -851,7 +867,7 @@ class AbsdTarget:
                   "an interpreted script completes inside the session shell")
         matrix.check("the interpreted script starts one native child, no child interpreter",
                      self.spawn_count() == spawned + 1, self.census_detail())
-        self.step(matrix, term, b"status\r", b"status\r\n\x1b[?2004l0\r\n" + self.pty_prompt,
+        self.step(matrix, term, b"echo $?\r", b"echo $?\r\n\x1b[?2004l0\r\n" + self.pty_prompt,
                   "the interpreted script exits with status zero")
 
         # A native program still cannot start a grandchild. This existing
@@ -864,12 +880,12 @@ class AbsdTarget:
                   "a native command's spawn request is refused by permission")
         matrix.check("only the native probe starts; no grandchild is created",
                      self.spawn_count() == spawned + 1, self.census_detail())
-        self.step(matrix, term, b"status\r", b"status\r\n\x1b[?2004l1\r\n" + self.pty_prompt,
+        self.step(matrix, term, b"echo $?\r", b"echo $?\r\n\x1b[?2004l1\r\n" + self.pty_prompt,
                   "the refused native spawn exits with status one")
 
     def check_session_control(self, matrix):
-        """^C in an interactive shell (SSH INTERRUPT OK) and the session's
-        own listing (SESSION LIST OK), with stock ssh on a host terminal."""
+        """PTY paging (SSH PTY PAGER OK), ^C (SSH INTERRUPT OK) and the
+        session's own listing (SESSION LIST OK), with stock ssh on a host terminal."""
         baseline = self.all_images()
         term, shell = self.open_shell(matrix)
         latencies = []
@@ -879,13 +895,23 @@ class AbsdTarget:
                 self.step(matrix, term, line + b"\r",
                           line + b"\r\n\x1b[?2004l" + reply + b"\r\n" + self.pty_prompt,
                           "session TMPDIR is inherited without broadening filesystem rights")
+            term.type(b"man intro\r")
+            ok = (term.expect(b"man intro\r\n\x1b[?2004l", timeout=30) and term.between == b""
+                  and term.expect(b"--More--", timeout=30))
+            matrix.check("man intro stops at a foreground pager prompt", ok, term.shown[-600:].decode(errors="replace"))
+            term.type(b"q")
+            ok = term.expect(self.pty_prompt, timeout=30) and b"absd-sh: q:" not in term.between
+            matrix.check("q leaves the pager instead of running as a command", ok, term.shown[-600:].decode(errors="replace"))
+            self.step(matrix, term, b"echo $?\r", b"echo $?\r\n\x1b[?2004l0\r\n" + self.pty_prompt,
+                      "the pager quit leaves a successful command status")
+            matrix.mark("SSH PTY PAGER OK")
             # A command sleeping: ^C ends it; the shell prompts again.
             spawned = self.spawn_count()
             self.step(matrix, term, b"sshtest sleep 600000\r", b"sshtest sleep 600000\r\n\x1b[?2004l", "a sleeping command runs")
             self.await_spawns(spawned, 1)
             latencies.append(self.interrupt(matrix, term, "^C ends a sleeping command; the shell prompts"))
             self.await_live(matrix, baseline + 1, "the interrupted command was killed and reaped")
-            self.step(matrix, term, b"status\r", b"status\r\n\x1b[?2004l130\r\n" + self.pty_prompt,
+            self.step(matrix, term, b"echo $?\r", b"echo $?\r\n\x1b[?2004l130\r\n" + self.pty_prompt,
                       "the interrupted line's status is 130")
             # A command blocked reading the session's input.
             spawned = self.spawn_count()
@@ -907,7 +933,7 @@ class AbsdTarget:
             self.step(matrix, term, b"\x03", b"^C\r\n\x1b[?2004l", "^C at an empty prompt")
             self.step(matrix, term, b"sshtest sleep 1500\r", b"sshtest sleep 1500\r\n\x1b[?2004lslept\r\n" + self.pty_prompt,
                       "a ^C typed at the prompt does not interrupt the next command", timeout=120)
-            self.step(matrix, term, b"status\r", b"status\r\n\x1b[?2004l0\r\n" + self.pty_prompt,
+            self.step(matrix, term, b"echo $?\r", b"echo $?\r\n\x1b[?2004l0\r\n" + self.pty_prompt,
                       "the command after prompt cancellation exits with status zero")
             self.step(matrix, term, b"echo still here\r", b"echo still here\r\n\x1b[?2004lstill here\r\n" + self.pty_prompt,
                       "the session continues")
@@ -984,10 +1010,12 @@ class AbsdTarget:
                      and self.proc.poll() is None, text[-500:])
 
 
-def manual(root, *, native_c=False, private_https_fetch=False):
+def manual(root, *, native_c=False, private_https_fetch=False, ssh=True):
     """The rendered manual (scripts/render-man.sh's manpages/), as image
     files under /share/man, with optional command pages selected explicitly."""
-    base = pathlib.Path(root) / "manpages"
+    # A no-SSH image has its own rendering (scripts/render-man.sh): the
+    # names its programs print, and no SSH configuration page.
+    base = pathlib.Path(root) / ("manpages" if ssh else "manpages-no-ssh")
     if not (base / "whatis").is_file():
         raise Failed(f"no rendered manual in {base}: run scripts/render-man.sh")
     omitted = set()
@@ -995,6 +1023,8 @@ def manual(root, *, native_c=False, private_https_fetch=False):
         omitted.add("cc")
     if not private_https_fetch:
         omitted.add("https-fetch")
+    if not ssh:
+        omitted.add("sshd.conf")
     files = []
     for path in sorted(base.rglob("*")):
         if not path.is_file():
@@ -1002,10 +1032,14 @@ def manual(root, *, native_c=False, private_https_fetch=False):
         relative = path.relative_to(base).as_posix()
         if relative in {f"cat1/{name}.0" for name in omitted}:
             continue
+        if not ssh and relative == "cat5/sshd.conf.5":
+            continue
         data = path.read_bytes()
         if relative == "whatis":
             prefixes = tuple(f"{name}(1) - ".encode("ascii") for name in omitted)
             data = b"".join(line for line in data.splitlines(keepends=True) if not line.startswith(prefixes))
+            if not ssh:
+                data = b"".join(line for line in data.splitlines(keepends=True) if not line.startswith(b"sshd.conf(5) - "))
         files.append((f"{MAN_ROOT}/{relative}", data))
     return files
 

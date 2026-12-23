@@ -43,14 +43,32 @@ patch is read, `--dry-run` reports without writing.
   over 10,000,000, missing fields), hunk bodies shorter or longer than their
   counts, body lines with another prefix, hunks outside a file.
 - A file changes only when all of its hunks apply. The result is written to
-  a same-directory `.patch-XXXXXX` (mkstemp), flushed, fsynced, closed and
-  renamed over the target, keeping its mode; the temporary is removed on any
-  failure. Each file is atomic; a multi-file patch is not: other files still
-  apply when one fails (status 1).
+  a `.patch-XXXXXX` (mkstemp) in the target's directory by default, flushed,
+  fsynced, closed and renamed over the target, keeping its mode. The temporary
+  is removed on write or rename failure. Each file has its own replacement
+  operation. Other files still apply when one fails (status 1).
 - Creation (`/dev/null` old name) refuses an existing file; an empty old range
   on a real name creates the file only when it is absent. Removal (`/dev/null`
   new name) unlinks only when the hunks remove the file's exact content.
   Toybox removed on the header alone, without reading the file.
+
+## Package staging
+
+An operator package launcher can set `ABSD_PATCH_STAGE` to an existing
+private directory on the same filesystem as the target. The value must be
+absolute, must fit in 4096 bytes including the temporary filename and
+terminating NUL, and must have no trailing slash. The final path component
+must be a directory. On Linux it must belong to the effective user and
+permit no group or other access. On ABSD the launcher's FSD grants supply
+directory access. The launch must keep the stage pathname stable through
+publication.
+
+When the variable is present, temporary output is created in that directory.
+`patch` returns status 2 for an invalid stage or a failed replacement and
+has no fallback to the target directory. The destination still comes from
+the patch or FILE operand. On ABSD, the rename depends on separate FSD
+authority to replace the exact target entry. Directory access alone does
+not grant replacement authority.
 
 ## Placement
 
@@ -84,7 +102,9 @@ python3 -I userland/patch/test.py --out /new/empty/test-output [--seed N --round
 runs seeded diff→patch round trips (forward and `-R`, with and without final
 newlines), a symlink target, multi-file partial failure, a malformed later
 file, the size bound, `--dry-run` over create/modify/remove, out-of-order
-hunks and an interior no-newline marker. The fixture cases (`userland/cases.tsv`,
+hunks, an interior no-newline marker, private staging with `-d`, invalid
+stage paths and cross-device rename failure when a second writable
+filesystem is available. The fixture cases (`userland/cases.tsv`,
 `patch-*`) are the pinned host reference for the guest matrix. Neither runs
 the ABSD binary; guest behaviour is unverified until the steward's run.
 

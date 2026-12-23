@@ -184,11 +184,23 @@ pub struct Root {
 /// every table it lists. A bad root refuses the whole walk; a bad listed
 /// table is refused alone (its entry carries the error).
 pub fn read_root<M: Memory>(memory: &mut M, rsdp: &Rsdp) -> Result<Root, Error> {
+    let mut root = Root::EMPTY;
+    read_root_into(memory, rsdp, &mut root)?;
+    Ok(root)
+}
+
+/// [`read_root`] into a caller's `root`, which a boot reader keeps off its
+/// stack (a [`Root`] is over 4 KiB). On error `root` lists no table.
+pub fn read_root_into<M: Memory>(
+    memory: &mut M,
+    rsdp: &Rsdp,
+    root: &mut Root,
+) -> Result<(), Error> {
+    *root = Root::EMPTY;
     let (xsdt, address, signature, width) = match rsdp.xsdt {
         Some(address) => (true, address, b"XSDT", 8usize),
         None => (false, u64::from(rsdp.rsdt), b"RSDT", 4usize),
     };
-    let mut addresses = [0u64; MAX_TABLES];
     let count = {
         let (_, bytes) = read_table(memory, address, Some(signature))?;
         let body = &bytes[HEADER_BYTES..];
@@ -199,8 +211,8 @@ pub fn read_root<M: Memory>(memory: &mut M, rsdp: &Rsdp) -> Result<Root, Error> 
         if count > MAX_TABLES {
             return Err(Error::TooManyTables);
         }
-        for (index, slot) in addresses.iter_mut().enumerate().take(count) {
-            *slot = if width == 8 {
+        for (index, slot) in root.tables.iter_mut().enumerate().take(count) {
+            slot.address = if width == 8 {
                 u64_at(body, index * 8).ok_or(Error::RootEntries)?
             } else {
                 u64::from(u32_at(body, index * 4).ok_or(Error::RootEntries)?)
@@ -208,31 +220,33 @@ pub fn read_root<M: Memory>(memory: &mut M, rsdp: &Rsdp) -> Result<Root, Error> 
         }
         count
     };
-    let mut root = Root {
-        xsdt,
-        address,
-        count,
+    for slot in &mut root.tables[..count] {
+        let address = slot.address;
+        slot.signature = memory
+            .bytes(address, 4)
+            .filter(|_| address != 0)
+            .map_or([0; 4], |raw| [raw[0], raw[1], raw[2], raw[3]]);
+        slot.header = read_table(memory, address, None).map(|(header, _)| header);
+    }
+    root.xsdt = xsdt;
+    root.address = address;
+    root.count = count;
+    Ok(())
+}
+
+impl Root {
+    /// No table listed.
+    pub const EMPTY: Root = Root {
+        xsdt: false,
+        address: 0,
+        count: 0,
         tables: [TableEntry {
             address: 0,
             signature: [0; 4],
             header: Err(Error::Missing),
         }; MAX_TABLES],
     };
-    for (slot, &address) in root.tables.iter_mut().zip(&addresses[..count]) {
-        let signature = memory
-            .bytes(address, 4)
-            .filter(|_| address != 0)
-            .map_or([0; 4], |raw| [raw[0], raw[1], raw[2], raw[3]]);
-        *slot = TableEntry {
-            address,
-            signature,
-            header: read_table(memory, address, None).map(|(header, _)| header),
-        };
-    }
-    Ok(root)
-}
 
-impl Root {
     pub fn entries(&self) -> &[TableEntry] {
         &self.tables[..self.count]
     }
@@ -305,9 +319,40 @@ pub struct Madt {
     pub isos: [Override; MAX_ISOS],
     /// Entries of other types (NMI sources, LAPIC NMI, ...), counted only.
     pub other: usize,
+    /// Processors listed twice, as a Local APIC (type 0) and a Local x2APIC
+    /// (type 9) entry with one APIC ID; `cpus` holds each once, as xAPIC.
+    pub pairs: usize,
 }
 
 impl Madt {
+    /// No entry parsed.
+    pub const EMPTY: Madt = Madt {
+        lapic_address: 0,
+        flags: 0,
+        cpu_count: 0,
+        cpus: [Cpu {
+            kind: CpuKind::Xapic,
+            uid: 0,
+            apic: 0,
+            flags: 0,
+        }; MAX_CPUS],
+        ioapic_count: 0,
+        ioapics: [IoApic {
+            id: 0,
+            address: 0,
+            gsi_base: 0,
+        }; MAX_IOAPICS],
+        iso_count: 0,
+        isos: [Override {
+            bus: 0,
+            source: 0,
+            gsi: 0,
+            flags: 0,
+        }; MAX_ISOS],
+        other: 0,
+        pairs: 0,
+    };
+
     pub fn cpus(&self) -> &[Cpu] {
         &self.cpus[..self.cpu_count]
     }
@@ -336,36 +381,24 @@ impl Madt {
 /// Parses a validated MADT. Every entry must have exactly its type's
 /// length (the ones this reader consumes) or at least two bytes (others),
 /// must lie inside the table, and the counts are bounded. Two usable
-/// processors with one APIC ID refuse.
+/// processors with one APIC ID refuse, unless they are the xAPIC and x2APIC
+/// descriptions of one processor (`push_cpu`).
 pub fn parse_madt(bytes: &[u8]) -> Result<Madt, Error> {
+    let mut madt = Madt::EMPTY;
+    parse_madt_into(bytes, &mut madt)?;
+    Ok(madt)
+}
+
+/// [`parse_madt`] into a caller's `madt`, which a boot reader keeps off its
+/// stack (a [`Madt`] is over 4 KiB). On error `madt` is not a parsed table.
+pub fn parse_madt_into(bytes: &[u8], madt: &mut Madt) -> Result<(), Error> {
+    *madt = Madt::EMPTY;
     if bytes.len() < HEADER_BYTES + 8 || &bytes[..4] != b"APIC" {
         return Err(Error::MadtEntry);
     }
-    let mut madt = Madt {
-        lapic_address: u64::from(u32_at(bytes, 36).ok_or(Error::MadtEntry)?),
-        flags: u32_at(bytes, 40).ok_or(Error::MadtEntry)?,
-        cpu_count: 0,
-        cpus: [Cpu {
-            kind: CpuKind::Xapic,
-            uid: 0,
-            apic: 0,
-            flags: 0,
-        }; MAX_CPUS],
-        ioapic_count: 0,
-        ioapics: [IoApic {
-            id: 0,
-            address: 0,
-            gsi_base: 0,
-        }; MAX_IOAPICS],
-        iso_count: 0,
-        isos: [Override {
-            bus: 0,
-            source: 0,
-            gsi: 0,
-            flags: 0,
-        }; MAX_ISOS],
-        other: 0,
-    };
+    madt.lapic_address = u64::from(u32_at(bytes, 36).ok_or(Error::MadtEntry)?);
+    madt.flags = u32_at(bytes, 40).ok_or(Error::MadtEntry)?;
+    let mut paired = [0u64; MAX_CPUS / 64];
     let mut offset = HEADER_BYTES + 8;
     while offset < bytes.len() {
         let kind = bytes[offset];
@@ -385,7 +418,8 @@ pub fn parse_madt(bytes: &[u8]) -> Result<Madt, Error> {
             0 => {
                 exact(8)?;
                 push_cpu(
-                    &mut madt,
+                    madt,
+                    &mut paired,
                     Cpu {
                         kind: CpuKind::Xapic,
                         uid: u32::from(entry[2]),
@@ -397,7 +431,8 @@ pub fn parse_madt(bytes: &[u8]) -> Result<Madt, Error> {
             9 => {
                 exact(16)?;
                 push_cpu(
-                    &mut madt,
+                    madt,
+                    &mut paired,
                     Cpu {
                         kind: CpuKind::X2apic,
                         apic: u32_at(entry, 4).ok_or(Error::MadtEntry)?,
@@ -439,21 +474,37 @@ pub fn parse_madt(bytes: &[u8]) -> Result<Madt, Error> {
         }
         offset += length;
     }
-    Ok(madt)
+    Ok(())
 }
 
-fn push_cpu(madt: &mut Madt, cpu: Cpu) -> Result<(), Error> {
-    if madt.cpu_count == MAX_CPUS {
-        return Err(Error::MadtTooMany);
-    }
-    let usable = cpu.enabled() || cpu.online_capable();
-    if usable
-        && madt
+/// Two usable entries with one APIC ID refuse, except one Local APIC and
+/// one Local x2APIC entry that agree on the enabled flag: firmware lists
+/// some processors both ways, and that is one processor, kept as xAPIC.
+fn push_cpu(madt: &mut Madt, paired: &mut [u64; MAX_CPUS / 64], cpu: Cpu) -> Result<(), Error> {
+    let usable = |cpu: &Cpu| cpu.enabled() || cpu.online_capable();
+    if usable(&cpu)
+        && let Some(index) = madt
             .cpus()
             .iter()
-            .any(|other| other.apic == cpu.apic && (other.enabled() || other.online_capable()))
+            .position(|other| other.apic == cpu.apic && usable(other))
     {
-        return Err(Error::MadtDuplicateApic);
+        let other = madt.cpus[index];
+        let mark = 1u64 << (index % 64);
+        if other.kind == cpu.kind
+            || other.enabled() != cpu.enabled()
+            || paired[index / 64] & mark != 0
+        {
+            return Err(Error::MadtDuplicateApic);
+        }
+        paired[index / 64] |= mark;
+        if cpu.kind == CpuKind::Xapic {
+            madt.cpus[index] = cpu;
+        }
+        madt.pairs += 1;
+        return Ok(());
+    }
+    if madt.cpu_count == MAX_CPUS {
+        return Err(Error::MadtTooMany);
     }
     madt.cpus[madt.cpu_count] = cpu;
     madt.cpu_count += 1;
@@ -553,6 +604,43 @@ pub fn parse_fadt(bytes: &[u8]) -> Result<Fadt, Error> {
     })
 }
 
+/// Read-only PM counter from a validated FADT. Use the low 24 bits on
+/// both widths. Require a complete dword within x86 System I/O space.
+pub fn pm_timer_port(bytes: &[u8]) -> Option<u16> {
+    let fadt = parse_fadt(bytes).ok()?;
+    if fadt.flags & FADT_HW_REDUCED != 0 || bytes[91] != 4 {
+        return None;
+    }
+    let mut port = u64::from(u32_at(bytes, 76)?);
+    if let Some(gas) = gas_at(bytes, 208).filter(|g| g.address != 0) {
+        if gas.space != SPACE_IO
+            || gas.width != 32
+            || gas.offset != 0
+            || !matches!(gas.access, 0 | 3)
+            || (port != 0 && port != gas.address)
+        {
+            return None;
+        }
+        port = gas.address;
+    }
+    let port = u16::try_from(port).ok()?;
+    (port != 0 && port.checked_add(3).is_some()).then_some(port)
+}
+
+/// FADT IA-PC Boot Architecture Flags, bit 1: an 8042 keyboard controller
+/// exists.
+pub const IAPC_8042: u16 = 1 << 1;
+
+/// The IAPC_BOOT_ARCH field (offset 109) of a validated FADT. `None` for a
+/// table older than ACPI 2.0 (FADT revision below 3), where those bytes are
+/// reserved and say nothing.
+pub fn fadt_boot_architecture(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 116 || &bytes[..4] != b"FACP" || bytes[8] < 3 {
+        return None;
+    }
+    u16_at(bytes, 109)
+}
+
 impl Fadt {
     /// The DSDT address. Both fields nonzero and different is ambiguous.
     pub fn dsdt_address(&self) -> Option<u64> {
@@ -636,13 +724,21 @@ pub enum ResetStep {
     Write { port: u16, value: u8 },
     Wait,
     Returned,
-    Legacy,
+    Chipset,
+    Halt,
 }
 
-/// Runs a single bounded FADT-first attempt, then the existing fallback
-/// when the write returns. The consumer supplies the terminal I/O operations.
+/// A separate development route for the two emulated host bridges.
+/// The hypervisor bit alone says nothing about reset wiring.
+pub fn virtual_cf9(hypervisor: bool, host_bridge: (u16, u16)) -> bool {
+    hypervisor && matches!(host_bridge, (0x8086, 0x29c0 | 0x1237))
+}
+
+/// Try exactly one route. Never retry a returned FADT write through
+/// another recipe for the same port.
 pub fn reset_sequence(
     plan: impl FnOnce() -> Result<ResetPlan, ResetError>,
+    chipset: impl FnOnce() -> bool,
     mut effect: impl FnMut(ResetStep),
 ) {
     effect(ResetStep::Retire);
@@ -658,9 +754,90 @@ pub fn reset_sequence(
             effect(ResetStep::Wait);
             effect(ResetStep::Returned);
         }
-        Err(error) => effect(ResetStep::Unavailable(error)),
+        Err(error) => {
+            effect(ResetStep::Unavailable(error));
+            if chipset() {
+                effect(ResetStep::Chipset);
+            }
+        }
     }
-    effect(ResetStep::Legacy);
+    effect(ResetStep::Halt);
+}
+
+/// One operation of the legacy restart fallback (`legacy_reset_sequence`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LegacyStep {
+    /// Show that a restart is starting.
+    Announce,
+    Write {
+        port: u16,
+        value: u8,
+    },
+    /// Poll the 8042 status port until its input buffer is empty, at most
+    /// `polls` reads.
+    KeyboardReady {
+        polls: u32,
+    },
+    /// Spin at most `cycles` time-stamp-counter cycles (and at most as many
+    /// iterations) for the last write to take effect.
+    Wait {
+        cycles: u64,
+    },
+    /// Nothing has restarted the machine yet: tell the user, on serial and
+    /// the screen, to hold the power button if it does not restart.
+    NotTakingEffect,
+    /// Last resort: load an empty IDT and raise a breakpoint.
+    TripleFault,
+    /// Still running: say restart failed, on serial and the screen, and halt
+    /// with interrupts off for good.
+    Failed,
+}
+
+/// The bound on each legacy wait: 2^32 TSC cycles, about one to four
+/// seconds on current processors, as `device_wait` bounds a stalled clock.
+pub const LEGACY_WAIT_CYCLES: u64 = 1 << 32;
+
+/// Shown before the last resort, which may stop the processor without
+/// restarting it.
+pub const RESTART_NOT_TAKING_EFFECT: &str = "ABSD RESTART NOT TAKING EFFECT: if the computer does not restart, hold the power button for a few seconds to turn it off.\n";
+
+/// Shown when even the last resort returned.
+pub const RESTART_FAILED: &str =
+    "ABSD RESTART FAILED: hold the power button for a few seconds to turn the computer off.\n";
+
+/// The legacy restart, after the FADT attempt was unavailable or returned:
+/// the reset control register (0xcf9: system reset, then hard reset), the
+/// 8042 reset line, then a triple fault, each write followed by a bounded
+/// wait. The user is told to hold the power button before the triple fault
+/// (which may halt instead of restart) and again if it returns, so the
+/// machine never stops silently with the screen showing only a restart.
+pub fn legacy_reset_sequence(mut effect: impl FnMut(LegacyStep)) {
+    let wait = LegacyStep::Wait {
+        #[cfg(not(absd_mutant_legacy_reset_unbounded))]
+        cycles: LEGACY_WAIT_CYCLES,
+        #[cfg(absd_mutant_legacy_reset_unbounded)]
+        cycles: u64::MAX,
+    };
+    effect(LegacyStep::Announce);
+    effect(LegacyStep::Write {
+        port: 0xcf9,
+        value: 0x02,
+    });
+    effect(LegacyStep::Write {
+        port: 0xcf9,
+        value: 0x06,
+    });
+    effect(wait);
+    effect(LegacyStep::KeyboardReady { polls: 0x1_0000 });
+    effect(LegacyStep::Write {
+        port: 0x64,
+        value: 0xfe,
+    });
+    effect(wait);
+    #[cfg(not(absd_mutant_legacy_reset_no_notice))]
+    effect(LegacyStep::NotTakingEffect);
+    effect(LegacyStep::TripleFault);
+    effect(LegacyStep::Failed);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -816,7 +993,7 @@ pub fn s5_sleep_types(dsdt: &[u8]) -> Result<(u8, u8), S5Error> {
     found.ok_or(S5Error::NotFound)
 }
 
-fn aml_opcode(body: &[u8], at: usize) -> Result<(u16, usize), S5Error> {
+pub(crate) fn aml_opcode(body: &[u8], at: usize) -> Result<(u16, usize), S5Error> {
     let first = *body.get(at).ok_or(S5Error::PackageLength)?;
     if first == 0x5b {
         let second = *body
@@ -828,7 +1005,7 @@ fn aml_opcode(body: &[u8], at: usize) -> Result<(u16, usize), S5Error> {
     }
 }
 
-fn aml_identity_error(body: &[u8], at: usize) -> S5Error {
+pub(crate) fn aml_identity_error(body: &[u8], at: usize) -> S5Error {
     let first = body.get(at).copied().unwrap_or(0);
     let opcode = if first == 0x5b {
         body.get(at + 1).map_or(0x5b, |&b| 0x5b00 | u16::from(b))
@@ -841,7 +1018,7 @@ fn aml_identity_error(body: &[u8], at: usize) -> S5Error {
     }
 }
 
-fn aml_fixed_end(body: &[u8], start: usize, length: usize) -> Result<usize, S5Error> {
+pub(crate) fn aml_fixed_end(body: &[u8], start: usize, length: usize) -> Result<usize, S5Error> {
     start
         .checked_add(length)
         .filter(|&end| end <= body.len())
@@ -850,7 +1027,7 @@ fn aml_fixed_end(body: &[u8], start: usize, length: usize) -> Result<usize, S5Er
 
 /// Skip a NameString, recognizing only a single root segment as _S5_.
 /// Parent prefixes and multi-segment paths do not establish that identity.
-fn aml_name(body: &[u8], start: usize) -> Result<(usize, bool), S5Error> {
+pub(crate) fn aml_name(body: &[u8], start: usize) -> Result<(usize, bool), S5Error> {
     let mut at = start;
     let mut parent = false;
     if body.get(at) == Some(&0x5c) {
@@ -898,14 +1075,14 @@ fn aml_integer_end(body: &[u8], at: usize) -> Result<usize, S5Error> {
     aml_fixed_end(body, at, size)
 }
 
-fn aml_integer_or_name_end(body: &[u8], at: usize) -> Result<usize, S5Error> {
+pub(crate) fn aml_integer_or_name_end(body: &[u8], at: usize) -> Result<usize, S5Error> {
     match body.get(at).ok_or(S5Error::PackageLength)? {
         b'A'..=b'Z' | b'_' | 0x2e | 0x2f | 0x5c | 0x5e => Ok(aml_name(body, at)?.0),
         _ => aml_integer_end(body, at),
     }
 }
 
-fn aml_data_end(body: &[u8], at: usize) -> Result<usize, S5Error> {
+pub(crate) fn aml_data_end(body: &[u8], at: usize) -> Result<usize, S5Error> {
     match body.get(at).ok_or(S5Error::PackageLength)? {
         // Revision is a two-byte data object; never evaluate its value.
         0x5b if body.get(at + 1) == Some(&0x30) => aml_fixed_end(body, at, 2),
@@ -926,7 +1103,7 @@ fn aml_data_end(body: &[u8], at: usize) -> Result<usize, S5Error> {
 }
 
 /// Return (payload start, package end); PkgLength includes its own bytes.
-fn aml_package(body: &[u8], start: usize) -> Result<(usize, usize), S5Error> {
+pub(crate) fn aml_package(body: &[u8], start: usize) -> Result<(usize, usize), S5Error> {
     let lead = *body.get(start).ok_or(S5Error::PackageLength)?;
     let follow = usize::from(lead >> 6);
     let length = if follow == 0 {
@@ -949,7 +1126,7 @@ fn aml_package(body: &[u8], start: usize) -> Result<(usize, usize), S5Error> {
     Ok((start + 1 + follow, end))
 }
 
-fn s5_package(body: &[u8], start: usize) -> Result<(u8, u8), S5Error> {
+pub(crate) fn s5_package(body: &[u8], start: usize) -> Result<(u8, u8), S5Error> {
     let (payload, end) = aml_package(body, start)?;
     let package = &body[payload..end];
     let mut cursor = 0;
@@ -987,6 +1164,30 @@ fn s5_package(body: &[u8], start: usize) -> Result<(u8, u8), S5Error> {
         }
         *value = number as u8;
         cursor += size;
+    }
+    // The remaining elements must be whole integer constants that fill the
+    // PkgLength exactly, no more than the declared count: two good values
+    // followed by a truncated or unknown element are a malformed package.
+    if !cfg!(absd_mutant_acpi_s5_package_suffix) {
+        let mut count = 2u16;
+        while cursor < package.len() {
+            let size = match package[cursor] {
+                0x00 | 0x01 => 1usize,
+                0x0a => 2,
+                0x0b => 3,
+                0x0c => 5,
+                0x0e => 9,
+                _ => return Err(S5Error::ElementEncoding),
+            };
+            if package.len() - cursor < size {
+                return Err(S5Error::PackageLength);
+            }
+            count += 1;
+            if count > u16::from(elements) {
+                return Err(S5Error::Elements);
+            }
+            cursor += size;
+        }
     }
     Ok((values[0], values[1]))
 }
@@ -1270,13 +1471,14 @@ mod tests {
         let mut steps = Vec::new();
         reset_sequence(
             || qemu_reset_plan(enabled, Some(&fadt)),
+            || true,
             |step| steps.push(step),
         );
         steps
     }
 
     #[test]
-    fn reset_q35_writes_once_after_retirement_then_falls_back_if_returned() {
+    fn reset_q35_writes_once_after_retirement_then_halts_if_returned() {
         for access in [0, 1] {
             let mut bytes = reset_fixture();
             bytes[119] = access;
@@ -1294,7 +1496,7 @@ mod tests {
                     },
                     ResetStep::Wait,
                     ResetStep::Returned,
-                    ResetStep::Legacy,
+                    ResetStep::Halt,
                 ]
             );
         }
@@ -1312,6 +1514,7 @@ mod tests {
                 );
                 Err(ResetError::Walk)
             },
+            || false,
             |step| {
                 if step == ResetStep::DisableInterrupts {
                     disabled.set(true);
@@ -1322,6 +1525,7 @@ mod tests {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             reset_sequence(
                 || panic!("plan acquired after failed retirement"),
+                || panic!("chipset before AP departure"),
                 |step| {
                     reached.push(step);
                     if step == ResetStep::Retire {
@@ -1335,14 +1539,34 @@ mod tests {
     }
 
     #[test]
+    fn reset_without_fadt_only_uses_known_virtual_chipsets() {
+        for (hv, id, allowed) in [
+            (false, (0x8086, 0x29c0), false),
+            (true, (0x8086, 0x29c0), true),
+            (true, (0x8086, 0x1237), true),
+            (true, (0xffff, 0xffff), false),
+        ] {
+            let mut steps = Vec::new();
+            reset_sequence(
+                || Err(ResetError::Disabled),
+                || virtual_cf9(hv, id),
+                |s| steps.push(s),
+            );
+            assert_eq!(steps.contains(&ResetStep::Chipset), allowed);
+            assert_eq!(steps.last(), Some(&ResetStep::Halt));
+        }
+    }
+
+    #[test]
     fn reset_disabled_missing_short_and_unsupported_never_write() {
         let refuse = |selection| {
             let mut steps = Vec::new();
-            reset_sequence(|| selection, |step| steps.push(step));
+            reset_sequence(|| selection, || false, |step| steps.push(step));
             assert_eq!(steps.first(), Some(&ResetStep::Retire));
             assert_eq!(steps.get(1), Some(&ResetStep::DisableInterrupts));
             assert!(matches!(steps.get(2), Some(ResetStep::Unavailable(_))));
-            assert_eq!(steps.last(), Some(&ResetStep::Legacy));
+            assert_eq!(steps.len(), 4);
+            assert_eq!(steps.last(), Some(&ResetStep::Halt));
             assert_eq!(steps.len(), 4);
         };
         let bytes = reset_fixture();
@@ -2174,5 +2398,63 @@ mod tests {
         assert_eq!(pm1_sleep_value(0x0001, 5, false), 0x1401);
         assert_eq!(pm1_sleep_value(0x3c01, 0, true), 0x2001);
         assert_eq!(pm1_sleep_value(0xffff, 7, true), 0xffff);
+    }
+
+    fn legacy_steps() -> Vec<LegacyStep> {
+        let mut steps = Vec::new();
+        legacy_reset_sequence(|step| steps.push(step));
+        steps
+    }
+
+    /// The fallback never stops silently: the power-button notice comes after
+    /// every reset write and before the last resort, the failure line comes
+    /// last, and every wait is bounded.
+    #[test]
+    fn legacy_restart_tells_the_user_before_it_can_stop() {
+        let steps = legacy_steps();
+        let position = |wanted: LegacyStep| steps.iter().position(|&step| step == wanted);
+        let notice = position(LegacyStep::NotTakingEffect).expect("power-button notice");
+        let fault = position(LegacyStep::TripleFault).expect("triple fault");
+        let last_write = steps
+            .iter()
+            .rposition(|step| matches!(step, LegacyStep::Write { .. }))
+            .unwrap();
+        assert!(last_write < notice && notice < fault);
+        assert_eq!(steps.last(), Some(&LegacyStep::Failed));
+        assert_eq!(steps.first(), Some(&LegacyStep::Announce));
+        for step in &steps {
+            if let LegacyStep::Wait { cycles } = step {
+                assert!(*cycles <= LEGACY_WAIT_CYCLES, "unbounded wait {cycles}");
+            }
+            if let LegacyStep::KeyboardReady { polls } = step {
+                assert!(*polls <= 0x1_0000);
+            }
+        }
+        // Each reset write is followed by a bounded wait before the next
+        // mechanism or the notice.
+        for (index, step) in steps.iter().enumerate() {
+            if *step
+                == (LegacyStep::Write {
+                    port: 0xcf9,
+                    value: 0x06,
+                })
+                || *step
+                    == (LegacyStep::Write {
+                        port: 0x64,
+                        value: 0xfe,
+                    })
+            {
+                assert!(matches!(steps[index + 1], LegacyStep::Wait { .. }));
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_restart_messages_name_the_power_button() {
+        for text in [RESTART_NOT_TAKING_EFFECT, RESTART_FAILED] {
+            assert!(text.starts_with("ABSD RESTART "));
+            assert!(text.contains("hold the power button"));
+            assert!(text.ends_with('\n') && text.is_ascii());
+        }
     }
 }

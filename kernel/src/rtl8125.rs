@@ -157,6 +157,8 @@ pub enum Error {
     PhyResetTimeout,
     /// A ring base not on rge's 256-byte boundary.
     InvalidRing,
+    /// RX acceptance bits did not match the requested filter.
+    RxFilterMismatch,
     /// TX or RX enable still read set after the stop sequence.
     StillEnabled,
     /// A register read all ones (OCP, PHY or MMIO): the function stopped
@@ -167,6 +169,10 @@ pub enum Error {
     /// proof that outstanding bus transactions have drained; their absence
     /// is enough to refuse.
     StopUnconfirmed,
+    /// MCUCMD.IS_OOB: the chip is in out-of-band (management) mode, which
+    /// firmware or a management controller holds; `chip_init` would leave
+    /// it, the stop of a function ABSD does not bind never does.
+    OobMode,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -573,7 +579,7 @@ pub fn link(phystat: u16) -> (Speed, bool) {
         return (Speed::Down, false);
     }
     // rge tests the bits in order and takes the first. A word with more
-    // than one speed bit has no consistent meaning: larry's 8125B shows
+    // than one speed bit has no consistent meaning: the observed 8125B shows
     // 0x0493 (1000 and 2500) for seconds while negotiating from link-down
     // (#109 lane 2, wire-1 and p1-cold-wire). Treat it as Unknown.
     let speeds = PHYSTAT_10 | PHYSTAT_100 | PHYSTAT_1000 | PHYSTAT_2500;
@@ -632,6 +638,13 @@ pub fn cable_link(io: &mut impl Io) -> Result<CableLink, Error> {
         phystat,
         bmsr,
     })
+}
+
+/// Whether an unclaimed port has link, for choosing between ports. The chip
+/// and its mode are judged first, without a write. The only writes are the
+/// PHY read commands of [`cable_link`]. No ring, reset or DMA is touched.
+pub fn port_link(io: &mut impl Io) -> bool {
+    check_unbound(io).is_ok() && cable_link(io).is_ok_and(|link| link.up)
 }
 
 // ---- S3: MAC loopback over one TX and one RX ring ----
@@ -894,6 +907,30 @@ pub fn configure_mac(
     Ok(())
 }
 
+/// During probe the link can negotiate, but no consumer can empty the
+/// receive ring yet. Keep the normal filter closed until first frame I/O.
+/// Neither transition touches descriptors, interrupt status or bus mastering.
+pub fn accept_frames(io: &mut impl Io, accept: bool) -> Result<(), Error> {
+    let config = io.read32(RXCFG);
+    if config == u32::MAX {
+        return Err(Error::DeviceGone);
+    }
+    let bits = if accept {
+        RXCFG_INDIV | RXCFG_BROAD | RXCFG_MULTI
+    } else {
+        0
+    };
+    io.write32(RXCFG, (config & !RXCFG_ACCEPT) | bits);
+    let readback = io.read32(RXCFG);
+    if readback == u32::MAX {
+        return Err(Error::DeviceGone);
+    }
+    if readback & RXCFG_ACCEPT != bits {
+        return Err(Error::RxFilterMismatch);
+    }
+    Ok(())
+}
+
 /// TX and RX on, then the doorbell. The caller has already armed bus
 /// mastering over fully built rings.
 pub fn start(io: &mut impl Io) {
@@ -933,6 +970,66 @@ pub fn quiesce(io: &mut impl Io) -> Result<Waits, Error> {
         io.write32(reg, 0);
     }
     Ok(waits)
+}
+
+/// The stop of an RTL8125 no driver binds in this boot (the conditional
+/// quiesce, `device_stop::Sequence::Rtl8125Stop`; review R2-S3). Before any
+/// write: the register window must decode, TXCFG must name the 8125B (the
+/// chip whose stop sequence and idle indication this module knows), and
+/// the chip must not be in out-of-band (management) mode. Any of those
+/// refuses with nothing written. Then [`quiesce`].
+pub fn stop_unbound(io: &mut impl Io) -> Result<Waits, Error> {
+    check_unbound(io)?;
+    quiesce(io)
+}
+
+/// The reads [`stop_unbound`] makes before its first write, with the same
+/// refusals: decoding, the 8125B, and not in out-of-band mode
+/// (MCUCMD.IS_OOB; FreeBSD rge leaves that mode at attach, `rge_exit_oob`,
+/// and does not stop a chip in it, so the stop leaves it as found). Writes
+/// nothing.
+pub fn check_unbound(io: &mut impl Io) -> Result<(), Error> {
+    let txcfg = io.read32(TXCFG);
+    if txcfg == u32::MAX {
+        return Err(Error::NotDecoding);
+    }
+    chip(txcfg)?;
+    // Mutant: the management-mode check is skipped.
+    if io.read8(MCUCMD) & MCUCMD_IS_OOB != 0 && !cfg!(absd_mutant_bind_rtl8125_oob_ignored) {
+        return Err(Error::OobMode);
+    }
+    Ok(())
+}
+
+/// The attach's first device step (Codex bind-migrate r5, high 4): the
+/// chip's identity (TXCFG names the 8125B) and its ownership (not in
+/// out-of-band management mode) are read before Bus Master Enable is
+/// touched; `fence` (clearing it) runs only when both hold. A refused chip
+/// keeps firmware's bus mastering and mode: the driver does not reset a
+/// chip whose management firmware was never seen to let go.
+///
+/// Codex bind-migrate r3 #3: when firmware left bus mastering on, the
+/// chip's own stop ([`quiesce`]: both FIFOs empty and the idle indication,
+/// after one retry) must confirm it idle before `fence` runs: a pre-grant
+/// takeover clears the bit only from established ownership and idle. An
+/// unconfirmed stop refuses with the bit as firmware left it.
+pub fn take_over<T>(
+    io: &mut impl Io,
+    inherited_master: bool,
+    fence: impl FnOnce() -> T,
+) -> Result<T, Error> {
+    // Mutant: the fence before the chip is judged.
+    if cfg!(absd_mutant_bind_rtl8125_fence_first) {
+        let fenced = fence();
+        check_unbound(io)?;
+        return Ok(fenced);
+    }
+    check_unbound(io)?;
+    // Mutant: an inherited master is fenced without its stop (r3 #3).
+    if inherited_master && !cfg!(absd_mutant_rtl8125_attach_unquiesced) {
+        quiesce(io)?;
+    }
+    Ok(fence())
 }
 
 /// What the read-only probe saw.
@@ -1017,7 +1114,7 @@ pub(crate) mod fake {
     }
 
     impl Fake {
-        /// larry's 02:00.0 as the earlier survey and r8169 report it, except
+        /// the observed PCI function as the earlier survey and r8169 report it, except
         /// its station address, replaced by a synthetic locally administered
         /// one (02:12:51:25:00:01; MACs are not published).
         pub fn larry() -> Self {
@@ -1409,7 +1506,7 @@ mod tests {
         assert_eq!(link(0x0012), (Speed::Mbps1000, true));
         assert_eq!(link(0x0007), (Speed::Mbps10, true));
         assert_eq!(link(0x1002), (Speed::Unknown, false));
-        // Observed on larry while negotiating from link-down; rge's order
+        // Observed on a test host while negotiating from link-down; rge's order
         // would call it 1000.
         assert_eq!(link(0x0493).0, Speed::Unknown);
         assert_eq!(link(0x04e3), (Speed::Mbps2500, true));
@@ -1517,6 +1614,31 @@ mod tests {
     }
 
     #[test]
+    fn hold_receive_filter_until_consumer_without_reprogramming_rings() {
+        let mut fake = Fake::larry();
+        configure_mac(&mut fake, MAC, 0x1000, 0x2000, false).unwrap();
+        let original = fake.registers[&RXCFG];
+        let before = fake.writes().count();
+        accept_frames(&mut fake, false).unwrap();
+        enable(&mut fake);
+        assert_eq!(fake.registers[&RXCFG], original & !RXCFG_ACCEPT);
+        accept_frames(&mut fake, true).unwrap();
+        assert_eq!(fake.registers[&RXCFG], original);
+        assert_eq!(
+            fake.writes().skip(before).collect::<std::vec::Vec<_>>(),
+            [
+                (RXCFG, original & !RXCFG_ACCEPT),
+                (CMD, u32::from(CMD_TXENB | CMD_RXENB)),
+                (RXCFG, original)
+            ]
+        );
+        fake.gone = true;
+        let count = fake.writes().count();
+        assert_eq!(accept_frames(&mut fake, true), Err(Error::DeviceGone));
+        assert_eq!(fake.writes().count(), count);
+    }
+
+    #[test]
     fn mac_configuration_installs_rings_but_never_starts_the_chip() {
         for loopback in [true, false] {
             let mut fake = Fake::larry();
@@ -1540,6 +1662,32 @@ mod tests {
         assert_eq!(
             configure_mac(&mut fake, MAC, 0x0012_3480, 0x5600, true),
             Err(Error::InvalidRing)
+        );
+        assert_eq!(fake.writes().count(), 0);
+    }
+
+    /// Review R2-S3: the unbound stop judges identity and management mode
+    /// before its first write, and writes nothing when either refuses.
+    #[test]
+    fn the_unbound_stop_checks_chip_and_management_mode_first() {
+        let mut fake = Fake::larry();
+        assert!(stop_unbound(&mut fake).is_ok());
+        assert!(fake.writes().any(|w| w == (CMD, u32::from(CMD_RESET))));
+        // Management (OOB) mode: firmware's, nothing written.
+        let mut fake = Fake::larry();
+        let dword = fake.registers.get(&0xd0).copied().unwrap_or(0);
+        fake.registers
+            .insert(0xd0, dword | u32::from(MCUCMD_IS_OOB) << 24);
+        fake.trace.clear();
+        assert_eq!(stop_unbound(&mut fake), Err(Error::OobMode));
+        assert_eq!(fake.writes().count(), 0);
+        // Another revision (the 8125A): not the chip this stop knows.
+        let mut fake = Fake::larry();
+        fake.registers.insert(TXCFG, 0x6090_0700);
+        fake.trace.clear();
+        assert_eq!(
+            stop_unbound(&mut fake),
+            Err(Error::UnsupportedRevision(0x6090_0000))
         );
         assert_eq!(fake.writes().count(), 0);
     }
@@ -1580,6 +1728,26 @@ mod tests {
 
     /// F4: FIFOs that never report empty after a reset and one retry are
     /// not quiescent, for release and for bring-up alike.
+    /// Codex bind-migrate r3 #3: an 8125B firmware left mastering is
+    /// fenced only once its own stop confirmed it idle; an undrained chip
+    /// keeps the bit. At 6cb1e9d0 `take_over` fenced after the identity and
+    /// mode checks alone (the extra argument does not compile there).
+    #[test]
+    fn an_inherited_master_is_fenced_only_after_a_confirmed_stop() {
+        let mut fenced = false;
+        let mut fake = Fake::larry();
+        fake.registers.insert(0xd0, 0);
+        assert_eq!(
+            take_over(&mut fake, true, || fenced = true),
+            Err(Error::StopUnconfirmed)
+        );
+        assert!(!fenced, "an active engine was fenced");
+        let mut fenced = false;
+        let mut fake = Fake::larry();
+        assert_eq!(take_over(&mut fake, true, || fenced = true), Ok(()));
+        assert!(fenced);
+    }
+
     #[test]
     fn undrained_fifos_after_a_retry_are_not_quiescent() {
         let mut fake = Fake::larry();
@@ -1644,6 +1812,41 @@ mod tests {
         }
     }
 
+    /// Reads link on a port nothing has claimed. The only writes are the
+    /// PHY read commands, none to a chip that is not the 8125B or is in
+    /// management mode.
+    #[test]
+    fn an_unclaimed_port_is_read_for_link_without_configuring_it() {
+        let cabled = || {
+            let mut fake = Fake::larry();
+            fake.phy_ocp.insert(mii_ocp(MII_BMSR), 0x79ad);
+            fake
+        };
+        let mut fake = cabled();
+        assert!(port_link(&mut fake));
+        assert!(
+            fake.writes()
+                .all(|(reg, value)| reg == PHYOCP && value & OCP_BUSY == 0)
+        );
+        // No cable, though PHYSTAT still claims link.
+        let mut fake = cabled();
+        fake.phy_ocp.insert(mii_ocp(MII_BMSR), 0x7989);
+        fake.registers.insert(PHYSTAT, 0x0493);
+        assert!(!port_link(&mut fake));
+        let mut other = cabled();
+        other.registers.insert(TXCFG, 0x6880_0000);
+        let mut managed = cabled();
+        managed
+            .registers
+            .insert(MCUCMD & !3, u32::from(MCUCMD_IS_OOB) << ((MCUCMD & 3) * 8));
+        let mut gone = cabled();
+        gone.gone = true;
+        for mut fake in [other, managed, gone] {
+            assert!(!port_link(&mut fake));
+            assert_eq!(fake.writes().count(), 0);
+        }
+    }
+
     /// F6 (Codex 3): all ones from a vanished function is an error at every
     /// layer that decides link, never BMSR 0xffff = link up.
     #[test]
@@ -1698,5 +1901,32 @@ mod tests {
             assert!(without.iter().all(|(r, _)| *r != reg), "{reg:#x}");
         }
         assert_eq!(mac_ocp_writes(&tuned), mac_ocp_writes(&untuned));
+    }
+
+    /// Codex r5 high 4: an 8125A behind the 8125's PCI IDs, or an 8125B in
+    /// management mode, is refused before Bus Master Enable is cleared;
+    /// the fence runs only for the identified chip firmware has let go.
+    #[test]
+    fn the_attach_fences_only_an_identified_chip_firmware_released() {
+        let mut fenced = false;
+        let mut fake = Fake::larry();
+        assert_eq!(take_over(&mut fake, false, || fenced = true), Ok(()));
+        assert!(fenced);
+        let mut fenced = false;
+        let mut fake = Fake::larry();
+        fake.registers.insert(TXCFG, 0x6090_0700);
+        assert!(take_over(&mut fake, false, || fenced = true).is_err());
+        assert!(!fenced);
+        let mut fenced = false;
+        let mut fake = Fake::larry();
+        let dword = fake.registers.get(&0xd0).copied().unwrap_or(0);
+        fake.registers
+            .insert(0xd0, dword | u32::from(MCUCMD_IS_OOB) << 24);
+        assert_eq!(
+            take_over(&mut fake, false, || fenced = true),
+            Err(Error::OobMode)
+        );
+        assert!(!fenced);
+        assert_eq!(fake.writes().count(), 0);
     }
 }

@@ -67,9 +67,33 @@ A rule without
 .Cm for
 serves every context, which will include services and boot components once
 those can ask; name the context unless that is meant.
+.It Cm local-lan Cm yes
+Allow commands started at the authenticated local console to open numeric
+IPv4 destinations in 10.0.0.0/8, 172.16.0.0/12 and 192.168.0.0/16 on
+ports 1 through 65535.
+These include routed private networks beyond the local link.
+For a directly attached private peer, this also permits one ICMP echo
+per local network command with
+.Ic net ping Ar address .
+The request shares the per-principal lookup rate limit.
+If any explicit rule names an address, only its explicit rules apply,
+even if they serve only remote sessions.
+This option does not change DNS answers, named destinations, quotas
+or access from SSH sessions.
+Omit the line to disable this permission.
 .It Cm resolver Ar address Ns Op : Ns Ar port
 The DNS server that answers lookups; port 53 unless given.
 Without it no name can be resolved.
+.It Cm resolver Cm dhcp
+Instead of an address: the first DNS server of the DHCP lease in force
+.Pq Xr network.conf 5 ,
+port 53.
+It is read from the lease each time a command starts, so it follows a
+lease acquired, renewed with another server, or lost, and this file never
+changes.
+While there is no lease, or the lease names no server, lookups are refused
+with
+.Dq no resolver configured .
 .It Cm private-answers Cm yes | no
 Whether a name may resolve to a private or special-purpose address.
 The default is
@@ -112,9 +136,9 @@ listen.
 Port 80 is plain HTTP: what travels over it is unauthenticated, and
 .Xr fetch 1
 labels it so.
-Port 443 is for
-.Xr https-fetch 1 ,
-which authenticates the server against its built-in root store unless the
+Port 443 can be used by the optional
+.Ic https-fetch
+command, which authenticates the server against its built-in root store unless the
 machine provisions a pinned issuer.
 Every other port, literal addresses and private answers are not in the
 default.
@@ -122,8 +146,10 @@ Services and boot components are not sessions and get nothing from it;
 they will need rules naming them when they can ask at all.
 The
 .Cm resolver
-line is written only when the machine's address is the built-in one of
-QEMU's user network, whose resolver that is.
+line names a fixed address only for static configuration with the explicit profile
+for QEMU user networking. The subnet alone never selects a resolver.
+On a machine that takes its address from DHCP the default says
+.Ql resolver dhcp .
 On any other network the default has no resolver, lookups are refused with
 .Dq no resolver configured ,
 and the operator applies a policy that names one.
@@ -167,6 +193,5 @@ absd-net-access/1
 .Sh SEE ALSO
 .Xr absd-sh 1 ,
 .Xr fetch 1 ,
-.Xr https-fetch 1 ,
 .Xr net-status 1 ,
 .Xr config 8

@@ -284,8 +284,7 @@ class IndependentBootPaths(unittest.TestCase):
         operator = load('operator-matrix.py')
         boot = operator.Boot.__new__(operator.Boot)
         boot.proc = Process()
-        boot.worker = lambda: 'SSH LISTENING'
-        boot.text = lambda: (BOOT + NIC).decode()
+        boot.text = lambda: (BOOT + NIC).decode() + "SSH LISTENING port=22 authorized_keys=1 preauth_per_source=2\r\n"
         output = io.StringIO()
         with patch.object(operator, 'wait_rx_setup', side_effect=rx.RxSetupFailed('deadline')) as setup, \
                 patch.object(operator.sys, 'stderr', output):

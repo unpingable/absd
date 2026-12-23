@@ -1,0 +1,177 @@
+--- a/include/bios_disk.h
++++ b/include/bios_disk.h
+@@ -55,11 +55,14 @@
+ 	Bit8u GetBiosType(void);
+ 	Bit32u getSectSize(void);
+ 	imageDisk(FILE *imgFile, Bit8u *imgName, Bit32u imgSizeK, bool isHardDisk);
++	imageDisk(const Bit8u *imgData, Bit8u *imgName, Bit32u imgSizeK, bool isHardDisk);
+ 	~imageDisk() { if(diskimg != NULL) { fclose(diskimg); }	};
+ 
+ 	bool hardDrive;
+ 	bool active;
+ 	FILE *diskimg;
++	const Bit8u *memory;
++	Bit32u memory_size;
+ 	Bit8u diskname[512];
+ 	Bit8u floppytype;
+ 
+@@ -67,6 +70,7 @@
+ 	Bit32u heads,cylinders,sectors;
+ };
+ 
++imageDisk *ABSD_FDOS_CreateImage(void);
+ void updateDPT(void);
+ 
+ #define MAX_HDD_IMAGES 2
+--- a/src/ints/bios_disk.cpp
++++ b/src/ints/bios_disk.cpp
+@@ -148,6 +148,11 @@
+ Bit8u imageDisk::Read_AbsoluteSector(Bit32u sectnum, void * data) {
+ 	Bit32u bytenum;
+ 
++	if (memory) {
++		if (sectnum >= memory_size / sector_size) return 0x05;
++		memcpy(data, memory + sectnum * sector_size, sector_size);
++		return 0x00;
++	}
+ 	bytenum = sectnum * sector_size;
+ 
+ 	fseek(diskimg,bytenum,SEEK_SET);
+@@ -169,6 +174,7 @@
+ Bit8u imageDisk::Write_AbsoluteSector(Bit32u sectnum, void *data) {
+ 	Bit32u bytenum;
+ 
++	if (memory) return 0x05;
+ 	bytenum = sectnum * sector_size;
+ 
+ 	//LOG_MSG("Writing sectors to %ld at bytenum %d", sectnum, bytenum);
+@@ -186,6 +192,8 @@
+ 	sectors = 0;
+ 	sector_size = 512;
+ 	diskimg = imgFile;
++	memory = NULL;
++	memory_size = 0;
+ 	
+ 	memset(diskname,0,512);
+ 	if(strlen((const char *)imgName) > 511) {
+@@ -229,6 +237,11 @@
+ 			CMOS_SetRegister(0x14, (Bit8u)(equipment&0xff));
+ 		}
+ 	}
++}
++
++imageDisk::imageDisk(const Bit8u *imgData, Bit8u *imgName, Bit32u imgSizeK, bool isHardDisk) : imageDisk((FILE *)NULL, imgName, imgSizeK, isHardDisk) {
++	memory = imgData;
++	memory_size = imgSizeK * 1024;
+ }
+ 
+ void imageDisk::Set_Geometry(Bit32u setHeads, Bit32u setCyl, Bit32u setSect, Bit32u setSectSize) {
+--- a/src/dos/dos_programs.cpp
++++ b/src/dos/dos_programs.cpp
+@@ -36,6 +36,9 @@
+ #include "bios.h"
+ #include "setup.h"
+ #include "control.h"
++#ifdef ABSD_DOS1_FIXTURE
++#include "bios_disk.h"
++#endif
+ 
+ 
+ #if defined(OS2)
+@@ -1156,6 +1159,12 @@
+ 			// find all file parameters, assuming that all option parameters have been removed
+ 			while(cmd->FindCommand((unsigned int)(paths.size() + 2), temp_line) && temp_line.size()) {
+ 				
++#ifdef ABSD_DOS1_FIXTURE
++				if (temp_line == "Z:\\FDOS.IMG") {
++					paths.push_back(temp_line);
++					continue;
++				}
++#endif
+ 				struct stat test;
+ 				if (stat(temp_line.c_str(),&test)) {
+ 					//See if it works if the ~ are written out
+@@ -1243,12 +1252,19 @@
+ 				}
+ 			} else if (fstype=="iso") {
+ 			} else {
++#ifdef ABSD_DOS1_FIXTURE
++				if (temp_line == "Z:\\FDOS.IMG") {
++					newImage = ABSD_FDOS_CreateImage();
++				} else
++#endif
++				{
+ 				FILE *newDisk = fopen_wrap(temp_line.c_str(), "rb+");
+ 				fseek(newDisk,0L, SEEK_END);
+ 				imagesize = (ftell(newDisk) / 1024);
+ 
+ 				newImage = new imageDisk(newDisk, (Bit8u *)temp_line.c_str(), imagesize, (imagesize > 2880));
+ 				if(imagesize>2880) newImage->Set_Geometry(sizes[2],sizes[3],sizes[1],sizes[0]);
++				}
+ 			}
+ 		} else {
+ 			WriteOut(MSG_Get("PROGRAM_IMGMOUNT_TYPE_UNSUPPORTED"),type.c_str());
+--- a/src/gui/sdlmain.cpp
++++ b/src/gui/sdlmain.cpp
+@@ -40,6 +40,9 @@
+ #include "video.h"
+ #ifdef ABSD_DOS0_FIXTURE
+ #include "dos0_observe.h"
++#endif
++#ifdef ABSD_DOS1_FIXTURE
++#include "dos1_observe.h"
+ #endif
+ #include "mouse.h"
+ #include "pic.h"
+@@ -957,6 +960,9 @@
+ 	default:
+ 		break;
+ 	}
++#ifdef ABSD_DOS1_FIXTURE
++	ABSD_DOS1_Observe();
++#endif
+ }
+ 
+ 
+@@ -1858,7 +1864,7 @@
+ 
+ //extern void UI_Init(void);
+ int main(int argc, char* argv[]) {
+-#ifdef ABSD_DOS0_FIXTURE
++#if defined(ABSD_DOS0_FIXTURE) || defined(ABSD_DOS1_FIXTURE)
+ 	ABSD_DOS0_InstallFailureHooks();
+ #endif
+ 	try {
+@@ -2066,7 +2072,7 @@
+ 		/* Init the keyMapper */
+ 		MAPPER_Init();
+ 		if (control->cmdline->FindExist("-startmapper")) MAPPER_RunInternal();
+-#ifdef ABSD_DOS0_FIXTURE
++#if defined(ABSD_DOS0_FIXTURE) || defined(ABSD_DOS1_FIXTURE)
+ 	ABSD_SDL_InputReady();
+ #endif
+ 		/* Start up main machine */
+@@ -2105,8 +2111,11 @@
+ 	SDL_ShowCursor(SDL_ENABLE);
+ 
+ 	SDL_Quit();//Let's hope sdl will quit as well when it catches an exception
+-#ifdef ABSD_DOS0_FIXTURE
++#if defined(ABSD_DOS0_FIXTURE)
+ 	return ABSD_DOS0_ExitStatus();
++#elif defined(ABSD_DOS1_FIXTURE)
++	if (!ABSD_DOS1_FlushGuestText()) ABSD_DOS0_Fail();
++	return ABSD_DOS1_ExitStatus();
+ #else
+ 	return 0;
+ #endif
+--- a/src/dosbox.cpp
++++ b/src/dosbox.cpp
+@@ -427,6 +427,8 @@
+ 	secprop->AddInitFunction(&HARDWARE_Init);//done
+ #ifdef ABSD_DOS0_FIXTURE
+ 	Pint = secprop->Add_int("memsize", Property::Changeable::WhenIdle,1);
++#elif defined(ABSD_DOS1_FIXTURE)
++	Pint = secprop->Add_int("memsize", Property::Changeable::WhenIdle,4);
+ #else
+ 	Pint = secprop->Add_int("memsize", Property::Changeable::WhenIdle,16);
+ #endif

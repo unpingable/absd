@@ -1,0 +1,94 @@
+--- a/src/gui/sdlmain.cpp
++++ b/src/gui/sdlmain.cpp
+@@ -1868,7 +1868,7 @@
+ 
+ //extern void UI_Init(void);
+ #ifdef ABSD_DOSBOX_GAME
+-extern bool ABSD_DOSGame_Exited();
++extern int ABSD_DOSGame_ExitStatus();
+ 
+ static void ConfigureDOSGame(Config &config) {
+ 	config.GetSection("sdl")->HandleInputline("usescancodes=false");
+@@ -1892,7 +1892,12 @@
+ 
+ int main(int argc, char* argv[]) {
+ #ifdef ABSD_DOSBOX_GAME
+-	if (argc != 1 || !absd_dos_storage_ready()) {
++	const int storage = absd_dos_storage_ready();
++	if (storage < 0) {
++		fprintf(stderr, "DOS-GAME CAPABILITIES REFUSED: expected managed display and a single FSD channel; launched with %s\n", absd_dos_refusal_text());
++		return 2;
++	}
++	if (argc != 1 || !storage) {
+ 		fputs("DOS-GAME STORAGE REFUSED: expected only /home/operator/doom-dos writable and no arguments\n", stderr);
+ 		return 2;
+ 	}
+@@ -2164,11 +2169,7 @@
+ 	if (!ABSD_DOS1_FlushGuestText()) ABSD_DOS0_Fail();
+ 	return ABSD_DOS1_ExitStatus();
+ #elif defined(ABSD_DOSBOX_GAME)
+-	if (!ABSD_DOSGame_Exited()) {
+-		fputs("DOS-GAME FAILED: SMMU did not exit cleanly\n", stderr);
+-		return 2;
+-	}
+-	return 0;
++	return ABSD_DOSGame_ExitStatus();
+ #else
+ 	return 0;
+ #endif
+--- a/src/dos/dos_execute.cpp
++++ b/src/dos/dos_execute.cpp
+@@ -20,6 +20,7 @@
+ 
+ #include <string.h>
+ #ifdef ABSD_DOSBOX_GAME
++#include <stdio.h>
+ #include <strings.h>
+ #endif
+ #include <ctype.h>
+@@ -112,16 +113,30 @@
+ 
+ #ifdef ABSD_DOSBOX_GAME
+ static Bit16u game_psp;
+-static bool game_exited;
+-
+-bool ABSD_DOSGame_Exited() { return game_exited; }
++static bool game_terminated;
++static bool game_tsr;
++static Bit8u game_exit_code;
++
++int ABSD_DOSGame_ExitStatus() {
++	if (game_terminated) {
++		if (!game_tsr && game_exit_code == 0)
++			return 0;
++		fprintf(stderr, "DOS-GAME FAILED: psp_attributed=yes dos_exit_code=%u tsr=%s\n",
++		        static_cast<unsigned>(game_exit_code), game_tsr ? "yes" : "no");
++	} else {
++		fprintf(stderr, "DOS-GAME FAILED: psp_attributed=%s dos_exit_code=unobserved tsr=unobserved\n",
++		        game_psp ? "yes" : "no");
++	}
++	return 2;
++}
+ #endif
+ 
+ void DOS_Terminate(Bit16u pspseg,bool tsr,Bit8u exitcode) {
+ #ifdef ABSD_DOSBOX_GAME
+-	if (game_psp && pspseg == game_psp) {
+-		game_exited = !tsr && exitcode == 0;
+-		game_psp = 0;
++	if (!game_terminated && game_psp && pspseg == game_psp) {
++		game_terminated = true;
++		game_tsr = tsr;
++		game_exit_code = exitcode;
+ 	}
+ #endif
+ #ifdef ABSD_DOS0_FIXTURE
+@@ -526,7 +541,7 @@
+ 	ABSD_DOS0_Started(pspseg);
+ #endif
+ #ifdef ABSD_DOSBOX_GAME
+-		if (flags == LOADNGO && !strcasecmp(name, "C:\\SMMU.EXE"))
++		if (!game_psp && flags == LOADNGO && !strcasecmp(name, "C:\\SMMU.EXE"))
+ 			game_psp = pspseg;
+ #endif
+ 		return true;

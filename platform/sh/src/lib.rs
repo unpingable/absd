@@ -1,6 +1,6 @@
 //! Native ABSD shell: upstream conch grammar and a capability-aware executor.
 //! Scripts and control flow use `language`; pipelines retain explicit process
-//! handles, filesystem authority and bounded session interruption. No fork or jobs.
+//! handles, filesystem authority and bounded session interruption.
 
 use std::io::{self, Write};
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,20 +12,35 @@ use std::cell::RefCell;
 #[cfg_attr(test, allow(clippy::duplicate_mod))]
 mod input_record;
 pub use input_record::PREFIX as INPUT_RECORD_PREFIX;
+mod enroll;
+mod service_view;
+mod config_view;
 mod fault;
 pub use fault::{Arch, Fault};
+
+pub fn describe_native_fault(fault: &Fault) -> String {
+    fault::describe(Arch::NATIVE, fault)
+}
 mod crash;
 pub use crash::CrashRecord;
 mod language;
+#[cfg(any(target_os = "absd", test))]
+#[path = "../../ssh/terminal/src/completion.rs"]
+#[allow(dead_code)]
+#[cfg_attr(test, allow(clippy::duplicate_mod))]
+pub mod completion;
+#[cfg(any(target_os = "absd", test))]
+pub mod path_completion;
+mod prompt;
 mod streams;
 use streams::{Destination, Endpoint, outer_streams};
 
 /// The fixed directory searched for a bare command name.
 pub const BIN_DIR: &str = "/bin";
-#[path = "../../ssh/src/config_request.rs"]
+#[path = "../../served-core/src/config_request.rs"]
 #[allow(dead_code)]
 pub mod config_request;
-#[path = "../../ssh/src/service_request.rs"]
+#[path = "../../served-core/src/service_request.rs"]
 pub mod service_request;
 
 /// The prompt written before each line read from standard input.
@@ -54,6 +69,8 @@ pub enum Exit {
     Other,
     /// Ended by the shell on ^C.
     Interrupted,
+    /// The supervisor withdrew display and input, then observed child reap.
+    DisplayRevoked,
 }
 
 /// What the shell asks the server that started its session (sshd).
@@ -61,6 +78,8 @@ pub enum Exit {
 pub enum SessionRequest<'a> {
     /// A `shutdown` or `reboot` command's words, decided by the server.
     Machine(&'a str),
+    Passwd,
+    Network,
     Clock(&'a str),
     /// This session's processes.
     List,
@@ -74,6 +93,8 @@ pub enum SessionRequest<'a> {
 pub enum Input<S> {
     /// The shell's own standard input.
     Inherit,
+    /// End-of-file without borrowing the session's input.
+    Null,
     /// The previous command's standard output (a pipe between them).
     Previous,
     /// Bytes the shell writes into a pipe and then closes (a builtin's
@@ -136,6 +157,13 @@ pub fn network(words: &[String]) -> (bool, &[String]) {
     }
 }
 
+fn graphical(words: &[String]) -> (bool, &[String]) {
+    match words.split_first() {
+        Some((word, rest)) if word == "graphical" => (true, rest),
+        _ => (false, words),
+    }
+}
+
 fn stage_authority<H: Host>(host: &mut H, words: &[String], cwd: &str) -> io::Result<(Authority, Vec<String>)> {
     if words.first().map(String::as_str) == Some("access") && words.get(1).map(String::as_str) == Some("run") {
         let (program, args, authority) = host.access_run(&words[2..], cwd)?;
@@ -148,11 +176,18 @@ fn stage_authority<H: Host>(host: &mut H, words: &[String], cwd: &str) -> io::Re
     }
 }
 
+/// `pkg run` needs one direct child; every other command keeps the ordinary
+/// descendant-spawn narrowing. Package arguments do not widen this decision.
+pub fn package_launch(program: &str, args: &[String]) -> bool {
+    program == "/bin/pkg" && args.len() >= 2 && args[0] == "run"
+}
+
 /// One command of a pipeline, ready to start.
 #[derive(Debug)]
 pub struct Stage<S, W> {
     /// Absolute program path.
     pub program: String,
+    pub lookup_error: Option<io::Error>,
     pub args: Vec<String>,
     pub cwd: String,
     /// Complete child environment, including command-local assignments.
@@ -162,6 +197,8 @@ pub struct Stage<S, W> {
     pub authority: Authority,
     /// Started with `net`: it receives one network request channel.
     pub network: bool,
+    /// Started with `graphical` through an authorized local terminal.
+    pub graphical: bool,
     pub stdin: Input<S>,
     pub stdout: Output<W>,
     pub stderr: Output<W>,
@@ -192,6 +229,22 @@ pub struct Traced {
     pub observation: Observation,
 }
 
+/// The shell's disposition for managed Ctrl-C during execution.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum InterruptDisposition {
+    #[default]
+    Default,
+    Trapped,
+    Ignored,
+}
+
+/// A decimal process ID or a shell-local job number.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JobId {
+    Pid(u32),
+    Number(u32),
+}
+
 /// What the shell needs from the platform.
 pub trait Host {
     /// A file opened for reading with the shell's own authority.
@@ -211,20 +264,42 @@ pub trait Host {
     /// `File` outputs through pipes, and waits for all of them. One result
     /// per stage, in order.
     fn run(&mut self, stages: Vec<Stage<Self::Source, Self::Sink>>) -> Vec<Ran>;
+    fn start_job(
+        &mut self,
+        _stages: Vec<Stage<Self::Source, Self::Sink>>,
+        _label: String,
+        _pipefail: bool,
+    ) -> io::Result<u32> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    /// Each listing contains the job number, the last stage PID and the label.
+    fn jobs(&mut self) -> Vec<(u32, u32, String)> {
+        Vec::new()
+    }
+    fn wait_job(&mut self, _id: Option<u32>, _err: &mut dyn Write) -> io::Result<i32> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    fn kill_job(&mut self, _id: JobId) -> io::Result<()> {
+        Err(io::ErrorKind::NotFound.into())
+    }
+    fn report_job_faults(&mut self, _err: &mut dyn Write) {}
+    fn end_jobs(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Resolve `access run` inside the shell, whose spawn right and current
     /// FSD channel are retained until the ordinary stage starts.
     fn access_run(&mut self, args: &[String], cwd: &str) -> io::Result<(String, Vec<String>, Authority)> {
         let _ = (args, cwd);
         Err(io::ErrorKind::Unsupported.into())
     }
-    fn run_pipeline(&mut self, stages: Vec<Stage<Self::Source, Self::Sink>>, trace: bool) -> (Vec<Ran>, Vec<Observation>) {
-        let _ = trace;
-        (self.run(stages), Vec::new())
-    }
     fn run_traced(&mut self, stages: Vec<Stage<Self::Source, Self::Sink>>) -> io::Result<Vec<Traced>> {
         let _ = stages;
         Err(io::ErrorKind::Unsupported.into())
     }
+    fn graphical_pointer_source(&self) -> Option<&'static str> { None }
+    fn graphical_ps2_resyncs(&self) -> Option<u64> { None }
+
     fn inspect(&mut self, pid: u64) -> io::Result<Observation> {
         let _ = pid;
         Err(io::ErrorKind::Unsupported.into())
@@ -235,6 +310,10 @@ pub trait Host {
     }
     /// Whether `path` (absolute) names a directory.
     fn is_dir(&mut self, path: &str) -> io::Result<bool>;
+    /// Whether the caller's filesystem view contains a candidate program.
+    fn is_executable(&mut self, path: &str) -> io::Result<bool> {
+        self.is_dir(path).map(|directory| !directory)
+    }
     /// Asks the server that started this session; its status and text.
     /// `Unsupported` when this shell has no session control channel.
     fn session_request(&mut self, request: SessionRequest) -> io::Result<(i32, String)>;
@@ -249,11 +328,13 @@ pub trait Host {
     /// without transferring pending input to an application; 0 enters actual
     /// program input. Script/application input never enables command history.
     fn prompt_input(&mut self, _mode: u8) {}
-    /// Command names available at a primary prompt, through this shell's authority.
-    fn command_candidates(&mut self) -> Vec<String> { Vec::new() }
+    fn prompt_text(&mut self, _text: &str) {}
     /// Read one physical line or one complete approved paste source. Native
     /// controlled sessions keep source separate from inherited application stdin.
     fn read_interactive(&mut self, input: &mut dyn io::BufRead, text: &mut String) -> io::Result<usize> { read_interactive_plain(input, text) }
+    fn read_prompt(&mut self, input: &mut dyn io::BufRead, text: &mut String, _cwd: &str, _home: &str, _path: &str) -> io::Result<usize> {
+        self.read_interactive(input, text)
+    }
     fn input_limit_notice(&self) -> &'static str { "absd-sh: input exceeds 1 MiB" }
     /// A prompt interrupt wakes the input read and cancels accumulated syntax.
     fn prompt_cancelled(&mut self) -> bool { false }
@@ -271,13 +352,24 @@ pub trait Host {
     fn recovery_entropy(&mut self) -> Option<[u8; 8]> { None }
     /// Current observed terminal size; zero fields stay unknown.
     fn terminal_size(&self) -> Option<(u32, u32)> { None }
-    /// Poll an interrupt while executing builtins or loops without children.
+    /// Update the disposition before polling or supervising any further work.
+    fn set_interrupt_disposition(&mut self, _disposition: InterruptDisposition) {}
+    /// Poll control while executing builtins or loops. Only cooperative
+    /// interrupts return true. The caller checks ended() for forced endings.
     fn interrupted(&mut self) -> bool { false }
+    /// An explicit managed END notification, distinct from a lost channel.
+    fn termination_requested(&self) -> bool {
+        false
+    }
     /// The session has ended (the server said so): every command this
     /// shell started is gone, and the shell exits without reading on.
     fn ended(&self) -> bool {
         false
     }
+    /// Playback device observation through this shell's foreground permit.
+    fn sound_device(&self) -> Option<&'static str> { None }
+    fn sound_underruns(&self) -> Option<u64> { None }
+
     /// The most recent crash record of a child this shell started with
     /// crash records on (#231), for the explicit `lastcrash` builtin only.
     fn last_crash(&mut self) -> Option<CrashRecord> {
@@ -303,6 +395,8 @@ pub enum CommandInput {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Command {
     pub words: Vec<String>,
+    default_path: bool,
+    stage_label: Option<String>,
     pub stdin: Option<CommandInput>,
     pub redirects: Vec<Redirect>,
 }
@@ -322,12 +416,6 @@ pub fn resolve(cwd: &str, path: &str) -> String {
     if parts.is_empty() { "/".to_string() } else { format!("/{}", parts.join("/")) }
 }
 
-/// Where a command word runs from: by path if it contains `/`, else
-/// from [`BIN_DIR`].
-pub fn program_path(cwd: &str, name: &str) -> String {
-    if name.contains('/') { resolve(cwd, name) } else { format!("{BIN_DIR}/{name}") }
-}
-
 /// Whether the shell continues after a line.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Flow {
@@ -336,24 +424,35 @@ pub enum Flow {
 }
 
 pub struct Shell<H: Host> {
+    #[cfg(not(feature="no-ssh"))]
+    enrollment: Option<String>,
     pub host: H,
     pub cwd: String,
     /// The last command's status (`$?`).
     pub status: i32,
+    graphical_end: Option<(String, &'static str, i32)>,
     vars: BTreeMap<String, String>,
     exported: BTreeSet<String>,
     positional: Vec<String>,
-    functions: BTreeMap<String, conch_parser::ast::DefaultCompoundCommand>,
+    functions: BTreeMap<String, language::Function>,
+    function_source: Rc<BTreeMap<usize, String>>,
+    aliases: BTreeMap<String, language::Alias>,
     loop_control: Option<bool>,
     loop_depth: usize,
     return_scope: language::ReturnScope,
     depth: usize,
     steps: usize,
     halted: bool,
+    traps: BTreeMap<language::Trap, String>,
+    handling_trap: bool,
+    last_job: Option<u32>,
+    job_notices: bool,
     substitution_status: Option<i32>,
     report_native_status: bool,
     errexit: bool,
+    pipefail: bool,
     errexit_suppressed: usize,
+    exited_on_error: bool,
     status_ignored: bool,
     output_context: [Endpoint<H::Sink>; 2],
 }
@@ -395,12 +494,12 @@ impl Write for Capture {
 
 /// Builtins that only write output, allowed at the head of a pipeline.
 fn is_output_builtin(name: &str) -> bool {
-    matches!(name, "pwd" | "echo" | "status" | "ps" | "help" | "authpath" | "lastcrash")
+    matches!(name, "which" | "pwd" | "clear" | "echo" | "status" | "ps" | "help" | "authpath" | "lastcrash")
 }
 
 /// Builtins that act on the session or the shell: alone on a line only.
 fn is_control_builtin(name: &str) -> bool {
-    matches!(name, "cd" | "exit" | "shutdown" | "reboot" | "clock" | "config" | "svc")
+    matches!(name, "task" | "cd" | "exit" | "shutdown" | "reboot" | "passwd" | "network" | "clock" | "hostname" | "config" | "svc") || (cfg!(not(feature="no-ssh")) && name=="ssh-enroll")
 }
 
 fn is_builtin(name: &str) -> bool {
@@ -422,14 +521,47 @@ fn open_error(path: &str, writing: bool, error: &io::Error) -> String {
 
 impl<H: Host> Shell<H> {
     pub fn new(host: H, cwd: String) -> Self {
-        Self { host, cwd: cwd.clone(), status: 0,
+        Self { #[cfg(not(feature="no-ssh"))] enrollment: None, host, cwd: cwd.clone(), status: 0, graphical_end: None,
             vars: BTreeMap::from([("PATH".into(), "/bin".into()), ("HOME".into(), "/".into()), ("PWD".into(), cwd.clone())]),
             exported: BTreeSet::from(["PATH".into(), "HOME".into(), "PWD".into()]),
-            positional: vec!["sh".into()], functions: BTreeMap::new(),
+            positional: vec!["sh".into()], functions: BTreeMap::new(), function_source: Rc::default(), aliases: BTreeMap::new(),
             loop_control: None, loop_depth: 0, return_scope: language::ReturnScope::Outside,
-            depth: 0, steps: 0, halted: false,
-            substitution_status: None, report_native_status: true, errexit: false, errexit_suppressed: 0, status_ignored: false, output_context: outer_streams(),
+            depth: 0, steps: 0, halted: false, traps: BTreeMap::new(), handling_trap: false, last_job: None, job_notices: false,
+            substitution_status: None, report_native_status: true, errexit: false, pipefail: false, errexit_suppressed: 0, exited_on_error: false, status_ignored: false, output_context: outer_streams(),
         }
+    }
+
+    fn search_path(&self, default_path: bool) -> &str {
+        if default_path {
+            BIN_DIR
+        } else {
+            self.vars.get("PATH").map_or(BIN_DIR, String::as_str)
+        }
+    }
+
+    fn locate(&mut self, name: &str, default_path: bool) -> io::Result<String> {
+        if name.contains('/') {
+            return Ok(resolve(&self.cwd, name));
+        }
+        let path = self.search_path(default_path).to_string();
+        let mut refusal = None;
+        for directory in path.split(':').filter(|_| !name.is_empty()) {
+            let directory = resolve(&self.cwd, directory);
+            let candidate = resolve(&directory, name);
+            match self.host.is_executable(&candidate) {
+                Ok(true) => return Ok(candidate),
+                Ok(false) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(error) => {
+                    refusal.get_or_insert(error);
+                }
+            }
+        }
+        Err(refusal.unwrap_or_else(|| io::ErrorKind::NotFound.into()))
     }
 
     /// Runs one line: its pipelines in order, each after the join before it
@@ -439,8 +571,12 @@ impl<H: Host> Shell<H> {
     pub fn run_line(&mut self, line: &str, out: &mut dyn Write, err: &mut dyn Write) -> Flow {
         self.steps = 0;
         self.halted = false;
+        self.eval_text(line, out, err)
+    }
+
+    fn eval_text(&mut self, line: &str, out: &mut dyn Write, err: &mut dyn Write) -> Flow {
         match language::parse_program(line) {
-            Ok(program) => match self.eval_program(&program, out, err) {
+            Ok(program) => match self.eval_parsed(&program, out, err) {
                 Ok(flow) => flow,
                 Err(error) => {
                     let _ = writeln!(err, "absd-sh: {error}");
@@ -458,6 +594,10 @@ impl<H: Host> Shell<H> {
 
     fn execute(&mut self, commands: Vec<Command>, out: &mut dyn Write, err: &mut dyn Write) -> Flow {
         let (status, flow, interrupted) = match commands.as_slice() {
+            [single] if single.words == ["why", "sound"] || single.words == ["why", "graphical"] => {
+                let (status, flow) = self.builtin_line(single, out, err);
+                (status, flow, false)
+            }
             [single] if is_builtin(&single.words[0]) && !(single.words[0] == "ps" && single.words.len() > 1) => {
                 let (status, flow) = self.builtin_line(single, out, err);
                 (status, flow, false)
@@ -468,7 +608,7 @@ impl<H: Host> Shell<H> {
             }
         };
         self.status = status;
-        self.halted |= interrupted || self.host.ended();
+        self.halted |= interrupted || (self.host.ended() && !self.handling_trap);
         let _ = out.flush();
         flow
     }
@@ -532,13 +672,77 @@ impl<H: Host> Shell<H> {
                 }
             },
             "cd" => (self.cd(args, err), Flow::Continue),
+            "clear" if args.is_empty() => (write_text(out, err, "\x1b[2J\x1b[H"), Flow::Continue),
+            "clear" => {
+                let _ = writeln!(err, "usage: clear");
+                (STATUS_USAGE, Flow::Continue)
+            },
+            "which" => {
+                let names = match args {
+                    [flag, rest @ ..] if flag == "--" => rest,
+                    _ => args,
+                };
+                if names.is_empty() || (names.len() == args.len() && names[0].starts_with('-')) {
+                    let _ = writeln!(err, "usage: which [--] NAME ...");
+                    return (STATUS_USAGE, Flow::Continue);
+                }
+                let mut status = 0;
+                for name in names {
+                    match self.locate(name, false) {
+                        Ok(path) if !name.contains('/') || matches!(self.host.is_executable(&path), Ok(true)) => {
+                            let written = write_line(out, err, &path);
+                            if written != 0 { return (written, Flow::Continue); }
+                        }
+                        _ => status = 1,
+                    }
+                }
+                (status, Flow::Continue)
+            }
             "pwd" => (write_line(out, err, &self.cwd.clone()), Flow::Continue),
             "echo" => match args.split_first() {
                 Some((flag, rest)) if flag == "-n" => (write_text(out, err, &rest.join(" ")), Flow::Continue),
                 _ => (write_line(out, err, &args.join(" ")), Flow::Continue),
             },
             "status" => (write_line(out, err, &self.status.to_string()), Flow::Continue),
-            "help" => (write_text(out, err, HELP), Flow::Continue),
+            "why" if args == ["graphical"] => {
+                let report = self.graphical_end.as_ref().map_or_else(
+                    || "no graphical termination recorded".to_owned(),
+                    |(name, reason, status)| format!("{name}: {reason} (status {status})"),
+                );
+                let mut report = match self.host.graphical_pointer_source() {
+                    Some(source) => format!("{report}\npointer: {source} (foreground Session only)"),
+                    None => report,
+                };
+                if let Some(count) = self.host.graphical_ps2_resyncs() {
+                    report.push_str(&format!("\nPS/2 pointer resyncs: {count}"));
+                }
+                (write_line(out, err, &report), Flow::Continue)
+            }
+            "why" if args == ["sound"] => {
+                let device = self.host.sound_device().unwrap_or("device state unavailable to this shell");
+                let mut report = format!("sound: foreground graphical lease required; {device}");
+                if let Some(count) = self.host.sound_underruns() {
+                    report.push_str(&format!("; HDA underruns={count}"));
+                }
+                (write_line(out, err, &report), Flow::Continue)
+            }
+            "help" => match args {
+                [] => {
+                    let rc = write_text(out, err, HELP);
+                    #[cfg(not(feature = "no-ssh"))]
+                    let rc = if rc == 0 {
+                        write_text(out, err, "  help ssh       Enable SSH from the local console.\n")
+                    } else { rc };
+                    (rc, Flow::Continue)
+                }
+                #[cfg(not(feature = "no-ssh"))]
+                [topic] if topic == "ssh" => (write_text(out, err, enroll::HELP), Flow::Continue),
+                [topic] if topic == "shell" => (write_text(out, err, HELP_SHELL), Flow::Continue),
+                _ => {
+                    let _ = writeln!(err, "Unknown help topic. Type help or help shell.");
+                    (STATUS_USAGE, Flow::Continue)
+                }
+            },
             "authpath" => (self.authpath(args, out, err), Flow::Continue),
             "lastcrash" if !args.is_empty() => {
                 let _ = writeln!(err, "absd-sh: lastcrash: takes no arguments");
@@ -556,9 +760,55 @@ impl<H: Host> Shell<H> {
                 (STATUS_USAGE, Flow::Continue)
             }
             "ps" => (self.ask(name, SessionRequest::List, out, err), Flow::Continue),
+            "network" if args == ["help"] => (write_text(out, err, NETWORK_HELP), Flow::Continue),
+            "task" if args == ["help"] => (write_text(out, err, concat!(
+                "task submit [--key NAME] [--read PATH] [--write-dir DIR] -- PROGRAM ARGS [:: PROGRAM ARGS]\n",
+                "Use disjoint paths below /home/operator/Documents. Writes require a key.\n",
+                "Shortcuts: task submit sleep SECONDS | wc FILE | sha256sum FILE\n",
+                "task status [ID] | lookup NAME | output ID [OFFSET] | cancel ID\n",
+                "task settle ID inspected | retry ID NEWKEY | forget ID\n",
+                "After a lost reply, look up the key first. Inspect writes before retry.\n",
+            )), Flow::Continue),
+            "task" => {
+                let request=format!("JOB1{}",args.join("\0"));
+                (self.ask(name,SessionRequest::Configuration(request.as_bytes()),out,err), Flow::Continue)
+            }
+            "passwd" if args == ["recovery"] || args == ["revoke-recovery"] => {
+                let body = if args[0] == "recovery" { b"RCV1+" } else { b"RCV1-" };
+                (self.ask(name, SessionRequest::Configuration(body), out, err), Flow::Continue)
+            }
+            "passwd" | "network" if !args.is_empty() => {
+                let _ = writeln!(err, "usage: {name}");
+                (STATUS_USAGE, Flow::Continue)
+            }
+            "passwd" => (self.ask(name, SessionRequest::Passwd, out, err), Flow::Continue),
+            "network" => {
+                let status = self.ask(name, SessionRequest::Network, out, err);
+                let hint = write_text(out, err, NETWORK_CHANGE);
+                (if status == 0 { hint } else { status }, Flow::Continue)
+            }
             "clock" => {let request=args.join(" ");(self.ask(name,SessionRequest::Clock(&request),out,err),Flow::Continue)},
+            #[cfg(not(feature="no-ssh"))]
+            "ssh-enroll" => (self.enroll(args,out,err),Flow::Continue),
+            "hostname" => {
+                let name = match args {
+                    [] => None,
+                    [name] if (1..=253).contains(&name.len()) => Some(name.as_bytes().to_vec()),
+                    _ => {
+                        let _ = writeln!(err, "usage: hostname [NAME]");
+                        return (STATUS_USAGE, Flow::Continue);
+                    }
+                };
+                let bytes = config_request::Request::Hostname(name).encode();
+                (self.ask("hostname", SessionRequest::Configuration(&bytes), out, err), Flow::Continue)
+            }
             "config" => (self.configuration(args,out,err),Flow::Continue),
-            "svc" => (self.service(args, out, err), Flow::Continue),
+            #[cfg(not(feature="no-ssh"))]
+            "svc" if args.first().is_some_and(|a|a=="offer") => {
+                let request=format!("WEB1{}",args[1..].join("\0"));
+                (self.ask(name,SessionRequest::Configuration(request.as_bytes()),out,err),Flow::Continue)
+            }
+            "svc" => (self.service_command(args, out, err), Flow::Continue),
             "shutdown" | "reboot" => {
                 let words = words.join(" ");
                 (self.ask(name, SessionRequest::Machine(&words), out, err), Flow::Continue)
@@ -598,7 +848,7 @@ impl<H: Host> Shell<H> {
             },
             Options::Run { verbose, program } => {
                 let command = Command { words: program, ..Command::default() };
-                let (status, _) = self.pipeline_with(vec![command], out, err, true, verbose);
+                let (status, _) = self.pipeline_with(vec![command], out, err, true, verbose, false);
                 status
             }
         }
@@ -607,12 +857,15 @@ impl<H: Host> Shell<H> {
     fn configuration(&mut self,args:&[String],out:&mut dyn Write,err:&mut dyn Write)->i32 {
         use config_request::{Request,COMPONENTS,MAX_FILE,MIN_TRIAL_SECONDS,MAX_TRIAL_SECONDS};
         use std::io::Read as _;
-        let usage="usage: config show [COMPONENT] | check COMPONENT FILE | try REV COMPONENT FILE [SECONDS] | apply REV COMPONENT FILE [COMPONENT FILE ...] | confirm ID | rollback ID | migrate REV net-access";
+        let verbose = matches!(args, [verb, option, ..] if verb=="show" && matches!(option.as_str(), "-v"|"--verbose"));
+        let usage="usage: config show [-v|--verbose] [COMPONENT] | check COMPONENT FILE | try REV COMPONENT FILE [SECONDS] | apply REV COMPONENT FILE [COMPONENT FILE ...] | confirm ID | rollback ID | migrate REV net-access";
         let result=(||{
             let component=|s:&str|COMPONENTS.iter().position(|&name|name==s).ok_or_else(||format!("unknown component {s}"));
             let number=|s:&str|s.parse::<u64>().map_err(|_|"expected a decimal generation or revision".to_string());
             let (name,rest)=args.split_first().ok_or_else(||usage.to_string())?;
             let request=match (name.as_str(),rest) {
+                ("show",[_]) if verbose =>Request::Show(None),
+                ("show",[_,part]) if verbose =>Request::Show(Some(component(part)?)),
                 ("show",[])=>Request::Show(None),
                 ("show",[part])=>Request::Show(Some(component(part)?)),
                 ("confirm",[id])=>Request::Confirm(number(id)?),
@@ -655,7 +908,19 @@ impl<H: Host> Shell<H> {
                 _=>return Err(usage.to_string()),
             };Ok::<_,String>(request.encode())
         })();
-        match result {Ok(bytes)=>self.ask("config",SessionRequest::Configuration(&bytes),out,err),Err(error)=>{let _=writeln!(err,"config: {error}");STATUS_USAGE}}
+        match result {
+            Ok(bytes) if !verbose && args[0]=="show" && self.host.terminal_size().is_some()
+                && matches!(self.output_context[0].as_ref(), Destination::Parent(0)) => {
+                let mut buf=Vec::new();
+                let status=self.ask("config",SessionRequest::Configuration(&bytes),&mut buf,err);
+                if status!=0 {return status}
+                let view=std::str::from_utf8(&buf).ok().and_then(config_view::render);
+                match out.write_all(view.as_deref().map(str::as_bytes).unwrap_or(&buf)) {
+                    Ok(())=>0,
+                    Err(e)=>{let _=writeln!(err,"config: {e}");1}
+                }
+            }
+            Ok(bytes)=>self.ask("config",SessionRequest::Configuration(&bytes),out,err),Err(error)=>{let _=writeln!(err,"config: {error}");STATUS_USAGE}}
     }
 
     /// `svc`: operator service control (svc(8)). The shell only sends the
@@ -666,6 +931,15 @@ impl<H: Host> Shell<H> {
     fn service(&mut self, args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         use service_request as svc;
         let words: Vec<&str> = args.iter().map(String::as_str).collect();
+        #[cfg(not(feature="no-ssh"))]
+        if words == ["start", "sshd"] {
+            // Reuse enrollment's single status observation. The actual start
+            // still carries the observed generation and is fenced by init.
+            return self.start_enrolled(out, err).unwrap_or_else(|error| {
+                let _ = writeln!(err, "svc: {error}");
+                1
+            });
+        }
         let command = match svc::parse(&words) {
             Ok(command) => command,
             Err(usage) => {
@@ -679,9 +953,10 @@ impl<H: Host> Shell<H> {
         }
         // Name the kernel's process identity too: the pid init reports for
         // that generation. Init refuses the request if either does not match.
-        // A request never goes out without the pid: if init's status does
-        // not name one for that generation, nothing is sent.
-        if request.pid == 0 {
+        // A failed SSH construction has a generation but no PID. Local
+        // repair and disable can name that generation alone. Kill still
+        // requires the observed PID of a live transport.
+        if request.pid == 0 && (request.service!=1 || request.action==svc::KILL) {
             let status = svc::Request { action: svc::STATUS, generation: 0, pid: 0, ..request };
             match self.host.session_request(SessionRequest::Service(&status.encode())) {
                 Ok((0, text)) => match svc::pid_for(&text, request.service, request.generation) {
@@ -782,12 +1057,23 @@ impl<H: Host> Shell<H> {
     /// starts unless every file opened. The status, and whether any stage
     /// was interrupted (^C), which ends the line whatever the status.
     fn pipeline(&mut self, commands: Vec<Command>, out: &mut dyn Write, err: &mut dyn Write) -> (i32, bool) {
-        self.pipeline_with(commands, out, err, false, false)
+        self.pipeline_with(commands, out, err, false, false, false)
     }
 
-    fn pipeline_with(&mut self, commands: Vec<Command>, out: &mut dyn Write, err: &mut dyn Write, traced: bool, verbose: bool) -> (i32, bool) {
+    fn pipeline_with(
+        &mut self,
+        commands: Vec<Command>,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+        traced: bool,
+        verbose: bool,
+        background: bool,
+    ) -> (i32, bool) {
+        let graphical_job = commands.len() == 1 && graphical(&commands[0].words).0;
+        let mut selected = Vec::with_capacity(commands.len());
         for (index, command) in commands.iter().enumerate() {
-            let (network, words) = network(&command.words);
+            let (graphical, words) = graphical(&command.words);
+            let (network, words) = network(words);
             let (narrowed, words) = match stage_authority(&mut self.host, words, &self.cwd) {
                 Ok(selected) => selected,
                 Err(error) => {
@@ -799,11 +1085,24 @@ impl<H: Host> Shell<H> {
                 let _ = writeln!(err, "absd-sh: {}: needs a program", command.words[0]);
                 return (STATUS_USAGE, false);
             };
-            if program_path(&self.cwd, name) == "/bin/https-document"
+            if background && (graphical || matches!(name, "graphical" | "/bin/graphical")) {
+                let _ = writeln!(err, "absd-sh: graphical: cannot run in the background");
+                return (STATUS_USAGE, false);
+            }
+            let program = self.locate(name, command.default_path);
+            if program
+                .as_deref()
+                .is_ok_and(|path| path == "/bin/https-document")
                 && !(words.len() == 2 && words[1] == "--sample")
             {
                 let _ = writeln!(err, "absd-sh: https-document: requires direct SSH exec");
                 return (STATUS_REFUSED, false);
+            }
+            if graphical && (commands.len() != 1 || command.stdin.is_some()
+                || !command.redirects.is_empty() || is_builtin(name))
+            {
+                let _ = writeln!(err, "graphical: needs one external foreground program with terminal streams");
+                return (STATUS_USAGE, false);
             }
             if network && is_builtin(name) {
                 let _ = writeln!(err, "absd-sh: net: applies to programs, not the builtin {name}");
@@ -811,6 +1110,10 @@ impl<H: Host> Shell<H> {
             }
             if narrowed != Authority::Shell && is_builtin(name) && !(name == "ps" && words.len() > 1) {
                 let _ = writeln!(err, "absd-sh: {}: applies to programs, not the builtin {name}", command.words[0]);
+                return (STATUS_USAGE, false);
+            }
+            if background && is_builtin(name) && !(name == "ps" && words.len() > 1) {
+                let _ = writeln!(err, "absd-sh: {name}: background launch requires a program");
                 return (STATUS_USAGE, false);
             }
             if is_control_builtin(name) {
@@ -825,27 +1128,24 @@ impl<H: Host> Shell<H> {
                 let _ = writeln!(err, "absd-sh: {name}: a builtin in a pipeline takes no redirection");
                 return (STATUS_USAGE, false);
             }
+            selected.push((graphical, network, narrowed, words, program));
         }
         let mut stages = Vec::with_capacity(commands.len());
         let mut names = Vec::with_capacity(commands.len());
         let mut report_status = Vec::with_capacity(commands.len());
+        let mut default_paths = Vec::with_capacity(commands.len());
         let mut head: Option<Vec<u8>> = None;
+        let mut head_status = 0;
         let last = commands.len() - 1;
-        for (index, command) in commands.iter().enumerate() {
-            let (network, words) = network(&command.words);
-            let (narrowed, words) = match stage_authority(&mut self.host, words, &self.cwd) {
-                Ok(selected) => selected,
-                Err(error) => {
-                    let _ = writeln!(err, "access: {error}");
-                    return (if error.kind() == io::ErrorKind::InvalidInput { STATUS_USAGE } else { 1 }, false);
-                }
-            };
+        for (index, (command, (graphical, network, narrowed, words, located))) in
+            commands.iter().zip(selected).enumerate()
+        {
             let (name, args) = words.split_first().expect("non-empty");
             if is_output_builtin(name) && !(name == "ps" && words.len() > 1) {
                 // Only first, and never last (a lone builtin runs above):
                 // its output is the next command's input.
                 let mut bytes = Vec::new();
-                let _ = self.builtin(&command.words, &mut bytes, err);
+                head_status = self.builtin(&command.words, &mut bytes, err).0;
                 head = Some(bytes);
                 continue;
             }
@@ -863,6 +1163,7 @@ impl<H: Host> Shell<H> {
                         }
                     }
                 }
+                (None, 0, None) if background => Input::Null,
                 (None, 0, None) => Input::Inherit,
                 (None, _, None) => Input::Previous,
             };
@@ -877,15 +1178,29 @@ impl<H: Host> Shell<H> {
             let explicit_stderr = command.redirects.iter().any(|redirect| matches!(redirect,
                 Redirect::File { fd: 2, .. } | Redirect::Dup { fd: 2, .. }));
             let inherited_stderr = !matches!(self.output_context[1].as_ref(), Destination::Parent(1));
-            report_status.push(!explicit_stderr && !inherited_stderr);
-            names.push(name.clone());
+            report_status.push(command.stage_label.is_none() && !explicit_stderr && !inherited_stderr);
+            names.push(command.stage_label.clone().unwrap_or_else(|| name.clone()));
+            default_paths.push(command.default_path);
+            let (program, lookup_error) = match located {
+                Ok(path) => (path, None),
+                Err(error) => {
+                    let directory = self
+                        .search_path(command.default_path)
+                        .split(':')
+                        .next()
+                        .unwrap_or_default();
+                    (resolve(&resolve(&self.cwd, directory), name), Some(error))
+                }
+            };
             stages.push(Stage {
-                program: program_path(&self.cwd, name),
+                program,
+                lookup_error,
                 args: args.to_vec(),
                 cwd: self.cwd.clone(),
                 env: self.exported.iter().filter_map(|key| self.vars.get(key).map(|value| (key.clone(), value.clone()))).collect(),
                 authority: narrowed,
                 network,
+                graphical,
                 stdin,
                 stdout,
                 stderr,
@@ -893,7 +1208,36 @@ impl<H: Host> Shell<H> {
         }
         let _ = out.flush();
         let mut trace_status = None;
-        let results = if traced {
+        let results = if background {
+            let label = names.join(" | ").escape_debug().to_string();
+            if let Some(index) = stages.iter().position(|stage| stage.lookup_error.is_some()) {
+                let error = stages
+                    .swap_remove(index)
+                    .lookup_error
+                    .expect("lookup failed");
+                names.swap(0, index);
+                default_paths.swap(0, index);
+                vec![Ran {
+                    exit: Err(error),
+                    redirect: None,
+                }]
+            } else {
+                match self.host.start_job(stages, label, self.pipefail) {
+                Ok(id) => {
+                    self.last_job = Some(id);
+                    if self.job_notices && self.depth == 1 && !self.handling_trap {
+                        let _ = writeln!(err, "{id}");
+                        let _ = err.flush();
+                    }
+                    return (0, false);
+                }
+                Err(error) => vec![Ran {
+                    exit: Err(error),
+                    redirect: None,
+                }],
+                }
+            }
+        } else if traced {
             match self.host.run_traced(stages) {
                 Ok(traced) => {
                     let mut results = Vec::new();
@@ -917,12 +1261,22 @@ impl<H: Host> Shell<H> {
             self.host.run(stages)
         };
         let count = results.len();
-        let mut status = 0;
+        let mut status = if self.pipefail { head_status } else { 0 };
         let mut interrupted = false;
         for (index, (ran, name)) in results.into_iter().zip(&names).enumerate() {
             let is_last = index + 1 == count;
+            let reason = match &ran.exit {
+                Ok(Exit::DisplayRevoked) => "display authority revoked (forced end)",
+                Ok(Exit::Interrupted) => "the child was interrupted",
+                Ok(Exit::Code(0)) if ran.redirect.is_none() => "the child quit",
+                _ => "the child failed",
+            };
             let stage_status = match ran.exit {
                 Ok(Exit::Code(0)) => 0,
+                Ok(Exit::Code(STATUS_INTERRUPTED)) if graphical_job => {
+                    let _ = writeln!(err, "absd-sh: {name}: unconfirmed graphical exit status 130");
+                    STATUS_USAGE
+                }
                 Ok(Exit::Code(code)) => {
                     if is_last && report_status[index] && self.report_native_status {
                         let _ = writeln!(err, "absd-sh: {name}: exit status {code}");
@@ -935,7 +1289,7 @@ impl<H: Host> Shell<H> {
                     let _ = writeln!(
                         err,
                         "absd-sh: {name}: fault: {}",
-                        fault::describe(Arch::NATIVE, &fault)
+                        describe_native_fault(&fault)
                     );
                     STATUS_ABNORMAL
                 }
@@ -946,12 +1300,20 @@ impl<H: Host> Shell<H> {
                     STATUS_ABNORMAL
                 }
                 // The ^C on the screen says why; nothing more is printed.
-                Ok(Exit::Interrupted) => {
+                Ok(Exit::Interrupted | Exit::DisplayRevoked) => {
                     interrupted = true;
                     STATUS_INTERRUPTED
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    let _ = writeln!(err, "absd-sh: {name}: not found");
+                    if name.contains('/') {
+                        let _ = writeln!(err, "absd-sh: {name}: not found");
+                    } else {
+                        let _ = writeln!(
+                            err,
+                            "absd-sh: {name}: not found (PATH={})",
+                            self.search_path(default_paths[index])
+                        );
+                    }
                     STATUS_NOT_FOUND
                 }
                 // The kernel's refusal of a start without the spawn right
@@ -972,8 +1334,11 @@ impl<H: Host> Shell<H> {
                 }
                 None => stage_status,
             };
-            if is_last {
+            if (self.pipefail && stage_status != 0) || (!self.pipefail && is_last) {
                 status = stage_status;
+                if graphical_job {
+                    self.graphical_end = Some((name.clone(), reason, status));
+                }
             }
         }
         (trace_status.unwrap_or(status), interrupted)
@@ -983,7 +1348,7 @@ impl<H: Host> Shell<H> {
     /// `err` otherwise.
     fn ask(&mut self, name: &str, request: SessionRequest, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         match self.host.session_request(request) {
-            Ok((0, text)) => match out.write_all(text.as_bytes()) {
+            Ok((0, text)) => match enroll::reply(out, &text, name == "config") {
                 Ok(()) => 0,
                 Err(e) => {
                     let _ = writeln!(err, "absd-sh: write: {e}");
@@ -991,7 +1356,7 @@ impl<H: Host> Shell<H> {
                 }
             },
             Ok((status, text)) => {
-                let _ = err.write_all(text.as_bytes());
+                let _ = enroll::reply(err, &text, name == "config");
                 status
             }
             Err(e) if e.kind() == io::ErrorKind::Unsupported => {
@@ -1048,6 +1413,14 @@ fn write_line(out: &mut dyn Write, err: &mut dyn Write, text: &str) -> i32 {
     }
 }
 
+const NETWORK_CHANGE: &str = "To change your network settings, type network help.\n";
+const NETWORK_HELP: &str = concat!(
+    "usage: network\n",
+    "Use the revision number from config show in place of REV.\n",
+    "Replace FILE with the name of your network settings file.\n",
+    "Change: config show for REV, then config apply REV network FILE (FILE: mode dhcp)\n",
+);
+
 fn write_text(out: &mut dyn Write, err: &mut dyn Write, text: &str) -> i32 {
     match out.write_all(text.as_bytes()) {
         Ok(()) => 0,
@@ -1058,25 +1431,45 @@ fn write_text(out: &mut dyn Write, err: &mut dyn Write, text: &str) -> i32 {
     }
 }
 
-/// What `help` prints: the shell's whole grammar on one screen.
+/// The everyday command list printed by `help`.
 pub const HELP: &str = "\
+Type a command and press Enter.
+  passwd         Change your local sign-in password.
+  network        Check your network connection.
+  net-status     Show link, address and listener. Use -v for detail.
+  man afterboot  Read the guide to this installation.
+  man software   Find tools, build programs and install packages.
+  Up / Ctrl-P    Recall a command. Left and Right move within the line.
+  ls             List files in this folder.
+  cat notes.txt  Read a file. Use your file's name in place of notes.txt.
+  exit           Sign out.
+  shutdown       Turn off this computer.
+  reboot         Restart this computer.
+  help shell     Get more help with commands and scripts.
+";
+
+/// The command and grammar reference printed by `help shell`.
+const HELP_SHELL: &str = "\
 sh: scripts: sh FILE [ARG...] | sh -c COMMAND [NAME [ARG...]] | sh -s
   lists: ; newline && || | ! ; if/for/while/until/case; functions and groups
   words: single/double quotes, escapes, $VAR ${VAR:-default} $1 $@ $? $(CMD)
   files: * ? [abc] ; < FILE > FILE >> FILE 2> FILE 2>> FILE
   streams: 2>&1 1>&2 (literal output descriptors 1 or 2); shell /dev/null
   native input: <<WORD <<-WORD heredocs (quoted delimiter keeps literal text)
-builtins: cd pwd echo [-n] exit status help true false : export unset
+builtins: cd pwd clear echo [-n] exit status help true false : export unset
   set -e | +e | -- [ARG...]; shift [N] break continue return [N] sh . FILE
-  ps (session) ; ps ARGS (/bin/ps, if installed)
+  passwd (change your local password) ; network (show connection status)
+  ps (session) ; ps ARGS (/bin/ps, if installed) ; which NAME ...
+  why sound: inspect foreground PCM policy and device readiness
   lastcrash: registers of the last child that faulted (when recorded)
   shutdown -h|-p|-r now ; reboot
   clock [status | set UNIX_SECONDS | sync] (operator owner request)
+  hostname [NAME]   Show or change the saved computer name
   config show|check|try|apply|confirm|rollback (config(8))
   svc status|history|stop|kill|start|restart (services init supervises, svc(8))
   ro CMD / nofs CMD narrow native filesystem authority; man absd-sh
 limits: source and expanded heredoc 1 MiB
-  no jobs/fork, descriptor closure or raw screen mode
+  jobs, wait [ID], kill ID, no stop/continue or raw screen mode
 ";
 
 /// Parsed command line of the shell itself.
@@ -1086,6 +1479,8 @@ pub enum Mode {
     Errexit(Box<Mode>),
     /// Read lines from standard input, prompting before each.
     Interactive,
+    /// Source the profile before entering the interactive loop.
+    Login,
     /// Run one line and exit with its status (`-c LINE`).
     Command(String),
     CommandArgs(String, Vec<String>),
@@ -1097,7 +1492,7 @@ impl Mode {
     pub fn is_interactive(&self) -> bool {
         match self {
             Self::Errexit(inner) => inner.is_interactive(),
-            Self::Interactive => true,
+            Self::Interactive | Self::Login => true,
             _ => false,
         }
     }
@@ -1121,11 +1516,12 @@ pub fn parse_args(args: &[String]) -> Result<Mode, String> {
 fn parse_mode(args: &[String]) -> Result<Mode, String> {
     match args {
         [] => Ok(Mode::Interactive),
+        [flag] if flag == "-l" => Ok(Mode::Login),
         [flag, line] if flag == "-c" => Ok(Mode::Command(line.clone())),
         [flag, line, rest @ ..] if flag == "-c" => Ok(Mode::CommandArgs(line.clone(), rest.to_vec())),
         [flag, rest @ ..] if flag == "-s" => Ok(Mode::Stdin(rest.to_vec())),
         [path, ..] if !path.starts_with('-') => Ok(Mode::Script(args.to_vec())),
-        _ => Err("usage: sh [-e] [-c COMMAND [NAME [ARG...]] | -s [ARG...] | FILE [ARG...]]".to_string()),
+        _ => Err("usage: sh [-e] [-l | -c COMMAND [NAME [ARG...]] | -s [ARG...] | FILE [ARG...]]".to_string()),
     }
 }
 
@@ -1242,10 +1638,92 @@ fn discard_until_recovery<H: Host>(
     }
 }
 
+/// Internal argv entry for a pipeline or background shell stage. The
+/// caller passes the snapshot separately from already expanded arguments.
+pub const STAGE_OPTION: &str = "--pipeline-stage";
+
+pub fn stage_session<H: Host>(
+    shell: &mut Shell<H>,
+    args: &[String],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let result = (|| {
+        let [status, declarations, count, rest @ ..] = args else {
+            return Err("missing pipeline stage operands".to_string());
+        };
+        let status = status
+            .parse::<i32>()
+            .map_err(|_| "invalid pipeline stage status")?;
+        let count = count
+            .parse::<usize>()
+            .map_err(|_| "invalid positional argument count")?;
+        let Some((positional, words @ [_, ..])) = rest.split_at_checked(count) else {
+            return Err("missing pipeline stage command".into());
+        };
+        let program = language::parse_program(declarations)?;
+        if shell.eval_parsed(&program, out, err)? != Flow::Continue || shell.halted {
+            return Err("pipeline stage declarations did not finish".into());
+        }
+        shell.positional = positional.to_vec();
+        shell.status = status;
+        let flow = shell.eval_expanded(
+            Command {
+                words: words.to_vec(),
+                ..Command::default()
+            },
+            out,
+            err,
+        )?;
+        Ok(match flow {
+            Flow::Exit(code) => code,
+            Flow::Continue => shell.status,
+        })
+    })();
+    let status = match result {
+        Ok(status) => status,
+        Err(error) => {
+            let _ = writeln!(err, "absd-sh: {error}");
+            STATUS_USAGE
+        }
+    };
+    finish_session(shell, status, out, err)
+}
+
 /// Runs the whole session over `input`. Returns the shell's exit status.
 /// In interactive mode the prompt goes to `out` before each line; end of
 /// input exits with the last status.
 pub fn session<H: Host>(
+    shell: &mut Shell<H>,
+    mode: Mode,
+    input: &mut dyn io::BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let status = run_session(shell, mode, input, out, err);
+    finish_session(shell, status, out, err)
+}
+
+fn finish_session<H: Host>(
+    shell: &mut Shell<H>,
+    mut status: i32,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    if shell.host.termination_requested() {
+        status = shell.finish_trap(language::Trap::Term, status, out, err);
+    }
+    status = shell.finish_trap(language::Trap::Exit, status, out, err);
+    if let Err(error) = shell.host.end_jobs() {
+        let _ = writeln!(err, "absd-sh: background cleanup unresolved: {error}");
+        if status == 0 {
+            return STATUS_ABNORMAL;
+        }
+    }
+    status
+}
+
+fn run_session<H: Host>(
     shell: &mut Shell<H>,
     mode: Mode,
     input: &mut dyn io::BufRead,
@@ -1272,7 +1750,7 @@ pub fn session<H: Host>(
             shell.set_positional(std::iter::once("sh".into()).chain(args).collect());
             let mut text = String::new();
             match input.take((MAX_SCRIPT_BYTES + 1) as u64).read_to_string(&mut text) {
-                Ok(_) => session(shell, Mode::Command(text), input, out, err),
+                Ok(_) => run_session(shell, Mode::Command(text), input, out, err),
                 Err(error) => { let _ = writeln!(err, "absd-sh: {error}"); STATUS_USAGE }
             }
         }
@@ -1281,9 +1759,22 @@ pub fn session<H: Host>(
             Flow::Exit(code) => code,
             Flow::Continue => shell.status,
         },
+        Mode::Login => {
+            // Optional display only. Never block recovery on naming.
+            let query = config_request::Request::Hostname(None).encode();
+            if let Ok((0, name)) = shell.host.session_request(SessionRequest::Configuration(&query)) {
+                let _ = writeln!(out, "Computer name: {}", name.trim_end());
+            }
+            match shell.login_profile(out, err) {
+                _ if shell.host.ended() => STATUS_INTERRUPTED,
+                Flow::Exit(code) => code,
+                Flow::Continue => run_session(shell, Mode::Interactive, input, out, err),
+            }
+        },
         Mode::Interactive => {
             let mut line = String::new();
             let mut pending = language::Continuation::Complete;
+            let mut prompt_error = None;
             loop {
                 if let Some((columns, rows)) = shell.host.terminal_size() {
                     for (key, value) in [("COLUMNS", columns), ("LINES", rows)] {
@@ -1291,20 +1782,50 @@ pub fn session<H: Host>(
                         else { shell.vars.insert(key.into(), value.to_string()); shell.exported.insert(key.into()); }
                     }
                 }
-                shell.host.prompt_input(if line.is_empty() { 1 } else { 2 });
+                let primary = line.is_empty();
+                let mut expanded = String::new();
+                let prompt = if primary {
+                    shell.host.report_job_faults(err);
+                    match shell.expand_prompt(&mut expanded) {
+                        Ok(()) => {
+                            prompt_error = None;
+                            &expanded
+                        }
+                        Err(reason) => {
+                            if prompt_error != Some(reason) {
+                                let _ = writeln!(
+                                    err,
+                                    "absd-sh: PS1: {reason}; using the default prompt"
+                                );
+                            }
+                            prompt_error = Some(reason);
+                            PROMPT
+                        }
+                    }
+                } else {
+                    "> "
+                };
+                if primary {
+                    shell.host.prompt_text(prompt);
+                }
+                shell.host.prompt_input(if primary { 1 } else { 2 });
                 if shell.host.ended() { return STATUS_INTERRUPTED; }
                 if shell.host.prompt_cancelled() {
                     line.clear();
                     pending = language::Continuation::Complete;
                     shell.host.discard_pending_input();
                     if shell.host.ended() { return STATUS_INTERRUPTED; }
-                    shell.status = STATUS_INTERRUPTED;
+                    if let Flow::Exit(code) = shell.handle_interrupt(out, err) { return code; }
                     continue;
                 }
-                let _ = out.write_all(if line.is_empty() { PROMPT.as_bytes() } else { b"> " });
+                let _ = out.write_all(prompt.as_bytes());
                 let _ = out.flush();
                 let mut more = String::new();
-                let read = shell.host.read_interactive(input, &mut more);
+                let home = shell.vars.get("HOME").map_or("~", String::as_str);
+                let path = shell.vars.get("PATH").map_or(BIN_DIR, String::as_str);
+                let read = shell
+                    .host
+                    .read_prompt(input, &mut more, &shell.cwd, home, path);
                 shell.host.prompt_input(3);
                 if shell.host.ended() { return STATUS_INTERRUPTED; }
                 // Padding a cancelled record can split its last UTF-8 code
@@ -1314,7 +1835,7 @@ pub fn session<H: Host>(
                     pending = language::Continuation::Complete;
                     shell.host.discard_pending_input();
                     if shell.host.ended() { return STATUS_INTERRUPTED; }
-                    shell.status = STATUS_INTERRUPTED;
+                    if let Flow::Exit(code) = shell.handle_interrupt(out, err) { return code; }
                     continue;
                 }
                 let overflow = matches!(&read, Err(error) if error.kind() == io::ErrorKind::FileTooLarge)
@@ -1354,9 +1875,21 @@ pub fn session<H: Host>(
                         shell.host.prompt_input(0);
                         if shell.host.ended() || shell.host.prompt_cancelled() {
                             shell.host.discard_pending_input();
-                            return STATUS_INTERRUPTED;
+                            return match shell.handle_interrupt(out, err) {
+                                Flow::Exit(code) => code,
+                                Flow::Continue => STATUS_INTERRUPTED,
+                            };
                         }
-                        if !line.is_empty() { shell.run_line(&line, out, err); }
+                        if matches!(pending, language::Continuation::LineJoin) {
+                            let _ = writeln!(err, "absd-sh: unexpected EOF after backslash-newline");
+                            return STATUS_USAGE;
+                        }
+                        if !line.is_empty() {
+                            let (_, source) = language::interactive_source(&line);
+                            if let Flow::Exit(code) = shell.run_line(&source, out, err) {
+                                return code;
+                            }
+                        }
                         return shell.status;
                     },
                     Ok(_) if more.ends_with('\n') => shell.host.line_read(),
@@ -1374,14 +1907,15 @@ pub fn session<H: Host>(
                     pending = language::Continuation::Complete;
                     shell.host.discard_pending_input();
                     if shell.host.ended() { return STATUS_INTERRUPTED; }
-                    shell.status = STATUS_INTERRUPTED;
+                    if let Flow::Exit(code) = shell.handle_interrupt(out, err) { return code; }
                     continue;
                 }
                 line.push_str(&more);
                 if !pending.may_finish(&more) {
                     continue;
                 }
-                pending = language::continuation(&line);
+                let (state, source) = language::interactive_source(&line);
+                pending = state;
                 if !matches!(pending, language::Continuation::Complete) {
                     continue;
                 }
@@ -1393,10 +1927,19 @@ pub fn session<H: Host>(
                     line.clear();
                     shell.host.discard_pending_input();
                     if shell.host.ended() { return STATUS_INTERRUPTED; }
-                    shell.status = STATUS_INTERRUPTED;
+                    if let Flow::Exit(code) = shell.handle_interrupt(out, err) { return code; }
                     continue;
                 }
-                let flow = shell.run_line(&line, out, err);
+                shell.job_notices = true;
+                let flow = shell.run_line(&source, out, err);
+                shell.job_notices = false;
+                // Only a standalone interactive status gets the operator summary.
+                // Scripts, pipelines, redirections and $? retain numeric semantics.
+                if source.trim() == "status"
+                    && let Ok((0, text)) = shell.host.session_request(SessionRequest::Network)
+                {
+                    let _ = out.write_all(text.as_bytes());
+                }
                 line.clear();
                 if shell.host.ended() {
                     return STATUS_INTERRUPTED;

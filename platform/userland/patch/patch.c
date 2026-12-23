@@ -17,7 +17,8 @@
  * components, aliases of one file and non-regular or symlink targets are
  * refused; dates are read within their line; a deletion
  * unlinks only when the hunks remove the file's exact content; output goes
- * through a same-directory mkstemp temporary that is fsynced and renamed;
+ * through a mkstemp temporary (in the target directory or an explicit
+ * launcher-provided stage) that is fsynced and renamed;
  * hunk headers and counts are validated; "\ No newline at end of file" is
  * honoured; the default fuzz is 0; hunks are placed at the match nearest
  * their header line plus the running offset; inputs are bounded; -l, -v,
@@ -40,6 +41,8 @@
 #define MAX_FILES 256
 #define MAX_STRIP 1000
 #define MAX_FUZZ 100
+#define TEMP_PATH_SIZE 4096
+#define TEMP_LEAF ".patch-XXXXXX"
 
 struct line { const char *s; size_t n; int eol; };
 struct hline { char kind; struct line l; };
@@ -55,7 +58,7 @@ struct target {
 static const char *progname = "patch";
 static int opt_R, opt_s, opt_dry;
 static long opt_p = -1, opt_F;
-static const char *opt_d, *opt_i, *opt_file;
+static const char *opt_d, *opt_i, *opt_file, *stage_dir;
 static int status;
 
 static struct hline *hl; static size_t nhl, caphl;
@@ -429,6 +432,10 @@ static void validate(void)
       t->exists = 1;
       t->dev = st.st_dev;
       t->ino = st.st_ino;
+    } else if (errno != ENOENT) {
+      /* Only absence passes unchecked; any other lookup error refuses the whole patch before a write. */
+      err("%s: %s", n, strerror(errno));
+      exit(2);
     }
   }
 }
@@ -528,14 +535,36 @@ static int apply_hunk(const struct hunk *h, size_t hunknum, const struct line *f
   return 0;
 }
 
+static void validate_stage(void)
+{
+  struct stat st;
+  size_t len;
+
+  stage_dir = getenv("ABSD_PATCH_STAGE");
+  if (!stage_dir) return;
+  len = strnlen(stage_dir, TEMP_PATH_SIZE);
+  if (!len || len + sizeof("/" TEMP_LEAF) > TEMP_PATH_SIZE ||
+      stage_dir[0] != '/' || stage_dir[len - 1] == '/')
+    die("ABSD_PATCH_STAGE must be a bounded absolute directory path without a trailing slash");
+  if (lstat(stage_dir, &st) < 0 || !S_ISDIR(st.st_mode))
+    die("ABSD_PATCH_STAGE must name an existing directory");
+#ifdef __linux__
+  /* On ABSD, directory access comes from FSD grants. stat synthesizes
+     POSIX ownership and mode rather than expressing those grants. */
+  if (st.st_uid != geteuid() || (st.st_mode & 0077))
+    die("ABSD_PATCH_STAGE must be private to the effective user");
+#endif
+}
+
 static int publish(const char *name, mode_t mode)
 {
   const char *slash = strrchr(name, '/');
   size_t prefix = slash ? (size_t)(slash - name) + 1 : 0;
-  char tmp[4096];
+  char tmp[TEMP_PATH_SIZE];
   int fd, r;
   FILE *f;
-  r = snprintf(tmp, sizeof(tmp), "%.*s.patch-XXXXXX", (int)prefix, name);
+  if (stage_dir) r = snprintf(tmp, sizeof(tmp), "%s/" TEMP_LEAF, stage_dir);
+  else r = snprintf(tmp, sizeof(tmp), "%.*s" TEMP_LEAF, (int)prefix, name);
   if (r < 0 || (size_t)r >= sizeof(tmp)) { err("%s: name too long", name); return -1; }
   if ((fd = mkstemp(tmp)) < 0) { err("%s: cannot create a temporary: %s", name, strerror(errno)); return -1; }
   if (fchmod(fd, mode) < 0 || !(f = fdopen(fd, "w"))) {
@@ -570,11 +599,17 @@ static void apply_target(struct target *t)
   struct stat st;
   mode_t mode = 0644;
   long offset = 0;
-  int failed = 0, exists = lstat(t->name, &st) == 0;
+  int failed = 0, exists = lstat(t->name, &st) == 0, lookup = exists ? 0 : errno;
 
-  if (t->maycreate && !exists) t->create = 1;
+  /* Only a name that is not there is missing; any other lookup error is reported as itself. */
+  if (t->maycreate && !exists && lookup == ENOENT) t->create = 1;
 
   if (!opt_s) printf("%s %s\n", t->create ? "creating" : t->del ? "removing" : "patching", t->name);
+  if (!exists && lookup != ENOENT) {
+    err("%s: %s", t->name, strerror(lookup));
+    fail(2);
+    return;
+  }
   if (t->create && exists) {
     fprintf(stderr, "%s: \"%s\" already exists; not creating it\n", progname, t->name);
     fail(1);
@@ -684,6 +719,7 @@ int main(int argc, char *argv[])
   parse_patch(pl, np);
   if (opt_R) reverse_all();
   validate();
+  validate_stage();
   for (size_t t = 0; t < ntg; t++) apply_target(&tg[t]);
   if (fflush(stdout) || ferror(stdout)) {
     err("write error on standard output");

@@ -116,7 +116,7 @@ def build(out):
         full = out/mode/'kernel.full.elf'
         full.write_bytes((target/'debug/absd-kernel').read_bytes())
         prepare_boot_kernel(full, iso/'absd-kernel', out/mode/'boot-equivalence.json')
-        (iso/'grub/grub.cfg').write_text('set timeout=0\nmenuentry "frame experiment" {\n multiboot2 /boot/absd-kernel external\n boot\n}\n')
+        (iso/'grub/grub.cfg').write_text('set timeout=0\nmenuentry "frame experiment" {\n multiboot2 /boot/absd-kernel external dev-vm\n boot\n}\n')
         run(['grub-mkrescue','-o',out/(mode+'.iso'),iso.parent])
         record_artifacts(out, mode)
 

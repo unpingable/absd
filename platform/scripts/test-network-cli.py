@@ -41,6 +41,7 @@ def main():
     network_log = work/'network-log'
     network_log.mkdir()
     source = (ROOT/'src/bin/net_status.rs').read_text().removeprefix('#![feature(restricted_std)]\n')
+    source = source.replace('#[path = "../net_summary.rs"]', '#[path = '+json.dumps(str(ROOT/"src/net_summary.rs"))+']')
     source = source.replace('#[path = "../net_status_read.rs"]',
                             '#[path = '+json.dumps(str(ROOT/'src/net_status_read.rs'))+']')
     source = source.replace('Path::new("/var/log")', 'Path::new('+json.dumps(str(network_log))+')')
@@ -49,7 +50,7 @@ def main():
     (work/'src/main.rs').write_text(modules+common+'\n'+(ROOT/'tests/fixtures/network_cli.rs').read_text())
     deps=''.join(name+'={path='+json.dumps(str(ROOT/path))+'}\n' for name,path in [('absd-fsd','fsd'),('absd-fs','fs'),('absd-broker','broker'),('absd-release','release'),('absd-utils',target/'utils')])
     (work/'Cargo.toml').write_text('[package]\nname="network-cli-proof"\nversion="0.1.0"\nedition="2024"\n[workspace]\n[dependencies]\n'+deps+'serde_json="1.0"\n[profile.dev]\ndebug=0\nincremental=false\n')
-    paths=['runtime/src/lib.rs','runtime/src/fsd.rs','runtime/src/fsd_escrow.rs','runtime/src/wire_kind.rs','runtime/src/kernel_log_wire.rs','tests/fixtures/logs_startup.rs','tests/fixtures/network_cli.rs','scripts/test-network-cli.py','src/bin/owe.rs','src/bin/ifconfig.rs','src/bin/netstat.rs','src/bin/net_status.rs','src/network_native.rs','src/network_inspect.rs','src/network_address.rs','src/net_status_read.rs','fsd/src/net_status.rs','fsd/src/recovery.rs','fsd/src/server.rs']
+    paths=['runtime/src/lib.rs','runtime/src/fsd.rs','runtime/src/fsd_escrow.rs','runtime/src/wire_kind.rs','runtime/src/kernel_log_wire.rs','tests/fixtures/logs_startup.rs','tests/fixtures/network_cli.rs','scripts/test-network-cli.py','src/bin/owe.rs','src/bin/ifconfig.rs','src/bin/netstat.rs','src/bin/net_status.rs','src/network_native.rs','src/network_inspect.rs','src/network_address.rs','src/net_status_read.rs','src/net_summary.rs','fsd/src/net_status.rs','fsd/src/recovery.rs','fsd/src/server.rs']
     (work/'SOURCE.json').write_text(json.dumps({'scope':__doc__,'revision':subprocess.check_output(['git','-C',str(ROOT),'rev-parse','HEAD'],text=True).strip(),'sources':{p:hashlib.sha256((ROOT/p).read_bytes()).hexdigest()for p in paths},**utils},indent=2)+'\n')
     env=dict(os.environ,CARGO_TARGET_DIR=str(args.target_dir.resolve()),CARGO_BUILD_JOBS=os.environ.get('CARGO_BUILD_JOBS','2'),CARGO_INCREMENTAL='0',CARGO_PROFILE_DEV_DEBUG='0')
     subprocess.run(['cargo','+1.95.0','build','--manifest-path',str(work/'Cargo.toml'),'--target','x86_64-unknown-linux-gnu','--offline'],env=env,check=True)
@@ -57,7 +58,7 @@ def main():
     cases=[]
     for tool in ['ifconfig','netstat']:
         for argv,status in [(['--help'],0),(['selected','up'],2),(['-r'],2)]:cases.append((tool,argv,'wrong',{},status,[],[],None))
-    cases.append(('netstat',[],'wrong',{},2,[],[],None))
+    for argv in [[], ['-n']]: cases.append(('netstat',argv,'wrong',{},0,[256],[],'RX-frames'))
     for mode in ['current','missing','silent','wrong']:
         cases.append(('netstat',['-i'],mode,{},0,[256],[],'RX-frames'))
     for argv in [['-in'],['-ni'],['-i','-n'],['-n','-i']]:cases.append(('netstat',argv,'wrong',{},0,[256],[],'RX-frames'))
@@ -72,6 +73,14 @@ def main():
         for nic in ['ap','error']:cases.append((tool,argv,'wrong',{'NIC_MODE':nic},1,[256],[],'unavailable'if nic=='error'else'unsupported'))
     for op in ['2','3']:cases.append(('ifconfig',[],'current',{'FAULT_OP':op},0,[256,512,513],None,'unavailable'))
     for sample, status, needle in [
+        ('bound-no-listener', 0, 'listener: inactive (see svc status sshd)'),
+        ('bound', 0, 'renews in 3 min 20 s'),
+        ('bound-host-route', 0, 'IPv4 routes at sample: connected=10.0.2.15/32 default=192.0.2.1'),
+        ('renewal-due', 0, 'renewal due at sampled deadline'),
+        ('deadline-passed', 0, 'sampled lease deadline passed'),
+        ('renewing', 0, 'DHCPv4 at sample: renewing'),
+        ('expired', 1, 'DHCPv4 at sample: expired, retrying'),
+        ('short', 1, 'lease too short to use: 59 s'),
         ('requested', 0, 'requested: 10.0.2.15/24 gateway=10.0.2.2 (installed state unknown)'),
         ('effective', 0, 'IPv4 routes at sample: connected=10.0.2.0/24 default=10.0.2.2'),
         ('no-gateway', 0, 'IPv4 routes at sample: connected=10.0.2.0/24 default=none'),
@@ -80,6 +89,12 @@ def main():
         ('wrongboot', 1, 'unavailable (wrong_boot)'),
     ]:
         cases.append(('net-status',[],'current',{'SAMPLE_MODE':sample},status,[],[23,23],needle))
+    cases.extend([
+        ('net-status', [], 'current', {'SAMPLE_MODE':'effective', 'TTY_SAMPLE':'1'}, 0, [], [23,23], 'IPv4: 10.0.2.15/24'),
+        ('net-status', ['-v'], 'current', {'SAMPLE_MODE':'effective', 'TTY_SAMPLE':'1'}, 0, [], [23,23], 'IPv4 routes at sample:'),
+        ('net-status', ['--json'], 'current', {'SAMPLE_MODE':'effective'}, 0, [], [23,23], None),
+        ('net-status', ['--report'], 'current', {'SAMPLE_MODE':'bound-no-listener'}, 0, [], [23,23], 'Listener: inactive'),
+    ])
     failed=[]
     for n,(tool,argv,mode,extra,status,queries,ops,needle)in enumerate(cases):
         run=subprocess.run([str(binary),*argv],env=dict(env,EXEC_NAME='/bin/'+tool,SERVER_MODE=mode,NET_STATUS_FIXTURE_DIR=str(network_log),**extra),capture_output=True,text=True,timeout=15)
@@ -87,8 +102,21 @@ def main():
         def found(label):
             m=re.search(r'FIXTURE '+label+r'=(\[[\d, ]*\])',text);return json.loads(m.group(1))if m else None
         q=found('queries');o=found('operations');tick=re.search(r'FIXTURE operations=.* ticks=(\d+)',text);checks=[run.returncode==status,q==queries,ops is None or o==ops,needle is None or needle in text]
-        if tool == 'net-status' and extra['SAMPLE_MODE'] in {'requested', 'unknown'}:
+        if tool == 'net-status' and extra['SAMPLE_MODE'] in {'requested', 'unknown', 'expired', 'short'}:
             checks.append('IPv4 routes at sample:' not in run.stdout)
+        if tool == 'net-status':
+            sample = extra['SAMPLE_MODE']
+            if argv == ['--json']:
+                checks.append(json.loads(run.stdout)['address']=='10.0.2.15/24')
+            checks.append('ms since boot' not in run.stdout)
+            if sample == 'renewing':
+                checks.append('lease expires in 2 min 0 s (unless renewed)' in run.stdout)
+            if argv == ['--report']:
+                checks.extend(['help ssh' in run.stdout, '10.0.2.' not in run.stdout, 'port 22' not in run.stdout])
+            elif sample == 'bound-no-listener':
+                checks.append('DHCPv4 at sample: bound' in run.stdout and 'listener: listening' not in run.stdout)
+            if sample == 'short':
+                checks.append('listener: waiting for lease' in run.stdout)
         if tool=='ifconfig' and status==0 and queries:
             checks.append(re.search(r'selected:.*retained (effective )?inet=',run.stdout,re.S) is not None)
             if mode=='silent':checks.append(tick is not None and int(tick.group(1))<=1100)

@@ -4,6 +4,10 @@
 pub mod wire;
 pub mod kernel_log {
     pub use crate::wire::*;
+    pub fn read_events(cursor: &mut Cursor) -> Result<Read, i64> {
+        if std::env::var_os("EVENTS_DENIED").is_some() { return Err(-1); }
+        read(cursor)
+    }
     pub fn read(cursor: &mut Cursor) -> Result<Read, i64> {
         if std::env::var_os("LOG_MOCK_DENIED").is_some() {
             return Err(-1);
@@ -50,6 +54,9 @@ pub mod kernel_log {
                 22 => b"after gap",
                 _ => b"later carrier up",
             };
+            if sequence == 1 && std::env::var_os("PLAIN_BOOT").is_some() {
+                b[64] = 8;
+            }
             if sequence == 22 {
                 b[64] = 24;
             }

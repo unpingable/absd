@@ -451,6 +451,47 @@ pub fn operator_log_terminal(overflow: bool, unit_failed: bool) -> bool {
     (overflow && !cfg!(absd_mutant_operator_overflow_ignored)) || unit_failed
 }
 
+/// What an observation of the unit lost (Codex review r2 (a)).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LogLoss {
+    Nothing,
+    /// The event log overflowed: records are lost, so the record is
+    /// incomplete and the transition is terminal, but the command buffer
+    /// still runs (AMD IOMMU specification, event log overflow): the unit
+    /// still takes commands, and R3's invalidation can still be confirmed.
+    Records,
+    /// The unit itself failed (a hardware or command-buffer error, a
+    /// completion wait that timed out): nothing it answers is relied on.
+    Unit,
+}
+
+/// The one classification of an observation. An overflow alone is never
+/// a lost unit (before r2 it was, and R3 then wrote the DTE in memory only
+/// on a unit that still processed commands).
+pub fn log_loss(overflow: bool, unit_failed: bool) -> LogLoss {
+    if unit_failed {
+        LogLoss::Unit
+    } else if overflow {
+        // Mutant: an overflow is taken for a lost unit (the r1 rule).
+        if cfg!(absd_mutant_overflow_marks_unit_lost) {
+            LogLoss::Unit
+        } else {
+            LogLoss::Records
+        }
+    } else {
+        LogLoss::Nothing
+    }
+}
+
+/// Whether a new grant may be made behind the unit (steward ruling
+/// 2026-12-05 on outcome (iii), condition 4): never once the terminal
+/// transition ran, the unit was lost or a record was lost. The terminal
+/// latch is never cleared, so a refusal holds for the rest of the boot.
+pub fn grant_admitted(terminal: bool, loss: LogLoss) -> bool {
+    // Mutant: a lost unit still takes new grants.
+    (!terminal && loss == LogLoss::Nothing) || cfg!(absd_mutant_grant_after_unit_loss)
+}
+
 /// What the forbidden-transfer check observed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CheckFacts {
@@ -486,6 +527,18 @@ impl CheckOutcome {
             CheckOutcome::Failed => "FAILED",
         }
     }
+}
+
+/// Whether `dma-contain-check` makes its follow-up read after the
+/// forbidden command (Codex review r3 #1): only after that command
+/// completed, and never once the drain that followed it found the unit
+/// unusable (lost, or the operator ended). Before, the read was decided on
+/// the completion alone and submitted a command to the device after the
+/// loss was latched (steward ruling 2026-12-05 on outcome (iii),
+/// condition 2). `unit_usable` is asked after the drain, before any I/O.
+pub fn check_reads_again(completed: bool, unit_usable: bool) -> bool {
+    // Mutant: the follow-up read is decided on the completion alone.
+    completed && (unit_usable || cfg!(absd_mutant_check_reads_after_loss))
 }
 
 pub fn check_verdict(facts: &CheckFacts) -> CheckOutcome {
@@ -539,13 +592,13 @@ impl Attribution {
 /// may be forgotten.
 #[derive(Clone, Copy, Debug)]
 pub struct RevokeSet {
-    ids: [u16; 2],
+    ids: [u16; super::OPERATOR_TARGETS],
     len: usize,
 }
 
 impl RevokeSet {
     pub const EMPTY: Self = RevokeSet {
-        ids: [0; 2],
+        ids: [0; super::OPERATOR_TARGETS],
         len: 0,
     };
 
@@ -618,9 +671,98 @@ pub fn fault_attributes(
     }
 }
 
+/// What the #116 self-check's lifetime increments saw of the edu target
+/// (src/amdvi_hw.rs `lifetime_check`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LifetimeFacts {
+    pub first_revoked: bool,
+    /// The first restart moved onto set 2.
+    pub restarted_set2: bool,
+    pub set2_transfer: bool,
+    pub retained_blocked: bool,
+    pub second_revoked: bool,
+    /// The second restart was refused `CONTAINED_BUT_UNUSABLE`.
+    pub exhausted: bool,
+    pub unit_failed: bool,
+    /// The restart after the unit failed was refused `unit-failed`.
+    pub restart_refused: bool,
+    /// The edu's Bus Master Enable as read at the end.
+    pub bme_on: bool,
+}
+
+/// The lifetime increments' verdict. The edu has no reset (its revocations
+/// end `R4=reset-unavailable`), so nothing confirms it idle, and Bus Master
+/// Enable is cleared only through a [`crate::stop_authority::Quiet`], given
+/// once the device's own status confirmed it idle (src/stop_authority.rs
+/// "Bus Master Enable is cleared only through a Quiet"); a failed unit
+/// authorizes nothing ("A failure in the enforcement mechanism must not
+/// authorize an operation that the enforcement mechanism would ordinarily
+/// prohibit"). So the edu ends behind its blocked DTE with the bit still
+/// set, left as found. At cb0c6e15 the verdict required the bit clear,
+/// which the stop authority never makes true for the edu (lane
+/// generic-smoke-fixes-20261204, D5: `amdvi-enforce-test.sh` failed with
+/// every line as expected).
+pub fn lifetime_holds(facts: &LifetimeFacts) -> bool {
+    // Mutant: the verdict at cb0c6e15, Bus Master Enable required clear.
+    let bme_as_authorized = if cfg!(absd_mutant_lifetime_wants_bme_clear) {
+        !facts.bme_on
+    } else {
+        facts.bme_on
+    };
+    facts.first_revoked
+        && facts.second_revoked
+        && facts.restarted_set2
+        && facts.set2_transfer
+        && facts.retained_blocked
+        && facts.exhausted
+        && facts.unit_failed
+        && facts.restart_refused
+        && bme_as_authorized
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D5 (lane generic-smoke-fixes-20261204): the edu's lifetime run on
+    /// QEMU 10.2.1 at df262549 printed every line the stop authority asks
+    /// for (`R4=reset-unavailable bme=on`, `restart-after-failure=unit-failed
+    /// bme=on`) and the kernel still judged it FAILED, wanting the bit
+    /// clear. Fails at cb0c6e15 (no such verdict there; the test does not
+    /// compile) and under `absd_mutant_lifetime_wants_bme_clear`.
+    #[test]
+    fn the_edu_ends_its_lifetime_mastering_behind_its_block() {
+        let observed = LifetimeFacts {
+            first_revoked: true,
+            restarted_set2: true,
+            set2_transfer: true,
+            retained_blocked: true,
+            second_revoked: true,
+            exhausted: true,
+            unit_failed: true,
+            restart_refused: true,
+            bme_on: true,
+        };
+        assert!(lifetime_holds(&observed));
+        // A clear the stop authority never authorized fails the run.
+        assert!(!lifetime_holds(&LifetimeFacts {
+            bme_on: false,
+            ..observed
+        }));
+        // Every other fact still counts.
+        assert!(!lifetime_holds(&LifetimeFacts {
+            restart_refused: false,
+            ..observed
+        }));
+        assert!(!lifetime_holds(&LifetimeFacts {
+            retained_blocked: false,
+            ..observed
+        }));
+        assert!(!lifetime_holds(&LifetimeFacts {
+            unit_failed: false,
+            ..observed
+        }));
+    }
 
     fn contained() -> Revocation {
         let mut r = Revocation::START;

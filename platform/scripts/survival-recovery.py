@@ -233,7 +233,9 @@ class RecoveryTarget(served.ServedTarget):
         extra = fault_plan(self.component, getattr(self, "fault", "exit"))["iso_option"]
         if extra:
             options += " " + extra
-        return self.iso(0, self.sshd_elf, options=options, server=self.fsd_elf)
+        # The controls worker need not be named sshd.elf or live beside the transport.
+        return self.iso(0, self.sshd_elf, options=options, server=self.fsd_elf,
+                        transport=self.root / "ssh-transport.elf")
 
 
 def ssh(client, key, command, timeout=90):

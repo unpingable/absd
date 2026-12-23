@@ -13,17 +13,17 @@ not part of a source release.
 ABSD was **demonstrated in development** on two bare-metal machines using
 separate images.
 
-- HP Z2 Mini G3 (servo), 2026-10-05: a read-only survey, bootstrap-processor
+- HP Z2 Mini G3 (test host), 2026-10-05: a read-only survey, bootstrap-processor
   (BSP) process suites, and one NVMe LBA 0 read. See
   [HP Z2 Mini G3 first boot](hardware/HP-Z2-MINI-G3-FIRST-BOOT.md).
-- Igner, 2026-11-04: census, AMD-Vi deny-by-default, AHCI I/O, and one
+- the test machine, 2026-11-04: census, AMD-Vi deny-by-default, AHCI I/O, and one
   kernel-observed, address-attributed forbidden-DMA denial on AHCI.
-  Igner, 2026-11-07: RTL8125 raw Ethernet exchange with a Linux peer.
-  Igner, 2026-11-08: SSH workloads served from RAM. See
-  [Igner containment](hardware/IGNER-CONTAINMENT.md).
+  the test machine, 2026-11-07: RTL8125 raw Ethernet exchange with a Linux peer.
+  the test machine, 2026-11-08: SSH workloads served from RAM. See
+  the archived hardware observations.
 
 These are bounded development observations. Hardware SMP and qualification
-remain unestablished. The `larry-native` runs used QEMU/KVM guests.
+remain unestablished. The development runs used QEMU/KVM guests.
 
 ## Artifact
 
@@ -40,8 +40,12 @@ that file, not a rebuild.
 
 GRUB menu (10 s timeout):
 
-1. `ABSD physical probe: boot suite, disks read-only` (default):
-   `multiboot2 /boot/absd-kernel suite halt-on-exit`
+1. `ABSD physical probe: boot suite, no disk bound by default` (default):
+   `multiboot2 /boot/absd-kernel suite halt-on-exit`. On a physical machine
+   this line binds no disk and reads none: the NVMe controller is refused
+   with `DMA BIND REFUSED driver=nvme ...` naming the two words that would
+   bind it (docs/GENERIC-X86.md), and firmware-left bus mastering is
+   cleared on it. Earlier ISOs read LBA 0 of the first NVMe namespace here.
 2. `ABSD kernel fault postmortem`:
    `multiboot2 /boot/absd-kernel kernel-fault-test halt-on-exit`
 

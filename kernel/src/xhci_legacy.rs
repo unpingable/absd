@@ -12,8 +12,9 @@
 //! observed clear and the OS semaphore observed set does ABSD own the
 //! controller; only then does it clear the SMI enables in USBLEGCTLSTS (and
 //! write one to the SMI event status bits to clear them). Writing the OS
-//! semaphore is a request, never ownership. A wait that ends without the
-//! firmware letting go leaves the controller as firmware has it.
+//! semaphore is a request, never ownership. Only the protected installer can
+//! attempt to clear a stuck BIOS semaphore after timeout. Readback of
+//! both semaphores is still mandatory before disabling SMIs.
 //!
 //! Outcomes, in the managed-resource vocabulary of
 //! docs/OWNERSHIP-BOUNDARIES.md: `Confirmed` (ABSD owns: COMPLETED);
@@ -102,6 +103,12 @@ pub struct Capabilities {
     /// The first content problem found, if any.
     pub content: Option<ContentRefusal>,
     pub walked: u32,
+    /// Port ranges with explicit speed IDs. The installer can still scan
+    /// other ports, without assuming default IDs on these.
+    pub custom: [u64; 4],
+    pub standard: [[u64; 4]; 4],
+    pub usb2_ports: [u64; 4],
+    pub super_ports: [u64; 4],
 }
 
 /// Walks the extended capability list from `first` (0: none), reading
@@ -170,13 +177,42 @@ pub fn walk_avoiding(
                     || count == 0
                     || u16::from(first) + u16::from(count) - 1 > u16::from(max_ports)
                 {
-                    found
-                        .content
-                        .get_or_insert(ContentRefusal::PortRange { first, count });
+                    found.content = Some(ContentRefusal::PortRange { first, count });
                 } else if ports >> 28 != 0 {
                     found
                         .content
                         .get_or_insert(ContentRefusal::ProtocolSpeeds { major });
+                    let mut compatible = 0u16;
+                    let count_ids = u64::from(ports >> 28);
+                    inside(offset, 16 + 4 * count_ids)?;
+                    for i in 0..count_ids {
+                        let psi = space.word(offset + 16 + 4 * i);
+                        let id = psi & 15;
+                        let rate = u64::from(psi >> 16) * 1000u64.pow((psi >> 4) & 3);
+                        if matches!(
+                            (major, id, rate),
+                            (2, 1, 12_000_000)
+                                | (2, 2, 1_500_000)
+                                | (2, 3, 480_000_000)
+                                | (3, 4, 5_000_000_000)
+                        ) {
+                            compatible |= 1 << id;
+                        }
+                    }
+                    for p in first..=first + (count - 1) {
+                        let bit = 1u64 << (p % 64);
+                        found.custom[usize::from(p / 64)] |= bit;
+                        for id in 1..=4 {
+                            if compatible & (1 << id) != 0 {
+                                found.standard[id - 1][usize::from(p / 64)] |= bit;
+                            }
+                        }
+                        if major == 2 {
+                            found.usb2_ports[usize::from(p / 64)] |= bit;
+                        } else if major == 3 {
+                            found.super_ports[usize::from(p / 64)] |= bit;
+                        }
+                    }
                 } else {
                     let range = Some((first, count));
                     match major {
@@ -205,6 +241,11 @@ pub trait LegacyAccess {
     fn request_os(&mut self);
     /// One byte store of 0 to USBLEGSUP byte 3: the request withdrawn.
     fn withdraw_os(&mut self);
+    /// Installer takeover only. A read-only semaphore fails the subsequent readback.
+    fn clear_bios(&mut self) {}
+    fn installer(&self) -> bool {
+        false
+    }
     /// USBLEGCTLSTS.
     fn read_control(&mut self) -> u32;
     fn write_control(&mut self, value: u32);
@@ -232,7 +273,9 @@ pub struct Confirmed {
 pub enum HandoffError {
     /// No tick progress within the independent cycle bound.
     ClockStalled,
-    /// The BIOS semaphore was still set when the bound expired.
+    /// The bound expired before a read inside it showed the BIOS semaphore
+    /// clear. `legsup` is the read that ended the wait: the BIOS semaphore
+    /// is still set in it, or was first seen clear only after the bound.
     FirmwareRetained { legsup: u32, waited: u64 },
     /// The OS semaphore read clear after ABSD set it, before firmware let
     /// go: firmware cleared it, or the write did not take.
@@ -262,7 +305,7 @@ impl HandoffError {
 
 /// Re-checks ownership at a later point (before any further change to the
 /// controller): the semaphores must still show the OS as sole owner.
-pub fn holds(access: &mut impl LegacyAccess) -> Result<(), HandoffError> {
+pub fn holds(access: &mut (impl LegacyAccess + ?Sized)) -> Result<(), HandoffError> {
     let legsup = access.read_legsup();
     if legsup == u32::MAX {
         return Err(HandoffError::NotResponding);
@@ -274,18 +317,28 @@ pub fn holds(access: &mut impl LegacyAccess) -> Result<(), HandoffError> {
 }
 
 /// The custody label for a handoff that did not give ABSD the controller,
-/// from the error and USBLEGSUP read after any request was withdrawn.
-/// `firmware`: firmware still holds its semaphore and nothing of ABSD's is
-/// outstanding. `indeterminate-late-release`: the wait ended, but firmware
-/// had let go by the time the request was withdrawn, so nobody may own the
-/// controller. `indeterminate-smi-cleared`: firmware took it back after
-/// ABSD had cleared the SMI enables. `indeterminate`: contradictory or
-/// unreadable semaphores.
+/// from the error and USBLEGSUP read back after any request was withdrawn.
+/// The withdrawal is a store; only this read says whether it took.
+/// `firmware`: firmware still holds its semaphore and the OS semaphore
+/// reads clear, so nothing of ABSD's is outstanding.
+/// `indeterminate-unreadable`: the read-back is all ones, so whether a
+/// request is outstanding is unknown. `indeterminate-request-outstanding`:
+/// the OS semaphore still reads set (the clear was lost, or someone else
+/// set it); firmware may honour it after ABSD has given up.
+/// `indeterminate-late-release`: the wait ended, but firmware had let go by
+/// the time the request was withdrawn, so nobody may own the controller.
+/// `indeterminate-smi-cleared`: firmware took it back after ABSD had
+/// cleared the SMI enables. `indeterminate`: contradictory or unreadable
+/// semaphores during the handoff.
 pub fn custody(error: HandoffError, legsup_after: u32) -> &'static str {
     match error {
-        HandoffError::FirmwareRetained { .. }
-            if legsup_after != u32::MAX && legsup_after & LEGSUP_BIOS_OWNED == 0 =>
-        {
+        HandoffError::FirmwareRetained { .. } if legsup_after == u32::MAX => {
+            "indeterminate-unreadable"
+        }
+        HandoffError::FirmwareRetained { .. } if legsup_after & LEGSUP_OS_OWNED != 0 => {
+            "indeterminate-request-outstanding"
+        }
+        HandoffError::FirmwareRetained { .. } if legsup_after & LEGSUP_BIOS_OWNED == 0 => {
             "indeterminate-late-release"
         }
         HandoffError::FirmwareRetained { .. } => "firmware",
@@ -303,13 +356,32 @@ pub fn custody(error: HandoffError, legsup_after: u32) -> &'static str {
 /// `NotResponding` after the request: a controller that stops answering
 /// mid-poll and later recovers must not find the request still set (a
 /// store to a function that is gone is lost, and changes nothing).
-pub fn handoff(access: &mut impl LegacyAccess, limit: u64) -> Result<Confirmed, HandoffError> {
+pub fn handoff(
+    access: &mut (impl LegacyAccess + ?Sized),
+    limit: u64,
+) -> Result<Confirmed, HandoffError> {
+    handoff_policy(access, limit, false)
+}
+
+/// Installer only. After the normal deadline try clearing a stuck BIOS
+/// semaphore. Require the same independent ownership and SMI readbacks.
+pub fn installer_handoff(
+    access: &mut (impl LegacyAccess + ?Sized),
+    limit: u64,
+) -> Result<Confirmed, HandoffError> {
+    handoff_policy(access, limit, true)
+}
+fn handoff_policy(
+    access: &mut (impl LegacyAccess + ?Sized),
+    limit: u64,
+    force: bool,
+) -> Result<Confirmed, HandoffError> {
     let initial = access.read_legsup();
     if initial == u32::MAX {
         return Err(HandoffError::NotResponding);
     }
     let requested = initial & LEGSUP_OS_OWNED == 0;
-    let result = negotiate(access, limit, initial, requested);
+    let result = negotiate(access, limit, initial, requested, force);
     if let Err(error) = result
         && requested
         && !error.absd_owns()
@@ -320,17 +392,18 @@ pub fn handoff(access: &mut impl LegacyAccess, limit: u64) -> Result<Confirmed, 
 }
 
 fn negotiate(
-    access: &mut impl LegacyAccess,
+    access: &mut (impl LegacyAccess + ?Sized),
     limit: u64,
     initial: u32,
     requested: bool,
+    force: bool,
 ) -> Result<Confirmed, HandoffError> {
     let initial_control = access.read_control();
     if requested {
         access.request_os();
     }
     let start = access.now();
-    loop {
+    let waited = loop {
         let legsup = access.read_legsup();
         if legsup == u32::MAX {
             return Err(HandoffError::NotResponding);
@@ -338,18 +411,27 @@ fn negotiate(
         if legsup & LEGSUP_OS_OWNED == 0 {
             return Err(HandoffError::OsSemaphoreLost { legsup });
         }
-        if legsup & LEGSUP_BIOS_OWNED == 0 {
-            break;
-        }
+        // Time is taken after the read and judged before the semaphore: a
+        // release is accepted only when the read that saw it is known to
+        // lie within the bound. One first seen later (the next poll after
+        // the limit, or after the clock jumped past it) is a refusal.
         let waited = access.now().wrapping_sub(start);
         if waited > limit {
+            if force && legsup & LEGSUP_BIOS_OWNED != 0 {
+                access.clear_bios();
+                if os_owns(access.read_legsup()) {
+                    break waited;
+                }
+            }
             return Err(HandoffError::FirmwareRetained { legsup, waited });
+        }
+        if legsup & LEGSUP_BIOS_OWNED == 0 {
+            break waited;
         }
         if !access.pause() {
             return Err(HandoffError::ClockStalled);
         }
-    }
-    let waited = access.now().wrapping_sub(start);
+    };
     // A second, independent read must agree before ownership is acted on.
     holds(access)?;
     let smi_before = access.read_control();
@@ -424,7 +506,9 @@ pub mod model {
                 b"smi-stuck" => Self::SmiStuck,
                 b"clears-os" => Self::ClearsOs,
                 b"reacquire" => Self::Reacquire(2),
-                b"reacquire-late" => Self::Reacquire(3),
+                // The fifth read: the first check after the pages are installed.
+                // Earlier ones guard halt, reset and the slot limit.
+                b"reacquire-late" => Self::Reacquire(5),
                 b"unowned" => Self::Unowned,
                 b"duplicate" => Self::Duplicate,
                 _ => return None,
@@ -712,6 +796,31 @@ mod tests {
     }
 
     #[test]
+    fn explicit_speeds_are_local_and_checked() {
+        let mut s = qemu_like();
+        s.0[0x38 / 4] |= 1 << 28;
+        s.0[0x40 / 4] = (5 << 16) | (3 << 4) | 4;
+        let caps = walk(&mut s, 0x20, 0x1000, 8).unwrap();
+        assert_eq!(caps.standard[3][0], 0x1e);
+        assert_eq!(caps.custom[0], 0x1e);
+        assert_eq!(caps.usb2, Some((5, 4)));
+        s.0[0x40 / 4] ^= 1;
+        assert_eq!(walk(&mut s, 0x20, 0x1000, 8).unwrap().standard[3][0], 0);
+        assert!(walk_avoiding(&mut s, 0x20, 0x1000, 8, (0x40, 0x44)).is_err());
+    }
+    #[test]
+    fn installer_usb2_with_explicit_speeds_still_needs_usb2_reset() {
+        let mut space = qemu_like();
+        space.0[0x20 / 4] = header(EXT_PROTOCOL, 0, 0x0200);
+        space.0[0x28 / 4] = 63 | (2 << 8) | (1 << 28);
+        space.0[0x30 / 4] = 1 | (2 << 4) | (12 << 16);
+        let found = walk(&mut space, 0x20, 0x1000, 64).unwrap();
+        assert_eq!(found.usb2_ports, [1 << 63, 1, 0, 0]);
+        assert_eq!(found.standard[0], found.usb2_ports);
+        assert_eq!(found.super_ports, [0; 4]);
+    }
+
+    #[test]
     fn walk_defers_content_problems() {
         let mut space = qemu_like();
         space.0[0x28 / 4] = 7 | (4 << 8); // ports 7-10 of 8
@@ -840,6 +949,89 @@ mod tests {
             handoff(&mut late, LIMIT),
             Err(HandoffError::FirmwareRetained { waited, .. }) if waited == LIMIT + 1
         ));
+    }
+
+    #[test]
+    fn release_first_seen_after_the_bound_is_refused_and_withdrawn() {
+        // At the bound: accepted.
+        let mut b = bench(Behaviour::Delayed(LIMIT));
+        assert_eq!(handoff(&mut b, LIMIT).unwrap().waited, LIMIT);
+        // One tick past it: the read that sees the release is outside the
+        // bound. No SMI write, and the request is withdrawn.
+        let mut b = bench(Behaviour::Delayed(LIMIT + 1));
+        let error = handoff(&mut b, LIMIT).unwrap_err();
+        assert!(
+            matches!(error, HandoffError::FirmwareRetained { legsup, waited }
+            if legsup & LEGSUP_BIOS_OWNED == 0 && waited == LIMIT + 1),
+            "{error:?}"
+        );
+        assert!(!error.absd_owns());
+        assert_eq!(b.firmware.read_control(b.now), FIRMWARE_SMIS);
+        assert_eq!(b.firmware.withdrawals, 1);
+        assert_eq!(b.firmware.violations, 0);
+        let after = b.firmware.read_legsup(b.now);
+        assert_eq!(custody(error, after), "indeterminate-late-release");
+    }
+
+    #[test]
+    fn release_seen_only_after_a_tick_jump_past_the_bound_is_refused() {
+        /// The bench, whose clock jumps from `at` to `to` in one pause.
+        struct Jumping {
+            bench: Bench,
+            at: u64,
+            to: u64,
+        }
+        impl LegacyAccess for Jumping {
+            fn read_legsup(&mut self) -> u32 {
+                self.bench.read_legsup()
+            }
+            fn request_os(&mut self) {
+                self.bench.request_os();
+            }
+            fn withdraw_os(&mut self) {
+                self.bench.withdraw_os();
+            }
+            fn read_control(&mut self) -> u32 {
+                self.bench.read_control()
+            }
+            fn write_control(&mut self, value: u32) {
+                self.bench.write_control(value);
+            }
+            fn now(&mut self) -> u64 {
+                self.bench.now()
+            }
+            fn pause(&mut self) -> bool {
+                if self.bench.now == self.at {
+                    self.bench.now = self.to;
+                    return true;
+                }
+                self.bench.pause()
+            }
+        }
+        let start = 1000;
+        // Firmware releases 20 ticks in; the poll at tick 10 is the last
+        // before the clock lands 50 ticks past the bound.
+        let mut j = Jumping {
+            bench: bench(Behaviour::Delayed(20)),
+            at: start + 10,
+            to: start + LIMIT + 50,
+        };
+        let error = handoff(&mut j, LIMIT).unwrap_err();
+        assert!(
+            matches!(error, HandoffError::FirmwareRetained { legsup, waited }
+            if legsup & LEGSUP_BIOS_OWNED == 0 && waited == LIMIT + 50),
+            "{error:?}"
+        );
+        assert_eq!(j.bench.firmware.read_control(j.bench.now), FIRMWARE_SMIS);
+        assert_eq!(j.bench.firmware.withdrawals, 1);
+        assert_eq!(j.bench.firmware.violations, 0);
+        // The same jump with the release inside the bound is accepted.
+        let mut j = Jumping {
+            bench: bench(Behaviour::Delayed(20)),
+            at: start + 10,
+            to: start + LIMIT,
+        };
+        assert_eq!(handoff(&mut j, LIMIT).unwrap().waited, LIMIT);
     }
 
     #[test]
@@ -1066,6 +1258,54 @@ mod tests {
     }
 
     #[test]
+    fn a_withdrawal_that_does_not_take_is_never_firmware_custody() {
+        /// The bench, with the withdrawal store lost on the way.
+        struct LostClear(Bench);
+        impl LegacyAccess for LostClear {
+            fn read_legsup(&mut self) -> u32 {
+                self.0.read_legsup()
+            }
+            fn request_os(&mut self) {
+                self.0.request_os();
+            }
+            fn withdraw_os(&mut self) {}
+            fn read_control(&mut self) -> u32 {
+                self.0.read_control()
+            }
+            fn write_control(&mut self, value: u32) {
+                self.0.write_control(value);
+            }
+            fn now(&mut self) -> u64 {
+                self.0.now()
+            }
+            fn pause(&mut self) -> bool {
+                self.0.pause()
+            }
+        }
+        // Timed out, clear lost: both ownership bits still set.
+        let mut lost = LostClear(bench(Behaviour::Never));
+        let error = handoff(&mut lost, LIMIT).unwrap_err();
+        assert!(matches!(error, HandoffError::FirmwareRetained { .. }));
+        let after = lost.read_legsup();
+        assert_eq!(after, EXT_LEGACY | LEGSUP_BIOS_OWNED | LEGSUP_OS_OWNED);
+        assert_eq!(custody(error, after), "indeterminate-request-outstanding");
+        // Released late, clear lost: the OS bit alone still set.
+        let mut lost = LostClear(bench(Behaviour::Delayed(LIMIT + 1)));
+        let error = handoff(&mut lost, LIMIT).unwrap_err();
+        let after = lost.read_legsup();
+        assert_eq!(
+            after & (LEGSUP_BIOS_OWNED | LEGSUP_OS_OWNED),
+            LEGSUP_OS_OWNED
+        );
+        assert_eq!(custody(error, after), "indeterminate-request-outstanding");
+        // The read-back itself fails.
+        assert_eq!(custody(error, u32::MAX), "indeterminate-unreadable");
+        // Only a read showing the request gone and firmware holding is
+        // firmware custody.
+        assert_eq!(custody(error, EXT_LEGACY | LEGSUP_BIOS_OWNED), "firmware");
+    }
+
+    #[test]
     fn a_request_that_fails_is_withdrawn_and_custody_named() {
         // Never: the request is withdrawn, the semaphores are as found.
         let mut b = bench(Behaviour::Never);
@@ -1101,5 +1341,61 @@ mod tests {
             custody(HandoffError::NotResponding, u32::MAX),
             "indeterminate"
         );
+    }
+}
+
+#[cfg(test)]
+mod installer_tests {
+    use super::*;
+    struct Stuck {
+        bits: u32,
+        ctrl: u32,
+        tick: u64,
+        writable: bool,
+    }
+    impl LegacyAccess for Stuck {
+        fn read_legsup(&mut self) -> u32 {
+            self.bits
+        }
+        fn request_os(&mut self) {
+            self.bits |= LEGSUP_OS_OWNED;
+        }
+        fn withdraw_os(&mut self) {
+            self.bits &= !LEGSUP_OS_OWNED;
+        }
+        fn read_control(&mut self) -> u32 {
+            self.ctrl
+        }
+        fn write_control(&mut self, v: u32) {
+            self.ctrl = v;
+        }
+        fn now(&mut self) -> u64 {
+            self.tick
+        }
+        fn pause(&mut self) -> bool {
+            self.tick += 1;
+            true
+        }
+        fn clear_bios(&mut self) {
+            assert!(self.tick > 2000);
+            if self.writable {
+                self.bits &= !LEGSUP_BIOS_OWNED;
+            }
+        }
+    }
+    #[test]
+    fn force_only_after_timeout_and_verify_before_smi() {
+        for writable in [false, true] {
+            let mut access = Stuck {
+                bits: LEGSUP_BIOS_OWNED | 1,
+                ctrl: SMI_ENABLES,
+                tick: 0,
+                writable,
+            };
+            let result = installer_handoff(&mut access, 2000);
+            assert_eq!(result.is_ok(), writable);
+            assert_eq!(os_owns(access.bits), writable);
+            assert_eq!(access.ctrl & SMI_ENABLES == 0, writable);
+        }
     }
 }

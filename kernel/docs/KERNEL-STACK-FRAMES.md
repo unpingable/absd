@@ -315,10 +315,14 @@ aranges remain invalid. Cargo input is limited to validated `compiler-artifact`,
 The default ceiling is **4,096 bytes**, half the smallest active stack (the
 8 KiB report stack). This forces review before one fixed frame consumes most of
 that stack; it is deliberately not a claim that 4 KiB of total depth is safe.
-`budgets/kernel-stack-frame-allowlist.tsv` has **42** measured raw-identity
-exception entries: 39 exact raw names and three raw names with explicit address
-disambiguators. Separate raw entries cover the distinct crate hashes in the two
-x86-64 configurations. Each records its maximum observed byte ceiling and the
+GPT lookup and installer I/O
+use the default ceiling. The boot callers borrow one 13 KiB scratch area
+for the 128-entry survey table and two 4 KiB runs. A failed acquisition
+refuses the operation before I/O. The table's populated length is local to
+each survey, and release clears both I/O buffers before reuse.
+
+Separate entries in `budgets/kernel-stack-frame-allowlist.tsv` cover the
+distinct crate hashes in the two x86-64 configurations. Each records its maximum observed byte ceiling and the
 bounded path that justifies it. Growth above an exception's ceiling also fails.
 A plain raw name applies only when one linked address owns that exact name;
 LLVM local alias suffixes are never stripped. `RAW_NAME@0xADDRESS` restricts that

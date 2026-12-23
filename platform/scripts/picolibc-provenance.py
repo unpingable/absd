@@ -226,7 +226,8 @@ def port_link(name, upstream, elf, gated, userland, kit, posix, out_dir):
     that ELF. Anything else is refused."""
     if sha256((userland / elf).read_bytes()) != gated:
         raise Refused(f"{userland / elf} is not the gated ELF userland/PORTS.tsv records")
-    elf_bytes, text, trace = relink(name, upstream, userland / "obj/absd", kit, posix,
+    objects = "awk/target-2/target" if name == "awk" else "obj/absd"
+    elf_bytes, text, trace = relink(name, upstream, userland / objects, kit, posix,
                                     (userland / f"{elf}.toolchain").read_text(), out_dir)
     if sha256(elf_bytes) != gated:
         raise Refused(f"{name}: relinking its recorded inputs does not reproduce the gated ELF")
@@ -246,14 +247,20 @@ def relink(port, upstream, obj_dir, kit, posix, toolchain, out_dir):
     if sha256(Path(builtins).read_bytes()) != builtins_sha:
         raise Refused(f"{port}: the clang builtins archive differs from the one its link recorded")
     linker = tools["ld.lld"].split(" ", 1)[0]
-    if upstream.startswith("pdpmake-"):
+    if port == "awk":
+        # The stock recipe passes target/*.o in C locale order.
+        names = ("awkgram.tab", "b", "lex", "lib", "main", "parse", "proctab", "run", "tran")
+        objs = [obj_dir / f"{name}.o" for name in names]
+        if sorted(obj_dir.glob("*.o")) != objs:
+            raise Refused("awk: target objects differ from the collection recipe")
+    elif upstream.startswith("pdpmake-"):
         # userland/Makefile PDPMAKE_OBJS: the sorted upstream sources, then the
         # adapter's two files and the shared spawn unit. A different order
         # cannot reproduce the gated ELF.
         tail = ["pd_metadata.o", "pd_process.o", "absd_spawn.o"]
         names = sorted(p.name for p in (obj_dir / "pdpmake").glob("*.o") if p.name not in tail)
         objs = [obj_dir / "pdpmake" / n for n in names + tail]
-    elif port in ("xargs", "env"):
+    elif port in ("xargs", "env", "find", "ed"):
         # userland/Makefile SPAWN_UTILS: the port's object, the spawn unit's
         # two in SPAWN_OBJS order, then sbase's archives. Any other object in
         # the unit's directory is refused, as for make.

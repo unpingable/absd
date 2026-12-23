@@ -34,6 +34,7 @@ import signal
 import threading
 import time
 
+_oracle_sys.path.insert(0, str(Path(__file__).resolve().parent))
 spec=importlib.util.spec_from_file_location('net_matrix',Path(__file__).with_name('net-matrix.py'))
 n=importlib.util.module_from_spec(spec);spec.loader.exec_module(n)
 
@@ -53,6 +54,16 @@ def receive_exact(stream, length, timeout_s=5, clock=time.monotonic):
         if not chunk:raise EOFError('TCP peer closed before complete reply')
         reply.extend(chunk)
     return bytes(reply)
+
+
+def check_clients(output):
+    exits = sorted(line for line in output.splitlines() if line.startswith(b'UDP CLIENT DONE'))
+    expected = [b'UDP CLIENT DONE mode=0 kind=1 status=0'] * 2 + [
+        b'UDP CLIENT DONE mode=1 kind=1 status=0',
+        b'UDP CLIENT DONE mode=3 kind=3 status=0',
+    ]
+    if exits != expected:
+        raise AssertionError(f'unexpected client exits {exits!r}')
 
 
 def driver_controls():
@@ -128,7 +139,8 @@ def run_peer(kernel,elf,work):
             reply=receive_exact(tcp,len(data))
             if reply!=data:raise AssertionError('TCP mismatch')
         n.wait_output(log,rb'UDP SERVICE DONE',qemu,timeout=45)
-        done,counters=n.finish_boot(qemu,log,rb'UDP SERVICE DONE native=2 partial=1 interrupted=1 tcp_bytes=\d+ sockets=0')
+        done,counters=n.finish_boot(qemu,log,rb'UDP SERVICE DONE native=2 partial=1 interrupted=1 tcp_bytes=\d+ sockets=0\n')
+        check_clients(n.stdout_of(log))
         sizes=sorted(x['length'] for x in seen)
         if sizes!=sorted([0,1,512,1472]*2):raise AssertionError(f'Linux datagram boundaries/count {sizes}')
         for port in [42000,42001]:
@@ -145,7 +157,7 @@ def run_peer(kernel,elf,work):
 
 def run_link(kernel,elf,work,step):
     options='net' if step==2 else 'net nic-ring-fault'
-    iso,image=n.build_iso(kernel,elf,work,step,options=options)
+    iso,image=n.build_iso(kernel,elf,work,step,options=options,fault_qualification=step==3)
     log=os.path.join(work,f'link-{step}.serial.log')
     # AF_UNIX socket names must be short even when evidence paths are long.
     with tempfile.TemporaryDirectory(prefix='absd-udp-',dir='/tmp') as short:
@@ -161,9 +173,9 @@ def run_link(kernel,elf,work,step):
                     monitor.set_link(True)
                 finally:
                     monitor.lines.close();monitor.close()
-                result,counters=n.finish_boot(qemu,log,rb'UDP LINK UP FRESH GRANT ONLY sockets=0',link_line=rb'NIC LINK DOWN AT PROBE')
+                result,counters=n.finish_boot(qemu,log,rb'UDP LINK UP FRESH GRANT ONLY sockets=0\n',link_line=rb'NIC LINK DOWN AT PROBE')
             else:
-                result,counters=n.finish_boot(qemu,log,rb'UDP DEVICE FAILED FENCED passes=\d+ sockets=0',disabled_line=rb'NIC DISABLED reason=rx-head-outside-ring')
+                result,counters=n.finish_boot(qemu,log,rb'UDP DEVICE FAILED FENCED passes=\d+ sockets=0\n',disabled_line=n.DEAD_DISABLED)
             return {'case':'carrier-regrant' if step==2 else 'device-failure','counters':counters}
         finally:
             if qemu is not None and qemu.poll() is None:qemu.terminate();qemu.wait(timeout=10)

@@ -97,8 +97,8 @@
     }
   ],
   "debug": {
-    "bytes": 5408,
-    "sha256": "f4eb42bb4fcc676bd6440c821f5567123209af4b6fd6f6ff47950d4b7a6634a6"
+    "bytes": 5344,
+    "sha256": "fa7d48b0cf013f59fb465e79002d9adfee2257731bea13c9187e6b3e23771945"
   },
   "debug_sections": [
     {
@@ -156,7 +156,7 @@
     {
       "address": 0,
       "alignment": 1,
-      "bytes": 74,
+      "bytes": 57,
       "entry_bytes": 0,
       "flags": 0,
       "info": 0,
@@ -164,7 +164,7 @@
       "link": 0,
       "name": ".debug_line",
       "offset": 4172,
-      "sha256": "f4e3a8f2acb28896ed7abb971b93eb6042769eb5153dac73232c1c4b580c2a32"
+      "sha256": "e558c14c2ec3f7111b7d3d01d46bed48e1c18fd63365e3bef5e5620712412769"
     },
     {
       "address": 0,
@@ -176,8 +176,8 @@
       "kind": 1,
       "link": 0,
       "name": ".debug_info",
-      "offset": 4246,
-      "sha256": "5afc045c4809234f14cb875da0f229e7956154bb5e98fa659307f73048a4799d"
+      "offset": 4229,
+      "sha256": "27e3e93d3ca2012b1e38a0981a35ce69f4e72b5e7c65d1b5cc292b49d55e00be"
     },
     {
       "address": 0,
@@ -189,7 +189,7 @@
       "kind": 1,
       "link": 0,
       "name": ".debug_abbrev",
-      "offset": 4292,
+      "offset": 4275,
       "sha256": "5084e79faa36e9f1bd9099f6eb67dea1270d128cb1ee32033a602f2ad3e585bf"
     },
     {
@@ -202,21 +202,21 @@
       "kind": 1,
       "link": 0,
       "name": ".debug_aranges",
-      "offset": 4320,
+      "offset": 4304,
       "sha256": "67e5d50d6a73c14a934c5b8e9084645bee88a734275c0377693a855550752734"
     },
     {
       "address": 0,
       "alignment": 1,
-      "bytes": 86,
+      "bytes": 34,
       "entry_bytes": 1,
       "flags": 48,
       "info": 0,
       "kind": 1,
       "link": 0,
       "name": ".debug_str",
-      "offset": 4368,
-      "sha256": "00315c66ed1e0b9f747851e64e358a333106998a05fac26f2cdf0dabfac9cbfd"
+      "offset": 4352,
+      "sha256": "776d1e71166e119eb8f1d117d37bee66d2a990816881887212a6ec81eb02d654"
     },
     {
       "address": 0,
@@ -228,7 +228,7 @@
       "kind": 2,
       "link": 10,
       "name": ".symtab",
-      "offset": 4456,
+      "offset": 4392,
       "sha256": "0f8de2a5c2e1b7c656049022889a0488b5729a73c60ce9ff115df30d2344d5da"
     },
     {
@@ -241,7 +241,7 @@
       "kind": 3,
       "link": 0,
       "name": ".strtab",
-      "offset": 4504,
+      "offset": 4440,
       "sha256": "3bb6dc63f7a158fca94294971830d866eb07df5363c8d13b991da00c19a3198d"
     },
     {
@@ -254,7 +254,7 @@
       "kind": 3,
       "link": 0,
       "name": ".shstrtab",
-      "offset": 4512,
+      "offset": 4448,
       "sha256": "e8b3c9ea6f53c02084f0b426380a08b20b6c54dc49f9df7e6654732435ec365d"
     }
   ],
@@ -359,8 +359,8 @@
     ]
   },
   "original": {
-    "bytes": 5408,
-    "sha256": "f4eb42bb4fcc676bd6440c821f5567123209af4b6fd6f6ff47950d4b7a6634a6"
+    "bytes": 5344,
+    "sha256": "fa7d48b0cf013f59fb465e79002d9adfee2257731bea13c9187e6b3e23771945"
   },
   "packager": {
     "grub": "grub-mkrescue (GRUB) 2.12-1ubuntu7.3",

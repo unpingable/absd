@@ -23,6 +23,7 @@ pub struct Diagnostics {
     record: Record,
     file: file::SampleFile,
     failure_reported: bool,
+    lease_changed: bool,
     /// The issuer's standing, as last told; `None` publishes version 2.
     appnet: Option<Appnet>,
     /// What the last write attempt carried, and its sample end. A failed
@@ -55,9 +56,20 @@ impl Diagnostics {
             },
             file: file::SampleFile::default(),
             failure_reported: false,
+            lease_changed: false,
             appnet: None,
             attempted_appnet: None,
         }
+    }
+
+    pub fn set_lease(&mut self, lease: Option<(absd_fsd::net_status::Dhcp, u64)>) {
+        let origin = match lease {
+            Some((phase, expiry)) => Origin::Dhcp(phase, expiry),
+            None if matches!(self.record.origin, Origin::Dhcp(..)) => Origin::File,
+            None => return,
+        };
+        self.lease_changed |= origin != self.record.origin;
+        self.record.origin = origin;
     }
 
     /// The application network issuer's standing now. The next fresh sample
@@ -131,7 +143,7 @@ impl Diagnostics {
         let published = self.file.publish_fresh_at(
             path,
             &self.record,
-            sample.device_changed || ipv4 != previous_ipv4 || appnet_due,
+            std::mem::take(&mut self.lease_changed) || sample.device_changed || ipv4 != previous_ipv4 || appnet_due,
         );
         if appnet_due || matches!(published, Ok(true)) {
             self.attempted_appnet = Some((self.appnet, sample.end));

@@ -29,9 +29,10 @@ Each case `<name>` has two files:
 | maximal-fitting | the largest record of 1024-byte arguments the 8192-byte limit admits with 32 one-character environment entries: the test adds arguments until the encoder refuses and asserts the count it kept is 7 (argc 8, 7377 bytes) |
 | maximal | `maximal.json` only: 32 arguments and 32 environment entries of 1024 bytes exceed 8192 bytes, the encoder refuses with `RequestError::TooLarge` (`"refused":true,"error":"TooLarge"`, asserted by the test), so no `.bin` exists |
 
-Regenerate (host only; the files must come out byte-identical):
+Regenerate from the root of the C kit checkout (host only; the files must
+come out byte-identical):
 
-    R=archived-occurrence
+    R=$PWD
     ABSD_EMIT_VECTORS=$R/c/vectors/startup env -u RUSTFLAGS cargo +1.95.0 test \
         --offline --release --manifest-path $R/broker/Cargo.toml \
         --target x86_64-unknown-linux-gnu --target-dir $R/.host-target \

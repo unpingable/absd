@@ -1,11 +1,15 @@
 //! Strict, bounded HTTP response framing for the native HTTPS fixture.
 //!
-//! This parser deliberately accepts only the fixture's single HTTP/1.1 200
-//! response with a known length. It does not implement a general HTTP client.
+//! Ordinary modes accept a single HTTP/1.1 200 with a known length.
+//! The separate location mode accepts only an empty 302 with one Location.
 
 pub const MAX_HEADERS: usize = 4096;
 pub const MAX_LINE: usize = 1024;
 pub const MAX_FIELDS: usize = 32;
+// GitHub release responses include a long Content-Security-Policy field.
+// Only the explicit first hop gets these bounds. Keep storage off-stack.
+const LOCATION_HEADERS: usize = 8192;
+const LOCATION_LINE: usize = 6144;
 pub const MAX_BODY: usize = 16384;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +20,7 @@ pub enum Error {
     FieldLimit,
     InvalidLineEnding,
     InvalidStatus,
+    InvalidLocation,
     InvalidField,
     MissingLength,
     DuplicateLength,
@@ -38,6 +43,7 @@ impl Error {
             Self::LineLimit => "line_limit",
             Self::FieldLimit => "field_limit",
             Self::InvalidLineEnding => "invalid_line_ending",
+            Self::InvalidLocation => "invalid_location",
             Self::InvalidStatus => "invalid_status",
             Self::InvalidField => "invalid_field",
             Self::MissingLength => "missing_length",
@@ -60,7 +66,8 @@ pub fn expected_body_byte(offset: usize) -> u8 {
 }
 
 pub struct ResponseParser {
-    headers: [u8; MAX_HEADERS],
+    headers: Vec<u8>,
+    location: bool,
     used: usize,
     line_start: usize,
     header_done: bool,
@@ -77,7 +84,8 @@ impl ResponseParser {
             return Err(Error::BodyLimit);
         }
         Ok(Self {
-            headers: [0; MAX_HEADERS],
+            headers: Vec::new(),
+            location: false,
             used: 0,
             line_start: 0,
             header_done: false,
@@ -99,6 +107,13 @@ impl ResponseParser {
     pub fn streaming(limit: usize) -> Self {
         let mut parser = Self::new(0).expect("zero body length");
         parser.stream_limit = Some(limit);
+        parser
+    }
+
+    /// The result is the header value only. No entity bytes are allowed.
+    pub fn location() -> Self {
+        let mut parser = Self::streaming(0);
+        parser.location = true;
         parser
     }
 
@@ -131,7 +146,13 @@ impl ResponseParser {
             while !self.header_done && !input.is_empty() {
                 let byte = input[0];
                 input = &input[1..];
-                if self.used == MAX_HEADERS {
+                if self.used
+                    == (if self.location {
+                        LOCATION_HEADERS
+                    } else {
+                        MAX_HEADERS
+                    })
+                {
                     return Err(Error::HeaderLimit);
                 }
                 let previous = self.used.checked_sub(1).map(|i| self.headers[i]);
@@ -140,9 +161,15 @@ impl ResponseParser {
                 {
                     return Err(Error::InvalidLineEnding);
                 }
-                self.headers[self.used] = byte;
+                self.headers.push(byte);
                 self.used += 1;
-                if self.used - self.line_start > MAX_LINE {
+                if self.used - self.line_start
+                    > (if self.location {
+                        LOCATION_LINE
+                    } else {
+                        MAX_LINE
+                    })
+                {
                     return Err(Error::LineLimit);
                 }
                 if byte == b'\n' {
@@ -154,6 +181,7 @@ impl ResponseParser {
                             (self.document.is_none() && self.stream_limit.is_none())
                                 .then_some(self.expected),
                             self.stream_limit.unwrap_or(MAX_BODY),
+                            self.location.then_some(&mut self.document),
                         )?;
                         self.header_done = true;
                     }
@@ -215,12 +243,21 @@ impl ResponseParser {
     }
 }
 
-fn parse_headers(headers: &[u8], expected: Option<usize>, limit: usize) -> Result<usize, Error> {
+fn parse_headers(
+    headers: &[u8],
+    expected: Option<usize>,
+    limit: usize,
+    mut location: Option<&mut Option<Vec<u8>>>,
+) -> Result<usize, Error> {
     let mut lines = headers.split(|&byte| byte == b'\n');
     let status = lines.next().ok_or(Error::InvalidStatus)?;
     let status = status.strip_suffix(b"\r").ok_or(Error::InvalidLineEnding)?;
     let reason = status
-        .strip_prefix(b"HTTP/1.1 200 ")
+        .strip_prefix(if location.is_some() {
+            b"HTTP/1.1 302 "
+        } else {
+            b"HTTP/1.1 200 "
+        })
         .ok_or(Error::InvalidStatus)?;
     if !reason.iter().all(|&byte| valid_value(byte)) {
         return Err(Error::InvalidStatus);
@@ -249,6 +286,19 @@ fn parse_headers(headers: &[u8], expected: Option<usize>, limit: usize) -> Resul
             || !value.iter().all(|&byte| valid_value(byte))
         {
             return Err(Error::InvalidField);
+        }
+        if name.eq_ignore_ascii_case(b"location")
+            && let Some(slot) = location.as_deref_mut()
+        {
+            let value = trim_ows(value);
+            if slot.is_some()
+                || value.is_empty()
+                || value.len() > 1300
+                || !value.iter().all(u8::is_ascii_graphic)
+            {
+                return Err(Error::InvalidLocation);
+            }
+            *slot = Some(value.to_vec());
         }
         if name.eq_ignore_ascii_case(b"content-length") {
             if length.is_some() {
@@ -280,6 +330,9 @@ fn parse_headers(headers: &[u8], expected: Option<usize>, limit: usize) -> Resul
             }
             encoding_seen = true;
         }
+    }
+    if location.is_some_and(|slot| slot.is_none()) {
+        return Err(Error::InvalidLocation);
     }
     let length = length.ok_or(Error::MissingLength)?;
     if expected.is_some_and(|expected| length != expected) {
@@ -332,6 +385,46 @@ fn valid_value(byte: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_first_hop_accepts_a_long_empty_302() {
+        let url = format!(
+            "https://release-assets.githubusercontent.com/a?{}",
+            "s".repeat(910)
+        );
+        let wire = format!(
+            "HTTP/1.1 302 Found\r\nContent-Security-Policy: {}\r\nLocation: {url}\r\nContent-Length: 0\r\n\r\n",
+            "x".repeat(4205)
+        );
+        let mut parser = ResponseParser::location();
+        for chunk in wire.as_bytes().chunks(13) {
+            parser.feed(chunk).unwrap();
+        }
+        assert_eq!(parser.finish(), Ok(0));
+        assert_eq!(parser.take_document().unwrap(), url.as_bytes());
+        assert_eq!(
+            ResponseParser::streaming(100).feed(wire.as_bytes()),
+            Err(Error::LineLimit)
+        );
+        for bad in [
+            wire.replace("302", "200"),
+            wire.replace("302", "307"),
+            wire.replace("Location:", "Other:"),
+            wire.replace("Location:", "lOcAtIoN: https://other.example/\r\nLocation:"),
+            wire.replace("Length: 0", "Length: 1"),
+            wire.replace("Content-Length: 0", "Transfer-Encoding: chunked"),
+            wire.replace(
+                "Location:",
+                &format!("X: {}\r\nLocation:", "x".repeat(3100)),
+            ),
+            wire.replace("Location:", &format!("Location: {}", "x".repeat(1301))),
+            format!("{wire}a"),
+        ] {
+            let mut parser = ResponseParser::location();
+            assert!(parser.feed(bad.as_bytes()).is_err());
+            assert!(parser.take_document().is_none());
+        }
+    }
 
     #[test]
     fn streaming_delivers_bounded_chunks_without_a_document_buffer() {

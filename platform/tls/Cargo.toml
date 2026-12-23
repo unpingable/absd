@@ -21,6 +21,7 @@ path = "src/bin/https_get.rs"
 
 [[bin]]
 name = "tls_service_probe"
+required-features = ["native-service"]
 path = "src/bin/tls_service_probe.rs"
 
 [[bin]]
@@ -29,6 +30,7 @@ path = "src/bin/https_get_ipv6.rs"
 
 [[bin]]
 name = "tls_ipv6_service_probe"
+required-features = ["native-service"]
 path = "src/bin/tls_ipv6_service_probe.rs"
 
 # The tree's crates are reached through tree/, symlinks that
@@ -40,10 +42,11 @@ path = "src/bin/tls_ipv6_service_probe.rs"
 # them) instead of absolutely: the programs do not depend on where the tree
 # is checked out, as in ssh/.
 [dependencies]
-absd-net = { path = "tree/net" }
+absd-netstack = { path = "tree/netstack", optional = true }
+absd-net = { path = "tree/net", default-features = false }
 rustls = { version = "=0.23.46", default-features = false, features = ["std", "ring"] }
 ring = { version = "=0.17.14", features = ["less-safe-getrandom-custom-or-rdrand"] }
-getrandom = { version = "=0.2.17", features = ["rdrand"] }
+getrandom = { version = "=0.2.17" }
 # The chain check before any HTTP byte needs the verified path itself, which
 # rustls does not return: the same rustls-webpki rustls links, with the
 # features rustls already selects.
@@ -53,18 +56,22 @@ webpki = { package = "rustls-webpki", version = "=0.103.15", default-features = 
 webpki-roots = { version = "=1.0.12", default-features = false, optional = true }
 
 [features]
+native-service = ["dep:absd-netstack"]
 root-store = ["dep:webpki-roots"]
 
 [target.'cfg(target_os = "absd")'.dependencies]
 absd-runtime = { path = "tree/runtime" }
 absd-broker = { path = "tree/broker" }
 
+[dev-dependencies]
+absd-netstack = { path = "tree/netstack" }
+
 [patch.crates-io]
 ring = { path = "tree/ring" }
-# absd-net's smoltcp with patches/smoltcp-0.14-absd-isn.patch (scripts/stage-smoltcp.sh).
-smoltcp = { path = "tree/smoltcp" }
 
 [workspace]
+# Do not enroll the engine as a workspace member and import its differential tests.
+exclude = ["tree/netstack", "tree/net"]
 
 [profile.dev]
 panic = "abort"

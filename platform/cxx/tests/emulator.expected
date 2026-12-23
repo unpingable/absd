@@ -1,0 +1,8 @@
+cast=1 null=1 wrong=0
+ctor=2
+ctor=1
+dtor=1
+ctor=3
+dtor=3
+dtor=2
+caught=7 cast=1 null=1 wrong=0

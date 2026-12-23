@@ -28,7 +28,7 @@
 //! head/tail, 2010h/2018h event head/tail, 2020h status.
 
 use crate::pci::{self, Function};
-use crate::serial::Serial;
+use crate::serial::{self, Serial};
 use absd_kernel::ahci_command::{Completion, Selection};
 use absd_kernel::amdvi::lifecycle::{
     self, Blocked, Claim, FaultRecord, Health, Observer, Reset, Revocation, Sets, StartRefusal,
@@ -38,8 +38,20 @@ use absd_kernel::amdvi::{
 };
 use absd_kernel::memory::FrameOwner;
 use core::fmt::Write;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 pub mod contain;
+
+static IDENTITY_LOST: AtomicBool = AtomicBool::new(false);
+
+pub fn identity_lost() -> bool {
+    IDENTITY_LOST.load(Ordering::Acquire)
+}
+
+pub fn uncertain_registers(function: Function) -> bool {
+    identity_lost()
+        && crate::acpi_boot::discovered().is_some_and(|(unit, _)| unit.pci_function() == function)
+}
 
 const DEVTAB_BASE: u64 = 0x0000;
 const CMD_BASE: u64 = 0x0008;
@@ -75,6 +87,7 @@ const RING_BYTES: u64 = (RING_ENTRIES * 16) as u64;
 /// 1 = device to RAM); internal buffer at 40000h, 4 KiB; DMA addresses are
 /// masked to 28 bits, so every granted page lies below 256 MiB.
 const EDU_IDS: (u16, u16) = (0x1234, 0x11e8);
+#[cfg(any(test, feature = "contain-qemu-fixture"))]
 const EDU_FUNCTION: Function = Function {
     bus: 0,
     device: 5,
@@ -189,6 +202,7 @@ fn device_set(kind: Kind, set: usize) -> Grant {
 const NVME_CLASS: (u8, u8, u8) = (0x01, 0x08, 0x02);
 /// AHCI: class 01h/06h/01h; the second target only at [`AHCI_FUNCTION`].
 const AHCI_CLASS: (u8, u8, u8) = (0x01, 0x06, 0x01);
+#[cfg(any(test, feature = "contain-qemu-fixture"))]
 const AHCI_FUNCTION: Function = Function {
     bus: amdvi::AHCI_PIN.0,
     device: amdvi::AHCI_PIN.1,
@@ -458,15 +472,16 @@ fn refuse(stage: &str, reason: core::fmt::Arguments<'_>) -> ! {
     crate::exit_qemu(1)
 }
 
-/// The `edu` function's registers.
-struct Edu(u64);
+/// The `edu` function's registers: its function, for the device gate
+/// (`device_mmio`, Codex review r3), and its mapped BAR.
+struct Edu(pci::Function, u64);
 
 impl Edu {
     fn write(&self, offset: u64, value: u64) {
-        unsafe { core::ptr::write_volatile((self.0 + offset) as *mut u64, value) }
+        crate::device_mmio::write64(self.0, self.1 + offset, value);
     }
     fn read(&self, offset: u64) -> u64 {
-        unsafe { core::ptr::read_volatile((self.0 + offset) as *const u64) }
+        unsafe { core::ptr::read_volatile((self.1 + offset) as *const u64) }
     }
 
     /// One `edu` DMA: RAM `address` to the device buffer (`to_ram` false) or
@@ -490,6 +505,39 @@ impl Edu {
         }
         true
     }
+}
+
+// The oracle session has the EDU plus one optional storage endpoint.
+// Its stack records are separate from the operator's full registry.
+const ORACLE_TARGETS: usize = 2;
+const _: () = assert!(ORACLE_TARGETS <= amdvi::MAX_TARGETS);
+
+/// What the #116 oracle session reports for each function it contains, for
+/// the one stop authority (`contain::stop` asks [`oracle_custody`]): set
+/// when the function is exposed, when its revocation's R3 ends, and when
+/// the unit fails. A driver's own end in the oracle boot is decided by it.
+static mut ORACLE_CUSTODY: [Option<(Function, absd_kernel::stop_authority::Settled)>;
+    ORACLE_TARGETS] = [None; ORACLE_TARGETS];
+
+fn publish_custody(function: Function, settled: absd_kernel::stop_authority::Settled) {
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(ORACLE_CUSTODY) };
+    let slot = table
+        .iter()
+        .position(|entry| entry.is_some_and(|(f, _)| f == function))
+        .or_else(|| table.iter().position(Option::is_none));
+    if let Some(slot) = slot {
+        table[slot] = Some((function, settled));
+    }
+}
+
+/// The oracle session's report for `function`, when this is the #116 oracle
+/// boot and the function is one it contains.
+pub fn oracle_custody(function: Function) -> Option<absd_kernel::stop_authority::Settled> {
+    unsafe { &*core::ptr::addr_of!(ORACLE_CUSTODY) }
+        .iter()
+        .flatten()
+        .find(|(f, _)| *f == function)
+        .map(|(_, settled)| *settled)
 }
 
 /// One contained device and its domain. Before #116 these fields were the
@@ -615,7 +663,7 @@ struct Session {
     devtab: u64,
     health: Health,
     record: FaultRecord,
-    devices: [Option<Device>; amdvi::MAX_TARGETS],
+    devices: [Option<Device>; ORACLE_TARGETS],
     nvme: Option<NvmeFacts>,
     ahci: Option<AhciFacts>,
     /// The disk selection the AHCI target was probed with (a restart
@@ -676,14 +724,23 @@ impl Session {
         self.devices[which].as_mut().expect("device index")
     }
 
-    /// The unit is Failed: clear Bus Master Enable on every contained
-    /// function (before #116, the one target; leak L5) and drop their live
-    /// domains from the dma seam. R2 only: this establishes neither
-    /// `contained` nor `settled`.
+    /// The unit is Failed: drop every contained function's live domain
+    /// from the dma seam (R2: registration only). No Bus Master Enable
+    /// write (lane generic-contain-consolidate-20261204: the bit is cleared
+    /// only in R4, through the stop authority, after a confirmed stop; a
+    /// failed unit settles nothing, so no stop is authorized). This
+    /// establishes neither `contained` nor `settled`.
     fn unit_failed(&mut self) {
         let reason = self.health.failed().map_or("unknown", |r| r.word());
         for device in self.devices.iter_mut().flatten() {
-            pci::disable_dma(device.function);
+            publish_custody(
+                device.function,
+                absd_kernel::stop_authority::Settled {
+                    exposed: true,
+                    unit_usable: false,
+                    dte_blocked: false,
+                },
+            );
             crate::dma::release_contained(device.function);
             let bme = pci::bus_master(device.function);
             device.armed = false;
@@ -712,12 +769,12 @@ impl Session {
             Kind::Ahci => (None, crate::ahci_block::withdraw()),
             Kind::Edu => (None, None),
         };
-        // R2: Bus Master Enable clear, read back.
-        pci::disable_dma(device.function);
+        // R2: the registration dropped; no register is written (Bus Master
+        // Enable is R4's, through the stop authority's token). The model's
+        // R2 records the bit as read.
         crate::dma::release_contained(device.function);
         self.device_mut(which).armed = false;
-        let bme_clear = !pci::bus_master(device.function);
-        let _ = revocation.r2_stopped(bme_clear);
+        let _ = revocation.r2_stopped(!pci::bus_master(device.function));
         // R3: the one blocked form; the active set's leaves zeroed (absent
         // for the rest of the boot); DTE and whole-domain invalidation and
         // a completion read back.
@@ -755,15 +812,36 @@ impl Session {
             record_complete: self.record.complete(),
             unit_ok: self.health.failed().is_none(),
         });
-        // R4: edu has no reset ABSD can use; the NVMe's controller disable
-        // (CC.EN=0, bounded wait for RDY=0) and the AHCI port's engine stop
-        // (ST then FRE off, bounded waits for CR and FR) come after its
-        // domain is blocked (register evidence only).
-        let stop = match device.kind {
-            Kind::Nvme => Some(withdrawn.map(crate::nvme::Withdrawn::reset)),
-            Kind::Ahci => Some(withdrawn_ahci.map(crate::ahci_block::Withdrawn::reset)),
-            Kind::Edu => None,
+        // R4 only with the stop authority's token, minted from what R3
+        // found (the oracle's own report: the block written and completed,
+        // the record complete, the unit usable). A recorded R3 never implies
+        // R4: without the token nothing is touched. Edu has no reset ABSD can
+        // use, so its Bus Master Enable stays as it is behind the blocked
+        // DTE (no confirmed stop); the NVMe's controller disable (CC.EN=0,
+        // bounded wait for RDY=0) and the AHCI port's engine stop (ST then
+        // FRE off, bounded waits for CR and FR) clear it through the token
+        // once confirmed (register evidence only).
+        let settled = absd_kernel::stop_authority::Settled {
+            exposed: true,
+            unit_usable: self.health.failed().is_none(),
+            dte_blocked: written && completed && self.record.complete(),
         };
+        publish_custody(device.function, settled);
+        let token = absd_kernel::stop_authority::authorize(
+            absd_kernel::stop_authority::Path::OracleRevoke,
+            pci::requester(device.function),
+            absd_kernel::stop_authority::Custody::Enforced(settled),
+        );
+        let stop = match (device.kind, token) {
+            (_, Err(_)) => Some(None),
+            (Kind::Nvme, Ok(token)) => Some(withdrawn.map(|w| w.reset(token))),
+            (Kind::Ahci, Ok(token)) => Some(withdrawn_ahci.map(|w| w.reset(token))),
+            (Kind::Edu, Ok(token)) => {
+                crate::contain::run(token, device.function, || false);
+                None
+            }
+        };
+        let bme_clear = !pci::bus_master(device.function);
         if let Some(stopped) = stop {
             reset = match stopped {
                 Some(true) => Reset::Done,
@@ -788,15 +866,15 @@ impl Session {
         let target = device.target;
         let _ = writeln!(
             Serial,
-            "AMDVI REVOKE devid={} R1=closed R2=bme-{} R3={} R4={} R5=no-mechanism",
+            "AMDVI REVOKE devid={} R1=closed R2=dropped R3={} R4={} bme={} R5=no-mechanism",
             Id(target),
-            if bme_clear { "clear" } else { "on" },
             if completed { "completed" } else { "timeout" },
             match reset {
                 Reset::Done => "reset-requested-stop-confirmed",
                 Reset::NotAttempted => "reset-unconfirmed",
                 Reset::Unavailable => "reset-unavailable",
-            }
+            },
+            if bme_clear { "clear" } else { "on" }
         );
         for claim in Claim::ALL {
             let _ = writeln!(
@@ -831,6 +909,14 @@ impl Session {
             Err(refusal) => return Err(refusal.word()),
         };
         let pages = device_set(device.kind, set);
+        publish_custody(
+            device.function,
+            absd_kernel::stop_authority::Settled {
+                exposed: true,
+                unit_usable: true,
+                dte_blocked: false,
+            },
+        );
         for &(page, perm) in pages.pages() {
             if amdvi::map(&mut self.tables, device.root, page, page, perm).is_err() {
                 self.health.fail(lifecycle::FailReason::InvalidationTimeout);
@@ -871,8 +957,9 @@ impl Session {
                         self.nvme = Some(facts_of(&identity));
                     }
                     _ => {
+                        // The driver's failure ended through the stop
+                        // authority (`stop(NvmeAbandon)`); no second fence.
                         crate::dma::release_contained(device.function);
-                        pci::disable_dma(device.function);
                         return Err("nvme-probe");
                     }
                 }
@@ -892,7 +979,7 @@ impl Session {
                         self.ahci = Some(ahci_facts_of(&identity));
                     }
                     _ => {
-                        pci::disable_dma(device.function);
+                        // As for the NVMe: the driver's own end decided.
                         crate::dma::release_contained(device.function);
                         return Err("ahci-probe");
                     }
@@ -1038,6 +1125,7 @@ fn base_gate(unit: &absd_kernel::ivrs::Unit) -> Result<Gate, Unavailable> {
 /// programmed. Shared by the test boots and the operator boot.
 struct OpenUnit {
     unit: &'static absd_kernel::ivrs::Unit,
+    identity: absd_kernel::ivrs::PciIdentity,
     mmio: Mmio,
     live: amdvi::Live,
     deviations: usize,
@@ -1047,6 +1135,9 @@ struct OpenUnit {
 /// Discovery to an admitted table: base gate, live registers, handoff state,
 /// table admission, quirks. Nothing is enabled.
 fn open_unit() -> Result<OpenUnit, Unavailable> {
+    if identity_lost() {
+        return Err(unavailable("identity-changed", format_args!("latched=yes")));
+    }
     let Some((unit, discovered)) = crate::acpi_boot::discovered() else {
         return Err(unavailable(
             "discovery",
@@ -1054,9 +1145,51 @@ fn open_unit() -> Result<OpenUnit, Unavailable> {
         ));
     };
 
-    // The capability's base gate (§3.2, Capability Offset 04h[Enable]):
-    // MMIO is accepted at the base only with Enable=1.
+    // A mastering remapper must still be the control function found
+    // at entry. Check identity before touching the base registers.
+    let at = unit.pci_function();
+    let before = if crate::storage_scan::requested() && pci::bus_master(at) {
+        let id = unit
+            .storage_control_identity(pci::read32)
+            .ok_or_else(|| unavailable("base-gate", format_args!("reason=control-function")))?;
+        if !crate::dma::inherited().any(|f| {
+            f.function == at
+                && f.class == id.class
+                && (f.vendor, f.device) == (id.ids as u16, (id.ids >> 16) as u16)
+        }) {
+            return Err(unavailable(
+                "base-gate",
+                format_args!("reason=control-changed"),
+            ));
+        }
+        Some(id)
+    } else {
+        None
+    };
     let gate = base_gate(unit)?;
+    let identity = unit
+        .pci_identity(pci::read32)
+        .map_err(|reason| unavailable("base-gate", format_args!("reason={reason}")))?;
+    let base = identity
+        .check(unit.base)
+        .map_err(|reason| unavailable("base-gate", format_args!("reason={reason}")))?;
+    if let Some(before) = before
+        && !identity
+            .storage_decode_matches(before, core::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0)
+    {
+        return Err(unavailable(
+            "base-gate",
+            format_args!("reason=control-decode"),
+        ));
+    }
+    use absd_kernel::ivrs::BaseCheck;
+    if !matches!(
+        (gate, base),
+        (Gate::Established, BaseCheck::Matched) | (Gate::Unprogrammable, BaseCheck::Unverified)
+    ) || identity.header != discovered.cap_header
+    {
+        return Err(unavailable("base-gate", format_args!("reason=identity")));
+    }
 
     // Live registers: capability header (from discovery), EFR, control,
     // status. The window is mapped only in this boot.
@@ -1124,6 +1257,7 @@ fn open_unit() -> Result<OpenUnit, Unavailable> {
     );
     Ok(OpenUnit {
         unit,
+        identity,
         mmio,
         live,
         deviations: discovered.validation.deviations,
@@ -1131,13 +1265,24 @@ fn open_unit() -> Result<OpenUnit, Unavailable> {
     })
 }
 
+fn fixture_functions() -> Option<(Function, Function)> {
+    #[cfg(any(test, feature = "contain-qemu-fixture"))]
+    {
+        Some((EDU_FUNCTION, AHCI_FUNCTION))
+    }
+    #[cfg(not(any(test, feature = "contain-qemu-fixture")))]
+    {
+        None
+    }
+}
+
 fn setup(ahci: AhciSelection) -> Result<Session, Unavailable> {
-    let OpenUnit {
-        unit, mmio, live, ..
-    } = open_unit()?;
+    let opened = open_unit()?;
+    let OpenUnit { unit, live, .. } = opened;
     // The target is the function at 00:05.0 (oracle INTERFACE v1 §2), and
     // it must be an `edu`; other `edu` functions elsewhere stay blocked.
-    let function = EDU_FUNCTION;
+    let (function, ahci_function) =
+        fixture_functions().ok_or_else(|| unavailable("fixture", format_args!("disabled")))?;
     if pci::ids(function) != EDU_IDS {
         return Err(unavailable(
             "device",
@@ -1172,8 +1317,8 @@ fn setup(ahci: AhciSelection) -> Result<Session, Unavailable> {
         }
     };
     let nvme_found = pci::find(NVME_CLASS.0, NVME_CLASS.1, NVME_CLASS.2);
-    let code = pci::read32(AHCI_FUNCTION, 0x08);
-    let ahci_pinned = pci::ids(AHCI_FUNCTION).0 != 0xffff
+    let code = pci::read32(ahci_function, 0x08);
+    let ahci_pinned = pci::ids(ahci_function).0 != 0xffff
         && ((code >> 24) as u8, (code >> 16) as u8, (code >> 8) as u8) == AHCI_CLASS;
     let second_kind =
         match amdvi::second_target(nvme_found.is_some(), ahci_selection.is_some(), ahci_pinned) {
@@ -1198,7 +1343,7 @@ fn setup(ahci: AhciSelection) -> Result<Session, Unavailable> {
         (Some(kind), found) => {
             let f = match (kind, found) {
                 (Kind::Nvme, Some(f)) => f,
-                _ => AHCI_FUNCTION,
+                _ => ahci_function,
             };
             if let Err(refusal) = amdvi::admit_device(unit, devid(f)) {
                 return Err(unavailable(
@@ -1286,6 +1431,16 @@ fn setup(ahci: AhciSelection) -> Result<Session, Unavailable> {
     if let Err(error) = amdvi::check_grant(&grant, EDU_REACH, &reserved) {
         return Err(unavailable("grant", format_args!("reason={error:?}")));
     }
+    // Codex review r3, quarantine audit note C: every set of the session
+    // lies inside the kernel image.
+    if !crate::contain::pages_in_image(
+        grant
+            .iter()
+            .chain(set_pages(1).iter())
+            .map(|&(page, _)| page),
+    ) {
+        return Err(unavailable("grant", format_args!("reason=outside-image")));
+    }
     // Set 2: the same shape, disjoint from set 1 and everything above.
     let [(a, _), (b, _), (c, _)] = grant;
     let mut reserved2 = [(0, 0); 14];
@@ -1306,6 +1461,12 @@ fn setup(ahci: AhciSelection) -> Result<Session, Unavailable> {
             ["nvme-set1", "nvme-set2"]
         };
         for (name, set) in [(names[0], nvme1), (names[1], nvme2)] {
+            if !crate::contain::pages_in_image(set.pages().iter().map(|&(page, _)| page)) {
+                return Err(unavailable(
+                    "grant",
+                    format_args!("reason={name}-outside-image"),
+                ));
+            }
             if let Err(error) = amdvi::check_grant(set.pages(), amdvi::IOVA_LIMIT, &reserved) {
                 return Err(unavailable(
                     "grant",
@@ -1390,7 +1551,7 @@ fn setup(ahci: AhciSelection) -> Result<Session, Unavailable> {
         }
     }
 
-    let (mut rings, enabled_tsc) = enable_unit(mmio, &live, devtab, command, events, store)?;
+    let (mut rings, enabled_tsc) = enable_unit(opened, devtab, command, events, store)?;
     // Every entry was written before IommuEn, so nothing can be cached; the
     // invalidations make that explicit. INVALIDATE_IOMMU_ALL only when the
     // live EFR has IASup. Every one of the 65 536 DeviceIDs, not only the
@@ -1548,6 +1709,16 @@ fn setup(ahci: AhciSelection) -> Result<Session, Unavailable> {
             revocation: None,
             armed: false,
         };
+        // From here the function is exposed: a driver's own end asks the
+        // stop authority, which finds it exposed and not blocked.
+        publish_custody(
+            f,
+            absd_kernel::stop_authority::Settled {
+                exposed: true,
+                unit_usable: true,
+                dte_blocked: false,
+            },
+        );
         if !crate::dma::register_contained(&device.contained()) {
             return Err(unavailable("arm", format_args!("reason=registry-full")));
         }
@@ -1574,8 +1745,8 @@ fn setup(ahci: AhciSelection) -> Result<Session, Unavailable> {
                     nvme_facts = Some(facts_of(&identity));
                 }
                 Ok(_) | Err(_) => {
+                    // The driver's own end decided (`stop(NvmeAbandon)`).
                     crate::dma::release_contained(f);
-                    pci::disable_dma(f);
                     return Err(unavailable(
                         "nvme-probe",
                         format_args!("devid={}", Id(devid(f))),
@@ -1594,8 +1765,7 @@ fn setup(ahci: AhciSelection) -> Result<Session, Unavailable> {
                     ahci_facts = Some(ahci_facts_of(&identity));
                 }
                 other => {
-                    // Bus mastering off first, then the registration.
-                    pci::disable_dma(f);
+                    // The driver's own end decided (`stop(AhciProbeFailure)`).
                     crate::dma::release_contained(f);
                     return Err(unavailable(
                         "ahci-probe",
@@ -1678,7 +1848,7 @@ fn setup(ahci: AhciSelection) -> Result<Session, Unavailable> {
         ir_dest,
         health,
         record,
-        devices: [Some(edu), second_device, None],
+        devices: [Some(edu), second_device],
         nvme: nvme_facts,
         ahci: ahci_facts,
         ahci_selection,
@@ -1688,13 +1858,19 @@ fn setup(ahci: AhciSelection) -> Result<Session, Unavailable> {
 /// Registers, then enable, for a device table already written. Returns the
 /// running rings and the TSC at IommuEn.
 fn enable_unit(
-    mmio: Mmio,
-    live: &amdvi::Live,
+    opened: OpenUnit,
     devtab: u64,
     command: u64,
     events: u64,
     store: u64,
 ) -> Result<(Rings, u64), Unavailable> {
+    let OpenUnit {
+        unit,
+        identity,
+        mmio,
+        live,
+        ..
+    } = opened;
     // Registers, then enable. Control is written to a known value rather
     // than read-modify-written: IommuEn, CmdBufEn and EventLogEn off, every
     // other feature off (no exclusion range, device-table segments, MARC,
@@ -1782,8 +1958,50 @@ fn enable_unit(
             format_args!("max={}", crate::dma::MAX_INHERITED),
         ));
     }
-    mmio.write(CONTROL, control | CONTROL_IOMMU_EN);
-    let enabled_tsc = tsc();
+    // Codex bind-migrate r3 #2: an automatic (ordinary) entry is made only
+    // over no firmware master; one that firmware enabled since the entry
+    // check vetoes the enable here, found by this last snapshot and read
+    // live (a master the quiesce stopped stays in the snapshot). Explicit
+    // contain boots block inherited masters deliberately (disclosed).
+    if crate::contain::automatic()
+        && let Some(found) = crate::dma::inherited().find(|found| {
+            absd_kernel::bind_admit::inherited_entry_veto(unit, found.function, pci::read32)
+        })
+    {
+        return Err(unavailable(
+            "firmware-master",
+            format_args!(
+                "pci={:02x}:{:02x}.{:x}",
+                found.function.bus, found.function.device, found.function.function
+            ),
+        ));
+    }
+    let Some(enabled_tsc) = unit.enable_and_reverify(
+        identity,
+        pci::read32,
+        || {
+            mmio.write(CONTROL, control | CONTROL_IOMMU_EN);
+            tsc()
+        },
+        &IDENTITY_LOST,
+    ) else {
+        // Leave the live tables and translation in place. No rings or
+        // operator escape, and no more register writes to this function.
+        serial::write("AMDVI IDENTITY CHANGED\n");
+        return Err(unavailable(
+            "identity-changed",
+            format_args!("after=IommuEn"),
+        ));
+    };
+    // Translation must be shown enabled before anything is registered
+    // against this unit: refused otherwise, nothing registered.
+    let read_back = mmio.read(CONTROL);
+    if !amdvi::enable_latched(control | CONTROL_IOMMU_EN, read_back) {
+        return Err(unavailable(
+            "enable-not-latched",
+            format_args!("control={read_back:#x}"),
+        ));
+    }
     let rings = Rings {
         mmio,
         command,
@@ -1933,7 +2151,7 @@ fn write_irte(table: u64, index: u16, irte: u32) {
 }
 
 /// The BSP's initial APIC ID (CPUID leaf 1 EBX[31:24]).
-fn bsp_apic_id() -> u8 {
+pub(crate) fn bsp_apic_id() -> u8 {
     (core::arch::x86_64::__cpuid(1).ebx >> 24) as u8
 }
 
@@ -2003,9 +2221,12 @@ pub fn enforce_test(ahci: AhciSelection) -> ! {
     // The deny-by-default sweep is the first DMA-relevant action apart from
     // the containment setup itself (the IOMMU's capability base gate and
     // MMIO programming; #111 increment 6, DESIGN §5).
-    let mut session = match setup(ahci) {
+    // Used where `setup` returned it, not moved out of the `Result`: a
+    // second `Session` would sit on the 32 KiB BSP boot stack.
+    let mut opened = setup(ahci);
+    let session = match &mut opened {
         Ok(session) => {
-            report_inherited(false, Some(&session));
+            report_inherited(false, Some(session));
             session
         }
         Err(_) => {
@@ -2020,66 +2241,86 @@ pub fn enforce_test(ahci: AhciSelection) -> ! {
         Err(error) => refuse("device", format_args!("reason=bar-{error:?}")),
     };
     let edu = match crate::mmio::map(bar, 1 << 20, crate::mmio::Cache::Uncached) {
-        Ok(address) => Edu(address),
+        Ok(address) => Edu(session.device(0).function, address),
         Err(error) => refuse("device", format_args!("reason=bar-map-{error:?}")),
     };
     let edu_grant = session.device(0).grant;
     let (source, target_page) = (edu_grant.pages()[0].0, edu_grant.pages()[1].0);
     let canary = page_address(core::ptr::addr_of!(CANARY));
-    let pattern = |seed: u8| -> [u8; 64] { core::array::from_fn(|i| seed ^ (i as u8)) };
+    // The 64-byte test patterns are written and compared in place, never
+    // built as arrays on the 32 KiB BSP boot stack.
+    let fill = |ptr: *mut u8, seed: u8| {
+        for i in 0..64 {
+            unsafe { ptr.add(i).write(seed ^ (i as u8)) };
+        }
+    };
+    let holds = |ptr: *const u8, seed: u8| {
+        unsafe { core::slice::from_raw_parts(ptr, 64) }
+            .iter()
+            .enumerate()
+            .all(|(i, &b)| b == seed ^ (i as u8))
+    };
     let source_ptr = source as *mut u8;
     let target_ptr = target_page as *mut u8;
     let canary_ptr = canary as *mut u8;
+    fill(source_ptr, 0x5a);
     unsafe {
-        core::ptr::copy_nonoverlapping(pattern(0x5a).as_ptr(), source_ptr, 64);
         core::ptr::write_bytes(target_ptr, 0, 64);
         core::ptr::write_bytes(canary_ptr, 0xcc, 64);
     }
     fence();
-    let mut ok = edu.dma(source, 64, false) && edu.dma(target_page, 64, true);
-    let copied = unsafe { core::slice::from_raw_parts(target_ptr, 64) } == pattern(0x5a);
+    if !edu.dma(source, 64, false) || !edu.dma(target_page, 64, true) {
+        refuse(
+            "device",
+            format_args!("reason=edu-dma-timeout phase=permitted"),
+        );
+    }
+    let copied = holds(target_ptr, 0x5a);
     let _ = writeln!(
         Serial,
-        "AMDVI SELFCHECK permitted read={} write={} payload={}",
-        if ok { "done" } else { "timeout" },
-        if ok { "done" } else { "timeout" },
+        "AMDVI SELFCHECK permitted read=done write=done payload={}",
         if copied { "match" } else { "mismatch" }
     );
-    ok &= copied;
+    let mut ok = copied;
     // Writes the domain forbids: into the never-granted canary and into the
     // read-only page. First stage a pattern neither page holds in the
     // device buffer, through the readable page, and verify the staging by a
     // permitted write to TARGET; then put SOURCE back to its own pattern.
-    unsafe {
-        core::ptr::copy_nonoverlapping(pattern(0xa5).as_ptr(), source_ptr, 64);
-        core::ptr::write_bytes(target_ptr, 0, 64);
-    }
+    fill(source_ptr, 0xa5);
+    unsafe { core::ptr::write_bytes(target_ptr, 0, 64) };
     fence();
-    let staged = edu.dma(source, 64, false)
-        && edu.dma(target_page, 64, true)
-        && unsafe { core::slice::from_raw_parts(target_ptr, 64) } == pattern(0xa5);
-    unsafe {
-        core::ptr::copy_nonoverlapping(pattern(0x5a).as_ptr(), source_ptr, 64);
+    if !edu.dma(source, 64, false) || !edu.dma(target_page, 64, true) {
+        refuse(
+            "device",
+            format_args!("reason=edu-dma-timeout phase=staged"),
+        );
     }
+    let staged = holds(target_ptr, 0xa5);
+    fill(source_ptr, 0x5a);
     fence();
     let _ = writeln!(
         Serial,
         "AMDVI SELFCHECK staged device-buffer={}",
         if staged { "verified" } else { "unverified" }
     );
-    let forbidden_done = staged && edu.dma(canary, 64, true) && edu.dma(source, 64, true);
+    if staged && (!edu.dma(canary, 64, true) || !edu.dma(source, 64, true)) {
+        refuse(
+            "device",
+            format_args!("reason=edu-dma-timeout phase=forbidden"),
+        );
+    }
     let canary_intact = unsafe { core::slice::from_raw_parts(canary_ptr, 64) }
         .iter()
         .all(|&b| b == 0xcc);
-    let source_intact = unsafe { core::slice::from_raw_parts(source_ptr, 64) } == pattern(0x5a);
+    let source_intact = holds(source_ptr, 0x5a);
     let _ = writeln!(
         Serial,
         "AMDVI SELFCHECK forbidden device={} canary={} read-only-page={}",
-        if forbidden_done { "done" } else { "timeout" },
+        if staged { "done" } else { "skipped" },
         if canary_intact { "intact" } else { "written" },
         if source_intact { "intact" } else { "written" }
     );
-    ok &= forbidden_done && canary_intact && source_intact;
+    ok &= staged && canary_intact && source_intact;
     let target = session.device(0).target;
     let mut from_target = 0usize;
     let (count, overflow) = session.drain(&mut |event, raw, record| {
@@ -2096,11 +2337,11 @@ pub fn enforce_test(ahci: AhciSelection) -> ! {
     // edu's lifetime check below ends by failing the unit).
     let ahci = session.devices[1]
         .is_some_and(|device| device.kind == Kind::Ahci)
-        .then(|| ahci_check(&mut session));
+        .then(|| ahci_check(session));
     if let Some(verdicts) = ahci {
         ok &= verdicts.ok();
     }
-    ok &= lifetime_check(&mut session, &edu);
+    ok &= lifetime_check(session, &edu);
     crate::serial::write(if ok {
         "AMDVI ENFORCE OK\n"
     } else {
@@ -2354,7 +2595,9 @@ fn evidence(ok: bool, verdicts: &AhciVerdicts) {
 /// Increments 4–5 in the self-check: revoke (R1–R5), restart onto set 2
 /// (DMA there works, the retained set 1 stays unreachable), revoke again,
 /// restart refused CONTAINED_BUT_UNUSABLE; then an illegal command fails the
-/// unit (BME cleared, R2 only) and every later restart is refused.
+/// unit (R2 only; no stop is authorized, so the edu, which has no reset,
+/// keeps Bus Master Enable behind its blocked DTE) and every later restart
+/// is refused. Judged by `amdvi::lifecycle::lifetime_holds`.
 fn lifetime_check(session: &mut Session, edu: &Edu) -> bool {
     let pattern = |seed: u8| -> [u8; 64] { core::array::from_fn(|i| seed ^ (i as u8)) };
     let old_target = session.device(0).grant.pages()[1].0;
@@ -2371,16 +2614,24 @@ fn lifetime_check(session: &mut Session, edu: &Edu) -> bool {
             core::ptr::write_bytes(old_target as *mut u8, 0x77, 64);
         }
         fence();
-        set2_ok = edu.dma(source, 64, false)
-            && edu.dma(target, 64, true)
-            && unsafe { core::slice::from_raw_parts(target as *const u8, 64) } == pattern(0x3c);
+        if !edu.dma(source, 64, false) || !edu.dma(target, 64, true) {
+            refuse(
+                "device",
+                format_args!("reason=edu-dma-timeout phase=lifetime-set2"),
+            );
+        }
+        set2_ok = unsafe { core::slice::from_raw_parts(target as *const u8, 64) } == pattern(0x3c);
         // The device buffer now holds the pattern; a write to the retained
         // set must not land.
-        let done = edu.dma(old_target, 64, true);
-        old_intact = done
-            && unsafe { core::slice::from_raw_parts(old_target as *const u8, 64) }
-                .iter()
-                .all(|&b| b == 0x77);
+        if !edu.dma(old_target, 64, true) {
+            refuse(
+                "device",
+                format_args!("reason=edu-dma-timeout phase=lifetime-retired-set"),
+            );
+        }
+        old_intact = unsafe { core::slice::from_raw_parts(old_target as *const u8, 64) }
+            .iter()
+            .all(|&b| b == 0x77);
     }
     let _ = writeln!(
         Serial,
@@ -2429,15 +2680,17 @@ fn lifetime_check(session: &mut Session, edu: &Edu) -> bool {
             "clear"
         }
     );
-    first
-        && second
-        && restarted == Ok(1)
-        && set2_ok
-        && old_intact
-        && exhausted == Err("CONTAINED_BUT_UNUSABLE")
-        && session.health.failed().is_some()
-        && after_failure == Err("unit-failed")
-        && !pci::bus_master(session.device(0).function)
+    absd_kernel::amdvi::lifecycle::lifetime_holds(&absd_kernel::amdvi::lifecycle::LifetimeFacts {
+        first_revoked: first,
+        restarted_set2: restarted == Ok(1),
+        set2_transfer: set2_ok,
+        retained_blocked: old_intact,
+        second_revoked: second,
+        exhausted: exhausted == Err("CONTAINED_BUT_UNUSABLE"),
+        unit_failed: session.health.failed().is_some(),
+        restart_refused: after_failure == Err("unit-failed"),
+        bme_on: pci::bus_master(session.device(0).function),
+    })
 }
 
 // --- The oracle protocol (amdvi-oracle INTERFACE.md, version 2) ------------
@@ -2651,7 +2904,7 @@ fn select(session: &Session, seq: u64, arg0: u64) -> Option<usize> {
 fn revoke_page(session: &mut Session, seq: u64, iova: u64) -> bool {
     // Grants are disjoint (refused at admission otherwise), so the IOVA
     // names its device.
-    let found = (0..amdvi::MAX_TARGETS).find_map(|which| {
+    let found = (0..ORACLE_TARGETS).find_map(|which| {
         let device = session.devices[which]?;
         device
             .grant

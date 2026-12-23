@@ -43,14 +43,22 @@ impl Default for AckReader {
 }
 
 pub fn wait_ack_with(
-    mut read: impl FnMut(&mut [u8], u64) -> Result<usize, &'static str>,
+    read: impl FnMut(&mut [u8], u64) -> Result<usize, &'static str>,
     now: impl Fn() -> u64,
     ticks: u64,
 ) -> Result<(), &'static str> {
     let deadline = now().saturating_add(ticks);
+    wait_ack_until_with(read, now, deadline)
+}
+
+pub fn wait_ack_until_with(
+    mut read: impl FnMut(&mut [u8], u64) -> Result<usize, &'static str>,
+    now: impl Fn() -> u64,
+    deadline: u64,
+) -> Result<(), &'static str> {
     let mut reader = AckReader::new();
     loop {
-        let remaining = deadline.saturating_sub(now());
+        let remaining = deadline.saturating_sub(now()).saturating_sub(1);
         if remaining == 0 {
             return Err("acknowledgement timeout");
         }
@@ -59,11 +67,14 @@ pub fn wait_ack_with(
             Ok(0) => return Err("acknowledgement closed"),
             Ok(count) => {
                 if reader.push(&bytes[..count])? {
+                    if deadline.saturating_sub(now()) < 2 {
+                        return Err("acknowledgement timeout");
+                    }
                     let mut trailing = [0u8; 4];
                     return match read(&mut trailing, 1) {
                         Ok(0) => Err("acknowledgement closed"),
                         Ok(_) => Err("trailing acknowledgement data"),
-                        Err("timeout") => reader.finish(),
+                        Err("timeout") if now() <= deadline => reader.finish(),
                         Err(error) => Err(error),
                     };
                 }
@@ -76,14 +87,19 @@ pub fn wait_ack_with(
 
 #[cfg(not(test))]
 pub fn wait_ack(console: Console, ticks: u64) -> Result<(), &'static str> {
-    wait_ack_with(
+    wait_ack_until(console, time().saturating_add(ticks))
+}
+
+#[cfg(not(test))]
+pub fn wait_ack_until(console: Console, deadline: u64) -> Result<(), &'static str> {
+    wait_ack_until_with(
         |bytes, timeout| match console.read_timeout(bytes, timeout) {
             Ok(count) => Ok(count),
             Err(Error::Timeout) => Err("timeout"),
             Err(_) => Err("acknowledgement read"),
         },
         time,
-        ticks,
+        deadline,
     )
 }
 

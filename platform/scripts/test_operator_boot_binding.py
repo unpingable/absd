@@ -176,16 +176,28 @@ class CatalogTests(unittest.TestCase):
             binding.verify_kernel_catalog(kernel, {'init': bytes(elf(b'init'))})
 
     def test_inspector_slot_is_the_last_required_row(self):
-        # Codex review-09: a 46-row catalog is bound in full, and the inspector
+        # Codex review-09: a 47-row catalog is bound in full, and the inspector
         # binds exactly like the other consumers.
         kernel, _ = fixture()
         self.assertEqual(binding.NAMES[45], 'maintenance-inspector')
         self.assertIn('maintenance-inspector', binding.REQUIRED_AVAILABLE)
         result = binding.verify_kernel_catalog(kernel, {'maintenance-inspector': bytes(elf(b'maintenance-inspector'))})
-        self.assertEqual(result['catalog_entries'], 46)
+        self.assertEqual(result['catalog_entries'], 47)
         self.assertEqual([r['index'] for r in result['selected']], [45])
         with self.assertRaisesRegex(binding.BindingError, 'catalog image differs: maintenance-inspector'):
             binding.verify_kernel_catalog(kernel, {'maintenance-inspector': bytes(elf(b'logd'))})
+
+    def test_transport_image_is_optional_and_binds_only_slot_46(self):
+        name = "ssh-transport"
+        self.assertEqual(binding.NAMES[46], name)
+        expected = {name: bytes(elf(name.encode()))}
+        present, _ = fixture()
+        self.assertEqual(binding.verify_kernel_catalog(present, expected)["selected"][0]["index"], 46)
+        absent, _ = fixture(reserved=(46,))
+        with self.assertRaisesRegex(binding.BindingError, "slot is reserved: ssh-transport"):
+            binding.verify_kernel_catalog(absent, expected)
+        with self.assertRaisesRegex(binding.BindingError, "image differs: ssh-transport"):
+            binding.verify_kernel_catalog(present, {name: bytes(elf(b"external-workload"))})
 
     def test_inspector_slot_garbage_is_refused(self):
         # Codex review-09: invalid pointers and lengths in slot 45 passed a 45-name binder.
@@ -199,17 +211,17 @@ class CatalogTests(unittest.TestCase):
 
     def test_longer_catalog_is_refused_by_its_declared_extent(self):
         # Codex review-10: the three appended rows a next-row heuristic accepted,
-        # and the one it refused. The kernel's PROGRAMS symbol declares 47 rows.
+        # and the one it refused. The kernel's PROGRAMS symbol declares 48 rows.
         for name, image in (('future-program', elf(b'future-program')), ('reserved', b''),
                             ('future-program', b''), ('x' * 65, elf(b'x'))):
             with self.subTest(name=name[:16], image=len(image)):
                 kernel, _ = fixture(extra=((name, image),))
-                with self.assertRaisesRegex(binding.BindingError, 'declares 47 rows, this binder knows 46'):
+                with self.assertRaisesRegex(binding.BindingError, 'declares 48 rows, this binder knows 47'):
                     binding.verify_kernel_catalog(kernel, {'init': bytes(elf(b'init'))})
 
     def test_catalog_extent_comes_from_the_symbol_table(self):
         kernel, _ = fixture()
-        self.assertEqual(binding.catalog_extent(kernel), (TABLE_ADDRESS, 46))
+        self.assertEqual(binding.catalog_extent(kernel), (TABLE_ADDRESS, 47))
         # No symbol table, a missing or duplicated symbol, a size that is not
         # whole rows, or a symbol naming another address: refused, never inferred.
         headerless, _ = fixture()
@@ -225,7 +237,7 @@ class CatalogTests(unittest.TestCase):
             binding.verify_kernel_catalog(fixture(declared_rows=45)[0], {'init': bytes(elf(b'init'))})
         # The legacy mangling spells the same symbol.
         legacy, _ = fixture(symbol='_ZN11absd_kernel12user_program8PROGRAMS17h0123456789abcdefE')
-        self.assertEqual(binding.catalog_extent(legacy)[1], 46)
+        self.assertEqual(binding.catalog_extent(legacy)[1], 47)
 
     def test_exact_named_slots(self):
         kernel, _ = fixture()
@@ -266,13 +278,48 @@ class CatalogTests(unittest.TestCase):
 
 
 class GrubTests(unittest.TestCase):
-    CONFIG = b'''insmod all_video
-set timeout=0
-menuentry "ABSD durable step" {
-  multiboot2 /boot/absd-kernel durable=0 net fsd served nvme-write=absd
-  boot
-}
-'''
+    CONFIG = binding.durable_grub(binding.durable_boot_line(0, binding.operator_options(legacy=True)))
+
+    def test_operator_options_requires_one_explicit_policy(self):
+        for arguments in ({}, {'poweroff': None}, {'poweroff': False, 'legacy': True}):
+            with self.subTest(arguments=arguments), self.assertRaises(TypeError):
+                binding.operator_options(**arguments)
+        self.assertEqual(binding.operator_options(2, legacy=True), 'net fsd served smp-operator=2')
+        self.assertEqual(binding.operator_options(poweroff=False), 'net fsd served no-poweroff usb-keyboard')
+        self.assertEqual(binding.operator_options(poweroff=True), 'net fsd served acpi-poweroff usb-keyboard')
+
+    def test_every_durable_iso_grub_matches_its_step_options_and_batch_module(self):
+        batch = binding.durable_grub(binding.durable_boot_line(6, 'batch-import')).replace(
+            b'  boot\n', b'  module2 /boot/batches.bin absd-import-batches\n  boot\n')
+        binding.validate_durable_grub(batch, 6, 'batch-import', True)
+        binding.validate_durable_grub(binding.durable_grub(binding.durable_boot_line(4, '')), 4, '')
+        for config, args in ((batch, (6, 'batch-import', False)),
+                             (binding.durable_grub(binding.durable_boot_line(4, '')), (4, '', True)),
+                             (batch.replace(b'absd-import-batches', b'absd-block'), (6, 'batch-import', True)),
+                             (binding.durable_grub(binding.durable_boot_line(4, '')).replace(b'  boot\n', b'  set root=hd0\n  boot\n'), (4, ''))):
+            with self.subTest(args=args), self.assertRaises(binding.BindingError):
+                binding.validate_durable_grub(config, *args)
+
+    def test_the_c7_line_is_accepted_literally_and_nothing_near_it(self):
+        line = binding.durable_boot_line(0, binding.operator_options(legacy=True))
+        self.assertEqual(line, 'multiboot2 /boot/absd-kernel durable=0 net fsd served nvme-write=absd dev-vm')
+        binding.validate_operator_grub(binding.durable_grub(line))
+        near = {
+            'pre-C7 line': line.removesuffix(' dev-vm'),
+            'extra word': line + ' quiet',
+            'extra word inside': line.replace('served ', 'served quiet '),
+            'missing nvme-write': line.replace(' nvme-write=absd', ''),
+            'missing served': line.replace(' served', ''),
+            'dev-vm first': line.replace('durable=0 ', 'durable=0 dev-vm ').removesuffix(' dev-vm'),
+            'reordered options': line.replace('net fsd served', 'fsd net served'),
+            'block word last': line.replace('nvme-write=absd dev-vm', 'dev-vm nvme-write=absd'),
+            'doubled space': line.replace(' dev-vm', '  dev-vm'),
+            'dev-vm twice': line + ' dev-vm',
+            'other step': line.replace('durable=0', 'durable=1'),
+        }
+        for label, bad in near.items():
+            with self.subTest(label), self.assertRaises(binding.BindingError):
+                binding.validate_operator_grub(binding.durable_grub(bad))
 
     def test_canonical_and_comments(self):
         binding.validate_operator_grub(self.CONFIG)
@@ -326,10 +373,10 @@ menuentry "ABSD durable step" {
 
     def test_acpi_poweroff_line_is_canonical_in_one_place_only(self):
         self.assertFalse(binding.validate_operator_grub(self.CONFIG)['acpi_poweroff'])
-        armed = self.CONFIG.replace(b'served nvme', b'served acpi-poweroff nvme')
+        armed = self.CONFIG.replace(b'served nvme', b'served acpi-poweroff usb-keyboard nvme')
         self.assertTrue(binding.validate_operator_grub(armed)['acpi_poweroff'])
         for count in (2, 4, 6):
-            config = self.CONFIG.replace(b'served nvme', f'served acpi-poweroff smp-operator={count} nvme'.encode())
+            config = self.CONFIG.replace(b'served nvme', f'served acpi-poweroff smp-operator={count} usb-keyboard nvme'.encode())
             self.assertTrue(binding.validate_operator_grub(config, count)['acpi_poweroff'])
             with self.assertRaises(binding.BindingError):
                 binding.validate_operator_grub(config)
@@ -340,6 +387,97 @@ menuentry "ABSD durable step" {
                 binding.validate_operator_grub(config, 2 if b'smp' in words else 1)
         with self.assertRaises(binding.BindingError):
             binding.validate_operator_grub(self.CONFIG.replace(b'durable=0 net', b'durable=0 acpi-poweroff net'))
+
+
+class NativeBootProfileTests(unittest.TestCase):
+    PLAN = {
+        'policy': 'consent-bound-overwrite', 'boot_line': 'physical',
+        'serial': 'SER_7', 'ahci': 'a4:1d.7', 'nic': 'e3:00.0',
+        'kernel_source': 'a' * 40, 'platform_source': 'b' * 40,
+        'payload_sha256': 'c' * 64, 'payload_crc32': '0123abcd',
+        'model': 'Test drive', 'sectors': 6291456,
+    }
+    NATIVE = (b"""insmod all_video
+insmod gfxterm
+set gfxmode=1024x768,auto
+set gfxpayload=keep
+terminal_output gfxterm
+set default=0
+set timeout=30
+""" + b'echo kernel_source=' + b'a' * 40
+              + b'\necho platform_source=' + b'b' * 40
+              + b'\necho payload_sha256=' + b'c' * 64 + b"""
+echo serial=SER_7 model=Test drive sectors=6291456
+menuentry 'ABSD installer: INSPECT ONLY (writes nothing)' --id inspect {
+    multiboot2 /boot/installer.elf native-install dma-contain=ahci@a4:1d.7 ahci-write=SER_7 halt-on-exit install-payload=0123abcd
+    module2 /boot/payload.bin absd-install-payload
+    boot
+}
+menuentry 'ABSD installer: INSTALL (erase exact disk; press e, type the token)' --id commit {
+    multiboot2 /boot/installer.elf native-install dma-contain=ahci@a4:1d.7 ahci-write=SER_7 halt-on-exit install-payload=0123abcd install-overwrite=TYPETOKEN
+    module2 /boot/payload.bin absd-install-payload
+    boot
+}
+""")
+    GUID = '65f1ba2f-cf09-4589-b7bd-d72be33a2e87'
+    INSTALLED = b"""insmod all_video
+set gfxmode=1024x768,auto
+set gfxpayload=keep
+set default=0
+set timeout=5
+menuentry 'ABSD' --id absd {
+    multiboot2 /BOOT/KERNEL.ELF durable=0 net fsd served dma-contain=ahci@a4:1d.7,rtl8125@e3:00.0 net-rtl8125 halt-on-exit block-partition=65f1ba2f-cf09-4589-b7bd-d72be33a2e87 ahci-write=SER_7
+    boot
+}
+"""
+
+    def test_native_media_binds_complete_menu_to_plan(self):
+        def check(cfg, plan):
+            return binding.validate_operator_grub(cfg, profile='native-installer', plan=plan)
+        check(self.NATIVE, self.PLAN)
+        check(self.NATIVE.replace(b'a4:1d.7', b'32:07.2').replace(b'SER_7', b'DISK-42'),
+              dict(self.PLAN, ahci='32:07.2', serial='DISK-42'))
+        for old, new in (
+            (b'dma-contain=ahci@a4:1d.7', b'dma-contain=ahci@a4:1d.6'),
+            (b'ahci-write=SER_7', b'ahci-write=SER_7 ahci-write=OTHER'),
+            (b'install-payload=0123abcd', b'install-payload=1123abcd'),
+            (b'TYPETOKEN', b'cafebabe'),
+            (b'set default=0', b'set default=1'),
+            (b'absd-install-payload', b'absd-block'),
+            (b'    boot', b'    set root=(hd1)\n    boot'),
+        ):
+            with self.subTest(new=new), self.assertRaises(binding.BindingError):
+                check(self.NATIVE.replace(old, new, 1), self.PLAN)
+        for address in ('00:20.0', 'a4:1d.8', '1:a4:1d.7'):
+            with self.subTest(address=address), self.assertRaises(binding.BindingError):
+                check(self.NATIVE.replace(b'a4:1d.7', address.encode()), dict(self.PLAN, ahci=address))
+
+    def test_installed_media_binds_partition_serial_and_options(self):
+        plan = dict(self.PLAN, guids={'absd': self.GUID.upper()})
+
+        def check(cfg, spec=plan):
+            return binding.validate_operator_grub(cfg, profile='installed-system', plan=spec)
+
+        check(self.INSTALLED)
+        other = 'b72e642c-e379-4265-aeca-e159828eaa25'
+        check(self.INSTALLED.replace(self.GUID.encode(), other.encode()).replace(b'SER_7', b'DISK-9'),
+              dict(plan, serial='DISK-9', guids={'absd': other}))
+        for old, new in (
+            (self.GUID.encode(), other.encode()),
+            (b'ahci-write=SER_7', b'ahci-write=DISK-9'),
+            (b'net-rtl8125', b'net-rtl8125 block-module'),
+            (b'rtl8125@e3:00.0', b'rtl8125@e3:00.1'),
+            (b'    boot', b'    module2 /boot/extra.bin absd-block\n    boot'),
+            (b'/BOOT/KERNEL.ELF', b'/BOOT/OTHER.ELF'),
+        ):
+            with self.subTest(new=new), self.assertRaises(binding.BindingError):
+                check(self.INSTALLED.replace(old, new))
+        with self.assertRaises(binding.BindingError):
+            check(self.INSTALLED, dict(plan, guids={'absd': '00000000-0000-0000-0000-000000000000'}))
+        with self.assertRaises(binding.BindingError):
+            check(self.NATIVE)
+        with self.assertRaises(binding.BindingError):
+            binding.validate_operator_grub(self.INSTALLED)
 
 
 class OrderlyEndTests(unittest.TestCase):

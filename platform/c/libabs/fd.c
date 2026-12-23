@@ -25,6 +25,7 @@
 #define open absd_open
 #define close absd_close
 #define read absd_read
+#define isatty absd_isatty
 #define write absd_write
 #define lseek absd_lseek
 #define fsync absd_fsync
@@ -48,6 +49,24 @@ static int refuse(long native) { errno = absd_errno_from_native(native); return 
 
 int absd_fd_is_open(int fd) { return fd >= 0 && fd < ABSD_FD_MAX && table[fd].kind != FREE; }
 uint64_t absd_fd_handle(int fd) { return absd_fd_is_open(fd) ? table[fd].handle : 0; }
+
+int isatty(int fd) {
+    if (!absd_fd_is_open(fd)) { errno = EBADF; return 0; }
+    if (fd <= 2 && (__absd_c_terminal_roles() & (1u << fd))) return 1;
+    errno = ENOTTY;
+    return 0;
+}
+
+/* A kit-only executable has cooked stdin. Keep even optional calls fully
+   defined in a static ELF. Linking tcsetattr pulls in terminal.c, whose
+   strong definitions replace both hooks together. */
+__attribute__((weak)) int absd_posix_terminal_read_mode(void) { return 0; }
+__attribute__((weak)) ssize_t absd_posix_terminal_read(unsigned char *bytes, size_t count) {
+    (void)bytes;
+    (void)count;
+    errno = ENOTTY;
+    return -1;
+}
 
 int absd_fd_access_mode(int fd) {
     if (!absd_fd_is_open(fd)) { errno = EBADF; return -1; }
@@ -172,6 +191,8 @@ ssize_t read(int fd, void *buffer, size_t count) {
     if (count == 0) return 0;
     unsigned char *bytes = buffer;
     if (entry->kind == STDIN_KIND) {
+        if (absd_posix_terminal_read_mode())
+            return absd_posix_terminal_read(bytes, count);
         ptrdiff_t n = __absd_std_read(bytes, count);   /* one transfer: short counts are honest */
         return n < 0 ? refuse((long)n) : n;
     }

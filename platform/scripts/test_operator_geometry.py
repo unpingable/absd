@@ -60,8 +60,8 @@ class OperatorGeometryWrapper(unittest.TestCase):
         self.assertFalse(self.out.exists())
 
     def test_invalid_profile_refuses_before_build_or_python(self):
-        run = self.run_wrapper("--authorized-keys", "key path", "--disk-profile", "256m")
-        self.assert_refused_before_consumers(run, "--disk-profile must be 128m, 512m or 2g")
+        run = self.run_wrapper("--authorized-keys", "key path", "--disk-profile", "192m")
+        self.assert_refused_before_consumers(run, "--disk-profile must be 128m, 256m, 512m or 2g")
 
     def test_reconfigure_profile_refuses_before_consumers(self):
         run = self.run_wrapper("--reconfigure", "--etc", "etc path", "--disk-profile", "2g")
@@ -73,8 +73,9 @@ class OperatorGeometryWrapper(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(self.calls.read_text().splitlines(), [
             "-I", str(self.wrapper.with_name("operator_image.py")), "build", "--kernel",
-            self.env["ABSD_KERNEL_RUN"], "--authorized-keys", "key path", "--qemu",
-            self.env["ABSD_QEMU"] + " -cpu max,vendor=GenuineIntel,+rdrand", str(self.out)])
+            self.env["ABSD_KERNEL_RUN"], "--qemu",
+            self.env["ABSD_QEMU"] + " -cpu max,vendor=GenuineIntel,+rdrand",
+            "--authorized-keys", "key path", str(self.out)])
         self.assertFalse(self.out.exists())
 
     def test_profile_and_enrollment_reach_actual_cli_with_literal_paths(self):
@@ -108,7 +109,7 @@ class OperatorGeometryWrapper(unittest.TestCase):
                         "local_token_file": "enrollment path" if keyword == "local_token_file" else None,
                         "local_login_verifier": "enrollment path" if keyword == "local_login_verifier" else None,
                         "maintenance_inspector": False, "acpi_poweroff": True,
-                        "private_https_fetch_receipt": None,
+                        "private_https_fetch_receipt": None, "ssh": True,
                     })
                     self.assertFalse(self.out.exists())
                     self.assertFalse(self.calls.exists(), "CLI parsing reached a build consumer")
@@ -119,21 +120,63 @@ class OperatorGeometryWrapper(unittest.TestCase):
         run = self.run_wrapper("--reconfigure", "--etc", "etc path", "--no-acpi-poweroff")
         self.assertEqual(run.returncode, 2, run.stderr)
         self.assertIn("--no-acpi-poweroff apply only to fresh construction", run.stderr)
+        digest = "3" * 64
+        run = self.run_wrapper("--authorized-keys", "key path", "--disk-profile", "512m",
+                               "--absd-games", "package with spaces.tgz", digest)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        parsed = json.loads(capture.read_text())
+        self.assertEqual(parsed["kwargs"]["absd_games"], ["package with spaces.tgz", digest])
+        self.assertEqual(parsed["kwargs"]["disk_profile"], "512m")
+        run = self.run_wrapper("--reconfigure", "--etc", "etc path",
+                               "--absd-games", "package with spaces.tgz", digest)
+        self.assert_refused_before_consumers(run, "--absd-games is for fresh construction")
 
 
 class OperatorGeometry(unittest.TestCase):
-    def test_profiles_are_explicit_and_default_does_not_change(self):
+    def test_build_capacity_uses_the_selected_sparse_image_size(self):
+        # Two files of this size put the append peak above 64 MiB but
+        # below 128 MiB. Stop before producing the first importer ISO.
+        payload = [(f"/bin/{name}", b"x" * (24 << 20)) for name in ("a", "b")]
+        ready = "fixture reached ISO preparation"
+        for profile, size, files, error in (
+                (None, 256 << 20, payload, ready),
+                ("128m", 128 << 20, payload, r"import_capacity peak_extra_blocks=\d+ free_blocks=16318"),
+                ("128m", 128 << 20, [("/bin/a", b"small")], ready)):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as directory:
+                root = pathlib.Path(directory)
+                keys = root / "keys"
+                keys.write_text("ssh-ed25519 AAAA fixture\n")
+                # ea4ce6970 checks the selected worker before sizing the import.
+                (root / "absd-served.elf").write_bytes(b"\x7fELF SERVED READY boot=0 SSH LISTENING port=22")
+                out = root / "out"
+                with mock.patch.dict(os.environ, {"ABSD_OPERATOR_CPUS": "1"}), \
+                        mock.patch.object(oi, "system_files", return_value=files), \
+                        mock.patch.object(oi, "etc_files", return_value=[]), \
+                        mock.patch.object(oi, "local_login_files", return_value=[]), \
+                        mock.patch.object(oi, "kernel_iso", side_effect=oi.Failed("fixture reached ISO preparation")) as iso:
+                    with self.assertRaisesRegex(oi.Failed, error):
+                        oi.build(root, out, keys, root=root, disk_profile=profile, log=lambda _: None)
+                self.assertEqual(iso.called, error == ready)
+                info = (out / oi.IMAGE).stat()
+                self.assertEqual(info.st_size, size)
+                control = out / "sparse-control.img"
+                with control.open("xb") as stream:
+                    stream.truncate(size)
+                self.assertLessEqual(info.st_blocks, control.stat().st_blocks)
+                self.assertFalse((out / oi.ISO).exists())
+
+    def test_profiles_allow_legacy_and_default_to_256m(self):
         import operator_geometry as geometry
-        self.assertEqual(geometry.DEFAULT_PROFILE, "128m")
+        self.assertEqual(geometry.DEFAULT_PROFILE, "256m")
         self.assertEqual(geometry.image_bytes("128m"), 128 << 20)
         self.assertEqual(geometry.image_bytes("2g"), 2 << 30)
         self.assertEqual(geometry.image_bytes("512m"), 512 << 20)
-        self.assertEqual(oi.IMAGE_BYTES, 128 << 20)
-        for size in (128 << 20, 512 << 20, 2 << 30):
+        self.assertEqual(oi.IMAGE_BYTES, 256 << 20)
+        for size in (128 << 20, 256 << 20, 512 << 20, 2 << 30):
             self.assertTrue(geometry.is_writable_size(size))
-        for size in (0, 64 << 20, 256 << 20, (512 << 20) - 512, (512 << 20) + 512, (2 << 30) - 512, (2 << 30) + 512):
+        for size in (0, 64 << 20, 192 << 20, (512 << 20) - 512, (512 << 20) + 512, (2 << 30) - 512, (2 << 30) + 512):
             self.assertFalse(geometry.is_writable_size(size))
-        for profile in ("", "64m", "256m", "2048", "2G", " 2g", "2g\n"):
+        for profile in ("", "64m", "192m", "2048", "2G", " 2g", "2g\n"):
             with self.subTest(profile=profile), self.assertRaises(ValueError):
                 geometry.image_bytes(profile)
 
@@ -153,7 +196,7 @@ class OperatorGeometry(unittest.TestCase):
         self.assertEqual([geometry.profile_of_size(n) for n in (128 << 20, 512 << 20, 2 << 30, 64 << 20)],
                          ["128m", "512m", "2g", None])
         geometry.require_native_c_profile(native, geometry.profile_of_size(2 << 30))
-        with self.assertRaisesRegex(ValueError, "needs --disk-profile 2g, not 128m"):
+        with self.assertRaisesRegex(ValueError, "needs --disk-profile 2g, not 256m"):
             geometry.require_native_c_profile(native, geometry.profile_of_size(64 << 20))
 
     def test_native_c_image_below_2g_refuses_before_creating_output(self):
@@ -206,7 +249,7 @@ class OperatorGeometry(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             out = pathlib.Path(directory) / "out"
             with self.assertRaisesRegex(ValueError, "profile"):
-                oi.build(directory, out, "missing-keys", disk_profile="256m")
+                oi.build(directory, out, "missing-keys", disk_profile="192m")
             self.assertFalse(out.exists())
 
     def test_explicit_profile_controls_new_image_and_default_call_stays_compatible(self):
@@ -227,8 +270,10 @@ class OperatorGeometry(unittest.TestCase):
                 with contextlib.ExitStack() as stack:
                     stack.enter_context(mock.patch.dict(os.environ, {"ABSD_OPERATOR_CPUS": "1"}))
                     stack.enter_context(mock.patch.dict(geometry.PROFILES, {"512m": 16384, "2g": 4096}))
-                    for name, value in (("IMAGE_BYTES", 8192), ("system_files", lambda root, private_https_fetch_receipt=None, release_id=None: []),
-                                        ("etc_files", lambda *args: []), ("import_boots", imported)):
+                    for name, value in (("IMAGE_BYTES", 8192), ("system_files", lambda root, private_https_fetch_receipt=None, release_id=None, ssh=True, native_readback=None: []),
+                                        ("etc_files", lambda *args, **kwargs: []), ("import_boots", imported),
+                                        # A synthetic tree has no programs to read the selection from.
+                                        ("check_selection", lambda root, ssh: (pathlib.Path(root) / "absd-served.elf", pathlib.Path(root) / "absd-fsd.elf", pathlib.Path(root) / "absd-logd.elf"))):
                         stack.enter_context(mock.patch.object(oi, name, value))
                     with self.assertRaisesRegex(oi.Failed, "fixture reached importer"):
                         kwargs = {} if profile is None else {"disk_profile": profile}
@@ -240,12 +285,12 @@ class OperatorGeometry(unittest.TestCase):
         help_run = subprocess.run([sys.executable, oi.__file__, "build", "--help"],
                                   capture_output=True, text=True)
         self.assertEqual(help_run.returncode, 0, help_run.stderr)
-        self.assertIn("--disk-profile {128m,512m,2g}", help_run.stdout)
+        self.assertIn("--disk-profile {128m,256m,512m,2g}", help_run.stdout)
         self.assertIn("512m (256 MiB filesystem)", " ".join(help_run.stdout.split()))
         with tempfile.TemporaryDirectory() as directory:
             out = pathlib.Path(directory) / "out"
             bad = subprocess.run([sys.executable, oi.__file__, "build", "--kernel", directory,
-                                  "--authorized-keys", "missing", "--disk-profile", "256m", str(out)],
+                                  "--authorized-keys", "missing", "--disk-profile", "192m", str(out)],
                                  capture_output=True, text=True)
             self.assertEqual(bad.returncode, 2, bad.stderr)
             self.assertFalse(out.exists())
@@ -271,7 +316,7 @@ class OperatorGeometry(unittest.TestCase):
             env = dict(os.environ, ABSD_KERNEL_RUN=str(kernel), ABSD_SKIP_BUILD="1",
                        PATH=str(root) + os.pathsep + os.environ["PATH"])
             out = root / "output with spaces"
-            for profile in ("512m", "2g"):
+            for profile in ("128m", "256m", "512m", "2g"):
                 run = subprocess.run([str(pathlib.Path(oi.__file__).with_name("build-operator-image.sh")),
                                       "--authorized-keys", "key path", "--disk-profile", profile, str(out)],
                                      env=env, capture_output=True, text=True)

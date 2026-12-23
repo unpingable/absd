@@ -31,6 +31,14 @@ on the other the statement is still the root store. A child given mounts
 that omit /etc, or a mount below it, reaches the same comparison and is a
 host case only; the shell has no word for it.
 
+With --default-profile, an ordinary operator fetches the same Lua source
+directly through the installed default. The test applies no policy changes.
+
+With --connected-profile, the image instead starts with an explicit deny
+policy. The operator adds the Lua source mirror, downloads the pinned source,
+observes refusal for another host, then removes the grant and observes refusal
+for the previously allowed mirror. This mode contacts www.lua.org once.
+
 This run needs real outbound networking and a resolver behind QEMU's user
 network. It contacts static.crates.io (three fetches of about 9 KiB that are
 expected to pass, two that fail in the handshake) and the wrong-name host
@@ -73,6 +81,9 @@ def _oracle_require(condition, message=None):
 
 DEFAULT = (b'absd-net-access/1\nresolver 10.0.2.3\nallow any 80 443 for remote\n'
            b'allow any 80 443 for local\nbytes 67108864\n')
+DENY = b'absd-net-access/1\n'
+MIRROR = 'www.lua.org'
+MIRROR_POLICY = DENY + f'resolver 10.0.2.3\nallow {MIRROR} 443 for remote\n'.encode()
 MINTED = 'APPNET GRANT minted'
 PROFILE = b'issuer-spki=' + b'11' * 32 + b'\nserver=sources.example:443\n'
 YEAR_2040 = 2208988800
@@ -81,6 +92,7 @@ EARLY_2026 = 1767312000
 
 class Target(ssh_absd.AbsdTarget):
     pinned = False
+    connected_profile = False
 
     def sshd_iso(self, regenerate=False):
         return self.iso(0, self.root / 'sshd.elf', options='net fsd served', server=self.root / 'absd-fsd.elf')
@@ -91,6 +103,8 @@ class Target(ssh_absd.AbsdTarget):
                        if path in ('/etc/net-access.conf', '/etc/https-fetch.conf', '/etc/https-issuer.der')]
         _oracle_require(not provisioned, lambda: f'the base image already provisions {provisioned}')
         files = files + [('/bin/https-fetch', (self.root / 'https-fetch.elf').read_bytes())]
+        if self.connected_profile:
+            files += [('/etc/net-access.conf', DENY)]
         if self.pinned:
             files += [('/etc/https-fetch.conf', PROFILE), ('/etc/https-issuer.der', b'not consulted in this run\n')]
         return files
@@ -102,7 +116,12 @@ def main():
     p.add_argument('--kernel', required=True)
     p.add_argument('--work', required=True)
     p.add_argument('--qemu', required=True)
-    p.add_argument('--pinned', action='store_true', help='stage a pinned issuer profile and check that it is kept')
+    variants = p.add_mutually_exclusive_group()
+    variants.add_argument('--default-profile', action='store_true',
+                          help='fetch from the example mirror under the ordinary default policy')
+    variants.add_argument('--connected-profile', action='store_true',
+                          help='boot offline, then apply and revoke an exact mirror policy')
+    variants.add_argument('--pinned', action='store_true', help='stage a pinned issuer profile and check that it is kept')
     p.add_argument('--wrong-name', default='a.b.github.io',
                    help='a public name served over TLS 1.3 with a certificate that does not cover it')
     args = p.parse_args()
@@ -112,9 +131,15 @@ def main():
     work.mkdir(mode=0o700, parents=True, exist_ok=False)
     target = Target(args)
     target.pinned = args.pinned
+    target.connected_profile = args.connected_profile
     pins = json.loads((Path(args.platform) / 'tls/PIN.json').read_text())['packages']
     [digest] = [row['checksum'] for row in pins if (row['name'], row['version']) == ('cfg-if', '1.0.4')]
     url = 'https://static.crates.io/crates/cfg-if/cfg-if-1.0.4.crate'
+    length = 9360
+    if args.connected_profile or args.default_profile:
+        url = f'https://{MIRROR}/ftp/lua-5.4.9.tar.gz'
+        digest = '2335b6c582a52654f94612bf10d2f4672805d05329aa6568b1d8cd9e5c6fb8e6'
+        length = 373429
     key = sm.keygen(work / 'id_https_operator')
     checks = 0
 
@@ -177,11 +202,11 @@ def main():
         before = minted()
         rc, out, err = run(f'net https-fetch {url} /home/operator/{name}')
         check(f'{when}: net https-fetch publishes the file with the pinned SHA-256',
-              rc == 0 and out.strip() == f'https-fetch bytes=9360 sha256={digest}' and minted() == before + 1, (rc, out, err))
+              rc == 0 and out.strip() == f'https-fetch bytes={length} sha256={digest}' and minted() == before + 1, (rc, out, err))
         # Read back over SSH and hashed here, independently of the client's own line.
         rc, body, err = client.run(key, f'cat /home/operator/{name}', timeout=180)
         check(f'{when}: the published file, read back, has that SHA-256',
-              rc == 0 and len(body) == 9360 and hashlib.sha256(body).hexdigest() == digest, (rc, len(body), err))
+              rc == 0 and len(body) == length and hashlib.sha256(body).hexdigest() == digest, (rc, len(body), err))
 
     def handshake_refused(when, target_url, code, name):
         before = minted()
@@ -230,7 +255,33 @@ def main():
 
         fields = show()
         check('the first boot created generation 1 and runs it', (fields['stored-good'], fields['observed-active']) == ('1', '1'), fields)
+        if args.connected_profile:
+            check('the shipped policy refuses all destinations', policy().encode() == DENY, policy())
+            refused_unasked('before opt-in', f'net https-fetch {url} /home/operator/offline',
+                            'destination not allowed by policy', 'offline')
+            rc, out, err = run("printf '%s\\n' 'absd-net-access/1' 'resolver 10.0.2.3' "
+                               f"'allow {MIRROR} 443 for remote' > /home/operator/mirror.conf")
+            check('the operator writes an exact destination rule', rc == 0, (rc, out, err))
+            apply('/home/operator/mirror.conf', MIRROR_POLICY)
+            rc, out, err = run('net https-fetch --trust')
+            check('the public root store is the explicit trust choice',
+                  rc == 0 and 'built-in root store' in out, (rc, out, err))
+            fetched('after enabling the named mirror', 'lua.tar.gz')
+            refused_unasked('another destination', 'net https-fetch https://static.crates.io/ /home/operator/other',
+                            'destination not allowed by policy', 'other')
+            rc, out, err = run('echo absd-net-access/1 > /home/operator/deny.conf')
+            check('the operator writes an offline policy', rc == 0, (rc, out, err))
+            apply('/home/operator/deny.conf', DENY)
+            refused_unasked('after removing the mirror', f'net https-fetch {url} /home/operator/revoked',
+                            'destination not allowed by policy', 'revoked')
+            print(f'NET HTTPS CONNECTED PROFILE OK checks={checks}', flush=True)
+            return
+
         check('the policy in force is the interactive default', policy().encode() == DEFAULT, policy())
+        if args.default_profile:
+            fetched('ordinary fetch before any policy changes', 'lua.tar.gz')
+            print(f'NET HTTPS INTERACTIVE DEFAULT OK checks={checks}', flush=True)
+            return
         rc, out, err = run('ls /bin/https-fetch')
         check('https-fetch is an installed command', rc == 0 and out.strip() == '/bin/https-fetch', (rc, out, err))
         rc, out, err = run('ls /etc')

@@ -1,6 +1,7 @@
 //! Host controls execute the actual foreground runtime with syscall/pipe
 //! substitutions. They do not establish native fencing or restoration.
 #![allow(dead_code)]
+extern crate alloc;
 use std::{collections::VecDeque, sync::Mutex};
 #[path = "src/child_endpoints.rs"]
 mod child_endpoints;
@@ -8,6 +9,8 @@ mod child_endpoints;
 mod foreground;
 #[path = "src/foreground_c.rs"]
 mod foreground_c;
+#[path = "src/graphics.rs"]
+mod graphics;
 #[path = "src/keyboard_wire.rs"]
 mod keyboard_wire;
 use foreground::{Client, Error, TransportError};
@@ -26,6 +29,11 @@ struct Io {
     fail_pipe: usize,
     input: VecDeque<Result<u8, i64>>,
     written: Vec<u8>,
+    display_info: i64,
+    display_present: i64,
+    events_eof: bool,
+    pixels: Vec<u32>,
+    pointer: Option<Result<[u8; 8], i64>>,
 }
 static IO: Mutex<Io> = Mutex::new(Io {
     next: 100,
@@ -36,10 +44,58 @@ static IO: Mutex<Io> = Mutex::new(Io {
     fail_pipe: 0,
     input: VecDeque::new(),
     written: Vec::new(),
+    display_info: 0,
+    display_present: 0,
+    events_eof: false,
+    pixels: Vec::new(),
+    pointer: None,
 });
-pub unsafe fn syscall3(call: u64, _: u64, _: u64, _: u64) -> i64 {
-    assert_eq!(call, 16);
+pub unsafe fn syscall3(call: u64, handle: u64, buffer: u64, data: u64) -> i64 {
     let mut io = IO.lock().unwrap();
+    match call {
+        0x7fd1 => {
+            assert_eq!(handle, 701);
+            if io.display_info == 0 {
+                let mut info = [0u8; 48];
+                info[..4].copy_from_slice(&800u32.to_le_bytes());
+                info[4..8].copy_from_slice(&600u32.to_le_bytes());
+                info[24..32].copy_from_slice(&1u64.to_le_bytes());
+                unsafe { (buffer as *mut u8).copy_from_nonoverlapping(info.as_ptr(), info.len()) };
+            }
+            return io.display_info;
+        }
+        0x7fd2 => {
+            assert_eq!(handle, 701);
+            if io.display_present == 0 {
+                let request = unsafe { core::slice::from_raw_parts(buffer as *const u8, 48) };
+                let read = |at| u32::from_le_bytes(request[at..at + 4].try_into().unwrap()) as usize;
+                let (x, y, w, h) = (read(8), read(12), read(16), read(20));
+                assert!(x + w <= 800 && y + h <= 600 && w * h <= 16_384);
+                if io.pixels.is_empty() {
+                    io.pixels.resize(800 * 600, 0xff102040);
+                }
+                let tile = unsafe { core::slice::from_raw_parts(data as *const u32, w * h) };
+                for row in 0..h {
+                    let at = (y + row) * 800 + x;
+                    io.pixels[at..at + w].copy_from_slice(&tile[row * w..(row + 1) * w]);
+                }
+            }
+            return io.display_present;
+        }
+        0x7fd6 => {
+            assert_eq!(handle, 701);
+            return match io.pointer.take() {
+                None => 0,
+                Some(Err(status)) => status,
+                Some(Ok(event)) => {
+                    unsafe { (buffer as *mut u8).copy_from_nonoverlapping(event.as_ptr(), 8) };
+                    1
+                }
+            };
+        }
+        16 => {}
+        _ => panic!("unexpected syscall {call}"),
+    }
     io.pipes += 1;
     if io.fail_pipe == io.pipes {
         return -12;
@@ -58,8 +114,26 @@ pub fn close(handle: u64) -> Result<(), i64> {
     IO.lock().unwrap().closed.push(handle);
     Ok(())
 }
+mod fsd {
+    pub fn pipe_info(_: u64) -> Result<[u64; 4], i64> {
+        let io = super::IO.lock().unwrap();
+        let queued = io.input.len() as u64;
+        Ok([queued, 1024 - queued, 1, u64::from(!io.events_eof)])
+    }
+}
 pub fn ticks() -> u64 {
     IO.lock().unwrap().time
+}
+pub const WAIT_READABLE_POLL: u64 = u64::MAX;
+pub fn wait_readable(handles: &[u64], timeout: u64) -> Result<u64, i64> {
+    assert_eq!(handles, &[10]);
+    let mut io = IO.lock().unwrap();
+    if matches!(io.input.front(), Some(Err(-110))) {
+        io.input.pop_front();
+        if timeout != WAIT_READABLE_POLL { io.time += timeout; }
+        return if timeout == WAIT_READABLE_POLL { Ok(0) } else { Err(-110) };
+    }
+    Ok(1)
 }
 pub fn read_within(_: u64, out: &mut [u8], timeout: u64) -> Result<usize, i64> {
     let mut io = IO.lock().unwrap();
@@ -451,4 +525,162 @@ fn c_consumer_returns_actual_keys_and_requires_matching_restoration() {
     assert_eq!(bytes, [0x55; 32]);
     assert_eq!(restore(), -38);
     assert_eq!(IO.lock().unwrap().closed, [10, 11]);
+}
+
+fn graphical_session() -> graphics::Session {
+    reset();
+    graphics::install(701, 0, 0);
+    foreground::install(11, 12);
+    feed(Kind::Hello, 0, 0, &Provenance {
+        stdin: InputKind::Terminal, stdout_terminal: true, stderr_terminal: true,
+    }.encode());
+    feed(Kind::Declared, 0, 1, &[]);
+    feed(Kind::Ready, 1, 2, &[]);
+    graphics::Session::connect().unwrap()
+}
+
+#[test]
+fn unavailable_graphics_fails_without_userspace_retries() {
+    reset();
+    hello(InputKind::Terminal, true);
+    feed(Kind::Declared, 0, 1, &[]);
+    feed(Kind::Refused, 0, 2, &[Refusal::Unavailable as u8]);
+    assert!(matches!(graphics::Session::connect(), Err(graphics::Stop::Failed)));
+    assert_eq!(sent().iter().map(|frame| frame.kind).collect::<Vec<_>>(),
+               vec![Kind::Declare, Kind::AcquireGraphics]);
+}
+
+#[test]
+fn stale_present_requires_stale_grant_for_revocation_status() {
+    let mut session = graphical_session();
+    assert_eq!(session.size(), (800, 600));
+    assert_eq!(session.present(0, 0, 1, 1, &[0]), Ok(()));
+    IO.lock().unwrap().display_present = -116;
+    assert_eq!(session.present(0, 0, 1, 1, &[0]).unwrap_err().status(), 2);
+    IO.lock().unwrap().display_info = -116;
+    assert_eq!(session.present(0, 0, 1, 1, &[0]).unwrap_err().status(), 130);
+    // Preserve other present errors even when a later grant query is stale.
+    IO.lock().unwrap().display_present = -22;
+    assert_eq!(session.present(0, 0, 1, 1, &[0]).unwrap_err().status(), 2);
+}
+
+#[test]
+fn closed_input_requires_stale_grant_for_revocation_status() {
+    for (info, status) in [(0, 2), (-5, 2), (-116, 130)] {
+        let mut session = graphical_session();
+        assert_eq!(session.try_key(), Ok(None));
+        {
+            let mut io = IO.lock().unwrap();
+            io.events_eof = true;
+            io.display_info = info;
+        }
+        assert_eq!(session.try_key().unwrap_err().status(), status);
+    }
+}
+
+#[test]
+fn frame_scales_to_centred_integer_pixels() {
+    let mut session = graphical_session();
+    let logical: Vec<u32> = (1..=320 * 200).collect();
+    assert_eq!(session.present_frame(320, 200, &logical), Ok(()));
+    {
+        let io = IO.lock().unwrap();
+        for (index, &pixel) in io.pixels.iter().enumerate() {
+            let (x, y) = (index % 800, index / 800);
+            let expected = if (80..720).contains(&x) && (100..500).contains(&y) {
+                logical[((y - 100) / 2) * 320 + (x - 80) / 2]
+            } else {
+                0
+            };
+            assert_eq!(pixel, expected, "physical pixel {x},{y}");
+        }
+    }
+    session.set_scale_mode(graphics::ScaleMode::Native);
+    assert_eq!(session.present_frame(320, 200, &logical), Ok(()));
+    {
+        let io = IO.lock().unwrap();
+        assert_eq!(io.pixels[199 * 800 + 240], 0);
+        assert_eq!(io.pixels[200 * 800 + 239], 0);
+        assert_eq!(io.pixels[200 * 800 + 240], 1);
+        assert_eq!(io.pixels[399 * 800 + 559], 64_000);
+    }
+    session.set_scale_mode(graphics::ScaleMode::IntegerFit);
+    assert_eq!(session.present_frame(640, 480, &vec![7; 640 * 480]), Ok(()));
+    assert_eq!(session.present_frame(801, 480, &[]), Err(graphics::Stop::Failed));
+    assert_eq!(session.present_frame(320, 200, &[]), Err(graphics::Stop::Failed));
+    let io = IO.lock().unwrap();
+    assert_eq!(io.pixels[59 * 800 + 80], 0);
+    assert_eq!(io.pixels[60 * 800 + 80], 7);
+    assert_eq!(io.pixels[539 * 800 + 719], 7);
+}
+
+#[test]
+fn pointer_event_and_revoked_session_use_the_same_grant() {
+    let mut session = graphical_session();
+    assert_eq!(session.try_pointer(), Ok(None));
+    IO.lock().unwrap().pointer = Some(Ok([2, 0, 0xff, 0xff, 1, 0, 5, 0]));
+    let event = session.try_pointer().unwrap().unwrap();
+    assert_eq!((event.dx, event.dy, event.wheel, event.buttons), (2, -1, 1, 5));
+    IO.lock().unwrap().pointer = Some(Err(-116));
+    assert_eq!(session.try_pointer(), Err(graphics::Stop::Revoked));
+}
+
+#[test]
+fn unavailable_pointer_does_not_stop_the_session() {
+    let mut session = graphical_session();
+    IO.lock().unwrap().pointer = Some(Err(2));
+    assert_eq!(session.try_pointer(), Ok(None));
+    IO.lock().unwrap().pointer = Some(Err(2));
+    assert_eq!(
+        session.poll_pointer(),
+        Ok(graphics::PointerPoll::Unavailable)
+    );
+    IO.lock().unwrap().pointer = Some(Ok([3, 0, 2, 0, 1, 0, 0, 0]));
+    let event = session.try_pointer().unwrap().unwrap();
+    assert_eq!(
+        (event.dx, event.dy, event.wheel, event.buttons),
+        (3, 2, 1, 0)
+    );
+}
+
+#[test]
+fn terminal_poll_preserves_partial_frames_and_distinguishes_eof() {
+    use foreground::TerminalInput::{End, Idle, Key};
+    reset();
+    hello(InputKind::Terminal, true);
+    feed(Kind::Declared, 0, 1, &[]);
+    feed(Kind::Ready, 9, 2, &[]);
+    let mut client = Client::connect().unwrap();
+    client.acquire_terminal(keyboard_wire::TerminalMode::decode(2).unwrap()).unwrap();
+    assert_eq!(sent()[1].kind, Kind::AcquireTerminal);
+    feed(Kind::Key, 9, 2, b"\x1bOP");
+    IO.lock().unwrap().input.insert(5, Err(-110));
+    assert!(matches!(client.terminal_key_within(WAIT_READABLE_POLL, |handle, ticks| wait_readable(&[handle], ticks)), Ok(Idle)));
+    assert!(matches!(client.terminal_key_within(100, |handle, ticks| wait_readable(&[handle], ticks)), Ok(Key(key)) if key.as_bytes() == b"\x1bOP"));
+    feed(Kind::Key, 9, 2, b"a");
+    feed(Kind::TerminalModeSet, 9, 3, &[]);
+    let mut kept = Vec::new();
+    client.configure_terminal(keyboard_wire::TerminalMode::decode(0).unwrap(), |key| {
+        kept.extend_from_slice(key.as_bytes());
+        true
+    }).unwrap();
+    assert_eq!(kept, b"a");
+    assert!(matches!(client.terminal_key_within(0, |handle, ticks| wait_readable(&[handle], ticks)), Ok(End)));
+}
+
+#[test]
+fn idle_wait_preserves_the_acquired_key_lease() {
+    reset();
+    hello(InputKind::Terminal, true);
+    feed(Kind::Declared, 0, 1, &[]);
+    feed(Kind::Ready, 9, 2, &[]);
+    let mut client = Client::connect().unwrap();
+    client.acquire(DataIntent::Unused).unwrap();
+    // C9 trial: the shared stub times out only on a queued -110 (terminal convention).
+    IO.lock().unwrap().input.push_back(Err(-110));
+    assert_eq!(client.wait_key_ready(1000), Ok(false));
+    assert_eq!(client.lease(), Some(9));
+    feed(Kind::Key, 9, 2, b"q");
+    assert_eq!(client.wait_key_ready(1000), Ok(true));
+    assert_eq!(client.next_key().unwrap().unwrap().as_bytes(), b"q");
 }

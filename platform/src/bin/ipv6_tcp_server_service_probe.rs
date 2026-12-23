@@ -2,9 +2,11 @@
 //! Dedicated static on-link IPv6 listener and a pipe-only echo child.
 use absd_net::datagram::channel::{KernelPipe, Pipe};
 use absd_net::{
-    Config, NicLink, Stack,
+    Config, NicLink,
     ipv6::{self as v6, stream::server as v},
 };
+use absd_net::ipv6::{Service as _, stream::Service as _};
+use absd_netstack::{adapter::NativeStack as Stack, engine::AddressState};
 use absd_runtime::{
     RIGHT_READ, RIGHT_WRITE,
     process::{SPAWN_NO_SPAWN, spawn_image_raw},
@@ -184,19 +186,32 @@ fn census(label: &str) -> Result<absd_runtime::ResourceCensus, String> {
 mod completion_clock;
 fn boundary(stack: &mut Stack<NicLink>, previous: &mut u64, until: u64) -> Result<(), String> {
     completion_clock::observe(previous, until, absd_runtime::boot_millis()).map_err(|error| {
-        stack.ipv6_stream_server_fence();
+        stack.ipv6_stream_fence();
         error.into()
     })
 }
 #[path = "../ipv6_tcp_server_boundary_wire.rs"]
 mod boundary_wire;
 mod ipv6_tcp_server_boundary;
+fn sockets(stack: &Stack<NicLink>) -> Result<usize, String> {
+    let tcp = stack.engine().tcp6().ok_or("missing TCPv6 table")?;
+    Ok(tcp.listener_count() + tcp.live_count())
+}
+
+fn check_retired(stack: &Stack<NicLink>) -> Result<(), String> {
+    let tcp = stack.engine().tcp6().ok_or("missing TCPv6 table")?;
+    if !stack.service_resources_idle() || (7005..=7013).any(|port| tcp.reserved(port)) {
+        return Err("retained grant, reservation or socket".into());
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     absd_runtime::link_anchor();
     let whole_start = absd_runtime::boot_millis();
     let whole_end = whole_start.checked_add(20000).ok_or("whole overflow")?;
     let nic = NicLink::from_startup().map_err(|e| format!("NIC {e:?}"))?;
-    let mut stack = Stack::open_with_ip_mtu(nic, Config::qemu_user(), 1500)
+    let mut stack = Stack::open_net(nic, Config::qemu_user())
         .map_err(|e| format!("stack {e:?}"))?;
     stack
         .configure_ipv6(v6::Config {
@@ -205,10 +220,28 @@ fn run() -> Result<(), String> {
             scope: 1,
         })
         .map_err(|e| format!("IPv6 config {e:?}"))?;
+    // DAD belongs to the original invocation budget. No client can
+    // listen until the address is usable. Account for its NS separately.
+    let mut previous = whole_start;
+    loop {
+        boundary(&mut stack, &mut previous, whole_end)?;
+        stack.poll();
+        boundary(&mut stack, &mut previous, whole_end)?;
+        match stack.engine().ipv6_state() {
+            Some(AddressState::Preferred) => break,
+            Some(AddressState::Tentative) => stack.wait(1),
+            state => return Err(format!("IPv6 address unavailable {state:?}")),
+        }
+    }
+    if stack.stats().tx_frames != 1 || stack.ipv6_tcp_mtu() != Some(1500) {
+        return Err("unexpected startup traffic or TCP MTU".into());
+    }
+    println!("IPV6 TCP SERVER NATIVE dad=preferred tx_total=1");
     println!(
         "IPV6 TCP SERVER NEG BEGIN v=1 whole_start_ms={whole_start} whole_until_ms={whole_end}"
     );
     ipv6_tcp_server_boundary::run(&mut stack, whole_end)?;
+    check_retired(&stack)?;
     if absd_runtime::boot_millis()
         .checked_add(10000)
         .is_none_or(|end| end > whole_end)
@@ -235,7 +268,7 @@ fn run() -> Result<(), String> {
         },
     )
     .map_err(|e| format!("grant {e:?}"))?;
-    if stack.socket_count() != 0 {
+    if sockets(&stack)? != 0 {
         return Err("grant created socket".into());
     }
     println!(
@@ -255,19 +288,19 @@ fn run() -> Result<(), String> {
     loop {
         let now = absd_runtime::boot_millis();
         if now < previous || now >= until {
-            stack.ipv6_stream_server_fence();
+            stack.ipv6_stream_fence();
             return Err("owner clock/deadline".into());
         }
         previous = now;
         let live = channel.poll(&mut stack, &mut pipe);
-        if !announced && stack.socket_count() == 1 {
+        if !announced && sockets(&stack)? == 1 {
             println!("IPV6 TCP SERVER LISTEN READY v=1 sockets=1");
             announced = true;
         }
         stack.poll();
         let after = absd_runtime::boot_millis();
         if after < previous || after >= until {
-            stack.ipv6_stream_server_fence();
+            stack.ipv6_stream_fence();
             return Err("owner boundary after I/O".into());
         }
         previous = after;
@@ -355,7 +388,7 @@ fn run() -> Result<(), String> {
                 .checked_add(1000)
                 .ok_or("drain overflow")?
                 .min(until);
-            while stack.socket_count() != 0 {
+            while sockets(&stack)? != 0 {
                 let now = absd_runtime::boot_millis();
                 if now < previous || now >= drain {
                     break;
@@ -364,10 +397,8 @@ fn run() -> Result<(), String> {
                 stack.poll();
                 stack.wait(1);
             }
-            stack.ipv6_stream_server_fence();
-            if stack.socket_count() != 0 {
-                return Err("sockets retained".into());
-            }
+            stack.ipv6_stream_fence();
+            check_retired(&stack)?;
             let after = census("after")?;
             boundary(&mut stack, &mut previous, until)?;
             if (before.processes, before.handles, before.pipes, before.cells)

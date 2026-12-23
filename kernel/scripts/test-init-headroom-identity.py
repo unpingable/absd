@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location(
     'identity', Path(__file__).with_name('check-init-headroom-identity.py'))
@@ -24,6 +25,9 @@ RECORD = 'budgets/served-init-headroom.toml'
 CHECKER = Path(__file__).with_name('check-init-headroom-identity.py')
 OVERRIDES = ('ABSD_FSD_ACCOUNTED', 'EXTERNAL_KERNEL_FEATURES', 'MAKEFLAGS', 'MFLAGS', 'MAKEOVERRIDES',
              'GNUMAKEFLAGS', 'MAKEFILES', 'SERVED_FLAGS', 'ABSD_SERVED_FAULT_QUALIFICATION', 'MAKELEVEL')
+LAB_INTERIM = 'a' * 64
+SHELL = '/releases/dev/bin/absd-sh'
+ENROLLMENT = {'/ssh/authorized_keys': b'first-key', '/ssh/local-login': b'first-verifier'}
 # build.rs's mode fallback, as the kernel writes it.
 BUILD_RS = 'let accounted_profile = env::var("ABSD_FSD_ACCOUNTED").unwrap_or_else(|_| "{mode}".into());\n'
 # Shaped like the platform's scripts/served_kernel.py: flags and environment
@@ -107,22 +111,52 @@ class Gate(unittest.TestCase):
         (root/'bundle/context').mkdir(parents=True, exist_ok=True)
         measured = dict(kernel=values['measured_kernel'], platform=values['measured_platform'],
                         features=values['measured_features'], accounted_profile=mode,
+                        lab_interim_sha256=LAB_INTERIM,
                         census_iso_sha256=values['census_iso_sha256'], kernel_elf_sha256=values['kernel_elf_sha256'],
                         init_elf_sha256=values['init_elf_sha256'])
+        measured.update(self.workload_identity(root/'bundle/payload/files.tsv', ENROLLMENT))
         identity_file = root/'bundle/context/identity.json'
         identity_file.write_text(json.dumps(measured, indent=2))
         identity_sha256 = generator.sha(identity_file.read_bytes())
         serials = [root/'bundle/run/censusdev-1.serial', root/'bundle/run/censusdev-2.serial']
         for serial, prefix in zip(serials, (b'', b'second boot\n')):
             serial.write_bytes(self.capture(prefix))
-            serial.with_name(serial.name.removesuffix('.serial') + '.validation.json').write_text(json.dumps(dict(
-                disposition='validated-collection', serial_sha256=generator.sha(serial.read_bytes()),
-                identity_sha256=identity_sha256)))
+            serial.with_suffix('.driver.log').write_text('argv nice -n 10 qemu-system-x86_64 -m 256M -no-reboot\n')
+            serial.with_suffix('.results.json').write_text('{}')
+            self.validate(serial, identity_sha256)
         boots = [generator.extract(serial.read_bytes()) for serial in serials]
         raw = generator.receipt_bytes('fixture-owner', measured, identity_sha256, boots)
         reference = f'census-{mode}/RECEIPT.json'
         (self.evidence/reference).write_bytes(raw)
         return reference, hashlib.sha256(raw).hexdigest(), identity_sha256
+
+    @staticmethod
+    def validate(serial, identity_sha256):
+        inputs = {ext: generator.sha(serial.with_suffix(ext).read_bytes())
+                  for ext in ('.serial', '.driver.log', '.results.json')}
+        serial.with_suffix('.validation.json').write_text(json.dumps(dict(
+                inputs_sha256=inputs,
+                disposition='validated-collection', serial_sha256=generator.sha(serial.read_bytes()),
+                identity_sha256=identity_sha256)))
+
+    def test_ram_requires_single_explicit_256m(self):
+        serial = self.evidence/'census-0/bundle/run/censusdev-1.serial'
+        identity = json.loads(serial.with_suffix('.validation.json').read_text())['identity_sha256']
+        for args in ('-m 128M', '', '-m 256M -m 128M'):
+            with self.subTest(args=args):
+                serial.with_suffix('.driver.log').write_text(f'argv nice -n 10 qemu-system-x86_64 {args} -no-reboot\n')
+                self.validate(serial, identity)
+                self.assertStale('expected -m 256M')
+
+    def test_driver_and_results_are_bound(self):
+        serial = self.evidence/'census-0/bundle/run/censusdev-2.serial'
+        for ext in ('.driver.log', '.results.json'):
+            with self.subTest(ext=ext):
+                path = serial.with_suffix(ext)
+                orig = path.read_bytes()
+                path.write_bytes(orig + b' ')
+                self.assertStale('inputs_sha256')
+                path.write_bytes(orig)
 
     def write_record(self, modes=('0',), entry_of=None, figures=None, **change):
         """One entry per mode in `modes`, each for its own table unless
@@ -169,7 +203,8 @@ class Gate(unittest.TestCase):
         rc, out = self.gate('--image', f'legacy.kernel={self.kernel_elf}', '--image', f'legacy.init={self.init_elf}')
         self.assertEqual(rc, 0, out)
         self.assertIn('INIT HEADROOM IDENTITY CURRENT (claim: source-default profile; build environment not judged; '
-                      'same tracked kernel and platform trees (as measured at [legacy] '
+                      'same tracked kernel tree, same Platform census build inputs by exact source or workload replay '
+                      '(measured at [legacy] '
                       + self.measured_kernel[:12] + '/', out)
         self.assertIn('ENTRY [legacy] ABSD_FSD_ACCOUNTED=0 CURRENT', out)
         self.assertIn('assumes the pinned dev-env toolchain image', out)
@@ -193,7 +228,148 @@ class Gate(unittest.TestCase):
     def test_new_platform(self):
         (self.platform/'x').write_text('later\n')
         git(self.platform, 'add', 'x'); git(self.platform, 'commit', '-q', '-m', 'later')
-        self.assertStale('is not measured')
+        self.assertStale('requires a pinned build-only replay')
+
+    def build_images(self, kernel, init):
+        # An independent build with a transitive service input. The kernel
+        # carries the service bytes, while the small init does not.
+        for source, out in (('init.c', init), ('kernel.c', kernel)):
+            subprocess.run(['cc', str(self.platform/source), '-o', str(out)],
+                           check=True, capture_output=True)
+
+    def measured_build(self):
+        for name, contents in {
+            'init.c': 'int main(void) { return 0; }\n',
+            'kernel.c': '#include "service.h"\nint main(void) { return SERVICE; }\n',
+            'service.h': '#define SERVICE 1\n',
+            'commands/absd-sh': 'original shell\n',
+        }.items():
+            (self.platform/name).parent.mkdir(exist_ok=True)
+            (self.platform/name).write_text(contents)
+        git(self.platform, 'add', '-A')
+        git(self.platform, 'commit', '-qm', 'measured build')
+        self.build_images(self.kernel_elf, self.init_elf)
+        self.write_record()
+
+    def workload_identity(self, manifest, enrollment):
+        # The fixture models an importer that puts a file on disk without
+        # feeding it to either compiled ELF.
+        shell = self.platform/'commands/absd-sh'
+        files = {SHELL: shell.read_bytes() if shell.exists() else b'shell fixture', **enrollment}
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        data = ''.join(f'{generator.sha(contents)}\t{path}\n' for path, contents in files.items()).encode()
+        manifest.write_bytes(data)
+        return dict(disk_files_sha256=generator.sha(data), utils='3'*40, console_consumer_sha256='4'*64,
+                    validator_sha256='5'*64, census_boot_inputs_sha256='6'*64,
+                    enrollment_file_sizes={path: len(contents) for path, contents in enrollment.items()},
+                    prebuilt_platform_files={'fixture-import.elf': '7'*64})
+
+    def rebuild(self, **changes):
+        head = git(self.platform, 'rev-parse', 'HEAD')
+        receipt = json.loads((self.evidence/'census-0/RECEIPT.json').read_text())
+        rebuild = self.evidence/'platform-rebuilds'/head/receipt['identity_sha256']
+        rebuild.mkdir(parents=True)
+        images = {'kernel': rebuild/'absd-kernel', 'init': rebuild/'init.elf'}
+        self.build_images(images['kernel'], images['init'])
+        replay = dict(receipt['identity'], platform=head)
+        replay.update(self.workload_identity(rebuild/'files.tsv',
+                                            {'/ssh/authorized_keys': b'other-key', '/ssh/local-login': b'other-verifier'}))
+        for role, path in images.items():
+            replay[f'{role}_elf_sha256'] = generator.sha(path.read_bytes())
+        replay.update(changes)
+        (rebuild/'BUILD-COMPLETE.json').write_text(
+            json.dumps(dict(disposition='PREPARED_NO_QEMU', identity=replay)))
+        return rebuild
+
+    def tests_and_docs_only(self):
+        (self.platform/'test-platform.py').write_text('assert True\n')
+        (self.platform/'README.md').write_text('Documentation.\n')
+        git(self.platform, 'add', '-A')
+        git(self.platform, 'commit', '-qm', 'tests and documentation')
+
+    def test_tests_and_docs_only_replay_stays_current(self):
+        self.measured_build()
+        self.tests_and_docs_only()
+        rebuilt = self.rebuild()
+        measured = self.evidence/'census-0/bundle/payload/files.tsv'
+        self.assertNotEqual(measured.read_bytes(), (rebuilt/'files.tsv').read_bytes())
+        rc, out = self.gate()
+        self.assertEqual(rc, 0, out)
+        self.assertIn('ENTRY [legacy] ABSD_FSD_ACCOUNTED=0 CURRENT', out)
+        self.assertIn('pinned workload replay matched', out)
+
+    def test_disk_shell_change_with_same_elfs_goes_stale(self):
+        self.measured_build()
+        (self.platform/'commands/absd-sh').write_text('changed shell\n')
+        git(self.platform, 'commit', '-qam', 'change imported shell')
+        rebuilt = self.rebuild()
+        self.assertEqual(self.init_elf.read_bytes(), (rebuilt/'init.elf').read_bytes())
+        self.assertEqual(self.kernel_elf.read_bytes(), (rebuilt/'absd-kernel').read_bytes())
+        self.assertStale(f'replayed disk file differs from the measurement: {SHELL}')
+
+    def test_replay_manifest_substitution_is_stale(self):
+        self.measured_build()
+        self.tests_and_docs_only()
+        rebuilt = self.rebuild()
+        (rebuilt/'files.tsv').write_bytes(b'substituted')
+        self.assertStale('replay disk manifest differs from its runner identity')
+
+    def test_missing_measured_manifest_disallows_carry_forward(self):
+        self.measured_build()
+        self.tests_and_docs_only()
+        self.rebuild()
+        (self.evidence/'census-0/bundle/payload/files.tsv').unlink()
+        self.assertStale('files.tsv is missing')
+
+    def test_replay_with_changed_workload_identity_is_stale(self):
+        self.measured_build()
+        self.tests_and_docs_only()
+        rebuilt = self.rebuild()
+        path = rebuilt/'BUILD-COMPLETE.json'
+        build = json.loads(path.read_bytes())
+        for key, value in (('utils', '8'*40), ('console_consumer_sha256', '8'*64),
+                           ('validator_sha256', '8'*64), ('census_boot_inputs_sha256', '8'*64)):
+            with self.subTest(key=key):
+                changed = dict(build, identity=dict(build['identity'], **{key: value}))
+                path.write_text(json.dumps(changed))
+                self.assertStale(f'replay identity {key} differs')
+
+    def test_transitive_service_change_with_same_init_goes_stale(self):
+        self.measured_build()
+        (self.platform/'service.h').write_text('#define SERVICE 2\n')
+        git(self.platform, 'commit', '-qam', 'change served service')
+        rebuilt = self.rebuild()
+        self.assertEqual(self.init_elf.read_bytes(), (rebuilt/'init.elf').read_bytes())
+        self.assertNotEqual(self.kernel_elf.read_bytes(), (rebuilt/'absd-kernel').read_bytes())
+        self.assertStale('replayed kernel ELF differs from the measured ELF')
+
+    def test_replay_of_different_lab_inputs_is_stale_even_if_elfs_match(self):
+        self.measured_build()
+        self.tests_and_docs_only()
+        self.rebuild(lab_interim_sha256='b' * 64)
+        self.assertStale('replay identity lab_interim_sha256 differs')
+
+    def test_elf_substitution_with_unchanged_replay_record_is_stale(self):
+        self.measured_build()
+        self.tests_and_docs_only()
+        rebuilt = self.rebuild()
+        (rebuilt/'init.elf').write_bytes(b'substituted')
+        self.assertStale('replayed init ELF differs from the build record')
+
+    def test_replay_elf_outside_pinned_set_is_stale(self):
+        self.measured_build()
+        self.tests_and_docs_only()
+        rebuilt = self.rebuild()
+        (rebuilt/'init.elf').unlink()
+        (rebuilt/'init.elf').symlink_to(self.init_elf)
+        self.assertStale('init.elf resolves outside the evidence root')
+
+    def test_replay_of_another_platform_is_stale_even_if_elfs_match(self):
+        self.measured_build()
+        measured_platform = git(self.platform, 'rev-parse', 'HEAD')
+        self.tests_and_docs_only()
+        self.rebuild(platform=measured_platform)
+        self.assertStale('replay identity platform differs')
 
     def assertNotJudged(self, name, *extra, env=None):
         rc, out = self.gate(*extra, env=env)
@@ -309,17 +485,33 @@ class Gate(unittest.TestCase):
     def test_accounted_platform_one_stale_entry_is_stale(self):
         # Each entry is judged on its own: one measured elsewhere stales the record.
         self.accounted_platform()
-        self.write_record(modes=('0', '1'))
-        text = (self.kernel/RECORD).read_text()
-        legacy, accounted = text.split('[accounted]')
-        (self.kernel/RECORD).write_text(legacy + '[accounted]' + accounted.replace(
-            f'measured_kernel = "{self.measured_kernel}"', 'measured_kernel = "' + 'f'*40 + '"'))
+        # Give each entry a matching receipt. The accounted measurement is
+        # a real commit in this fixture, with a different tracked source.
+        source = self.kernel/'src.rs'
+        original = source.read_bytes()
+        source.write_text('// other kernel\n')
+        git(self.kernel, 'commit', '-q', '-am', 'other kernel')
+        other = git(self.kernel, 'rev-parse', 'HEAD')
+        source.write_bytes(original)
+        self.write_record(modes=('1',), measured_kernel=other)
+        accounted = (self.kernel/RECORD).read_text()
+        self.write_record(modes=('0',))
+        with (self.kernel/RECORD).open('a') as record:
+            record.write(accounted)
         git(self.kernel, 'commit', '-q', '-am', 'record')
         rc, out = self.gate()
         self.assertEqual(rc, 1, out)
-        self.assertIn('[accounted]: measured kernel ' + 'f'*40 + ' is not in the candidate history', out)
+        self.assertIn(f'[accounted]: kernel differs from measured {other[:12]} in 1 file(s), e.g. src.rs', out)
         self.assertIn('ENTRY [legacy] ABSD_FSD_ACCOUNTED=0 CURRENT', out)
         self.assertIn('ENTRY [accounted] ABSD_FSD_ACCOUNTED=1 STALE', out)
+
+        # Keep the unavailable-commit refusal covered without probing a
+        # nonexistent object in a traced build. Only the Git boundary fails.
+        entries, _ = identity.record(self.kernel/RECORD)
+        with patch.object(identity, 'git', return_value=subprocess.CompletedProcess([], 1)) as lookup:
+            stale = identity.check_entry(self.kernel, 'frame-admission-v0,e24-headroom', '1', entries['1'], {})
+        lookup.assert_called_once_with(self.kernel, 'cat-file', '-e', other + '^{commit}')
+        self.assertEqual(stale, [f'measured kernel {other} is not in the candidate history'])
 
     def test_accounted_platform_override_still_not_judged(self):
         self.accounted_platform()

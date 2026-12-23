@@ -70,8 +70,7 @@ Judging (no normalizer; byte-exact):
            <pins>/DEFECTS names it with what differed; the run goes on, and
            the matrix exits 1. A defect is never turned into a divergence
            here: divergences.tsv is the lane's. A defect of an ed case whose
-           result shows ed's scratch file, or of a find -exec/-ok case
-           showing the parse-time refusal, is marked "candidate disposition
+           result shows ed's scratch file is marked "candidate disposition
            D-04" (the per-port dispositions of the base-userland record) for
            the steward to re-class with that record.
 A pin file in <pins> naming no case fails the load.
@@ -209,7 +208,7 @@ def default_refusal_case():
 
 def default_refusal_pin():
     stderr = (b"/bin/env: sh: cannot run commands here: process accounting is not enabled "
-              b"(accounted FSD profile required)\n")
+              b"(accounted FSD profile required); run the command directly from the session shell\n")
     return cu.format_result(126, b"", stderr, dict(FIXTURES))
 
 
@@ -299,8 +298,6 @@ def d04(case, got):
     _, _, err, files = parse_pin(got, directories=case.util == "rmdir")
     if case.util == "ed" and (any(SCRATCH.fullmatch(n) for n in files) or b"scratch file" in err):
         return "ed's scratch file (TMPDIR else the working directory)"
-    if case.util == "find" and {"-exec", "-ok"} & set(case.args) and b"cannot run commands" in err:
-        return "find's -exec/-ok refused with ENOSYS at parse time"
     return None
 
 

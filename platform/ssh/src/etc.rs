@@ -1,7 +1,7 @@
 //! The two configuration files sshd reads at start, through the file
 //! server's control channel (which sees `/etc` read-only):
 //!
-//! - `/etc/network.conf` (network.conf(5)): `address`, `netmask`, and
+//! - `/etc/network.conf` (network.conf(5)): `mode dhcp` alone or `address`, `netmask`, and
 //!   optionally `gateway`, each a dotted IPv4 address.
 //! - `/etc/sshd.conf` (sshd.conf(5)): `port`, `max-connections`,
 //!   `login-grace-time`, `idle-timeout`, `max-auth-tries`, each a decimal
@@ -14,12 +14,20 @@
 //! duplicate, a byte outside printable ASCII, more than [`MAX_BYTES`]) is
 //! refused with the line number, and sshd does not start: an error in a
 //! file the operator wrote is never replaced by a default silently. A
-//! missing file means the built-in defaults, and sshd says which it used.
+//! missing network file selects DHCP. A present empty file stays offline.
 
 use std::time::Duration;
 
 /// Largest configuration file accepted.
 pub const MAX_BYTES: usize = 4096;
+
+/// Seed the first configuration generation only when the site file is absent.
+pub const DEFAULT_NETWORK: &[u8] = b"mode dhcp\n";
+
+/// Only the outer None means no file. A present file can select local operation.
+pub fn boot_network(file: Option<Option<Addressing>>) -> Option<Addressing> {
+    file.unwrap_or(Some(Addressing::Dhcp))
+}
 
 pub const NETWORK_PATH: &str = "/etc/network.conf";
 pub const SSHD_PATH: &str = "/etc/sshd.conf";
@@ -33,7 +41,7 @@ pub struct Network {
 
 impl Network {
     /// QEMU's user network (`-netdev user`): 10.0.2.15/24 via 10.0.2.2.
-    pub const DEFAULT: Network = Network { address: [10, 0, 2, 15], prefix_len: 24, gateway: Some([10, 0, 2, 2]) };
+    pub const QEMU_PRIVATE: Network = Network { address: [10, 0, 2, 15], prefix_len: 24, gateway: Some([10, 0, 2, 2]) };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,11 +114,45 @@ fn ipv4(number: usize, keyword: &str, value: &str) -> Result<[u8; 4], String> {
     Ok(out)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Addressing {
+    Static(Network),
+    Dhcp,
+}
+
+/// Empty input keeps the console local. A generation must explicitly
+/// select one policy. Never accept static fallback alongside DHCP.
+pub fn startup_network(text: &[u8]) -> Result<Option<Addressing>, String> {
+    let settings = lines(text, &["address", "prefix", "netmask", "gateway", "mode"])?;
+    match settings.as_slice() {
+        [] => Ok(None),
+        [(_, "mode", "dhcp")] => Ok(Some(Addressing::Dhcp)),
+        _ => {
+            if let Some((line, _, _)) = settings.iter().find(|(_, k, _)| *k == "mode") {
+                return Err(format!("line {line}: use mode dhcp alone or provide static settings"));
+            }
+            parse_network(text).map(|net| Some(Addressing::Static(net)))
+        }
+    }
+}
+
+pub fn addressing(text: &[u8]) -> Result<Addressing, String> {
+    startup_network(text)?.ok_or_else(|| "no network policy".into())
+}
+
 pub fn parse_network(text: &[u8]) -> Result<Network, String> {
     let mut address = None;
     let mut netmask = None;
     let mut gateway = None;
-    for (number, keyword, value) in lines(text, &["address", "netmask", "gateway"])? {
+    for (line, keyword, value) in lines(text, &["address", "netmask", "prefix", "gateway"])? {
+        if matches!(keyword, "prefix" | "netmask") && netmask.is_some() {
+            return Err(format!("line {line}: choose either prefix or netmask"));
+        }
+        if keyword == "prefix" {
+            netmask = Some(number(line, keyword, value, 1, 30)? as u8);
+            continue;
+        }
+        let number = line;
         let ip = ipv4(number, keyword, value)?;
         match keyword {
             "address" => address = Some((number, ip)),
@@ -194,6 +236,46 @@ pub fn parse_hostname(bytes:&[u8])->Result<String,String>{absd_fsd::config::host
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operator_image_defaults_to_dhcp() {
+        let bytes = include_bytes!("../../operator/etc/network.conf");
+        let network = startup_network(bytes).unwrap();
+        assert_eq!(network, Some(Addressing::Dhcp));
+    }
+
+    #[test]
+    fn stage_served_without_a_site_file_defaults_to_dhcp() {
+        let network = boot_network(None);
+        assert_eq!(network, Some(Addressing::Dhcp));
+        assert_eq!(startup_network(DEFAULT_NETWORK), Ok(network));
+    }
+
+    #[test]
+    fn offline_is_distinct_from_invalid_configuration() {
+        let marker = "# Network off\n";
+        assert_eq!(startup_network(format!("{marker:65}").as_bytes()), Ok(None));
+        assert_eq!(boot_network(Some(None)), None);
+        assert_eq!(startup_network(b""), Ok(None));
+        assert_eq!(startup_network(b"# local only\n"), Ok(None));
+        assert!(startup_network(b"# Network off\nprefix 24\n").is_err());
+        assert!(startup_network(b"# Network off\n\x00").is_err());
+        assert!(startup_network(&[b' '; MAX_BYTES+1]).is_err());
+        assert!(startup_network(b"address 192.0.2.1\nprefix 24\n").unwrap().is_some());
+    }
+
+    #[test]
+    fn installer_prefix_round_trips() {
+        for (ip, bits, gateway) in [("172.28.8.44", 20, "172.28.0.1"), ("192.0.2.15", 26, "192.0.2.2")] {
+            let text = format!("address {ip}\nprefix {bits}\ngateway {gateway}\n");
+            let net = parse_network(format!("{text:65}").as_bytes()).unwrap();
+            assert_eq!(dotted(net.address), ip);
+            assert_eq!(net.prefix_len, bits);
+            assert_eq!(net.gateway.map(dotted).as_deref(), Some(gateway));
+            assert!(parse_network(format!("{text}netmask 255.255.255.0\n").as_bytes()).is_err());
+        }
+        assert!(parse_network(b"address 10.1.1.1\nprefix 0\n").is_err());
+    }
 
     #[test]
     fn network_files_are_read_exactly() {
@@ -289,4 +371,15 @@ pub fn parse_time(text:&[u8])->Result<Time,String>{
     use super::*;
     #[test]fn default_disabled_and_explicit_peer(){assert!(!parse_time(b"").unwrap().enabled);assert!(!parse_time(include_bytes!("../../operator/etc/time.conf")).unwrap().enabled);let t=parse_time(b"enabled yes\nserver 10.0.2.2\n").unwrap();assert_eq!(t.server,Some([10,0,2,2]));assert_eq!(t.server_port,123);assert_eq!(parse_time(b"enabled yes\nserver 10.0.2.2\nserver-port 40123\n").unwrap().server_port,40123);}
     #[test]fn invalid_config_is_not_replaced_by_default(){for input in [&b"enabled yes\n"[..],b"server 0.0.0.0\n",b"server 224.1.2.3\n",b"interval-seconds 1\n",b"server-port 0\n",b"server-port 65536\n",b"max-age-seconds 60\n",b"enabled yes\nenabled no\n",b"trusted yes\n"]{assert!(parse_time(input).is_err(),"{input:?}");}}
+}
+
+
+#[test]
+fn automatic_is_explicit_and_exclusive() {
+    let installed = format!("{:65}", "mode dhcp\n");
+    assert_eq!(addressing(installed.as_bytes()), Ok(Addressing::Dhcp));
+    for bad in ["mode auto", "mode dhcp\nmode dhcp", "mode dhcp\naddress 192.0.2.4\nprefix 24",
+                "gateway 192.0.2.1\nmode dhcp"] {
+        assert!(startup_network(bad.as_bytes()).is_err());
+    }
 }

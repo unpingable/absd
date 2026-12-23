@@ -544,6 +544,20 @@ impl ProcessTable {
         }
         let index = self.claim_admitted(parent, program, max_pid)?;
         let entry = &mut self.entries[index];
+        let parent_incarnation = right.incarnation();
+        entry.parent_incarnation = parent_incarnation;
+        if matches!(
+            right.kind(),
+            CreationKind::Kernel | CreationKind::Legacy | CreationKind::Accounted
+        ) {
+            entry.creation_origin = Some(super::CreationOrigin {
+                kind: right.kind(),
+                creator: (parent_incarnation != 0).then_some(Identity {
+                    pid: parent,
+                    incarnation: parent_incarnation,
+                }),
+            });
+        }
         if binding == SpawnBinding::ParentBoundV1 {
             entry.bound_account = entry.pid;
             entry.bound_incarnation = entry.incarnation;

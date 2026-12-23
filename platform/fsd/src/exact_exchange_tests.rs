@@ -355,3 +355,101 @@ fn blocking_exchange_reads_once_per_unit_and_refuses_a_reply_at_deadline() {
         }
     }
 }
+
+#[test]
+fn successor_timeout_and_duplicate_leave_local_control_usable() {
+    let mut client = Client::new();
+    let mut wire = wire();
+    let request = || {
+        Frame::request(op::SESSION_SEAL)
+            .u8(crate::settlement::SUCCESSOR)
+            .u64(4)
+            .bytes(&[1; crate::generation::SIZE])
+    };
+    for seq in 71..=73 {
+        assert_eq!(client.request(&mut wire, request(), seq, 50), Err(-110));
+    }
+    for seq in [71, 72, 73, 73] {
+        wire.reply.extend(reply(seq, b"late"));
+    }
+    wire.reply.extend(reply(74, b"local"));
+    assert_eq!(
+        client.request(&mut wire, Frame::request(op::STAT), 74, 50),
+        Ok((0, b"local".to_vec()))
+    );
+    // A duplicate can surface after the first unrelated reply.
+    wire.reply.extend(reply(73, b"duplicate"));
+    wire.reply.extend(reply(75, b"second"));
+    assert_eq!(
+        client.request(&mut wire, Frame::request(op::STAT), 75, 50),
+        Ok((0, b"second".to_vec()))
+    );
+    wire.reply.extend(reply(74, b"wrong"));
+    assert_eq!(
+        client.request(&mut wire, Frame::request(op::STAT), 76, 50),
+        Err(-74)
+    );
+}
+
+#[test]
+fn successor_replay_tracks_only_sent_sequences_across_a_write_timeout() {
+    let mut client = Client::new();
+    let mut wire = wire();
+    let request = || {
+        Frame::request(op::SESSION_SEAL)
+            .u8(crate::settlement::SUCCESSOR)
+            .u64(4)
+            .bytes(&[1; crate::generation::SIZE])
+            .finish()
+    };
+    let late = reply(71, b"first");
+    wire.reply.extend(&late[..8]);
+    assert_eq!(client.request(&mut wire, request(), 71, 50), Err(-110));
+    wire.stop_write = wire.written.len();
+    assert_eq!(client.request(&mut wire, request(), 72, 50), Err(-110));
+    wire.stop_write = usize::MAX;
+    assert_eq!(client.request(&mut wire, request(), 73, 50), Err(-110));
+    wire.reply.extend(&late[8..]);
+    wire.reply.extend(reply(74, b"local"));
+    assert_eq!(
+        client.request(&mut wire, Frame::request(op::STAT), 74, 50),
+        Ok((0, b"local".to_vec()))
+    );
+    wire.stop_write = wire.written.len() + 4;
+    assert_eq!(client.request(&mut wire, request(), 75, 50), Err(-110));
+    assert_eq!(
+        client.request(&mut wire, Frame::request(op::STAT), 76, 50),
+        Err(-116)
+    );
+}
+
+#[test]
+fn late_successor_reply_survives_the_runtime_sequence_wrap() {
+    let mut client = Client::new();
+    let mut wire = wire();
+    let offer = Frame::request(op::SESSION_SEAL)
+        .u8(crate::settlement::SUCCESSOR)
+        .u64(4)
+        .bytes(&[1; crate::generation::SIZE]);
+    let pid = 7u64 << 32;
+    let last = pid | u32::MAX as u64;
+    assert_eq!(client.request(&mut wire, offer, last, 50), Err(-110));
+    wire.reply.extend(reply(last, b"late"));
+    wire.reply.extend(reply(pid | 1, b"local"));
+    assert_eq!(
+        client.request(&mut wire, Frame::request(op::STAT), pid | 1, 50),
+        Ok((0, b"local".to_vec()))
+    );
+    // Once a sequence is reused, replies to the new operation cannot
+    // be discarded as duplicates of the old offer.
+    wire.reply.extend(reply(last, b"reused"));
+    assert_eq!(
+        client.request(&mut wire, Frame::request(op::STAT), last, 50),
+        Ok((0, b"reused".to_vec()))
+    );
+    wire.reply.extend(reply(last, b"wrong"));
+    assert_eq!(
+        client.request(&mut wire, Frame::request(op::STAT), pid | 1, 50),
+        Err(-74)
+    );
+}

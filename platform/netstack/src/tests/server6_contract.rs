@@ -472,3 +472,30 @@ fn ipv6_strict_channel_authority_matches_across_boundaries() {
         }
     }
 }
+
+#[test]
+fn ipv6_listener_releases_its_filter_before_port_reuse() {
+    use absd_net::ipv6::stream::{Service as _, server::Service as _};
+    let link = wire();
+    let mut stack = native6(&link);
+    link.borrow_mut().now_ms = DAD_MS + 1;
+    stack.poll();
+    assert_eq!(stack.stats().tx_frames, 1);
+    let g = sgrant(SERVER_PORT, address(PEER6, GRANTED_PORT), 2000, 30_000);
+    let old = stack.ipv6_stream_server_grant(g).unwrap();
+    assert!(stack.engine().tcp6().unwrap().reserved(SERVER_PORT));
+    assert_eq!(stack.engine().tcp6().unwrap().listener_count(), 0);
+    stack.ipv6_stream_listen(old).unwrap();
+    assert_eq!(stack.engine().tcp6().unwrap().listener_count(), 1);
+    stack.ipv6_stream_abort(old).unwrap();
+    assert!(stack.service_resources_idle());
+    assert!(!stack.engine().tcp6().unwrap().reserved(SERVER_PORT));
+    let fresh = stack.ipv6_stream_server_grant(g).unwrap();
+    stack.ipv6_stream_server_discard(old);
+    assert!(stack.engine().tcp6().unwrap().reserved(SERVER_PORT));
+    stack.ipv6_stream_listen(fresh).unwrap();
+    stack.ipv6_stream_fence();
+    assert!(stack.service_resources_idle());
+    assert!(!stack.engine().tcp6().unwrap().reserved(SERVER_PORT));
+    assert_eq!(stack.stats().tx_frames, 1);
+}

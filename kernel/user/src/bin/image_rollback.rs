@@ -8,8 +8,9 @@ use absd_abi::syscall::{
     ERROR_NO_MEMORY, FRAME_LIMIT_NONE, RIGHT_READ, SYS_SPAWN_IMAGE, SpawnHandleCopy,
     SpawnImageRequest,
 };
+use absd_user::child_guard::wait_probe;
 use absd_user::{
-    Cell, Child, MultiStart, Outcome, Pipe, frame_stats, info, resource_census, syscall3, wait,
+    Cell, Child, MultiStart, Outcome, Pipe, frame_stats, info, resource_census, syscall3,
 };
 use core::fmt::Write as _;
 
@@ -81,7 +82,7 @@ fn run(start: &MultiStart<'_>) -> Result<(), &'static str> {
     }
     let child = Child::from_raw(raw as u64);
     let mut last_pid = info(Some(child)).map_err(|_| "bounded positive info")?.pid;
-    if wait(Some(child)) != Ok(Outcome::Exited(42))
+    if wait_probe(child, 5_000) != Ok(Outcome::Exited(42))
         || resource_census() != Ok(baseline)
         || frame_stats() != Ok(baseline_frames)
     {
@@ -117,7 +118,7 @@ fn run(start: &MultiStart<'_>) -> Result<(), &'static str> {
             return Err("pid gap");
         }
         last_pid = pid;
-        if wait(Some(child)) != Ok(Outcome::Exited(42)) {
+        if wait_probe(child, 5_000) != Ok(Outcome::Exited(42)) {
             return Err("positive outcome");
         }
         if resource_census() != Ok(before)

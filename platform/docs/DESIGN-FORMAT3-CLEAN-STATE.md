@@ -186,21 +186,8 @@ rollback. A torn guard is a separate damage control.
 
 ## Design basis
 
-- Format 3 S0 (`2026-11-12-format-3-s0.md`, §§2–5, 9), `FORMAT3-RECOVERY.md`,
-  and activation platform `7bdf7ff3d` supply the guard slot, version rules,
-  claim ordering and custody boundary. The workspace Round 11 result
-  `0f640314b` supplies the object-authority finding. Its slice 2 `HOLES.md`
-  and Larry `RESULT*.md` leave installed recovery row 46 open. The Round 21
-  steward ruling bounds the runner guarantee to its private job root.
-- `CORPUS-MAP.md` and `ISSUE-INDEX.md` route this to absd-coord #150 and three
-  prior results. Lean `BoundedCalculi/ExecutionCustody.lean` distinguishes an
-  attempted commit from its receipt, which is why a failed flush reply leaves
-  an unknown outcome. Skunkworks' `antecedent-governed-authority-establishment`
-  distinguishes exercising a capability from issuing one, which is why
-  workspace write access conveys no transition authority. The Skunkworks
-  `occurrence-aware-authority-semantic-completion` result distinguishes live
-  support from equal historical payloads. Conversion accordingly checks the
-  current custody lifecycle even when the image bytes match. The FreeBSD
-  exact-retirement result shows how a new alias defeated partial closure,
-  which is why shutdown must close all workspace mutation routes. These prior
-  results inform the contract. Filesystem conformance needs the tests above.
+An attempted commit may have an unknown outcome if the flush reply is
+lost. Workspace write access alone conveys no transition authority.
+Check the current custody lifecycle even when image bytes match.
+An orderly shutdown must close every workspace mutation route.
+Filesystem conformance still requires the tests above.

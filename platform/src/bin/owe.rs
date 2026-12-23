@@ -1,5 +1,9 @@
 #![cfg_attr(target_os = "absd", feature(restricted_std))]
 
+#[cfg(target_os = "absd")] // Native item transport.
+#[path = "../item_command.rs"]
+mod item_command;
+
 #[cfg(any(target_os = "absd", test))]
 use absd_fs::OpenFlags;
 #[cfg(any(target_os = "absd", test))]
@@ -114,6 +118,10 @@ fn main() {
     #[cfg(target_os = "absd")]
     absd_runtime::link_anchor();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "absd")] // Native item transport.
+    if args.first().is_some_and(|arg| arg == "item") {
+        item_command::run(absd_runtime::observation::item::Question::Owe, &args);
+    }
     match parse(&args) {
         Ok(Options::Help) => {
             if emit(HELP.as_bytes()).is_err() {

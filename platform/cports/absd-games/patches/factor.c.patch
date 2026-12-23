@@ -1,0 +1,11 @@
+--- a/factor.c
++++ b/factor.c
+@@ -80,7 +80,7 @@
+ #else
+ 
+ typedef ubig	BIGNUM;
+-typedef u_long	BN_ULONG;
++typedef unsigned long	BN_ULONG;
+ 
+ #define BN_CTX			int
+ #define BN_CTX_new()		NULL

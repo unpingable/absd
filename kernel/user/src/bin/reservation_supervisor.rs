@@ -6,7 +6,7 @@ mod fixture;
 use absd_abi::syscall::SpawnHandleCopy;
 use absd_user::{
     Cell, Child, Error, MultiStart, Outcome, Pipe, close, cprintln, frame_stats, info, kill, map,
-    program, resource_census, unmap, wait_timeout,
+    program, resource_census, time, unmap, wait_timeout,
 };
 use fixture::*;
 absd_user::multi_entry!(main);
@@ -73,6 +73,41 @@ fn catalog_actor(total: u64, cell: Cell) -> Result<Child, Error> {
     }
 }
 
+// A failed phase still owns its actors. Stop every known child before
+// collecting outcomes under one separate cleanup allowance.
+fn require_ready(
+    cell: Cell,
+    value: u64,
+    phase: &'static str,
+    children: impl Iterator<Item = Child> + Clone,
+    cells: &[Cell],
+) -> Result<(), &'static str> {
+    if until(cell, value).is_ok() {
+        return Ok(());
+    }
+    let deadline = time().saturating_add(1_001);
+    let mut confirmed = true;
+    for child in children.clone() {
+        if time() >= deadline {
+            confirmed = false;
+            break;
+        }
+        confirmed &= kill(child).is_ok();
+    }
+    for child in children {
+        let remaining = deadline.saturating_sub(time());
+        confirmed &= remaining > 1 && wait_timeout(Some(child), remaining - 1).is_ok();
+    }
+    for cell in cells {
+        confirmed &= close(cell.raw()).is_ok();
+    }
+    Err(if confirmed {
+        phase
+    } else {
+        "readiness cleanup unconfirmed"
+    })
+}
+
 fn abort_controls(
     start: MultiStart<'_>,
     baseline: absd_abi::syscall::ResourceCensus,
@@ -84,7 +119,7 @@ fn abort_controls(
     let cell = Cell::create(4).map_err(|_| "abort cell")?;
     let anchor = actor(true, 64, cell).map_err(|_| "anchor")?;
     let anchor_pid = info(Some(anchor)).map_err(|_| "anchor identity")?.pid;
-    until(cell, 40).map_err(|_| "anchor ready")?;
+    require_ready(cell, 40, "anchor ready", [anchor].into_iter(), &[cell])?;
     kill(anchor).map_err(|_| "anchor kill")?;
     wait_timeout(Some(anchor), 1000).map_err(|_| "anchor reap")?;
     set(cell, 4).map_err(|_| "abort cell reset")?;
@@ -335,7 +370,7 @@ fn run(start: MultiStart<'_>) -> Result<(), &'static str> {
             }
             .map_err(|_| "cycle admission")?;
             if role == 4 {
-                until(cell, 40).map_err(|_| "cycle ready")?;
+                require_ready(cell, 40, "cycle ready", [child].into_iter(), &[cell])?;
                 kill(child).map_err(|_| "cycle kill")?;
             }
             let outcome = wait_timeout(Some(child), 1000).map_err(|_| "cycle wait")?;
@@ -367,9 +402,9 @@ fn run(start: MultiStart<'_>) -> Result<(), &'static str> {
     let ac = Cell::create(1).map_err(|_| "A cell")?;
     let bc = Cell::create(2).map_err(|_| "B cell")?;
     let a = actor(protected, 640, ac).map_err(|_| "A spawn")?;
-    until(ac, 10).map_err(|_| "A ready")?;
+    require_ready(ac, 10, "A ready", [a].into_iter(), &[ac, bc])?;
     let b = actor(false, 0, bc).map_err(|_| "B spawn")?;
-    until(bc, 20).map_err(|_| "B initial ready")?;
+    require_ready(bc, 20, "B initial ready", [a, b].into_iter(), &[ac, bc])?;
     let mut fillers = [None; absd_abi::syscall::MAX_PROCESS_SLOTS];
     let mut filler_count = 0;
     loop {
@@ -397,7 +432,13 @@ fn run(start: MultiStart<'_>) -> Result<(), &'static str> {
     }
     cprintln!(start.console,"SLOT PRESSURE OK occupied={} fillers={} refusal=-11 existing_commitments_preconstructed=true",absd_abi::syscall::MAX_PROCESS_SLOTS,filler_count).map_err(|_|"slot output")?;
     set(bc, 200).map_err(|_| "B exhaustion go")?;
-    until(bc, 21).map_err(|_| "B exhaustion")?;
+    require_ready(
+        bc,
+        21,
+        "B exhaustion",
+        [a, b].into_iter().chain(fillers.into_iter().flatten()),
+        &[ac, bc],
+    )?;
     let breport = bc.read().map_err(|_| "B report")?.1;
     let bpages = (breport >> 16) & 0xffff_ffff;
     let competing_admit = (breport >> 48) as u16 as i16 as i64;
@@ -451,7 +492,13 @@ fn run(start: MultiStart<'_>) -> Result<(), &'static str> {
         }
     }
     set(ac, 100).map_err(|_| "A go")?;
-    until(ac, if protected { 11 } else { 12 }).map_err(|_| "A result")?;
+    require_ready(
+        ac,
+        if protected { 11 } else { 12 },
+        "A result",
+        [a, b].into_iter().chain(fillers.into_iter().flatten()),
+        &[ac, bc],
+    )?;
     if protected {
         cprintln!(start.console,"A CAPACITY OK total=640 used=640 pages=512 stack_descent=12 recycle=512 cap_refusal=-12").map_err(|_|"A output")?;
     } else {
@@ -487,7 +534,16 @@ fn run(start: MultiStart<'_>) -> Result<(), &'static str> {
         return Err("filler outcome");
     }
     set(bc, 220).map_err(|_| "B reexhaust go")?;
-    until(bc, 22).map_err(|_| "B reexhaust")?;
+    require_ready(
+        bc,
+        22,
+        "B reexhaust",
+        [Some(b), protected.then_some(a)]
+            .into_iter()
+            .chain(fillers)
+            .flatten(),
+        &[ac, bc],
+    )?;
     cprintln!(
         start.console,
         "B REEXHAUSTED pages={} refusal=-12 retries=3 returned_slot_reused=false",

@@ -108,7 +108,7 @@ class Verdict(unittest.TestCase):
     def test_table_names_live_cfg_sites(self):
         sources = "\n".join(path.read_text(errors="replace") for path in (ROOT / "src").rglob("*.rs"))
         expected = script().EXPECTED
-        self.assertEqual(len(expected), 70)
+        self.assertEqual(len(expected), 339)
         for name, tests in expected.items():
             with self.subTest(mutant=name):
                 self.assertTrue(tests, f"{name} names no expected test")

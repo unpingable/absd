@@ -14,21 +14,23 @@ edition = "2024"
 autobins = false
 
 [features]
-default = ["smoltcp"]
-# The reference engine in absd-net (absd_net::Stack over smoltcp), which the
-# NIC holder opens unless `native-netstack` is selected. A build with
-# `--no-default-features --features native-netstack` links no smoltcp
-# (#156 N4); scripts/build-ssh.sh names this feature explicitly.
-smoltcp = ["absd-net/smoltcp"]
+default = ["native-netstack", "ssh"]
+# Provisions SSH host keys and the /ssh control mount in absd-fsd.
+ssh = ["absd-served-core/ssh", "absd-fsd/ssh", "absd-runtime/ssh"]
+no-ssh = ["absd-served-core/no-ssh", "absd-fsd/no-ssh", "absd-runtime/no-ssh"]
 # Only the dedicated clone-construction file server enables this mode.
 regenerate-host-key = []
-# Private #96 experiment, off by default: sshd may pass its boot playback
-# grant to one direct `/bin/doomgeneric` child (runtime/src/playback_grant.rs).
-native-pcm-delegate = ["absd-runtime/native-pcm-delegate"]
-# #156 N2, off by default: sshd's NIC holder opens the ABSD-written engine
-# (absd-netstack's NativeStack) instead of absd_net::Stack (smoltcp). The
-# default build never names absd-netstack.
-native-netstack = ["dep:absd-netstack"]
+# The installed worker uses the native engine. Match scripts/build-ssh.sh.
+native-netstack = ["dep:absd-netstack", "absd-served-core/native-netstack"]
+# #384 native plan, qualification images only: lets the build force an
+# unreconcilable CONTROL fence on the worker's settlement reads
+# (ABSD_SSHD_FORCE_FENCE). Production builds must not enable it;
+# scripts/check-sshd-fault.py and served_kernel.py refuse its marker.
+fault-qualification = ["absd-runtime/fault-qualification"]
+
+[[bin]]
+name = "ssh-transport"
+path = "src/transport_main.rs"
 
 [[bin]]
 name = "sshd"
@@ -46,12 +48,14 @@ name = "absd-fsd"
 path = "src/fsd_main.rs"
 
 [dependencies]
-absd-fsd = { path = "tree/fsd" }
+zeroize = { version = "1.9", default-features = false }
+absd-served-core = { path = "../served-core", default-features = false }
+absd-fsd = { path = "../tree/fsd", default-features = false }
 # The host key and authorized_keys rules, shared with absd-enroll.
 absd-ssh-keys = { path = "keys" }
 # The tty line discipline, paste, plain-input and keyboard components (their
 # own workspace and lock: ssh/terminal/).
-absd-terminal = { path = "terminal" }
+absd-terminal = { path = "../tree/terminal" }
 # `std` selects sunset's alloc-owned buffers, longer usernames and ML-KEM.
 sunset = { version = "=0.6.0", default-features = false, features = ["std"] }
 # The versions sunset itself resolves (host key seed from the system RNG,
@@ -72,31 +76,27 @@ libc = "0.2"
 # symbol and the code laid out from them) instead of absolutely:
 # the programs do not depend on where the tree is checked out (N3).
 [target.'cfg(target_os = "absd")'.dependencies]
-absd-runtime = { path = "tree/runtime" }
-# TCP/IP over the kernel NIC, in this process (sshd owns the NIC): the
-# contract always, the smoltcp engine with the `smoltcp` feature.
-absd-net = { path = "tree/net", default-features = false }
+absd-runtime = { path = "../tree/runtime" }
+# TCP/IP over the kernel NIC, in this process (sshd owns the NIC).
+absd-net = { path = "../tree/net", default-features = false }
 # The ABSD-written engine, only with the `native-netstack` feature.
-absd-netstack = { path = "tree/netstack", optional = true }
+absd-netstack = { path = "../tree/netstack", optional = true }
 # The file server's protocol and dispatcher (sshd binds slots; absd-fsd serves).
-absd-fs = { path = "tree/fs" }
+absd-fs = { path = "../tree/fs" }
 # The compiled release identity the file server checks the selected
 # release record against (docs/RELEASE.md).
-absd-release = { path = "tree/release" }
+absd-release = { path = "../tree/release" }
 
 [dev-dependencies]
+absd-net = { path = "../tree/net", default-features = false }
 # Existing local components compose the real shell, owner and FSD in host tests.
 absd-sh = { path = "../sh" }
-absd-fs = { path = "tree/fs" }
-# Existing locked Stack used by the normal configuration/issuer controls.
-absd-net = { path = "tree/net" }
+absd-fs = { path = "../tree/fs" }
 # Admission and serving over the ABSD-written engine as well (host tests).
-absd-netstack = { path = "tree/netstack" }
+absd-netstack = { path = "../tree/netstack" }
 
 [patch.crates-io]
-sunset = { path = "tree/sunset" }
-# absd-net's smoltcp with patches/smoltcp-0.14-absd-isn.patch (scripts/stage-smoltcp.sh).
-smoltcp = { path = "tree/smoltcp" }
+sunset = { path = "../tree/sunset" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("absd"))'] }
@@ -110,7 +110,7 @@ members = ["enroll", "keys"]
 default-members = [".", "enroll", "keys"]
 # The terminal components need nothing staged; they keep their own
 # workspace and lock so that they build and test alone.
-exclude = ["terminal", "tree/target/absd-utils-source"]
+exclude = ["terminal", "../tree/target/absd-utils-source"]
 
 [profile.release]
 panic = "abort"

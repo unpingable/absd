@@ -19,6 +19,9 @@ pub struct Trace {
 }
 pub const NAMES: [&str; 4] = ["bad-checksum", "short-icmp", "wrong-code", "wrong-peer"];
 pub fn literal(name: &str) -> Vec<u8> {
+    #[cfg(not(test))]
+    let text = include_str!("../fixtures/native-ipv6-echo-responder/boundary-v2.txt");
+    #[cfg(test)]
     let text = include_str!("../fixtures/native-ipv6-echo-responder/boundary-v1.txt");
     let hex = text
         .lines()

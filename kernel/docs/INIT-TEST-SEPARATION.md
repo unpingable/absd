@@ -3,6 +3,11 @@
 Current test-init identity is `ABSD_INIT_SCENARIO_TEST_V7`, admitting modes
 2, 10, 11, 12, 13, 14, 16 and 17 only. Earlier slice sections below describe their
 own predecessors and identities; V6 and older test-init artifacts now refuse.
+The kernel also carries `ABSD_TEST_SCENARIOS_V7` in its allocated read-only
+`.absd_test_scenarios` section only with the `test-init` feature. Optional SSH
+supervision carries `ABSD_SSH_TRANSPORT_V1` in `.absd_ssh_profile` only when a
+transport is selected. These linked sections identify the artifacts; output
+strings and embedded operator documentation do not.
 
 Historical first-slice map at kernel ac565a5935ddcde5fd1a46d597f494efe29e9b6d, platform 9a8237a6154b8e6935e2edd0c252634b3294221e. The x86 kernel build.rs invokes scripts/build-user.sh; src/user_program.rs slot 0 embeds init. src/main.rs selects the argument and scheduler validation mode. At that predecessor, every row below entered user/src/bin/init.rs::main; child images remain separate processes. ARM has its separate build path.
 
@@ -731,7 +736,7 @@ gating it is #188.
   paths are unchanged and run natively.
 
 Not established here: native execution of any of the above, which needs
-QEMU on servo; Igner or other physical runs; and removal of the suite programs
+QEMU on a build host; physical runs; and removal of the suite programs
 from the production catalog. The production shell still lists them.
 
 ## Kernel suite verdict: #188 slice 0

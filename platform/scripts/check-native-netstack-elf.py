@@ -5,7 +5,7 @@
 Trust model. This is an accident guard, not an integrity proof. It stops
 a native-engine sshd that did not come out of the guarded build path
 (build-native-netstack-sshd.sh) from being booted as if it had: a direct
-`cargo build --features native-netstack` with the default features on, an
+`cargo build --features smoltcp` with the default features on, an
 ELF left over from another head, a deck that copies the wrong file. It is
 non-adversarial: whoever can write a provenance record can also replace
 the ELF, so nothing here resists someone who means to get past it, and no
@@ -18,7 +18,8 @@ checks carry that guard to the artifact a consumer boots:
   content     native: no "smoltcp" byte string anywhere (crate symbols are
               v0-mangled `7smoltcp`, panic locations name the registry
               path), at least one `absd_netstack` symbol and the boot line
-              "SSH NET ENGINE absd-netstack". default: smoltcp present, no
+              "SSH NET ENGINE absd-netstack". Historical "default" comparator:
+              smoltcp present, no
               `absd_netstack`, no engine line.
   provenance  native only: ELF.provenance beside the ELF (or --provenance
               FILE) names this ELF's sha256 and the guarded tree
@@ -29,15 +30,18 @@ checks carry that guard to the artifact a consumer boots:
               native-only binary; what differs is the build path.
 
 The writer takes a platform root, not an ELF: it re-derives what it
-records. From ROOT/ssh's Cargo outputs it finds the sshd ELF Cargo last
-uplifted, the build unit that produced those bytes (deps/sshd-H, same
-bytes) and that unit's resolved feature set (.fingerprint/absd-sshd-H);
+records. The ABSD worker is built in ROOT/served (the SSH server is its
+`ssh` frontend feature; ROOT/ssh's own `sshd` binary is the Linux
+reference and does not run on ABSD). From ROOT/served's Cargo outputs it
+finds the worker ELF Cargo last uplifted, the build unit that produced
+those bytes (deps/absd_served-H, same bytes) and that unit's resolved
+feature set (.fingerprint/absd-served-H);
 it refuses unless that set is exactly the guarded one and the ABSD-target
 `cargo tree` of exactly that set has smoltcp=0 and absd-netstack=1. Only
 then does it copy the ELF to ROOT/sshd-netstack.elf and write the record.
 So invoking the writer after a two-engine build refuses (self-test, with
 a mutant that removes the re-check; and the real control in the lane's
-n4-r3 controls). build-native-netstack-sshd.sh is its only caller.
+n4-r3 controls). Both SSH build scripts use this writer.
 
   check-native-netstack-elf.py [--role native|default] [--content-only]
                                [--provenance FILE] ELF...
@@ -67,16 +71,18 @@ import tempfile
 
 ENGINE_LINE = b"SSH NET ENGINE absd-netstack"
 # build-native-netstack-sshd.sh's features, as Cargo resolves them for the
-# absd-sshd unit (no "default", no "smoltcp").
-GUARDED_FEATURES = ["native-netstack"]
+# absd-served unit (no "default", no "smoltcp").
+GUARDED_FEATURES = ["dhcpv4", "native-netstack", "ssh"]
+WORKSPACE, PACKAGE, BINARY = "served", "absd-served", "absd-served"
+UNIT = BINARY.replace("-", "_")   # Cargo's deps/ file stem
 TARGET = "x86_64-unknown-absd"
 PROVENANCE = re.compile(r"(?m)^ABSD SSH sshd-netstack PROVENANCE tree smoltcp=0 absd-netstack=1 "
-                        r"features=--no-default-features,native-netstack sha256=([0-9a-f]{64})$")
+                        r"features=--no-default-features,native-netstack,ssh,dhcpv4 sha256=([0-9a-f]{64})$")
 
 
 def provenance_line(sha256):
     return ("ABSD SSH sshd-netstack PROVENANCE tree smoltcp=0 absd-netstack=1 "
-            f"features=--no-default-features,native-netstack sha256={sha256}")
+            f"features=--no-default-features,native-netstack,ssh,dhcpv4 sha256={sha256}")
 
 
 def census(data):
@@ -107,7 +113,7 @@ def provenance_refusal(data, record):
     """None when `record` (text or None) is the guarded build's record for
     exactly these bytes, else why not."""
     if record is None:
-        return "no provenance record (not built by build-native-netstack-sshd.sh)"
+        return "no provenance record (missing guarded build receipt)"
     found = PROVENANCE.findall(record)
     if len(found) != 1:
         return "provenance record malformed or not the guarded tree"
@@ -151,7 +157,7 @@ def boot_check(path):
 
 
 def cargo_tree(root, features):
-    """The resolved ABSD-target normal-edge packages of absd-sshd built with
+    """The resolved ABSD-target normal-edge packages of absd-served built with
     `--no-default-features --features FEATURES`: the query
     build-native-netstack-sshd.sh guards with, as a set of names (None when
     Cargo fails: the caller refuses)."""
@@ -164,27 +170,27 @@ def cargo_tree(root, features):
                RUST_TARGET_PATH=str(root / "targets"))
     cmd = ["cargo", "+1.95.0", "tree", "--offline", "--locked", "--target", TARGET, "-e", "normal",
            "--no-default-features", *(["--features", ",".join(features)] if features else []),
-           "-p", "absd-sshd", "--prefix", "none"]
-    out = subprocess.run(cmd, cwd=root / "ssh", env=env, capture_output=True, text=True)
+           "-p", PACKAGE, "--prefix", "none"]
+    out = subprocess.run(cmd, cwd=root / WORKSPACE, env=env, capture_output=True, text=True)
     if out.returncode != 0:
         return None
     return {line.split()[0] for line in out.stdout.splitlines() if line.strip()}
 
 
-def built_artifact(root):
+def built_artifact(target):
     """(ELF path, the producing unit's resolved features) for the sshd Cargo
-    last uplifted under ROOT/ssh/target, or a refusal string."""
-    release = root / "ssh" / "target" / TARGET / "release"
-    elf = release / "sshd"
+    last uplifted under the selected target directory, or a refusal string."""
+    release = target / TARGET / "release"
+    elf = release / BINARY
     if not elf.is_file():
         return f"no Cargo output {elf}"
     data = elf.read_bytes()
-    units = [d for d in sorted((release / "deps").glob("sshd-*"))
+    units = [d for d in sorted((release / "deps").glob(f"{UNIT}-*"))
              if d.suffix != ".d" and d.is_file() and d.read_bytes() == data]
     if len(units) != 1:
         return f"{elf} is not exactly one Cargo build unit's output ({len(units)} match)"
     unit = units[0].name.split("-", 1)[1]
-    record = release / ".fingerprint" / f"absd-sshd-{unit}" / "bin-sshd.json"
+    record = release / ".fingerprint" / f"{PACKAGE}-{unit}" / f"bin-{BINARY}.json"
     try:
         features = json.loads(json.loads(record.read_text())["features"])
     except (OSError, ValueError, KeyError, TypeError):
@@ -207,16 +213,26 @@ def build_refusal(root, features, tree):
     return None
 
 
-def write_provenance(root, tree=cargo_tree):
-    """Copy the guarded build's ELF to ROOT/sshd-netstack.elf and write its
+def write_provenance(root, tree=cargo_tree, *, controls=None):
+    """Copy the guarded build's ELF to its role-specific output and write its
     record, or raise SystemExit and leave neither (any earlier pair is
     removed first)."""
     root = pathlib.Path(root).resolve()
-    out = root / "sshd-netstack.elf"
+    if controls is None:
+        target = root / WORKSPACE / "target"
+        out = root / "sshd-netstack.elf"
+    else:
+        if controls not in (".contain-build", ".fence-build"):
+            raise SystemExit("unknown qualification directory")
+        directory = root / controls
+        target = directory / "target-ssh"
+        if target.resolve() != target:
+            raise SystemExit("redirected qualification build")
+        out = directory / "sshd-controls.elf"
     record = out.with_name(out.name + ".provenance")
     for stale in (out, record):
         stale.unlink(missing_ok=True)
-    found = built_artifact(root)
+    found = built_artifact(target)
     why = found if isinstance(found, str) else None
     if not why:
         elf, features = found
@@ -254,6 +270,33 @@ def self_test():
                "two records": good + good, "empty": ""}
     for label, record in records.items():
         require(provenance_refusal(native, record), f"provenance: {label} refused")
+    # A controls build cannot borrow the stock unit or replace its output.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = fake_root(pathlib.Path(tmp), native, GUARDED_FEATURES)
+        write_provenance(root, fake_tree)
+        stock = root / "sshd-netstack.elf"
+        directory = root / ".contain-build"
+        controls = directory / "sshd-controls.elf"
+        directory.mkdir()
+        try:
+            write_provenance(root, fake_tree, controls=".contain-build")
+            require(False, "missing controls unit accepted")
+        except SystemExit as exc:
+            require("no Cargo output" in str(exc), "missing controls unit")
+        other = native + b"controls"
+        fake_root(directory, other, GUARDED_FEATURES)
+        (directory / WORKSPACE / "target").rename(directory / "target-ssh")
+        write_provenance(root, fake_tree, controls=".contain-build")
+        require(stock.read_bytes() == native and controls.read_bytes() == other, "separate outputs")
+        boot_check(stock)
+        boot_check(controls)
+        controls.write_bytes(native)
+        try:
+            boot_check(controls)
+        except SystemExit:
+            pass
+        else:
+            require(False, "substituted controls worker accepted")
     writer = writer_cases(native, default)
     killed = writer_mutants(native)
     booted = boot_cases(native, default)
@@ -261,27 +304,27 @@ def self_test():
           f"writer_refused={writer} writer_mutants_killed={len(killed)} boot_cases={booted}")
 
 
-COMBINED = ["default", "native-netstack", "smoltcp"]   # Cargo's set for `--features native-netstack`
+COMBINED = ["default", "native-netstack", "smoltcp", "ssh"]   # Cargo's set for `--features smoltcp`
 
 
 def fake_tree(root, features):
     """Cargo's resolution as the n4-r2 control found it: smoltcp is in the
     tree whenever the default or smoltcp feature is on."""
-    return {"absd-sshd", "absd-net", "absd-netstack"} | \
+    return {PACKAGE, "absd-sshd", "absd-net", "absd-netstack"} | \
         ({"smoltcp"} if {"default", "smoltcp"} & set(features) else set())
 
 
 def fake_root(base, elf, features, unit="0123456789abcdef", uplift=True):
     """ROOT/ssh/target as Cargo leaves it after one sshd build."""
-    release = base / "ssh" / "target" / TARGET / "release"
+    release = base / WORKSPACE / "target" / TARGET / "release"
     (release / "deps").mkdir(parents=True)
-    (release / "deps" / f"sshd-{unit}").write_bytes(elf)
-    (release / "deps" / f"sshd-{unit}.d").write_text("sshd: src/main.rs\n")
+    (release / "deps" / f"{UNIT}-{unit}").write_bytes(elf)
+    (release / "deps" / f"{UNIT}-{unit}.d").write_text(f"{UNIT}: src/main.rs\n")
     if uplift:
-        (release / "sshd").write_bytes(elf)
-    fp = release / ".fingerprint" / f"absd-sshd-{unit}"
+        (release / BINARY).write_bytes(elf)
+    fp = release / ".fingerprint" / f"{PACKAGE}-{unit}"
     fp.mkdir(parents=True)
-    (fp / "bin-sshd.json").write_text(json.dumps({"features": json.dumps(features)}))
+    (fp / f"bin-{BINARY}.json").write_text(json.dumps({"features": json.dumps(features)}))
     return base
 
 
@@ -310,6 +353,7 @@ def writer_cases(native, default):
     # The negative test (Kimi n4-r3): the two-engine build's ELF has the
     # native content, and invoking the writer on it must not produce a pass.
     refused = {"two-engine build (Cargo's features)": (native, COMBINED, fake_tree, {}),
+               "DHCP omitted": (native, ["native-netstack", "ssh"], fake_tree, {}),
                "smoltcp feature on, defaults off": (native, ["native-netstack", "smoltcp"], fake_tree, {}),
                "guarded features but tree has smoltcp": (native, GUARDED_FEATURES,
                                                          lambda r, f: fake_tree(r, f) | {"smoltcp"}, {}),
@@ -324,7 +368,7 @@ def writer_cases(native, default):
     with tempfile.TemporaryDirectory() as tmp:
         root = fake_root(pathlib.Path(tmp), native, GUARDED_FEATURES)
         # An ELF put where Cargo's output goes by hand is no build unit's.
-        (root / "ssh" / "target" / TARGET / "release" / "sshd").write_bytes(native + b"\0")
+        (root / WORKSPACE / "target" / TARGET / "release" / BINARY).write_bytes(native + b"\0")
         (root / "sshd-netstack.elf").write_bytes(native)
         (root / "sshd-netstack.elf.provenance").write_text(provenance_line(hashlib.sha256(native).hexdigest()))
         try:
@@ -390,6 +434,8 @@ def boot_cases(native, default):
 def main(argv):
     if argv == ["--self-test"]:
         return self_test()
+    if len(argv) == 3 and argv[0] == "--write-controls":
+        return print(write_provenance(argv[1], controls=argv[2]))
     if len(argv) == 2 and argv[0] == "--write-provenance":
         return print(write_provenance(argv[1]))
     if len(argv) >= 2 and argv[0] == "--boot":

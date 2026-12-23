@@ -1,9 +1,8 @@
 //! ABSD-written IPv4/UDP protocol engine (absd-coord #156, N0+N1).
 //!
 //! The kernel moves Ethernet frames; this crate is the protocol code that
-//! runs in the one process holding the NIC. It is an alternative to the
-//! smoltcp-based `absd_net::Stack`, selected by explicit construction
-//! ([`adapter::NativeStack::open`]); `Stack` remains the default everywhere.
+//! runs in the NIC owner. The installed workers open NativeStack.
+//! The historical engine is available only to a separate comparison run.
 //!
 //! Layers, bottom up:
 //!
@@ -34,6 +33,8 @@ extern crate std;
 
 pub mod adapter;
 pub mod arp;
+pub mod echo;
+pub mod echo6;
 pub mod engine;
 pub mod route;
 pub mod secret;
@@ -87,8 +88,8 @@ pub struct Limits {
     /// listeners. A TIME-WAIT connection is reclaimed when the table is full.
     pub tcp_connections: usize,
     pub tcp_listeners: usize,
-    /// Per-connection receive and send buffers. No window scaling: the
-    /// receive buffer is at most 65,535 bytes.
+    /// Per-connection receive and send buffers. The receive buffer is at
+    /// most 65,535 bytes and one-bit window scaling may advertise it.
     pub tcp_rx_buffer: usize,
     pub tcp_tx_buffer: usize,
     /// TIME-WAIT lasts this long (2 MSL).

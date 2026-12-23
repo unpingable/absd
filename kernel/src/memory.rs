@@ -232,6 +232,15 @@ pub struct FrameAllocator {
     exhausted: Option<(u32, usize, usize)>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct PayerFrames {
+    pub pid: u32,
+    pub slot: u32,
+    pub frames: u64,
+    pub user: u32,
+    pub shared: u32,
+}
+
 /// E24 measurement only: one watched reservation's admission-time and peak
 /// ownership. Updated by the allocator; printed by the kernel binary.
 #[cfg(feature = "e24-init-census")]
@@ -638,6 +647,35 @@ impl FrameAllocator {
             .count()
     }
 
+    /// Count the selected, PID-sorted payers in one pass over actual tags.
+    /// A zero entry means there is no present frame tagged to that payer.
+    pub fn count_payer_frames(&self, payers: &mut [PayerFrames]) {
+        let mut previous = None;
+        let mut index = None;
+        for &tag in &self.tags[..self.high_water] {
+            let Some(owner) = FrameOwner::decode(tag) else {
+                continue;
+            };
+            let Some(pid) = owner.pid() else {
+                continue;
+            };
+            if previous != Some(pid) {
+                index = payers.binary_search_by_key(&pid, |payer| payer.pid).ok();
+                previous = Some(pid);
+            }
+            if let Some(index) = index {
+                let payer = &mut payers[index];
+                payer.frames += 1;
+                match owner {
+                    FrameOwner::UserPage(_) => payer.user += 1,
+                    #[cfg(feature = "memory-object-experiment")]
+                    FrameOwner::SharedPage(_) => payer.shared += 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+
     /// Final ownership check after the caller returned a process's frames.
     /// Keep the independent tag scan, and use the same pass to exclude a
     /// reclaimed high-memory tail from later ownership/admission scans.
@@ -692,6 +730,17 @@ impl FrameAllocator {
 
     /// Allocates `count` physically consecutive frames, all tagged `owner`.
     pub fn allocate_contiguous(&mut self, count: usize, owner: FrameOwner) -> Option<Frame> {
+        self.allocate_contiguous_below(count, owner, self.tracked_limit())
+    }
+
+    /// Allocates consecutive frames entirely below the exclusive physical
+    /// ceiling, for callers that can address only part of the tracked RAM.
+    pub fn allocate_contiguous_below(
+        &mut self,
+        count: usize,
+        owner: FrameOwner,
+        ceiling: u64,
+    ) -> Option<Frame> {
         let tag = owner.encode()?;
         if count == 0 || count > self.free_frames {
             return None;
@@ -720,13 +769,15 @@ impl FrameAllocator {
         }
         // The hint may name a reserved or occupied prefix. Skip that prefix
         // once; retain the first short free fragment for smaller requests.
-        while self.hint < self.tags.len() && self.tags[self.hint] >> TAG_SHIFT != STATE_FREE {
+        let limit =
+            (ceiling.min(self.tracked_limit()).saturating_sub(self.base) / PAGE_SIZE) as usize;
+        while self.hint < limit && self.tags[self.hint] >> TAG_SHIFT != STATE_FREE {
             self.hint += 1;
         }
         let mut run_start = self.hint;
         let mut run = 0;
         let mut index = self.hint;
-        while index < self.tags.len() {
+        while index < limit {
             if self.tags[index] >> TAG_SHIFT == STATE_FREE {
                 if run == 0 {
                     run_start = index;
@@ -1218,6 +1269,90 @@ mod tests {
     use std::boxed::Box;
 
     #[test]
+    fn payer_snapshot_counts_actual_tags_and_reclamation() {
+        let mut frames = Box::new(FrameAllocator::new());
+        frames.add_usable(PAGE_SIZE, 32 * PAGE_SIZE);
+        let user = frames.allocate(FrameOwner::UserPage(3)).unwrap();
+        frames.allocate(FrameOwner::PageTable(3)).unwrap();
+        frames.allocate(FrameOwner::KernelStack(5)).unwrap();
+        frames.allocate(FrameOwner::Kernel).unwrap();
+        frames.allocate(FrameOwner::UserPage(7)).unwrap();
+        let mut payers = [
+            PayerFrames {
+                pid: 3,
+                ..PayerFrames::default()
+            },
+            PayerFrames {
+                pid: 5,
+                ..PayerFrames::default()
+            },
+        ];
+        frames.count_payer_frames(&mut payers);
+        assert_eq!(payers.map(|payer| payer.frames), [2, 1]);
+        assert_eq!(payers.map(|payer| payer.user), [1, 0]);
+        assert_eq!(payers.map(|payer| payer.shared), [0, 0]);
+        frames.free(user, FrameOwner::UserPage(3)).unwrap();
+        #[cfg(feature = "memory-object-experiment")]
+        {
+            let shared = frames.allocate(FrameOwner::SharedPage(3)).unwrap();
+            frames.recharge_shared(1, 3, 5, |_| shared).unwrap();
+        }
+        for payer in &mut payers {
+            *payer = PayerFrames {
+                pid: payer.pid,
+                ..PayerFrames::default()
+            };
+        }
+        frames.count_payer_frames(&mut payers);
+        assert_eq!(payers[0].frames, 1);
+        let expected = 1 + u64::from(cfg!(feature = "memory-object-experiment"));
+        assert_eq!(payers[1].frames, expected);
+        assert_eq!(payers.map(|payer| payer.user), [0, 0]);
+        assert_eq!(
+            payers[1].shared,
+            u32::from(cfg!(feature = "memory-object-experiment"))
+        );
+    }
+
+    #[test]
+    #[ignore = "run explicitly with --release for #162 host cost measurement"]
+    fn payer_snapshot_full_tag_table_cost() {
+        use std::{hint::black_box, time::Instant};
+
+        const RUNS: u32 = 512;
+        const PAYERS: usize = 256;
+        let mut frames = Box::new(FrameAllocator::new());
+        frames.high_water = MAX_TRACKED_FRAMES;
+        for (i, tag) in frames.tags.iter_mut().enumerate() {
+            *tag = FrameOwner::UserPage((i % PAYERS + 1) as u32)
+                .encode()
+                .unwrap();
+        }
+        let mut selected = [PayerFrames::default(); PAYERS];
+        let start = Instant::now();
+        for _ in 0..RUNS {
+            for (i, payer) in selected.iter_mut().enumerate() {
+                *payer = PayerFrames {
+                    pid: (PAYERS - i) as u32,
+                    slot: i as u32,
+                    ..PayerFrames::default()
+                };
+            }
+            selected.sort_unstable_by_key(|p| p.pid);
+            black_box(&frames).count_payer_frames(black_box(&mut selected));
+            assert_eq!(
+                black_box(&selected).iter().map(|p| p.frames).sum::<u64>(),
+                MAX_TRACKED_FRAMES as u64
+            );
+        }
+        let elapsed = start.elapsed();
+        std::println!(
+            "payer scan runs={RUNS} tags={MAX_TRACKED_FRAMES} payers={PAYERS} total={elapsed:?} mean={:?}",
+            elapsed / RUNS
+        );
+    }
+
+    #[test]
     fn nonzero_physical_window_preserves_bounds_and_ownership() {
         let base = 0x4000_0000;
         let mut frames = Box::new(FrameAllocator::with_base(base));
@@ -1416,6 +1551,29 @@ mod tests {
         }
         assert_eq!(frames.peak_allocated(), 3);
         assert_eq!(frames.allocated_frames(), 0);
+    }
+
+    #[test]
+    fn contiguous_run_must_fit_entirely_below_ceiling() {
+        let mut frames = allocator();
+        let base = 0x100000;
+        frames.add_usable(base, base + 4 * PAGE_SIZE);
+        let owner = FrameOwner::Kernel;
+
+        assert_eq!(
+            frames.allocate_contiguous_below(2, owner, base + 2 * PAGE_SIZE - 1),
+            None
+        );
+        assert_eq!(frames.free_frames(), 4);
+        assert_eq!(frames.allocated_frames(), 0);
+        assert_eq!(
+            frames.allocate_contiguous_below(2, owner, base + 2 * PAGE_SIZE),
+            Some(Frame(base))
+        );
+        assert_eq!(
+            frames.allocate_contiguous(2, owner),
+            Some(Frame(base + 2 * PAGE_SIZE))
+        );
     }
 
     #[test]

@@ -1,11 +1,9 @@
 #![feature(restricted_std)]
 //! Dedicated boot only. Static SSH/operator configuration does not invoke this.
-use absd_net::datagram::channel::KernelPipe;
-use absd_net::{
-    NicLink,
-    dhcp::{Owner, Policy},
+use absd_net::datagram::{
+    Address, Grant,
+    channel::{Channel, KernelPipe},
 };
-
 #[path = "dhcp_service_probe/lifecycle.rs"]
 mod lifecycle;
 use absd_runtime::{
@@ -71,19 +69,18 @@ impl Drop for Child {
 }
 fn run() -> Result<(), String> {
     absd_runtime::link_anchor();
-    let nic = NicLink::from_startup().map_err(|e| format!("NIC {e:?}"))?;
-    let mut owner = Owner::acquire(nic, Policy::fixture()).map_err(|e| format!("acquire {e:?}"))?;
-    let lease = owner.lease();
-    println!(
-        "DHCP ACTIVE address=192.0.2.100/24 router=192.0.2.1 resolver=192.0.2.1 xid={} request_ms={} renew_ms={} rebind_ms={} expires_ms={} stop_ms={}",
-        lease.xid,
-        lease.request_ms,
-        lease.renew_ms,
-        lease.rebind_ms,
-        lease.expires_ms,
-        owner.stop_ms()
-    );
-    let mut channel = owner.dns_channel().map_err(|e| format!("grant {e:?}"))?;
+    let (mut stack, binding, lease) = lifecycle::acquire()?;
+    let until = absd_runtime::boot_millis()
+        .saturating_add(8_000)
+        .min(lease.expires_ms);
+    let grant = Grant {
+        local_port: absd_net::dhcp::DNS_LOCAL_PORT,
+        peer: Address {
+            ip: binding.resolver.ok_or("missing resolver")?,
+            port: 53,
+        },
+    };
+    let mut channel = Channel::grant(&mut stack, grant).map_err(|e| format!("grant {e:?}"))?;
     let (child_in, parent_out) = pipe()?;
     let (parent_in, child_out) = pipe()?;
     let (result_in, result_out) = pipe()?;
@@ -136,9 +133,11 @@ fn run() -> Result<(), String> {
     core::mem::forget((parent_in, parent_out));
     let mut output = Vec::new();
     loop {
-        let live = owner
-            .poll(&mut channel, &mut pipe)
-            .map_err(|e| format!("lease {e:?}"))?;
+        lifecycle::step(&mut stack)?;
+        if stack.ipv4_binding() != binding || absd_runtime::boot_millis() >= until {
+            return Err("DNS grant no longer applicable".into());
+        }
+        let live = channel.poll(&mut stack, &mut pipe);
         let mut bytes = [0; 256];
         match absd_runtime::read_within(result_in.0, &mut bytes, 1) {
             Ok(n) => {
@@ -150,8 +149,7 @@ fn run() -> Result<(), String> {
             Err(-110 | -11) => {}
             Err(e) => return Err(format!("result {e}")),
         }
-        // EOF can precede the terminal process record. The owner has already
-        // retired its entire Stack; give this exact child one bounded reap.
+        // EOF can precede the terminal process record. Allow one bounded reap.
         if let Some(result) = child.wait(if live { 1 } else { 1000 })? {
             loop {
                 match absd_runtime::read_within(result_in.0, &mut bytes, 1) {
@@ -173,17 +171,13 @@ fn run() -> Result<(), String> {
             {
                 return Err(format!("consumer {result:?}"));
             }
-            owner.retire();
-            println!(
-                "DHCP DONE child=exited owner=retired renew=unsupported rebind=unsupported refused={}",
-                owner.refused_frames()
-            );
-            return Ok(());
+            channel.revoke(&mut stack);
+            return lifecycle::retire(stack);
         }
         if !live {
             return Err("consumer channel retired before terminal result".into());
         }
-        owner.wait().map_err(|e| format!("wait {e:?}"))?;
+        stack.wait(1);
     }
 }
 fn main() -> std::process::ExitCode {

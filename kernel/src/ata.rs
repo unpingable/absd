@@ -41,12 +41,12 @@ const COMMAND_IDENTIFY: u8 = 0xec;
 /// Master drive, LBA addressing; the low nibble carries LBA bits 24..27.
 const DRIVE_MASTER_LBA: u8 = 0xe0;
 /// Device control with interrupts enabled: completion raises IRQ14, which
-/// only wakes the driver's `hlt`; the driver still polls the status.
+/// lets the driver poll status again.
 const CONTROL_IRQ: u8 = 0x00;
 /// The largest LBA28 address plus one.
 const LBA28_LIMIT: u64 = 1 << 28;
-/// Bounded polling so a wedged device becomes an error, never a hang. Each
-/// pass sleeps until an interrupt, so this is at least this many timer ticks.
+/// Bound the status polls. Between them, a cycle backstop detects loss of
+/// both the ATA interrupt and PIT tick sources.
 const POLL_LIMIT: u32 = 20_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -112,6 +112,11 @@ fn dma_probe(identity: &[u16; 256]) -> Result<Option<Dma>, BlockError> {
         {
             return Err(BlockError::Device);
         }
+    }
+    // The planner binds the emulated bus-master function only under the
+    // QEMU development profile; anywhere else the disk stays on PIO.
+    if !crate::bind::permit(dma_policy::ATA_BMIDE.owner, function) {
+        return Ok(None);
     }
     pci::claim(function, "ata-bmide").map_err(|_| BlockError::Device)?;
     crate::dma::arm_ide(function, &dma_policy::ATA_BMIDE).map_err(|_| BlockError::Device)?;
@@ -185,7 +190,9 @@ fn dma_transfer(dma: Dma, lba: u64, bytes: usize, read: bool) -> Result<(), Bloc
             };
             break;
         }
-        wait_for_interrupt(WaitSite::Ata);
+        if !wait_for_interrupt(WaitSite::Ata) {
+            break;
+        }
     }
     unsafe {
         outb(dma.base, direction);
@@ -196,7 +203,12 @@ fn dma_transfer(dma: Dma, lba: u64, bytes: usize, read: bool) -> Result<(), Bloc
         result = Err(BlockError::Device);
     }
     if result.is_err() {
-        pci::disable_dma(dma.function);
+        // Never contained (legacy IDE); through the one stop authority.
+        crate::contain::fence(
+            absd_kernel::stop_authority::Path::AtaFailure,
+            dma.function,
+            false,
+        );
         let mut found = device().ok_or(BlockError::Absent)?;
         found.failed = true;
         unsafe {
@@ -267,7 +279,9 @@ fn wait_not_busy() -> Result<u8, BlockError> {
         if status & STATUS_BSY == 0 {
             return Ok(status);
         }
-        wait_for_interrupt(WaitSite::Ata);
+        if !wait_for_interrupt(WaitSite::Ata) {
+            break;
+        }
     }
     Err(BlockError::Timeout)
 }
@@ -276,17 +290,17 @@ fn wait_not_busy() -> Result<u8, BlockError> {
 fn wait_data_request() -> Result<(), BlockError> {
     for _ in 0..POLL_LIMIT {
         let status = unsafe { inb(STATUS) };
-        if status & STATUS_BSY != 0 {
-            wait_for_interrupt(WaitSite::Ata);
-            continue;
+        if status & STATUS_BSY == 0 {
+            if status & (STATUS_ERR | STATUS_DF) != 0 {
+                return Err(BlockError::Device);
+            }
+            if status & STATUS_DRQ != 0 {
+                return Ok(());
+            }
         }
-        if status & (STATUS_ERR | STATUS_DF) != 0 {
-            return Err(BlockError::Device);
+        if !wait_for_interrupt(WaitSite::Ata) {
+            break;
         }
-        if status & STATUS_DRQ != 0 {
-            return Ok(());
-        }
-        wait_for_interrupt(WaitSite::Ata);
     }
     Err(BlockError::Timeout)
 }

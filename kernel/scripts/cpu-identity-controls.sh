@@ -15,7 +15,7 @@ for control in wrong-id alias uninitialized; do
     options="smp-user-test smp-user-preempt smp-scheduler-test cpu-identity-$control"
     printf '%s\n' "$options" > "$case_dir/options"
     printf '%s\n' 'set timeout=0' 'menuentry "CPU identity substitution" {' \
-        " multiboot2 /boot/absd-kernel $options" ' boot' '}' > "$case_dir/iso/boot/grub/grub.cfg"
+        " multiboot2 /boot/absd-kernel $options dev-vm" ' boot' '}' > "$case_dir/iso/boot/grub/grub.cfg"
     python3 -I "$boot_iso_tool" -o "$case_dir/boot.iso" "$case_dir/iso" > "$case_dir/iso.log" 2>&1
     qstatus=0
     python3 -I scripts/smp-user-qemu.py "$case_dir" -debugcon "file:$case_dir/identity-refusal.log" \

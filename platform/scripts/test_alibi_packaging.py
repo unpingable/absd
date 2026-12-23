@@ -39,6 +39,9 @@ class AlibiPackaging(unittest.TestCase):
             shutil.copytree(ROOT / 'man', root / 'man')
             shutil.copytree(ROOT / 'manpages', root / 'manpages')
             shutil.copytree(ROOT / 'target/absd-utils-source', root / 'target/absd-utils-source')
+            awk_notice = root / oi.AWK_NOTICE
+            awk_notice.parent.mkdir(parents=True)
+            shutil.copyfile(ROOT / oi.AWK_NOTICE, awk_notice)
             products = {}
             for name in oi.command_names():
                 directory = root / ('ports' if name in oi.PORTS else 'commands')
@@ -80,10 +83,13 @@ class AlibiPackaging(unittest.TestCase):
 
     def test_build_recipe_installs_canonical_binary_and_copied_alias(self):
         recipe = (ROOT / 'scripts/prepare-and-build.sh').read_text()
-        command_loop = re.search(r'^for command in (.+); do$', recipe, re.MULTILINE)
+        # One list, stripped once for each image selection.
+        self.assertIn('for command in $image_commands; do', recipe)
+        command_loop = re.search(r'^image_commands="(.+)"$', recipe, re.MULTILINE)
         self.assertIsNotNone(command_loop)
         self.assertIn('alibi', command_loop[1].split())
-        self.assertIn('cp "$root/commands/alibi" "$root/commands/why"', recipe)
+        # The alias is copied in each selection's command directory.
+        self.assertIn('cp "$1/commands/alibi" "$1/commands/why"', recipe)
         spec = importlib.util.spec_from_file_location('alibi_demand', ROOT / 'scripts/userland-demand.py')
         demand = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(demand)

@@ -10,6 +10,12 @@ ROOT = Path(__file__).resolve().parents[1]
 STUB = r'''
 extern crate self as absd_runtime;
 pub fn link_anchor() {}
+pub mod terminal {
+    pub struct Size { pub columns: u32, pub rows: u32 }
+    pub fn size() -> Option<Size> {
+        std::env::var_os("PAGER_MEASURED").map(|_| Size { columns: 100, rows: 12 })
+    }
+}
 pub mod foreground {
     #[derive(Debug)] pub enum Error { Unavailable, Other }
     #[derive(Clone, Copy, PartialEq)] pub enum DataIntent { Unused, Data }
@@ -169,6 +175,10 @@ def main():
         result = run(man, ['intro'], {'PAGER_STDOUT': 'pty', 'PAGER_KEYS': 'q'})
         expected = ''.join(f'{line}\n' for line in range(1, 21)).encode() + b'--More-- (unknown size; Space/Enter/q)\n'
         assert result.returncode == 0 and result.stdout == expected, result
+        measured = {'PAGER_STDOUT': 'pty', 'PAGER_KEYS': 'q', 'PAGER_MEASURED': '1'}
+        for result in (run(man, ['intro'], measured), run(binary, ['-'], measured, long_page.encode())):
+            expected = ''.join(f'{line}\n' for line in range(1, 11)).encode() + b'--More-- (10 lines; Space/Enter/q)\n'
+            assert result.returncode == 0 and result.stdout == expected, result
         result = run(man, ['intro'], {'PAGER_STDOUT': 'pty', 'PAGER_ACQUIRE_REFUSE': '1'})
         assert result.returncode == 1
         result = run(man, ['nosuchpage'], {'PAGER_STDOUT': 'pipe'})

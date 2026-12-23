@@ -497,7 +497,7 @@ def probe_round(r, index, nonce, slow):
     rc, _, err, s4 = r.ssh("cat >> /home/operator/u1/journal", stdin=data, timeout=slow * 4)
     steps["append"] = (rc == 0, s4, err)
     rc, out, err, s5 = r.ssh("sync -v", timeout=slow * 4)
-    commit = re.fullmatch(rb"commit (\d+)\n", out) if rc == 0 else None
+    commit = re.fullmatch(rb"commit (\d+)\nSaved to disk\.\n", out) if rc == 0 else None
     steps["sync"] = (commit is not None, s5, err)
     rc, out, err, s6 = r.ssh("cat /home/operator/u1/anchor", timeout=slow * 4)
     steps["anchor"] = (rc == 0 and sha256(out) == r.state["anchor_sha256"], s6, err)

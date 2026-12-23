@@ -1,7 +1,15 @@
 //! Bounded per-CPU queue authority. Callers serialize transactions and prove
 //! hardware departure before `depart`. No shared-address-space execution.
 use crate::process::MAX_PROCESSES;
-pub const MAX_CPUS: usize = 6;
+
+/// One bit per logical CPU in the run queue and operator lifecycle masks.
+pub const MAX_CPUS: usize = u8::BITS as usize;
+
+/// All logical CPUs, including the BSP. Widen before shifting at capacity.
+pub fn online_mask(count: usize) -> u8 {
+    assert!(count <= MAX_CPUS);
+    ((1u16 << count) - 1) as u8
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Key {
@@ -72,7 +80,7 @@ impl Queues {
             cpu < self.cpus
                 && pid != 0
                 && allowed & (1 << cpu) != 0
-                && allowed & !((1u8 << self.cpus) - 1) == 0
+                && allowed & !online_mask(self.cpus as usize) == 0
         );
         assert!(self.key(slot).is_none(), "live queue slot reused");
         assert!(
@@ -362,8 +370,8 @@ mod nway_tests {
     }
 
     #[test]
-    fn online_counts_2_4_6_accept_only_online_cpu_masks_and_transfer_each_way() {
-        for cpus in [2u8, 4, 6] {
+    fn operator_counts_accept_only_online_cpu_masks_and_transfer_each_way() {
+        for cpus in 2u8..=8 {
             let online = full_mask(cpus);
             assert!(cpus as usize <= MAX_CPUS);
             let mut q = Queues::with_cpus(cpus);

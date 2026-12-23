@@ -6,18 +6,31 @@
 .Nd inspect current NIC state and enumerated Ethernet controllers
 .Sh SYNOPSIS
 .Nm
+.Op Fl v | Fl Fl verbose
 .Sh DESCRIPTION
+On a terminal, summarize the selected controller, link, packet counts and
+any retained stop reason. Use
+.Fl v
+or
+.Fl Fl verbose
+for the full report described below. Redirected output retains the full report.
+.Pp
 Query the kernel directly for selected driver, PCI identity, MAC, current
 carrier and disabled state, acquisition ticks and receive/transmit counters.
 Enumerate Ethernet-class PCI functions, identifying the selected function
 and inactive functions whose admission state is unknown.
 No network or file-server transaction is needed to acquire these facts.
-The command never sends a packet, enables a device or clears quarantine.
+The command never sends a packet or clears quarantine.
 .Pp
 Speed, duplex and physical jack mapping remain unknown when not established.
 Carrier down does not prove a missing cable, and carrier up does not prove
 peer reachability. A failed or disabled reading never preserves an earlier
-up indication. Driver failure reasons remain in
+up indication. On supporting kernels a disabled RTL8125 reports its first stop reason
+while quarantined, even after the diagnostic log wraps.
+RxTrouble includes the decimal interrupt status and the receive check
+that stopped the device. The pre-open ISR, when present, was sampled
+before attempting to admit traffic. A cable change cannot clear quarantine.
+Additional details may remain in
 .Xr dmesg 1 .
 Address and route configuration are separately available from
 .Xr net-status 1 ,
@@ -28,12 +41,19 @@ It grants no raw NIC, process-control or machine-control right.
 If the driver cannot supply a counter sample, RX and TX counts are unknown;
 an unavailable sample is not reported as a measurement of zero.
 .Pp
-Device queries require UP/BSP execution.
-On an application processor, the command reports
-.Dq unsupported
-and exits with status 1 without accessing the device.
-The diagnostic grant does not pin all operator commands to the BSP.
-This version makes no SMP interface-availability claim.
+The bootstrap processor performs device queries.
+On x86-64 a command running on another processor waits for a fresh
+sample without taking ownership of the controller.
+A timeout means no sample was returned.
+Older kernels may report unsupported instead.
+.Sh DEVICE EFFECTS
+The live interface query can affect device state.
+Intel status queries sample carrier without enabling reception.
+A link indication alone does not establish packet delivery.
+Intel controllers accumulate hardware
+missed-packet counts on read. A query may also account for completed
+transmissions or finish fault containment. When investigating startup,
+exercise the workload before querying if the order matters.
 .Sh EXIT STATUS
 0 for complete readout, 1 for an unavailable query, 2 for invalid arguments.
 .Sh SEE ALSO

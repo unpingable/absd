@@ -17,3 +17,17 @@ pub fn read_with_handle(handle: u64, cursor: &mut Cursor) -> Result<Read, i64> {
     cursor.0 = read.next;
     Ok(read)
 }
+
+/// Separate operational history, with the same diagnostics grant and wire frame.
+#[cfg(not(feature = "c-entry"))]
+pub fn read_events(cursor: &mut Cursor) -> Result<Read, i64> {
+    let handle = crate::diagnostics_handle();
+    let mut bytes = request(*cursor);
+    let result = unsafe { crate::syscall3(0x7fca, handle, bytes.as_mut_ptr() as u64, 0) };
+    if result < 0 {
+        return Err(result);
+    }
+    let read = decode(&bytes)?;
+    cursor.0 = read.next;
+    Ok(read)
+}

@@ -1,0 +1,9 @@
+status 0
+--- stdout
+78
+--- stderr
+?
+--- files
+file hello.c 78
+#include <stdio.h>
+int main(void) { puts("preview4-native-c-ok"); return 0; }

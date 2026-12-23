@@ -1,4 +1,4 @@
-//! Narrow opt-in 2/4/6-CPU operator runtime. BKL owns placement and evidence.
+//! Opt-in SMP operator runtime. BKL owns placement and evidence.
 use absd_kernel::{
     operator_policy::{Lifecycle, Placement, PlacementCursor},
     process::{MAX_PROCESSES, Process, ProcessState},
@@ -55,8 +55,10 @@ fn fail_if_ap() {
     }
 }
 
+/// The executing processor's logical index from its hardware xAPIC ID;
+/// `u8::MAX` (no lifecycle bit) when it is not a configured CPU.
 fn raw_apic_id() -> u8 {
-    (core::arch::x86_64::__cpuid(1).ebx >> 24) as u8
+    crate::cpu::raw_index().unwrap_or(u8::MAX)
 }
 /// Valid Rust-entry backstop; never asks private identity, BKL or normal output.
 pub fn raw_backstop() -> ! {
@@ -134,18 +136,71 @@ fn fatal_refusal(reason: &'static str) -> ! {
     crate::serial::fatal_raw(b" reason=");
     crate::serial::fatal_raw(reason.as_bytes());
     crate::serial::fatal_raw(b"\n");
+    if reason == "ap-failed" {
+        crate::serial::fatal_processor_advice();
+    }
+    crate::serial::fatal_restart_advice();
     halt()
 }
-pub fn configure(line: &[u8]) {
-    let count = match absd_kernel::operator_policy::admit_compiled_count(line) {
-        Ok(None) => return,
+/// BSP-local until topology, boot page and LAPIC mapping have all succeeded.
+/// Neither a requested count nor a firmware census enables the scheduler.
+pub struct Request {
+    pub automatic: bool,
+    pub count: usize,
+    pub plan: Result<absd_kernel::smp_plan::Plan, &'static str>,
+}
+
+pub fn fallback(reason: &str) {
+    crate::serial::write(reason);
+    crate::serial::write(": running on 1 CPU\n");
+}
+
+pub fn request(line: &[u8]) -> Option<Request> {
+    let automatic = absd_kernel::operator_policy::automatic(line);
+    let mut reason = "";
+    let count = match absd_kernel::operator_policy::compiled_request(line, &mut reason) {
+        Ok(None) => return None,
+        Err("build-gate" | "conflicting-build") if automatic => {
+            fallback("Operator SMP is unavailable in this build");
+            return None;
+        }
+        Err("up-only") if automatic => {
+            fallback(reason);
+            return None;
+        }
+        Err("usb-interrupts") => {
+            fallback("usb-keyboard interrupts need single-CPU mode on this build");
+            return None;
+        }
         Ok(Some(count)) => count,
+        Err("cpu-capacity") => {
+            let requested = line
+                .split(|b| *b == b' ')
+                .find_map(|w| w.strip_prefix(b"smp-operator="))
+                .unwrap_or_default();
+            crate::serial::write("SMP OPERATOR REFUSED reason=cpu-capacity requested=");
+            crate::serial::write(core::str::from_utf8(requested).unwrap_or("?"));
+            crate::serial::write(" capacity=");
+            crate::serial::decimal(crate::cpu::MAX_CPUS as u64);
+            crate::serial::write("\n");
+            crate::exit_qemu(1)
+        }
         Err(reason) => refuse(reason),
     };
+    Some(Request {
+        automatic,
+        count: usize::from(count),
+        plan: Err("No usable ACPI processor table"),
+    })
+}
+
+pub fn configure(_line: &[u8], plan: &absd_kernel::smp_plan::Plan) {
+    let count = plan.apic().len();
     ENABLED.store(true, Ordering::Release);
-    crate::cpu::configure_count(count as usize);
+    crate::cpu::configure_count(count);
+    crate::cpu::publish_apic_ids(plan.apic());
     #[cfg(feature = "smp-operator-controls")]
-    let words = || line.split(|b| *b == b' ');
+    let words = || _line.split(|b| *b == b' ');
     #[cfg(feature = "smp-operator-controls")]
     NO_ACK.store(
         words().any(|w| w == b"smp-operator-retire-no-ack"),
@@ -571,6 +626,10 @@ pub fn retire() {
             crate::serial::write("SMP RETIREMENT REFUSED cpu=");
             crate::serial::decimal(missing as u64);
             crate::serial::write(" reason=missing-ack\n");
+            // A CPU that never started cannot acknowledge, so a failed
+            // start ends here, not in `terminal_halt`.
+            crate::serial::hold_stop_reason();
+            crate::serial::fatal_restart_advice();
             halt();
         }
         core::hint::spin_loop();

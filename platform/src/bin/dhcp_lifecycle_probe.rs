@@ -4,7 +4,7 @@
 mod lifecycle;
 
 fn main() -> std::process::ExitCode {
-    println!("DHCP LIFECYCLE EMBEDDED v1");
+    println!("MANAGED DHCP LIFECYCLE v2");
     match lifecycle::run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {

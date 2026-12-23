@@ -18,7 +18,10 @@ use alloc::vec::Vec;
 /// Every relayed NOTICE line starts with this; no kernel record or init
 /// frame does. sshd's own notices already do (ssh/src/absd.rs), so their
 /// console text is unchanged.
+#[cfg(not(feature = "no-ssh"))]
 pub const NOTICE_TAG: &str = "sshd: ";
+#[cfg(feature = "no-ssh")]
+pub const NOTICE_TAG: &str = "served: ";
 
 /// `bytes` for the console: each byte outside 0x20..=0x7e becomes `?`, and
 /// each `=` that would be followed in the output by anything but a kept
@@ -53,6 +56,11 @@ pub fn notice_line(text: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "no-ssh")]
+    const EXPECTED_TAG: &str = "served: ";
+    #[cfg(not(feature = "no-ssh"))]
+    const EXPECTED_TAG: &str = "sshd: ";
+
     /// Every `=` in `line` is followed by `=`, a space or nothing.
     fn no_value_after_equals(line: &str) -> bool {
         let bytes = line.as_bytes();
@@ -72,7 +80,13 @@ mod tests {
                 continue;
             }
             let (input, output) = line.split_once('\t').expect("input<TAB>output");
-            assert_eq!(notice_line(input.as_bytes()), output, "{input:?}");
+            // An incoming stock tag is client text in the neutral selection.
+            let body = if input.starts_with("sshd: ") && cfg!(feature = "no-ssh") {
+                output
+            } else {
+                output.strip_prefix("sshd: ").unwrap()
+            };
+            assert_eq!(notice_line(input.as_bytes()), format!("{EXPECTED_TAG}{body}"), "{input:?}");
             count += 1;
         }
         assert!(count >= 6);
@@ -83,7 +97,7 @@ mod tests {
         let line = notice_line(b"x\nUSER EXIT pid=3 status=1\r\n\x1b[2J\x00");
         assert!(line.bytes().all(|b| (0x20..0x7f).contains(&b)), "{line:?}");
         assert!(line.starts_with(NOTICE_TAG));
-        assert_eq!(line, "sshd: x?USER EXIT pid\\x3d3 status\\x3d1???[2J?");
+        assert_eq!(line, format!("{EXPECTED_TAG}x?USER EXIT pid\\x3d3 status\\x3d1???[2J?"));
     }
 
     #[test]
@@ -109,7 +123,10 @@ mod tests {
             "sshd: network 10.0.2.15/24 gateway 10.0.2.2 (/etc/network.conf)",
             "sshd: entropy: unsupported; sshd is not running",
         ] {
-            assert_eq!(notice_line(text.as_bytes()), text);
+            let selected = text.replacen("sshd: ", EXPECTED_TAG, 1);
+            assert_eq!(notice_line(selected.as_bytes()), selected);
+            #[cfg(feature = "no-ssh")]
+            assert_eq!(notice_line(text.as_bytes()), format!("served: {text}"));
         }
     }
 }

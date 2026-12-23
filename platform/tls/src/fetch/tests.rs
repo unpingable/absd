@@ -142,6 +142,10 @@ impl Engine for Tcp {
             let _ = stream.shutdown(Shutdown::Both);
         }
     }
+
+    fn now_ms(&self) -> u64 {
+        now()
+    }
 }
 
 struct Loopback {
@@ -874,26 +878,28 @@ fn streaming_https_uses_the_real_broker_scope() {
         refuse_flush: mode == "flush-failure",
         ..Default::default()
     };
-    let report = Fetch {
+    let fetch = Fetch {
         target: &target,
         trust: trust.clone(),
         time: time.clone(),
-    }
-    .receive_with_timeout(
-        {
-            let mut issuer = Loopback::new(&name, port, mode_id);
-            issuer.stated = stated;
-            issuer
-        },
-        start,
-        if matches!(mode_id, 5 | 7) {
-            45_000
-        } else {
-            TIMEOUT_MS
-        },
-        hooks(),
-        &mut output,
-    );
+    };
+    let mut issuer = Loopback::new(&name, port, mode_id);
+    issuer.stated = stated;
+    let report = if mode.starts_with("location") {
+        fetch.receive_location(issuer, start, TIMEOUT_MS, hooks())
+    } else {
+        fetch.receive_with_timeout(
+            issuer,
+            start,
+            if matches!(mode_id, 5 | 7) {
+                45_000
+            } else {
+                TIMEOUT_MS
+            },
+            hooks(),
+            &mut output,
+        )
+    };
     assert!(DONE.load(Ordering::Relaxed));
     if let Some(case) = disagreement {
         // Refused on the issuer's statement, before any lookup or connection.
@@ -917,11 +923,11 @@ fn streaming_https_uses_the_real_broker_scope() {
     }
     let report = report.unwrap();
     let outcome = match mode.as_str() {
-        "good" | "long" | "manual" | "sntp-ahead" => Outcome::Success,
-        "wrong-name" | "wrong-root" | "future" | "future-rtc" | "no-intermediate"
-        | "not-a-ca" | "self-signed" => Outcome::Certificate,
+        "good" | "long" | "manual" | "sntp-ahead" | "location" => Outcome::Success,
+        "wrong-name" | "wrong-root" | "future" | "future-rtc" | "no-intermediate" | "not-a-ca"
+        | "self-signed" => Outcome::Certificate,
         "redirect" | "oversize" => Outcome::Http,
-        "abrupt" => Outcome::CloseIncomplete,
+        "abrupt" | "location-abrupt" => Outcome::CloseIncomplete,
         "short" => Outcome::Truncated,
         "flush-failure" => Outcome::Output,
         "cancel" => Outcome::Cancelled,
@@ -932,6 +938,18 @@ fn streaming_https_uses_the_real_broker_scope() {
     assert_eq!(report.outcome, outcome, "{report:?}");
     if let Ok(code) = std::env::var("ABSD_FETCH_TLS_CODE") {
         assert_eq!(report.tls_error_code, Some(code.as_str()), "{report:?}");
+    }
+    if mode.starts_with("location") {
+        assert!(output.bytes.is_empty());
+        if mode == "location" {
+            assert!(report.authenticated && report.peer_closed && report.native_close_accepted);
+            assert_eq!(report.document.unwrap(), b"https://elsewhere.example/");
+        } else {
+            assert!(report.document.is_none());
+        }
+        assert!(report.metrics.pipe_fenced);
+        assert_eq!(report.preauth_http_emitted, 0);
+        return;
     }
     assert_eq!(report.preauth_http_emitted, 0);
     assert!(report.metrics.pipe_fenced);

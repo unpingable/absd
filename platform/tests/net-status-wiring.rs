@@ -1,4 +1,4 @@
-//! The actual SSH diagnostics module with a local NetWatch input fixture.
+//! The actual served diagnostics module with a local NetWatch input fixture.
 //! This covers its projection/wiring, not NIC reads or the runtime loop.
 extern crate self as absd_net;
 
@@ -13,6 +13,7 @@ pub struct NetWatch {
     disabled: Option<bool>,
 }
 impl NetWatch {
+    pub fn new() -> Self { Self { carrier: Carrier::Unknown, disabled: None } }
     pub fn carrier(&self) -> Carrier {
         self.carrier
     }
@@ -24,6 +25,12 @@ impl NetWatch {
     }
 }
 pub mod serve {
+    #[derive(Clone, Copy)]
+    pub enum Ipv4Source {
+        Static,
+        Dhcp,
+        Unconfigured,
+    }
     pub struct Ipv4State {
         pub address: [u8; 4],
         pub prefix: u8,
@@ -39,7 +46,15 @@ mod oplog {
         NOTICES.with(|v| std::mem::take(&mut *v.borrow_mut()))
     }
 }
+// The stock image's name for the worker (served-core/src/presentation.rs).
+mod presentation {
+    pub const COMPONENT: &str = "sshd";
+}
+// 51ef7ac3e builds the SSH worker separately. Its lease deadlines
+// (adaa5e713) are distinct from the neutral worker's IPv4 source.
 #[path = "../ssh/src/net_diagnostics.rs"]
+mod ssh_diagnostics;
+#[path = "../served/src/net_diagnostics.rs"]
 mod diagnostics;
 use absd_fsd::net_status::{Carrier as SampleCarrier, Listener, Record};
 
@@ -50,11 +65,13 @@ fn owner() -> diagnostics::Diagnostics {
 
 fn observation(start: u64, end: u64, changed: bool, draining: bool) -> diagnostics::Sample {
     diagnostics::Sample {
+        lease: None,
         start,
         end,
         device_changed: changed,
-        listening: true,
+        listener: Listener::Listening,
         draining,
+        ipv4_source: serve::Ipv4Source::Static,
         ipv4: Some(serve::Ipv4State {
             address: [10, 0, 2, 15],
             prefix: 24,
@@ -149,12 +166,44 @@ fn owner_readback_change_republishes_and_unknown_clears_prior_binding() {
     assert_eq!(record.end, 1001);
     let mut next = observation(1002, 1002, false, false);
     next.ipv4 = None;
-    next.listening = false;
+    next.ipv4_source = serve::Ipv4Source::Unconfigured;
+    next.listener = Listener::Fault;
     diagnostics.fresh_to(&path, &watch, next);
     let record = Record::parse(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(record.ipv4_source, Ipv4Source::Unknown);
     assert_eq!(record.address, [0; 4]);
     assert_eq!(record.listener, Listener::Fault);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn dhcp_binding_is_published_as_leased_engine_state() {
+    use absd_fsd::net_status::Ipv4Source;
+    let dir = directory("dhcp");
+    let path = dir.join("sample");
+    let mut diagnostics = owner();
+    let watch = NetWatch { carrier: Carrier::Up, disabled: Some(false) };
+    let mut sample = observation(1000, 1000, false, false);
+    sample.ipv4_source = serve::Ipv4Source::Dhcp;
+    diagnostics.fresh_to(&path, &watch, sample);
+    assert_eq!(Record::parse(&std::fs::read(&path).unwrap()).unwrap().ipv4_source, Ipv4Source::Dhcp);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn no_remote_transport_is_absent_not_a_listener_fault() {
+    let dir = directory("absent");
+    let path = dir.join("sample");
+    let mut diagnostics = diagnostics::Diagnostics::new(*b"0123456789abcdef0123456789abcdef", 7, false, 0);
+    let watch = NetWatch { carrier: Carrier::Down, disabled: Some(true) };
+    let mut sample = observation(1000, 1000, false, false);
+    sample.listener = Listener::Absent;
+    diagnostics.fresh_to(&path, &watch, sample);
+    let record = Record::parse(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(record.listener, Listener::Absent);
+    assert_eq!(record.port, 0);
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }
@@ -228,5 +277,34 @@ fn a_failed_application_publication_is_retried_by_the_file_bound_not_every_sampl
     assert_eq!(record.appnet.map(|a| a.policy), Some(AppPolicy::Default));
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(parent).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn same_binding_refresh_publishes_a_new_deadline_before_the_heartbeat() {
+    use absd_fsd::net_status::{Dhcp, Origin};
+    let dir = directory("lease");
+    let path = dir.join("sample");
+    let watch = NetWatch { carrier: Carrier::Up, disabled: Some(false) };
+    let mut diagnostics = ssh_diagnostics::Diagnostics::new(
+        *b"0123456789abcdef0123456789abcdef", 7, false, 22,
+    );
+    for (tick, phase, expiry) in [(1, Dhcp::Bound, 50000), (2, Dhcp::Bound, 80000),
+                                  (3, Dhcp::Rebinding, 80000), (4, Dhcp::Expired, 0)] {
+        diagnostics.set_lease(Some((phase, expiry)));
+        let sample = ssh_diagnostics::Sample {
+            start: tick,
+            end: tick,
+            device_changed: false,
+            ipv4: observation(tick, tick, false, false).ipv4.filter(|_| expiry != 0),
+            listening: expiry != 0,
+            draining: false,
+        };
+        diagnostics.fresh_to(&path, &watch, sample);
+        let record = Record::parse(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(record.origin, Origin::Dhcp(phase, expiry));
+        assert_eq!(record.end, tick);
+    }
+    std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }

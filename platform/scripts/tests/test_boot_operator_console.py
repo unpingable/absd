@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The real launcher with private command substitutes; no emulator launch."""
 from pathlib import Path
+import hashlib
 import json
 import os
 import shutil
@@ -21,6 +22,7 @@ class Launcher(unittest.TestCase):
         shutil.copyfile(ROOT/'scripts/boot_operator_supervisor.py',scripts/'boot_operator_supervisor.py')
         # The supervisor's real S5 end classifier (stdlib only).
         shutil.copyfile(ROOT/'scripts/operator_boot_binding.py',scripts/'operator_boot_binding.py')
+        shutil.copyfile(ROOT/'scripts/image_flavor.py',scripts/'image_flavor.py')
         self.launcher=scripts/'boot-operator.sh';self.launcher.chmod(0o700)
         self.out=self.root/'machine with space';self.out.mkdir()
         (self.out/'absd-operator.iso').write_bytes(b'fixture ISO');(self.out/'absd-operator.img').write_bytes(b'fixture disk')
@@ -69,6 +71,69 @@ sys.exit(3)
         result=self.run_launcher();self.assertEqual(result.returncode,0,result.stderr)
         args=json.loads(self.receipt.read_text())['args'];self.assertIn('-netdev',args);self.assertIn('e1000,netdev=n0',args)
         self.assertEqual(args[args.index('-serial')+1],'file:'+str(self.out/'console.log'));self.assertNotIn('-chardev',args)
+    def no_ssh_image(self, iso=b'ISO SERVED READY boot='):
+        (self.out/'absd-operator.iso').write_bytes(iso)
+        (self.out/'MANIFEST').write_text(
+            f'worker absd-served-no-ssh.elf\niso {hashlib.sha256(iso).hexdigest()}\n')
+
+    def test_no_ssh_checks_the_iso_digest_and_selection(self):
+        ssh_iso = b'ISO SERVED READY boot= SSH LISTENING port='
+        for correct_digest, reason in ((False, b'ISO digest mismatch'), (True, b'SSH LISTENING')):
+            with self.subTest(correct_digest=correct_digest):
+                self.no_ssh_image()
+                if correct_digest:
+                    self.no_ssh_image(ssh_iso)
+                else:
+                    (self.out/'absd-operator.iso').write_bytes(ssh_iso)
+                result = self.run_launcher('--no-ssh')
+                self.assertEqual(result.returncode, 7, result.stderr)
+                self.assertIn(reason, result.stderr)
+                self.assertFalse(self.receipt.exists())
+
+    def test_no_ssh_keeps_the_nic_without_an_ssh_host_forward(self):
+        self.no_ssh_image()
+        result = self.run_launcher()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = json.loads(self.receipt.read_text())['args']
+        self.assertIn('-netdev', args)
+        self.assertIn('e1000,netdev=n0', args)
+        self.assertFalse(any('hostfwd' in arg for arg in args), args)
+
+    def test_no_ssh_dns_control_keeps_the_ordinary_nic(self):
+        self.no_ssh_image()
+        self.env['ABSD_QEMU_USER_DNS'] = '10.0.2.4'
+        # No link control here: QEMU's e1000 has no such property (a link is
+        # taken down over QMP, by the test that needs it, not by the launcher).
+        self.env['ABSD_QEMU_NIC_LINK'] = 'down'
+        result = self.run_launcher()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = json.loads(self.receipt.read_text())['args']
+        netdev = args[args.index('-netdev') + 1]
+        device = args[args.index('-device') + 1]
+        self.assertIn('dns=10.0.2.4', netdev)
+        self.assertNotIn('hostfwd', netdev)
+        self.assertEqual(device, 'e1000,netdev=n0')
+
+    def test_no_ssh_flag_never_changes_the_launch_of_an_ssh_image(self):
+        # An SSH image, or one with no MANIFEST, booted with --no-ssh would
+        # run the SSH worker behind a NIC with no forward: refused instead.
+        for manifest in ('worker absd-served.elf\n', 'platform x\n', None):
+            with self.subTest(manifest=manifest):
+                if manifest is None:
+                    (self.out/'MANIFEST').unlink()
+                else:
+                    (self.out/'MANIFEST').write_text(manifest)
+                self.receipt.unlink(missing_ok=True)
+                result = self.run_launcher('--no-ssh')
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(b'--no-ssh, but', result.stderr)
+                self.assertFalse(self.receipt.exists(), 'nothing may be launched')
+        # The flag is accepted, and redundant, on a no-SSH image.
+        self.no_ssh_image()
+        result = self.run_launcher('--no-ssh')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(any('hostfwd' in arg for arg in json.loads(self.receipt.read_text())['args']))
+
     def test_local_console_skips_malformed_endpoint_and_preserves_background_stdin_and_log(self):
         result=self.run_launcher('--local-only','--console',forbid_endpoint=True);self.assertEqual(result.returncode,0,result.stderr)
         receipt=json.loads(self.receipt.read_text());args=receipt['args']

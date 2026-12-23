@@ -1,6 +1,10 @@
 # Cases whose ABSD output differs from Linux by contract. PROGRAM<TAB>REASON
 # The ABSD output of a diverging case is pinned in absd-expected/<program>.out;
 # run-c-kit.sh requires the ABSD run to match it exactly and to differ from Linux.
+# A pin absd-expected/<program>.re is a regex the whole output must match, for
+# output carrying a figure that moves with the kernel's memory footprint. Its
+# capacity is held separately by absd-expected/<program>.capacity: the measured
+# figure may not fall more than 3% below that file's anchored baseline.
 # embedded:PROGRAM limits a row to the embedded route; the shell route then
 # requires that program to equal Linux.
 embedded:alloc	NATIVE LIMIT: the C heap (contract 2, 3) is bounded by guest RAM: at the embedded route's default QEMU RAM the churn loop ends with ENOMEM near 114 MiB live and 40 MiB malloc and realloc are refused (original kept); Linux allocates all of it. In the 2G shell-route boot the program equals Linux

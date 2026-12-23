@@ -53,12 +53,13 @@ GUEST_BLOB = "b6d35076d0b60ceae0e11264d1ed0b95ae487921"
 # Native recovery01 terminated before this update; all original cases passed.
 # Only current live blobs advance; historical fixture identities stay unchanged.
 REVIEWED_BLOBS = {
+    # C10 #14 controls-y ACCEPT-PIN-ADVANCE, native worker with isolated engine receipt.
+    "scripts/run-storage-fence-matrix.sh": "dfa66fcd0e39939603c1ba30dd551472b3cf4689",
     # Oracle-classes isolated-interpreter successors (61dccd2e): independent
     # Claude Opus review ACCEPT, steward Claude git-0a, 2026-11-10.
     # merge34-206/frozen-review/VERDICT.md SHA256 7b73f30adcb08b15941f3f6a2187c1d6126193c135af8186cae52cac43999f43.
     # Mechanical only: python3 -I; own-directory sys.path for -I; one assert
     # converted to _oracle_require with an AST-identical condition.
-    "scripts/run-storage-fence-matrix.sh": "7fbe9b8a9658435fb09a5b22c3a51cdad1a55c3c",
     "scripts/storage-fence-matrix.py": "2887ea421e70d8322818de8bfa6eb0d121be6191",
     "scripts/storage-fence-updates.py": "3718ef610d5158701d9d724cf9cc44100a348fd8",
     # Re-pin 2026-11-12 (instrument-repair): boot_parts reads each boot's serial through
@@ -75,7 +76,9 @@ REVIEWED_BLOBS = {
     # Re-pin 2026-11-29 (opus-accounted-288-20261129, review F1): the sleep-child record must carry
     # spawn_source=kernel, so spawn_right is the kernel's own may_spawn on this served boot; that
     # narrows what passes. No other change.
-    "scripts/survival-recovery.py": "0306d7045af78e49d034a5b34c495b281640e334",
+    # C9 deck2 re-pin (harness oracle/transport fixes 4ffeca879, 23eb56d5a, bc883f95a): independent review
+    # Archived C9 review of 2026-12-16 (ACCEPT).
+    "scripts/survival-recovery.py": "c2e194f8984278cc7ea9a926db19b9aa251f937e",
     "scripts/storage-fence-ghost.py": "068e9d3e34a6bcb252c4f741596ce8ecdf1b9575",
     # Served-only prompt-context repair: steward Claude git-0a, 2026-11-06 01:53Z.
     # outbox/20261106T0153Z-steward-oracle02-accept-01a1aa59.md
@@ -86,7 +89,9 @@ REVIEWED_BLOBS = {
     # Re-pin 2026-11-12 (served-ram-probe): the 128M ram_below_minimum probe image uses the
     # release feature set (sshd_iso(release=True)); 128M, marker and checks unchanged.
     # Independent review: archived-runs/served-ram-probe-20261112/REPIN-REVIEW.md
-    "scripts/served-matrix.py": "446c2a8bbb5afc4d91eb643e8b38d908e6ccd766",
+    # C9 deck2 re-pin (harness oracle/transport fixes 4ffeca879, 23eb56d5a, bc883f95a): independent review
+    # Archived C9 review of 2026-12-16 (ACCEPT).
+    "scripts/served-matrix.py": "fd681a42d4119cf8d815f51f991597c886262004",
     # Same PTY oracle review; the earlier SFTP disposition stays historical.
     # Exact eight-mount oracle accepted by steward Claude git-0a, 2026-11-06 03:06Z.
     # outbox/20261106T0306Z-steward-mount-oracle-accept-01a1aa64.md
@@ -157,7 +162,17 @@ REVIEWED_BLOBS = {
     # retain its presence and shape while allowing its boot-specific bytes and serial.
     # W4 rebase 2026-12-05: the blob is access-261 (4e787796) plus that one
     # OWNER_SAMPLES entry (host-fix 1f6cf4e1 plus access); review with the rebase.
-    "scripts/ssh_absd.py": "d8ada4b0a5f18efa964b645b57b9bd031148f5ea",
+    # C9 trial composition: shell2 R4 (3cffe428, #332 argument completion) and
+    # SSH optionality (5f74ef73) plus deck2 completion checks (60055bbb3).
+    # NEEDS-REVIEW: composed pin, not reviewed as a blob.
+    # C9 deck2 re-pin (harness oracle/transport fixes 4ffeca879, 23eb56d5a, bc883f95a): independent review
+    # Archived C9 review of 2026-12-16 (ACCEPT).
+    # C16 service staging: expect the three read-only program mounts; native services-8.
+    "scripts/ssh_absd.py": "0a7824f527cd1ccecb71f9c841a803e068640c3f",
+    # C12-C17 composition: exact operator sizing, shutdown and regression sources.
+    "scripts/served_ram.py": "1e94dd474bb2043f4a996922fd0b8407e9a77394",
+    "scripts/link-matrix.py": "24470f61586ff5d72c5110a06f34de50d81edc85",
+    "scripts/test_link_matrix.py": "9b18d55a07abba1ceedd7ad8623e6351528fda0e",
 }
 UNSUPPORTED = 'AUTOMATIC WRITABLE RECOVERY UNSUPPORTED (owner 2026-10-19; #63: operator act only)'
 
@@ -172,7 +187,6 @@ FROZEN = {
         r"^\+    if not NO_SERVER_LINE\.search\(worker\):$",
     ],
     "scripts/core-fsd-recovery.py": [],
-    "scripts/served_ram.py": [],
     "scripts/absd_fs.py": [],
     "scripts/storage_fence_host.py": [],
     "scripts/e1000_rx.py": [],
@@ -191,22 +205,6 @@ FROZEN = {
         r"^[-+]\s+or any\(p == '/var/state\.new' or p\.startswith\('/var/state\.new/'\) for p in old_namespace\)\):$",
         r"^[-+]\s+raise ValueError\('clean evidence: existing guard(, resume slot)? or incomplete recovery staging'\)$",
     ],
-    "scripts/link-matrix.py": [
-        r"^-UNSUPPORTED = fence_guest\.UNSUPPORTED$",
-        r"^\+UNSUPPORTED = \"" + re.escape(UNSUPPORTED) + r"\"$",
-        # guest-wait-lines-20261121 (diag-231): the SSH NET / TX polls read only complete worker lines
-        # (link_errors=/no_carrier= read early from a half-written line). Steward-approved re-pin, outbox
-        # 20261121T0450-diag-231-guest-wait-decisions.md; oracle change, independent review pending.
-        r"^\+" + re.escape('    @staticmethod') + r"$",
-        r"^\+" + re.escape('    def complete(text):') + r"$",
-        r"^\+" + re.escape('        """Only complete lines: `$` under (?m) also matches at the end of a half-written line."""') + r"$",
-        r"^\+" + re.escape('        return text[:text.rfind("\\n") + 1]') + r"$",
-        r"^\+" + re.escape('') + r"$",
-        r"^\+" + re.escape('        lines = self.until(f"SSH NET line {count}", lambda: (l := NET.findall(self.complete(self.part()[1])))[count - 1:] and l)') + r"$",
-        r"^\+" + re.escape('        lines = self.until(f"SSH NET TX line {count}", lambda: (l := TX.findall(self.complete(self.part()[1])))[count - 1:] and l,') + r"$",
-        r"^-" + re.escape('        lines = self.until(f"SSH NET line {count}", lambda: (l := NET.findall(self.part()[1]))[count - 1:] and l)') + r"$",
-        r"^-" + re.escape('        lines = self.until(f"SSH NET TX line {count}", lambda: (l := TX.findall(self.part()[1]))[count - 1:] and l,') + r"$",
-    ],
     "scripts/health-json-native.py": [
         r"^-follow-on cases\) are observed; WRITABLE RECOVERY UNSUPPORTED is inherited\.$",
         r"^\+follow-on cases\) are observed; AUTOMATIC WRITABLE RECOVERY UNSUPPORTED \(the$",
@@ -215,9 +213,6 @@ FROZEN = {
     "scripts/test_survival_fence.py": [
         r"^[-+]\s+self\.assertTrue\(line\.startswith\(\".*WRITABLE RECOVERY UNSUPPORTED.* case=sshd:fault-loop\"\)\)$",
         r"^[-+]\s+lines = text\.split\(\".*WRITABLE RECOVERY UNSUPPORTED.*\"\)$",
-    ],
-    "scripts/test_link_matrix.py": [
-        r"^[-+]\s+self\.assertIn\(\".*WRITABLE RECOVERY UNSUPPORTED.* case=disabled-nic-budget\", unsupported\[0\]\)$",
     ],
 }
 # Files allowed to change freely under the rule (listed for the record).

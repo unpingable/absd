@@ -93,7 +93,7 @@ ABSD_NQ_SOURCE=$(absd_input "$absd_given_nq" "" "${ABSD_NQ_SOURCE:-}")
 ABSD_UTILS_SOURCE=$(absd_input "$absd_given_utils" "$root/../absd-utils" "${ABSD_UTILS_SOURCE:-}")
 ABSD_UTILS_COMMIT=4606e24a1bcf4296222e881a18d5637460711be2
 ABSD_UTILS_TREE=164fd909be8d23ee38669bf4960bc771f4786dba
-# Preview 4 ships the exact runtime subset of this adjacent input.
+# Preview 5 ships the exact runtime subset of this adjacent input.
 if [ -f "$absd_release_manifest" ] && [ ! -e "$root/.git" ] && [ ! -L "$root/.git" ] &&
    [ -d "$root/../absd-utils" ] &&
    [ ! -L "$root/../absd-utils" ] && [ ! -e "$ABSD_UTILS_SOURCE/.git" ] &&
@@ -115,7 +115,7 @@ try:
     with manifest.open("rb") as stream:
         release = tomllib.load(stream)
     rows = [row for row in release["component"] if row["name"] == "utils"]
-    if (release["release"]["id"] != "absd-preview-4" or len(rows) != 1
+    if (release["release"]["id"] != "absd-preview-5" or len(rows) != 1
             or any(rows[0].get(key) != value for key, value in expected.items())):
         raise ValueError("manifest does not bind the exact curated Utils input")
 except (OSError, ValueError, KeyError, TypeError) as error:
@@ -387,8 +387,6 @@ if family in ('pulse', 'pulse-observe'):
     flags += ['--check-cfg', 'cfg(pulse_absd_test_config)']
     if cfg:
         flags += ['--cfg', 'pulse_absd_test_config']
-else:
-    flags += ['--cfg', 'getrandom_backend="rdrand"']
 # rustc uses the last matching prefix. More specific source paths go last;
 # aliases for the same source are deduplicated rather than counted as coverage.
 for source in sorted(mappings, key=lambda p: (len(p), p)):

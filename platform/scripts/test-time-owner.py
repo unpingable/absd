@@ -24,14 +24,14 @@ def main():
     (work/'src').mkdir(parents=True, exist_ok=True)
     manifest = '[package]\nname="time-owner-proof"\nversion="0.1.0"\nedition="2024"\n[workspace]\n[dependencies]\ngetrandom="0.4"\n'
 
-    for name, directory in [('absd-net','net'),('absd-fs','fs'),('absd-fsd','fsd')]:
+    for name, directory in [('absd-net','net'),('absd-netstack','netstack'),('absd-fs','fs'),('absd-fsd','fsd')]:
         manifest += name+'={path='+json.dumps(str(ROOT/directory))+'}\n'
-    # absd-net builds smoltcp with the ISN patch the root workspace stages (scripts/stage-smoltcp.sh;
-    # Cargo.toml [patch.crates-io]); without it set_isn_secret does not exist.
-    manifest += '[patch.crates-io]\nsmoltcp={path='+json.dumps(str(ROOT/'.staged-smoltcp/smoltcp'))+'}\n'
     manifest += '[profile.test]\ndebug=0\n'
     (work/'Cargo.toml').write_text(manifest)
-    sources = [ROOT/'ssh/src/time_owner.rs', ROOT/'ssh/src/time_policy.rs', ROOT/'ssh/src/etc.rs', ROOT/'runtime/src/civil_clock.rs', ROOT/'tests/fixtures/time_owner.rs']
+    sources = [ROOT/'served/src/time_owner.rs', ROOT/'served-core/src/time_policy.rs', ROOT/'served-core/src/etc.rs', ROOT/'runtime/src/civil_clock.rs', ROOT/'tests/fixtures/time_owner.rs']
+    sources.append(ROOT/'ssh/src/time_owner.rs')
+    if sources[-1].read_bytes() != sources[0].read_bytes():
+        raise SystemExit('standalone SSH and served clock implementations diverged')
     code = ''.join('#[allow(dead_code)]\n#[path='+json.dumps(str(p))+']\nmod '+name+';\n' for name,p in [('time_policy',sources[1]),('etc',sources[2]),('civil_clock',sources[3])])
     sources.extend([ROOT/'ssh/src/fsd_server.rs', ROOT/'runtime/src/lib.rs', ROOT/'tests/fixtures/time_clock_cache.rs'])
     code += (ROOT/'tests/fixtures/time_owner.rs').read_text()

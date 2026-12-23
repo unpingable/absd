@@ -144,6 +144,12 @@ pub(crate) unsafe fn begin_bound_end(index: usize, outcome: Outcome) -> bool {
 
 pub(crate) unsafe fn progress_bound_ends() {
     crate::kernel_lock::assert_current_owner();
+    // APs can latch ends and depart. Leave every drain pending for the
+    // BSP scheduler pass under the same lock, before taking any claim.
+    // Resource destruction can release display or HDA ownership.
+    if !cpu::is_bootstrap_processor() {
+        return;
+    }
     if unsafe { table() }
         .entries
         .iter()

@@ -32,6 +32,7 @@ import subprocess
 import threading
 import time
 
+_oracle_sys.path.insert(0, str(Path(__file__).resolve().parent))
 spec = importlib.util.spec_from_file_location('net_matrix', Path(__file__).with_name('net-matrix.py'))
 n = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(n)

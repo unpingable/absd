@@ -11,10 +11,19 @@ struct Construction {
     reservation: Option<absd_kernel::fsd_escrow::ConstructionReservation>,
 }
 
+// Only the image validation, mapping and chunk format differ. Ownership and
+// publication are common to the entire Slot.
+#[allow(clippy::large_enum_variant)]
+enum Image {
+    Native(elf::Image),
+    #[cfg(all(not(absd_host_fixture), feature = "linux-l1", target_arch = "x86_64"))]
+    Declared(absd_kernel::declared_image::Declaration),
+}
+
 pub(crate) struct Unpublished {
     pid: u64,
     identity: staged_spawn::ConstructionIdentity,
-    image: elf::Image,
+    image: Image,
     pub(crate) flags: u64,
     construction: Option<Construction>,
     /// #231: resolved again at publication, from the caller's live flag.
@@ -61,8 +70,15 @@ pub(crate) enum SpawnAccounting {
 /// Unforgeable outside this module: the field is private.
 pub(crate) struct Constructed {
     target: absd_kernel::fsd_escrow::TargetIdentity,
+    #[cfg(feature = "frame-admission-v0")]
+    declared_frames: bool,
 }
 impl SpawnAccounting {
+    #[cfg(feature = "frame-admission-v0")]
+    pub(crate) fn owns_declared_reservation(&self) -> bool {
+        matches!(self, Self::Constructed(construction) if construction.declared_frames)
+    }
+
     /// The publication gate, evaluated in the publishing kernel turn.
     pub(crate) unsafe fn admit(&self, current: usize) -> Result<(), i64> {
         match self {
@@ -85,6 +101,18 @@ impl SpawnAccounting {
     }
 }
 impl Unpublished {
+    pub(crate) fn is_declared(&self) -> bool {
+        match self.image {
+            Image::Native(_) => false,
+            #[cfg(all(not(absd_host_fixture), feature = "linux-l1", target_arch = "x86_64"))]
+            Image::Declared(_) => true,
+        }
+    }
+
+    fn is_legacy_declared(&self) -> bool {
+        self.is_declared() && self.construction.is_none()
+    }
+
     /// Publication consumes ownership: publish_child handles all later rollback.
     /// The crash-record request is resolved here, in the same kernel turn as
     /// publication: `SPAWN_CRASH_RECORD_INHERIT` reads `current`'s live flag,
@@ -103,6 +131,8 @@ impl Unpublished {
             Some(state) if state.reservation.is_some() => {
                 SpawnAccounting::Constructed(Constructed {
                     target: state.reservation.as_ref().unwrap().target(),
+                    #[cfg(feature = "frame-admission-v0")]
+                    declared_frames: self.is_declared(),
                 })
             }
             Some(_) => SpawnAccounting::UnaccountedConstruction(self.flags),
@@ -116,26 +146,64 @@ impl Unpublished {
 static mut NEXT_TOKEN: u64 = 1;
 static mut STAGING: [Slot<Unpublished>; MAX_PROCESSES] = [const { Slot::new() }; MAX_PROCESSES];
 
+#[cfg(all(
+    feature = "low-region",
+    feature = "frame-admission-v0",
+    feature = "spawn-image-rollback-test"
+))]
+static mut DECLARED_FAILURE: absd_kernel::injection::OneShot<MAX_PROCESSES> =
+    absd_kernel::injection::OneShot::new();
+
+#[cfg(all(
+    feature = "low-region",
+    feature = "frame-admission-v0",
+    feature = "spawn-image-rollback-test"
+))]
+pub(crate) unsafe fn arm_declared_failure(current: usize, phase: u64) {
+    let pid = unsafe { table() }.entries[current].pid;
+    unsafe { &mut *core::ptr::addr_of_mut!(DECLARED_FAILURE) }.arm(current, pid, phase);
+}
+
+#[cfg(all(
+    feature = "low-region",
+    feature = "frame-admission-v0",
+    feature = "spawn-image-rollback-test"
+))]
+unsafe fn check_declared_failure(current: usize, phase: u64) -> Result<(), i64> {
+    let pid = unsafe { table() }.entries[current].pid;
+    let armed = unsafe { &mut *core::ptr::addr_of_mut!(DECLARED_FAILURE) };
+    match armed.take(current, pid) {
+        Some(value) if value == phase => Err(ERROR_AGAIN),
+        Some(value) => {
+            armed.arm(current, pid, value);
+            Ok(())
+        }
+        None => Ok(()),
+    }
+}
+
 unsafe fn slot(current: usize) -> &'static mut Slot<Unpublished> {
     unsafe { &mut (*core::ptr::addr_of_mut!(STAGING))[current] }
 }
 pub(crate) unsafe fn discard(current: usize) {
     unsafe { slot(current) }.clear();
-    #[cfg(all(not(absd_host_fixture), feature = "linux-l1", target_arch = "x86_64"))]
-    unsafe { declared_slot(current) }.clear();
 }
 pub(crate) unsafe fn admit(current: usize) -> Result<(), i64> {
-    #[cfg(all(not(absd_host_fixture), feature = "linux-l1", target_arch = "x86_64"))]
-    if !unsafe { declared_slot(current) }.is_empty() {
+    if unsafe { slot(current) }.has_resource(Unpublished::is_legacy_declared) {
         return Err(ERROR_AGAIN);
     }
     unsafe { slot(current) }.admit().map_err(|_| ERROR_AGAIN)
 }
 pub(crate) unsafe fn validate(current: usize, token: u64) -> Result<(), i64> {
+    unsafe { validate_kind(current, token, false) }
+}
+unsafe fn validate_kind(current: usize, token: u64, legacy_declared: bool) -> Result<(), i64> {
     let stage = unsafe { slot(current) }
         .get(token)
         .map_err(|_| ERROR_INVALID)?;
-    if !stage.resource.identity.valid(unsafe { table() }, current) {
+    if stage.resource.is_legacy_declared() != legacy_declared
+        || !stage.resource.identity.valid(unsafe { table() }, current)
+    {
         return Err(ERROR_INVALID);
     }
     Ok(())
@@ -148,77 +216,23 @@ pub(crate) unsafe fn take(current: usize, token: u64) -> Result<Stage<Unpublishe
 }
 
 #[cfg(all(not(absd_host_fixture), feature = "linux-l1", target_arch = "x86_64"))]
-pub(crate) struct DeclaredUnpublished {
-    pid: u64,
-    identity: staged_spawn::ConstructionIdentity,
-    declaration: absd_kernel::declared_image::Declaration,
-    streamed: usize,
-}
-
-#[cfg(all(not(absd_host_fixture), feature = "linux-l1", target_arch = "x86_64"))]
-impl Drop for DeclaredUnpublished {
-    fn drop(&mut self) {
-        if self.pid == 0 {
-            return;
-        }
-        let table = unsafe { table() };
-        if table.slot_of(self.pid).is_some_and(|index| {
-            table.entries[index].identity() == self.identity.child
-                && table.entries[index].state == ProcessState::Created
-        }) {
-            unsafe { discard_unpublished(self.pid) };
-        }
-    }
-}
-
-#[cfg(all(not(absd_host_fixture), feature = "linux-l1", target_arch = "x86_64"))]
-impl DeclaredUnpublished {
-    /// A declared child is always an unaccounted copy.
-    pub(crate) fn publish(mut self, current: usize) -> (u64, SpawnAccounting) {
-        assert!(self.identity.valid(unsafe { table() }, current));
-        let pid = self.pid;
-        self.pid = 0;
-        (pid, SpawnAccounting::Legacy)
-    }
-}
-
-#[cfg(all(not(absd_host_fixture), feature = "linux-l1", target_arch = "x86_64"))]
-static mut DECLARED_STAGING: [Slot<DeclaredUnpublished>; MAX_PROCESSES] =
-    [const { Slot::new() }; MAX_PROCESSES];
-
-#[cfg(all(not(absd_host_fixture), feature = "linux-l1", target_arch = "x86_64"))]
-unsafe fn declared_slot(current: usize) -> &'static mut Slot<DeclaredUnpublished> {
-    unsafe { &mut (*core::ptr::addr_of_mut!(DECLARED_STAGING))[current] }
-}
-
-#[cfg(all(not(absd_host_fixture), feature = "linux-l1", target_arch = "x86_64"))]
 pub(crate) unsafe fn admit_declared(current: usize) -> Result<(), i64> {
-    if !unsafe { slot(current) }.is_empty() {
+    let slot = unsafe { slot(current) };
+    if slot.has_resource(|child| !child.is_legacy_declared()) {
         return Err(ERROR_AGAIN);
     }
-    unsafe { declared_slot(current) }
-        .admit()
-        .map_err(|_| ERROR_AGAIN)
+    slot.admit().map_err(|_| ERROR_AGAIN)
 }
 
 #[cfg(all(not(absd_host_fixture), feature = "linux-l1", target_arch = "x86_64"))]
 pub(crate) unsafe fn validate_declared(current: usize, token: u64) -> Result<(), i64> {
-    let stage = unsafe { declared_slot(current) }
-        .get(token)
-        .map_err(|_| ERROR_INVALID)?;
-    if !stage.resource.identity.valid(unsafe { table() }, current) {
-        return Err(ERROR_INVALID);
-    }
-    Ok(())
+    unsafe { validate_kind(current, token, true) }
 }
 
 #[cfg(all(not(absd_host_fixture), feature = "linux-l1", target_arch = "x86_64"))]
-pub(crate) unsafe fn take_declared(
-    current: usize,
-    token: u64,
-) -> Result<Stage<DeclaredUnpublished>, i64> {
+pub(crate) unsafe fn take_declared(current: usize, token: u64) -> Result<Stage<Unpublished>, i64> {
     unsafe { validate_declared(current, token) }?;
-    unsafe { declared_slot(current) }
+    unsafe { slot(current) }
         .take(token)
         .map_err(|_| ERROR_INVALID)
 }
@@ -228,17 +242,65 @@ pub(crate) unsafe fn begin_declared(
     current: usize,
     declaration: absd_kernel::declared_image::Declaration,
 ) -> Result<u64, i64> {
-    // Before any slot or frame is claimed: an accounted caller cannot hold an
-    // unaccounted staged child, whether or not it ever commits. A declared
-    // child is a legacy copy, so its creation right is the legacy decision
-    // (the same rule `SpawnAccounting::Legacy` applies again at publication).
+    // Keep the historical wire entry legacy-only.
     let right = unsafe { crate::syscalls::fsd_legacy_creation(current) }
         .ok_or(absd_kernel::syscall::ERROR_RIGHTS)?;
+    let reservation = declaration
+        .reservation(unsafe { crate::syscalls::frame_reservation_authority(current) })
+        .map_err(|_| absd_kernel::syscall::ERROR_NOT_ADMITTED)?;
+    unsafe {
+        begin_declared_image(
+            current,
+            declaration,
+            right,
+            reservation,
+            0,
+            absd_kernel::syscall::DisplayLabel::NONE,
+        )
+    }
+}
+
+#[cfg(all(
+    not(absd_host_fixture),
+    feature = "low-region",
+    feature = "frame-admission-v0",
+    target_arch = "x86_64"
+))]
+pub(crate) unsafe fn begin_construct_declared(
+    current: usize,
+    declaration: absd_kernel::declared_image::Declaration,
+    flags: u64,
+    label: absd_kernel::syscall::DisplayLabel,
+) -> Result<u64, i64> {
+    if !unsafe { slot(current) }.is_empty() {
+        return Err(ERROR_AGAIN);
+    }
+    if unsafe { table() }.entries[current].escrow_account.is_none() {
+        return Err(absd_kernel::syscall::ERROR_RIGHTS);
+    }
+    let right = unsafe { crate::syscalls::fsd_construction_preflight(current, flags) }?;
+    let reservation = declaration
+        .accounted_reservation()
+        .map_err(|error| match error {
+            absd_kernel::declared_image::Error::NoMemory => absd_kernel::syscall::ERROR_NO_MEMORY,
+            _ => ERROR_INVALID,
+        })?;
+    unsafe { begin_declared_image(current, declaration, right, reservation, flags, label) }
+}
+
+#[cfg(all(not(absd_host_fixture), feature = "linux-l1", target_arch = "x86_64"))]
+unsafe fn begin_declared_image(
+    current: usize,
+    declaration: absd_kernel::declared_image::Declaration,
+    right: absd_kernel::process::CreationRight,
+    reservation: absd_kernel::declared_image::Reservation,
+    flags: u64,
+    label: absd_kernel::syscall::DisplayLabel,
+) -> Result<u64, i64> {
     let token = unsafe { *core::ptr::addr_of!(NEXT_TOKEN) };
     if token > i64::MAX as u64 {
         return Err(ERROR_AGAIN);
     }
-    // Decided before any slot or frame is claimed, with the refusal's own code.
     let begin = declaration.begin();
     let foreign = if begin.supervision == 0 {
         absd_kernel::foreign::ForeignState::NATIVE
@@ -253,28 +315,39 @@ pub(crate) unsafe fn begin_declared(
         )?
     };
     let content_len = declaration.content_len();
-    // The budget is the caller's word; only its admission authority reserves
-    // it, and where children are reserved a caller without it is refused here,
-    // before any slot or frame is claimed.
-    let reservation = declaration
-        .reservation(unsafe { crate::syscalls::frame_reservation_authority(current) })
-        .map_err(|_| absd_kernel::syscall::ERROR_NOT_ADMITTED)?;
-    let (pid, declaration) =
-        unsafe { construct_declared(right, declaration, reservation, foreign) }
-            .map_err(|error| error.code())?;
-    let index = unsafe { table() }.slot_of(pid).ok_or(ERROR_INVALID)?;
-    let identity = staged_spawn::ConstructionIdentity {
-        constructor: unsafe { table() }.entries[current].identity(),
-        child: unsafe { table() }.entries[index].identity(),
-    };
-    let resource = DeclaredUnpublished {
+    let accounted = right.kind() == absd_kernel::process::CreationKind::Accounted;
+    let pid = unsafe { construct_declared(right, &declaration, reservation, foreign) }
+        .map_err(|error| error.code())?;
+    let table = unsafe { table() };
+    let index = table.slot_of(pid).expect("declared Created child absent");
+    let mut resource = Unpublished {
         pid,
-        identity,
-        declaration,
-        streamed: 0,
+        identity: staged_spawn::ConstructionIdentity {
+            constructor: table.entries[current].identity(),
+            child: table.entries[index].identity(),
+        },
+        image: Image::Declared(declaration),
+        flags,
+        construction: None,
+        crash: absd_kernel::syscall::CrashRequest::Off,
     };
+    table.entries[index].display_label = label;
+    if accounted {
+        unsafe { resource.bind_construction(current, token, 0) }?;
+        #[cfg(all(
+            feature = "low-region",
+            feature = "frame-admission-v0",
+            feature = "spawn-image-rollback-test"
+        ))]
+        unsafe {
+            check_declared_failure(
+                current,
+                absd_kernel::syscall::SPAWN_CONSTRUCT_DECLARED_FAIL_BEGIN,
+            )
+        }?;
+    }
     let stage = Stage::declared(token, content_len, resource).map_err(|_| ERROR_INVALID)?;
-    unsafe { declared_slot(current) }.put(stage);
+    unsafe { slot(current) }.put(stage);
     unsafe { *core::ptr::addr_of_mut!(NEXT_TOKEN) = token + 1 };
     Ok(token)
 }
@@ -282,58 +355,49 @@ pub(crate) unsafe fn begin_declared(
 #[cfg(all(not(absd_host_fixture), feature = "linux-l1", target_arch = "x86_64"))]
 pub(crate) unsafe fn load_declared(
     current: usize,
-    stage: Stage<DeclaredUnpublished>,
+    stage: Stage<Unpublished>,
     request: absd_abi::declared_image::Load,
     source: &UserImage,
 ) -> Result<(), i64> {
-    let streamed = stage.resource.streamed;
     let loaded = stage
-        .load(streamed, request.bytes as usize, |child| {
+        .load_next(request.bytes as usize, |child| {
             if !child.identity.valid(unsafe { table() }, current) {
                 return Err(staged_spawn::Error::Invalid);
             }
-            child
-                .declaration
-                .load(request, |descriptor, source_address| {
-                    if source_address != request.source_address {
-                        return Err(absd_kernel::declared_image::Error::Invalid);
-                    }
-                    let index = unsafe { table() }
-                        .slot_of(child.pid)
-                        .ok_or(absd_kernel::declared_image::Error::Invalid)?;
+            let Image::Declared(declaration) = &mut child.image else {
+                return Err(staged_spawn::Error::Invalid);
+            };
+            let index = unsafe { table() }
+                .slot_of(child.pid)
+                .ok_or(staged_spawn::Error::Invalid)?;
+            let space = unsafe { table() }.entries[index].address_space;
+            declaration
+                .load(request, |descriptor, _| {
                     let address = descriptor
                         .content_address
                         .checked_add(request.content_offset)
                         .ok_or(absd_kernel::declared_image::Error::Invalid)?;
-                    unsafe {
-                        copy_declared_chunk(&table().entries[index].address_space, address, source)
-                    }
-                    .map_err(|_| absd_kernel::declared_image::Error::Invalid)
+                    unsafe { copy_declared_chunk(&space, address, source) }
+                        .map_err(|_| absd_kernel::declared_image::Error::Invalid)
                 })
-                .map_err(|_| staged_spawn::Error::Invalid)?;
-            child.streamed = child
-                .streamed
-                .checked_add(request.bytes as usize)
-                .ok_or(staged_spawn::Error::Invalid)?;
-            Ok(())
+                .map_err(|_| staged_spawn::Error::Invalid)
         })
         .map_err(|_| ERROR_INVALID)?;
-    unsafe { declared_slot(current) }.put(loaded);
-    Ok(())
-}
-
-#[cfg(all(not(absd_host_fixture), feature = "linux-l1", target_arch = "x86_64"))]
-pub(crate) unsafe fn complete_declared(
-    current: usize,
-    stage: Stage<DeclaredUnpublished>,
-) -> Result<DeclaredUnpublished, i64> {
-    let child = stage.complete().map_err(|_| ERROR_INVALID)?;
-    if !child.identity.valid(unsafe { table() }, current) || !child.declaration.is_complete() {
-        return Err(ERROR_INVALID);
+    #[cfg(all(
+        feature = "low-region",
+        feature = "frame-admission-v0",
+        feature = "spawn-image-rollback-test"
+    ))]
+    if !loaded.resource.is_legacy_declared() {
+        unsafe {
+            check_declared_failure(
+                current,
+                absd_kernel::syscall::SPAWN_CONSTRUCT_DECLARED_FAIL_LOAD,
+            )
+        }?;
     }
-    // Enrollment may have happened since BEGIN; the stage is dropped here.
-    unsafe { SpawnAccounting::Legacy.admit(current) }?;
-    Ok(child)
+    unsafe { slot(current) }.put(loaded);
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -466,7 +530,7 @@ unsafe fn begin_inner(
     let mut resource = Unpublished {
         pid,
         identity,
-        image,
+        image: Image::Native(image),
         flags,
         construction: None,
         crash,
@@ -479,22 +543,52 @@ unsafe fn begin_inner(
     let caller_live = unsafe { table() }.entries[current].crash_record;
     unsafe { table() }.entries[index].crash_record = crash.resolve(caller_live);
     if let Some(ordinary_count) = construction {
-        let reservation =
-            unsafe { crate::syscalls::fsd_construction_created(current, pid, flags, token) }?;
+        unsafe { resource.bind_construction(current, token, ordinary_count) }?;
+    }
+    let stage = Stage::new(token, length, resource).map_err(|_| ERROR_INVALID)?;
+    unsafe { slot(current) }.put(stage);
+    unsafe { *core::ptr::addr_of_mut!(NEXT_TOKEN) = token + 1 };
+    Ok(token)
+}
+impl Unpublished {
+    // Store the reservation in the RAII owner before any fallible startup
+    // write. The foreign image already has its own declared initial stack.
+    unsafe fn bind_construction(
+        &mut self,
+        current: usize,
+        token: u64,
+        ordinary_count: usize,
+    ) -> Result<(), i64> {
+        let declared = self.is_declared();
+        let reservation = unsafe {
+            crate::syscalls::fsd_construction_created(current, self.pid, self.flags, token)
+        }?;
+        let state = self.construction.insert(Construction {
+            ordinary_count,
+            pair: None,
+            attached: declared,
+            redeemed: false,
+            reservation,
+        });
+        if declared {
+            return if state.reservation.is_some() {
+                Ok(())
+            } else {
+                Err(ERROR_INVALID)
+            };
+        }
         let table = unsafe { table() };
-        let index = table.slot_of(pid).ok_or(ERROR_INVALID)?;
+        let index = table.slot_of(self.pid).ok_or(ERROR_INVALID)?;
         let child = &mut table.entries[index];
-        let pair = if flags & absd_kernel::syscall::SPAWN_NO_FSD != 0 {
-            None
-        } else {
-            Some(
+        if self.flags & absd_kernel::syscall::SPAWN_NO_FSD == 0 {
+            state.pair = Some(
                 child
                     .handles
                     .reserve_fsd_pair()
                     .map_err(|_| ERROR_TOO_MANY_HANDLES)?,
-            )
-        };
-        let count = ordinary_count + if pair.is_some() { 2 } else { 0 };
+            );
+        }
+        let count = ordinary_count + if state.pair.is_some() { 2 } else { 0 };
         let address = USER_STACK_TOP - (count * 8) as u64;
         let empty = [0u8; MAX_SPAWN_HANDLES * 8];
         unsafe { copy_to_user(&child.address_space, address, &empty[..count * 8]) }
@@ -502,19 +596,10 @@ unsafe fn begin_inner(
         child.task.context.set_stack(address & !0xf);
         child.task.context.set_argument(1, address);
         child.task.context.set_argument(2, count as u64);
-        resource.construction = Some(Construction {
-            ordinary_count,
-            pair,
-            attached: false,
-            redeemed: false,
-            reservation,
-        });
+        Ok(())
     }
-    let stage = Stage::new(token, length, resource).map_err(|_| ERROR_INVALID)?;
-    unsafe { slot(current) }.put(stage);
-    unsafe { *core::ptr::addr_of_mut!(NEXT_TOKEN) = token + 1 };
-    Ok(token)
 }
+
 pub(crate) unsafe fn load(
     current: usize,
     stage: Stage<Unpublished>,
@@ -540,7 +625,14 @@ pub(crate) unsafe fn load(
                 .slot_of(child.pid)
                 .ok_or(staged_spawn::Error::Invalid)?;
             let space = unsafe { table() }.entries[index].address_space;
-            unsafe { copy_image_chunk(&space, &child.image, offset, source) }
+            // The default kernel compiles out the declared image variant.
+            #[allow(clippy::infallible_destructuring_match)]
+            let image = match &child.image {
+                Image::Native(image) => image,
+                #[cfg(all(not(absd_host_fixture), feature = "linux-l1", target_arch = "x86_64"))]
+                Image::Declared(_) => return Err(staged_spawn::Error::Invalid),
+            };
+            unsafe { copy_image_chunk(&space, image, offset, source) }
                 .map_err(|_| staged_spawn::Error::Invalid)
         })
         .map_err(|_| ERROR_INVALID)?;
@@ -581,7 +673,27 @@ pub(crate) unsafe fn complete(
     }
     let index = unsafe { table() }.slot_of(child.pid).ok_or(ERROR_INVALID)?;
     let space = unsafe { table() }.entries[index].address_space;
-    crate::arch_runtime::sync_executable(&space, &child.image);
+    match &child.image {
+        Image::Native(image) => crate::arch_runtime::sync_executable(&space, image),
+        #[cfg(all(not(absd_host_fixture), feature = "linux-l1", target_arch = "x86_64"))]
+        Image::Declared(declaration) if !declaration.is_complete() => return Err(ERROR_INVALID),
+        #[cfg(all(not(absd_host_fixture), feature = "linux-l1", target_arch = "x86_64"))]
+        Image::Declared(_) => {} // x86-64 instruction/data cache coherence.
+    }
+    #[cfg(all(
+        not(absd_host_fixture),
+        feature = "low-region",
+        feature = "frame-admission-v0",
+        feature = "spawn-image-rollback-test"
+    ))]
+    if child.is_declared() && !child.is_legacy_declared() {
+        unsafe {
+            check_declared_failure(
+                current,
+                absd_kernel::syscall::SPAWN_CONSTRUCT_DECLARED_FAIL_COMMIT,
+            )
+        }?;
+    }
     Ok(child)
 }
 
@@ -793,7 +905,11 @@ unsafe fn synchronize_image(child: &Unpublished) {
         .slot_of(child.pid)
         .expect("validated staged child vanished");
     let space = unsafe { table() }.entries[index].address_space;
-    crate::arch_runtime::sync_executable(&space, &child.image);
+    match &child.image {
+        Image::Native(image) => crate::arch_runtime::sync_executable(&space, image),
+        #[cfg(all(not(absd_host_fixture), feature = "linux-l1", target_arch = "x86_64"))]
+        Image::Declared(_) => unreachable!("declared child with an FSD lease"),
+    }
 }
 /// All refusal paths precede handoff/activation. No scheduling gap or endpoint
 /// destructor is admitted while the caller owns the escrow's mutable turn.
@@ -803,7 +919,7 @@ pub(crate) unsafe fn install_reserved(
     reference: absd_kernel::fsd_escrow::ReservationRef,
     pipes: [absd_kernel::object::PipeId; 2],
     handoff: impl FnOnce(),
-) -> Result<u64, i64> {
+) -> Result<(u64, absd_kernel::accounting::Consumer), i64> {
     let constructor = unsafe { table() }.entries[current].pid;
     let target = unsafe { fsd_reserved_target(constructor, token, reference) }?;
     let stage = unsafe { slot(current) }
@@ -816,7 +932,7 @@ pub(crate) unsafe fn install_reserved(
         .checked_add(2)
         .filter(|count| *count <= MAX_SPAWN_HANDLES)
         .ok_or(ERROR_INVALID)?;
-    let handle = {
+    let (handle, consumer) = {
         let table = unsafe { table() };
         if !table.entries[current].may_spawn {
             return Err(absd_kernel::syscall::ERROR_RIGHTS);
@@ -865,7 +981,10 @@ pub(crate) unsafe fn install_reserved(
         if stage.resource.flags & absd_kernel::syscall::SPAWN_NO_SPAWN != 0 {
             table.entries[index].may_spawn = false;
         }
-        handle
+        (
+            handle,
+            absd_kernel::accounting::Consumer::capture(&table.entries[index], index),
+        )
     };
     state.redeemed = true;
     unsafe { synchronize_image(&stage.resource) };
@@ -881,5 +1000,5 @@ pub(crate) unsafe fn install_reserved(
     );
     handoff();
     unsafe { activate_spawn(pid) };
-    Ok(handle)
+    Ok((handle, consumer))
 }

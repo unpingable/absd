@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """#179 served-image cell: non-PTY discard/recovery and PTY unchanged, over real SSH.
 
-Run on servo (never crow) against a served operator image built from the lane head:
+Run on build-host (never development-host) against a served operator image built from the lane head:
   python3 -B -I scripts/paste-discard-native.py --port 2222 --key KEY --known-hosts known_hosts [--host 127.0.0.1] [--user operator]
 Prints one literal line per check; the last line is `P179 NATIVE CELL PASS` or `P179 NATIVE CELL FAIL <reason>`.
 Exit 0 only on PASS. The local-console check is manual (NATIVE-CHECK-PLAN.md step 4).

@@ -3,7 +3,7 @@
 # Producer self-check only: ABSD's serial lines are claims; the independent
 # oracle (separate lane) judges DMA outcomes. Needs QEMU whose generated
 # IVRS the backend admits (QEMU=/usr/bin/qemu-system-x86_64 10.2.1 on
-# bobcephala), with dma-remap=on: without it QEMU 10.2.1 never translates
+# guest-host), with dma-remap=on: without it QEMU 10.2.1 never translates
 # an emulated function's DMA, and with it a function is translated only
 # after its entry is invalidated while it has TV=0 or Mode != 0: a V=1 TV=1
 # Mode=0 entry is passed through even with IR=IW=0. ABSD's blocked entries
@@ -24,7 +24,7 @@ QEMU=${QEMU:-qemu-system-x86_64}
 out=build/amdvi-enforce${EXPECT:+-$EXPECT}
 rm -rf "$out"; mkdir -p "$out"
 die() { echo "amdvi-enforce-test: $*" >&2; exit 1; }
-# QEMU may be a wrapper whose own stdout does not reach us (bobcephala's
+# QEMU may be a wrapper whose own stdout does not reach us (guest-host's
 # vm-admit sends the guest's to the journal): QEMU_PROBE names the binary
 # to ask for its version. An empty answer fails the run.
 probe_out=$(${QEMU_PROBE:-$QEMU} --version) || die "QEMU version probe ${QEMU_PROBE:-$QEMU} failed"
@@ -71,8 +71,11 @@ grep -q '^AMDVI SELFCHECK permitted read=done write=done payload=match$' "$log" 
 grep -q '^AMDVI SELFCHECK forbidden device=done canary=intact read-only-page=intact$' "$log" || die "forbidden write landed"
 grep -q '^AMDVI SELFCHECK events=[1-9][0-9]* io-page-faults-from-target=[1-9][0-9]* overflow=no$' "$log" || die "no fault event from the target"
 # Increments 4-5: revocation R1-R5 and claims, restart onto set 2,
-# exhaustion, failed unit.
-grep -q '^AMDVI REVOKE devid=00:05.0 R1=closed R2=bme-clear R3=completed R4=reset-unavailable R5=no-mechanism$' "$log" || die "revocation steps"
+# exhaustion, failed unit. R2 drops the registration only; the edu has no
+# confirmed stop, so the stop authority never clears its Bus Master Enable
+# (lane generic-contain-consolidate-20261204): it stays on behind the
+# blocked DTE, through the failed unit too.
+grep -q '^AMDVI REVOKE devid=00:05.0 R1=closed R2=dropped R3=completed R4=reset-unavailable bme=on R5=no-mechanism$' "$log" || die "revocation steps"
 grep -q '^AMDVI CLAIM devid=00:05.0 contained=ESTABLISHED$' "$log" || die "contained not established"
 grep -q '^AMDVI CLAIM devid=00:05.0 settled=UNESTABLISHED$' "$log" || die "settled claimed"
 grep -q '^AMDVI CLAIM devid=00:05.0 reclaimable=UNESTABLISHED$' "$log" || die "reclaimable claimed"
@@ -80,8 +83,8 @@ if grep -q '^AMDVI CLAIM .*\(settled\|reclaimable\)=ESTABLISHED' "$log"; then di
 [ "$(grep -c '^DMA RETAINED owner=edu set=[12] .* custodian=dma release=never' "$log")" = 2 ] || die "sets not retained"
 grep -q '^AMDVI LIFETIME restart=set2 set2-transfer=match retained-set1-write=blocked$' "$log" || die "restart onto set 2"
 grep -q '^AMDVI LIFETIME second-restart=CONTAINED_BUT_UNUSABLE unusable=CONTAINED_BUT_UNUSABLE$' "$log" || die "exhaustion"
-grep -q '^AMDVI UNIT FAILED reason=illegal-command devid=00:05.0 bme=clear step=R2 claims=none$' "$log" || die "illegal command did not fail the unit"
-grep -q '^AMDVI LIFETIME unit=illegal-command restart-after-failure=unit-failed bme=clear$' "$log" || die "failed unit still restarts"
+grep -q '^AMDVI UNIT FAILED reason=illegal-command devid=00:05.0 bme=on step=R2 claims=none$' "$log" || die "illegal command did not fail the unit"
+grep -q '^AMDVI LIFETIME unit=illegal-command restart-after-failure=unit-failed bme=on$' "$log" || die "failed unit still restarts"
 # Increment 6: the pre-enable window, inherited masters reported after
 # enable and left untouched (blocked by the unit, not by clearing BME).
 grep -q '^AMDVI PREENABLE-WINDOW kernel-main-to-iommu-en-cycles=[0-9]* kernel-main-to-deny-by-default-cycles=[0-9]* tsc-rate=unmeasured ' "$log" || die "no pre-enable window"
@@ -118,8 +121,8 @@ print("%#018x" % h)')
 	grep -q '^AMDVI AHCI forbidden dba=0x[0-9a-f]* status=done canary=unchanged io-page-faults-from-target=[1-9][0-9]* liveness=ok$' "$log" || die "forbidden AHCI read not done, landed, faulted nothing or broke the port"
 	grep -q '^AMDVI AHCI REVOKED r3=completed later-read=refused bme=clear contained-registry=released$' "$log" || die "AHCI revocation"
 	[ "$(grep -c '^AHCI PORT WITHDRAWN reason=revoke$' "$log")" = 2 ] || die "AHCI R1 withdrawals"
-	[ "$(grep -c '^AHCI PORT CLEANUP stop=confirmed dma=off$' "$log")" = 2 ] || die "AHCI R4 stops"
-	[ "$(grep -c '^AMDVI REVOKE devid=00:07.0 R1=closed R2=bme-clear R3=completed R4=reset-requested-stop-confirmed R5=no-mechanism$' "$log")" = 2 ] || die "AHCI revocation steps"
+	[ "$(grep -c '^AHCI PORT CLEANUP stop=confirmed bme-readback=clear$' "$log")" = 2 ] || die "AHCI R4 stops"
+	[ "$(grep -c '^AMDVI REVOKE devid=00:07.0 R1=closed R2=dropped R3=completed R4=reset-requested-stop-confirmed bme=clear R5=no-mechanism$' "$log")" = 2 ] || die "AHCI revocation steps"
 	grep -q '^AMDVI CLAIM devid=00:07.0 contained=ESTABLISHED$' "$log" || die "AHCI contained not established"
 	[ "$(grep -c '^DMA RETAINED owner=ahci set=[12] .* custodian=dma release=never' "$log")" = 2 ] || die "AHCI sets not retained"
 	grep -q '^AMDVI AHCI LIFETIME restart=set2 read=match retained-set1=unchanged retained-status=done retained-faults=[1-9][0-9]* after=match second-restart=CONTAINED_BUT_UNUSABLE$' "$log" || die "AHCI lifetime"

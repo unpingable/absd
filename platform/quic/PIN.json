@@ -4,28 +4,12 @@
   "quinn_release_commit": "8192ed399a26a6e8f0aba43d10ec8badaa5b905e",
   "packages": [
     {
-      "name": "bitflags",
-      "version": "1.3.2",
-      "license_declared": "MIT/Apache-2.0",
-      "license_taken": "MIT",
-      "archive_sha256": "bef38d45163c2f1dde094a7dfd33ccf595c92905c8f8f4fdc18d06fb1037718a",
-      "metadata_url": "https://crates.io/api/v1/crates/bitflags/1.3.2"
-    },
-    {
       "name": "block-buffer",
       "version": "0.10.4",
       "license_declared": "MIT OR Apache-2.0",
       "license_taken": "MIT",
       "archive_sha256": "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71",
       "metadata_url": "https://crates.io/api/v1/crates/block-buffer/0.10.4"
-    },
-    {
-      "name": "byteorder",
-      "version": "1.5.0",
-      "license_declared": "Unlicense OR MIT",
-      "license_taken": "MIT",
-      "archive_sha256": "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b",
-      "metadata_url": "https://crates.io/api/v1/crates/byteorder/1.5.0"
     },
     {
       "name": "bytes",
@@ -124,22 +108,6 @@
       "metadata_url": "https://crates.io/api/v1/crates/getrandom/0.4.3"
     },
     {
-      "name": "hash32",
-      "version": "0.3.1",
-      "license_declared": "MIT OR Apache-2.0",
-      "license_taken": "MIT",
-      "archive_sha256": "47d60b12902ba28e2730cd37e95b8c9223af2808df9e902d4df49588d1470606",
-      "metadata_url": "https://crates.io/api/v1/crates/hash32/0.3.1"
-    },
-    {
-      "name": "heapless",
-      "version": "0.9.3",
-      "license_declared": "MIT OR Apache-2.0",
-      "license_taken": "MIT",
-      "archive_sha256": "25ba4bd83f9415b58b4ed8dc5714c76e626a105be4646c02630ad730ad3b5aa4",
-      "metadata_url": "https://crates.io/api/v1/crates/heapless/0.9.3"
-    },
-    {
       "name": "libc",
       "version": "0.2.186",
       "license_declared": "MIT OR Apache-2.0",
@@ -154,14 +122,6 @@
       "license_taken": "MIT",
       "archive_sha256": "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f",
       "metadata_url": "https://crates.io/api/v1/crates/lru-slab/0.1.3"
-    },
-    {
-      "name": "managed",
-      "version": "0.8.0",
-      "license_declared": "0BSD",
-      "license_taken": "0BSD",
-      "archive_sha256": "0ca88d725a0a943b096803bd34e73a4437208b6077654cc4ecb2947a5f91618d",
-      "metadata_url": "https://crates.io/api/v1/crates/managed/0.8.0"
     },
     {
       "name": "once_cell",
@@ -293,25 +253,6 @@
       "license_taken": "MIT",
       "archive_sha256": "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5",
       "metadata_url": "https://crates.io/api/v1/crates/slab/0.4.12"
-    },
-    {
-      "name": "smoltcp",
-      "version": "0.14.0",
-      "license_declared": "0BSD",
-      "license_taken": "0BSD",
-      "archive_sha256": "b6f8b28ad56c6e35524a37dd492af5d1a47e31e1a4d175cd12f89c075f01980f",
-      "metadata_url": "https://crates.io/api/v1/crates/smoltcp/0.14.0",
-      "existing_patches": {
-        "smoltcp-0.14-absd-isn.patch": "fdb0ea45c283a649d7c368d1b56da7d42f1b67a5263a8ae546a67a8e8fdd23ba"
-      }
-    },
-    {
-      "name": "stable_deref_trait",
-      "version": "1.2.1",
-      "license_declared": "MIT OR Apache-2.0",
-      "license_taken": "MIT",
-      "archive_sha256": "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596",
-      "metadata_url": "https://crates.io/api/v1/crates/stable_deref_trait/1.2.1"
     },
     {
       "name": "subtle",

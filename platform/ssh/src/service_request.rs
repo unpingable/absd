@@ -308,6 +308,9 @@ pub fn parse(args: &[&str]) -> Result<Command, String> {
         ["history", name] => (request(HISTORY, service(name)?, 0, 0), false),
         [verb @ ("stop" | "kill" | "start" | "restart"), target] => {
             let (code, generation, pid) = incarnation(target)?;
+            if code==1 && *verb=="restart" {
+                return Err("svc: use separate local stop and start requests for sshd\n".into());
+            }
             let action = match *verb {
                 "kill" => KILL,
                 "start" => START,
@@ -373,7 +376,14 @@ pub fn outcome(history: &str, id: u32, request: &Request) -> (Vec<String>, Optio
         }
         let mine = field(line, "service") == Some(service) && field(line, "action") == Some(action_word(request.action));
         match field(line, "transition") {
-            Some("exited" | "killed") if !start => {
+            Some("stopped") if !start && request.service==1 => {
+                lines.push(line.to_string());
+                result=Some(if mine && field(line,"generation")==Some(generation.as_str())
+                    && field(line,"reaped")==Some("yes") && field(line,"settlement")==Some("complete"){
+                    Final::Done
+                }else{Final::Unverified});
+            }
+            Some("exited" | "killed") if !start && request.service!=1 => {
                 lines.push(line.to_string());
                 let reaped = field(line, "reaped") == Some("yes") && field(line, "settlement") == Some("unknown");
                 if mine && reaped && field(line, "generation") == Some(generation.as_str()) {
@@ -384,6 +394,8 @@ pub fn outcome(history: &str, id: u32, request: &Request) -> (Vec<String>, Optio
             }
             Some("started") if start => {
                 lines.push(line.to_string());
+                let mine = mine && (request.service != 1 || (field(line, "listener") == Some("yes")
+                    && field(line, "generation").and_then(|v| v.parse::<u64>().ok()).is_some_and(|g| g > request.generation)));
                 if mine && field(line, "replaces") == Some(generation.as_str()) {
                     result = Some(Final::Done);
                 } else if result != Some(Final::Done) {
@@ -621,4 +633,18 @@ service=logd state=running generation=4 pid=21 crash_restarts=0 control=operator
         let request = Request { id: 0, action: STOP, service: 3, session: 0, generation: 2, pid: 0 };
         assert_eq!(no_such_incarnation(&request), "svc: init reports no logd@2 (see svc status logd); nothing sent (name its pid, as logd@2:PID, to send the request to init anyway)\n");
     }
+}
+
+#[test]
+fn ssh_outcomes_require_listener_or_complete_custody(){
+    let ask=parse(&["start","sshd@4"]).unwrap().request;
+    let result=|text:&str|outcome(text,8,&ask).1;
+    let record="service=sshd id=8 action=start generation=5 transition=started replaces=4";
+    assert_ne!(result(record),Some(Final::Done));
+    assert_eq!(result(&format!("{record} listener=yes")),Some(Final::Done));
+    let stop=parse(&["stop","sshd@5"]).unwrap().request;
+    let record="service=sshd id=9 action=stop generation=5 transition=stopped reaped=yes";
+    assert_ne!(outcome(record,9,&stop).1,Some(Final::Done));
+    assert_eq!(outcome(&format!("{record} settlement=complete"),9,&stop).1,Some(Final::Done));
+    assert!(parse(&["restart","sshd@5"]).is_err());
 }

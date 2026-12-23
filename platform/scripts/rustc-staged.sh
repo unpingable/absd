@@ -49,12 +49,34 @@ for argument in "$@"; do
     fi
     previous=$argument
 done
+run_rustc() {
+    if [ "$absd_target" = true ] && [ -n "${ABSD_LINK_NATIVE:-}" ]; then
+        "${ABSD_LINK_DRIVER:?}" rustc "$real" "$@"
+    else
+        "$real" "$@"
+    fi
+}
+# exec retains the usual signal behavior for uninstrumented invocations.
+exec_rustc() {
+    if [ "$absd_target" = true ] && [ -n "${ABSD_LINK_NATIVE:-}" ]; then
+        exec "${ABSD_LINK_DRIVER:?}" rustc "$real" "$@"
+    fi
+    exec "$real" "$@"
+}
 if [ "$absd_target" = true ] && [ "$library_crate" = false ]; then
     case "$crate_name" in
-        ppv_lite86|absd_broker|absd_runtime|absd_durable|absd_fs|absd_sqlite|absd_std_probe|panic_std|exit_std|text_stats|pulse_std|ag_authority|pulse_journal_std|ag_sqlite|fixture_import|broker_echo|broker_requester|absd_net|netd_probe|ctrlc|libc)
-            exec "$real" -Zunstable-options "$@"
+        getrandom)
+            case "$0" in
+                */*) scripts=${0%/*} ;;
+                *) scripts=. ;;
+            esac
+            exec python3 -I "$scripts/rustc-getrandom.py" "$real" -Zunstable-options \
+                '-Zcrate-attr=cfg_attr(feature="std", feature(restricted_std))' "$@"
             ;;
-        conch_parser|glob|quinn_proto|ag_primitives|ag_kernel|serde_jcs|pulse_runtime|pulse_nq_load_support|pulse_absd_frame_pressure|pulse_agent|pulse_l3_bridge|libsqlite3_sys|rusqlite|nightshiftd|nightshift_observation_resolver|nightshift|ag_store|anstream|ag_campaign|strsim|clap_lex|is_terminal_polyfill|anstyle_query|tempfile|nq_app|nq|nq_core|nq_store|nq_protocol|nq_profiles|nq_helper_sandbox|nq_build_info|serde_spanned|toml_datetime|toml_edit|toml|tokio|ag_protocol|ag_session|ag_app|ag_loopctl)
+        ppv_lite86|absd_broker|absd_runtime|absd_durable|absd_fs|absd_sqlite|absd_std_probe|absd_top|panic_std|exit_std|text_stats|pulse_std|ag_authority|pulse_journal_std|ag_sqlite|fixture_import|broker_echo|broker_requester|absd_net|netd_probe|ctrlc|libc)
+            exec_rustc -Zunstable-options "$@"
+            ;;
+        absd_monitor|conch_parser|glob|flate2|quinn_proto|ag_primitives|ag_kernel|serde_jcs|pulse_runtime|pulse_nq_load_support|pulse_absd_frame_pressure|pulse_agent|pulse_l3_bridge|libsqlite3_sys|rusqlite|nightshiftd|nightshift_observation_resolver|nightshift|ag_store|anstream|ag_campaign|strsim|clap_lex|is_terminal_polyfill|anstyle_query|tempfile|nq_app|nq|nq_core|nq_store|nq_protocol|nq_profiles|nq_helper_sandbox|nq_build_info|serde_spanned|toml_datetime|toml_edit|toml|tokio|ag_protocol|ag_session|ag_app|ag_loopctl)
             attribute='feature(restricted_std)'
             ;;
         *)
@@ -76,14 +98,14 @@ if [ "$absd_target" = true ] && [ "$library_crate" = false ]; then
                     set -- "$@" "$argument"
                 done
                 log=$(mktemp)
-                if "$real" -Zunstable-options "-Zcrate-attr=feature(restricted_std)" "$@" 2>"$log"; then
+                if run_rustc -Zunstable-options "-Zcrate-attr=feature(restricted_std)" "$@" 2>"$log"; then
                     cat "$log" >&2
                     rm -f "$log"
                     exit 0
                 fi
                 if grep -q 'unknown feature `restricted_std`' "$log"; then
                     rm -f "$log"
-                    exec "$real" -Zunstable-options "$@"
+                    exec_rustc -Zunstable-options "$@"
                 fi
                 cat "$log" >&2
                 rm -f "$log"
@@ -91,6 +113,6 @@ if [ "$absd_target" = true ] && [ "$library_crate" = false ]; then
             fi
             ;;
     esac
-    exec "$real" -Zunstable-options "-Zcrate-attr=$attribute" "$@"
+    exec_rustc -Zunstable-options "-Zcrate-attr=$attribute" "$@"
 fi
-exec "$real" -Zunstable-options "$@"
+exec_rustc -Zunstable-options "$@"

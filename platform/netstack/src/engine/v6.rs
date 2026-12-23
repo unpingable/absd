@@ -109,6 +109,8 @@ pub enum Ipv6Error {
     Denied,
     /// Already configured (reconfiguration needs a fresh engine).
     InUse,
+    /// The initial solicitation did not fit in the transmit queue.
+    Again,
 }
 
 /// Matched ICMPv6 feedback, in the reference's observation terms
@@ -142,8 +144,9 @@ pub(super) struct Endpoint6 {
 pub(super) struct V6 {
     pub(super) config: Ipv6Config,
     pub(super) state: AddressState,
-    dad_until: u64,
-    pub(super) nd: arp::Cache<[u8; 16]>,
+    dad_until: Option<u64>,
+    dad_retry_at: u64,
+    pub(super) nd: arp::Cache<[u8; 16], QueuedFrame>,
     endpoints: Vec<Option<Endpoint6>>,
     /// The same TCP state machine as IPv4's, over IPv6 addresses.
     pub(super) tcp: tcp::Table<[u8; 16]>,
@@ -172,7 +175,8 @@ impl V6 {
     }
 
     pub(super) fn poll_at(&self) -> Option<u64> {
-        let dad = (self.state == AddressState::Tentative).then_some(self.dad_until);
+        let dad = (self.state == AddressState::Tentative)
+            .then_some(self.dad_until.unwrap_or(self.dad_retry_at));
         [dad, self.nd.poll_at(), self.tcp.poll_at()].into_iter().flatten().min()
     }
 
@@ -192,7 +196,10 @@ impl V6 {
     pub(super) fn rewind(&mut self, now_ms: u64) -> usize {
         self.forget_sent();
         if self.state == AddressState::Tentative {
-            self.dad_until = now_ms.saturating_add(DAD_MS);
+            // Direct engine callers model a submitted probe. Restart their
+            // window, but never revive an interrupted adapter observation.
+            self.dad_until = self.dad_until.and_then(|_| now_ms.checked_add(DAD_MS));
+            self.dad_retry_at = now_ms;
         }
         self.tcp.rewind(now_ms);
         self.nd.flush()
@@ -200,29 +207,50 @@ impl V6 {
 }
 
 impl Engine {
-    /// Installs the address once and starts DAD. The address is usable
-    /// (`AddressState::Preferred`) after `DAD_MS` without a conflict.
+    /// Installs the address once and starts DAD.
+    /// Queue exhaustion returns `Again` without installing the address.
+    /// Direct engine users model submission at configuration time. The
+    /// link adapter starts the observation window after successful send.
+    /// The address becomes `AddressState::Preferred` after `DAD_MS` without a conflict.
     pub fn configure_ipv6(&mut self, config: Ipv6Config, now_ms: u64) -> Result<(), Ipv6Error> {
+        self.configure_ipv6_tcp_mtu(config, now_ms, 1500)
+    }
+
+    /// Set the TCP segment ceiling before DAD or any connection. This is
+    /// not a general IPv6 output filter or dynamic path MTU discovery.
+    pub fn configure_ipv6_tcp_mtu(&mut self, config: Ipv6Config, now_ms: u64, mtu: usize) -> Result<(), Ipv6Error> {
         if !config.valid() {
             return Err(Ipv6Error::Denied);
         }
         if self.v6.is_some() {
             return Err(Ipv6Error::InUse);
         }
+        let tcp = tcp::Table::with_mtu(self.limits, self.secret.tcp6, now_ms, mtu)
+            .ok_or(Ipv6Error::Denied)?;
+        let deadline = now_ms.checked_add(DAD_MS).ok_or(Ipv6Error::Again)?;
         self.clock(now_ms);
         let mut endpoints = Vec::with_capacity(self.limits.udp_endpoints);
         endpoints.resize_with(self.limits.udp_endpoints, || None);
         self.v6 = Some(V6 {
             config,
             state: AddressState::Tentative,
-            dad_until: now_ms.saturating_add(DAD_MS),
+            dad_until: Some(deadline),
+            dad_retry_at: deadline,
             nd: arp::Cache::new(self.limits),
             endpoints,
             // Its own 128-bit ISN key.
-            tcp: tcp::Table::new(self.limits, self.secret.tcp6, now_ms),
+            tcp,
             tcp_out: Vec::new(),
             route: None,
         });
+        if !self.queue_dad(config) {
+            self.v6 = None;
+            return Err(Ipv6Error::Again);
+        }
+        Ok(())
+    }
+
+    fn queue_dad(&mut self, config: Ipv6Config) -> bool {
         // RFC 4862 5.4.2: from the unspecified address, no link-layer option.
         let group = wire6::solicited_node(config.address);
         self.send_nd(
@@ -233,8 +261,49 @@ impl Engine {
             [0; 4],
             config.address,
             None,
-        );
-        Ok(())
+        )
+    }
+
+    pub(crate) fn interrupt_dad(&mut self) {
+        if let Some(v6) = self.v6.as_mut()
+            && v6.state == AddressState::Tentative
+        {
+            v6.dad_until = None;
+        }
+    }
+
+    pub(crate) fn retry_dad(&mut self, now: u64) -> bool {
+        let Some(v6) = self.v6.as_mut() else { return false };
+        if v6.state != AddressState::Tentative || v6.dad_until.is_some()
+            || now < v6.dad_retry_at
+        {
+            return false;
+        }
+        // A busy poll loop must not turn a persistent send error into a flood.
+        let Some(next) = now.checked_add(DAD_MS) else { return false };
+        v6.dad_retry_at = next;
+        let config = v6.config;
+        self.queue_dad(config)
+    }
+
+    pub(crate) fn rearm_dad(&mut self, started: u64, submitted: Option<u64>) -> bool {
+        let Some(v6) = self.v6.as_mut() else { return false };
+        if v6.state != AddressState::Tentative {
+            return false;
+        }
+        v6.dad_until = submitted.filter(|&at| at >= started).and_then(|at| at.checked_add(DAD_MS));
+        v6.dad_until.is_some()
+    }
+
+    /// Called synchronously by the adapter before exposing the new address.
+    /// A send error does not establish whether a solicitation reached the wire.
+    pub(crate) fn finish_dad_submission(&mut self, started: u64, submitted: Option<u64>) -> bool {
+        if self.rearm_dad(started, submitted) {
+            true
+        } else {
+            self.v6 = None;
+            false
+        }
     }
 
     /// A failed link send or receive can have had an irreversible effect:
@@ -274,13 +343,19 @@ impl Engine {
         self.v6.as_ref().map(|v6| v6.state)
     }
 
+    pub(crate) fn nd_pending(&self) -> bool {
+        self.v6.as_ref().is_some_and(|v| v.nd.queued() != 0)
+    }
+
     pub fn nd_entries(&self) -> usize {
         self.v6.as_ref().map_or(0, |v6| v6.nd.len())
     }
 
-    pub(super) fn tick6(&mut self, now_ms: u64) {
+    pub(super) fn tick6(&mut self, now_ms: u64, drained_at: Option<u64>) {
         let Some(v6) = self.v6.as_mut() else { return };
-        if v6.state == AddressState::Tentative && now_ms >= v6.dad_until {
+        if v6.state == AddressState::Tentative
+            && v6.dad_until.zip(drained_at).is_some_and(|(until, at)| until <= at && at <= now_ms)
+        {
             v6.state = AddressState::Preferred;
         }
         let tick = v6.nd.tick(now_ms);
@@ -340,7 +415,7 @@ impl Engine {
     /// Frames and queues one IPv6 packet from the configured address. As
     /// `send_ip`: `own` traffic may wait for ND; a reply to inbound traffic
     /// goes only to a cached neighbor, so strangers create no state.
-    pub(super) fn send_ip6(&mut self, destination: [u8; 16], next: u8, payload: &[u8], now_ms: u64, own: bool) -> Result<(), Drop> {
+    pub(super) fn send_ip6(&mut self, destination: [u8; 16], next: u8, payload: &[u8], now_ms: u64, own: bool, udp: Option<UdpHandle>) -> Result<(), Drop> {
         let v6 = self.v6.as_ref().ok_or(Drop::Ipv6Unconfigured)?;
         if v6.state != AddressState::Preferred {
             return Err(Drop::Ipv6Tentative);
@@ -353,11 +428,11 @@ impl Engine {
         if let Some(mac) = v6.nd.lookup(hop, now_ms, own) {
             let mut frame = frame;
             frame[..6].copy_from_slice(&mac);
-            self.queue(frame)
+            self.queue(QueuedFrame { bytes: frame, udp })
         } else if !own {
             Err(Drop::ReplyUnresolved)
         } else {
-            if v6.nd.hold(hop, frame, now_ms)? {
+            if v6.nd.hold(hop, QueuedFrame { bytes: frame, udp }, now_ms)? {
                 self.solicit(hop);
             }
             Ok(())
@@ -445,7 +520,7 @@ impl Engine {
                 let mut body = vec![0; 8 + icmp.body.len()];
                 let ours = self.v6.as_ref().map(|v6| v6.config.address).unwrap_or_default();
                 wire6::write_icmpv6(&mut body, ours, ip.source, wire6::ICMP_ECHO_REPLY, 0, icmp.rest, icmp.body);
-                self.send_ip6(ip.source, wire6::NEXT_ICMPV6, &body, now_ms, false)?;
+                self.send_ip6(ip.source, wire6::NEXT_ICMPV6, &body, now_ms, false, None)?;
                 bump(&mut self.counters.echo_replies);
                 Ok(Disposition::Replied)
             }
@@ -596,7 +671,7 @@ impl Engine {
         let quote = &packet[..packet.len().min(MAX_QUOTE6)];
         let mut body = vec![0; 8 + quote.len()];
         wire6::write_icmpv6(&mut body, ours, source, kind, code, rest, quote);
-        if self.send_ip6(source, wire6::NEXT_ICMPV6, &body, now_ms, false).is_ok() {
+        if self.send_ip6(source, wire6::NEXT_ICMPV6, &body, now_ms, false, None).is_ok() {
             bump(&mut self.counters.icmp_errors);
         }
     }
@@ -718,6 +793,7 @@ impl Engine {
                 flags: segment.flags,
                 window: segment.window,
                 mss: segment.mss,
+                window_scale: segment.window_scale,
                 payload: segment.payload,
             },
             now_ms,
@@ -740,10 +816,11 @@ impl Engine {
         let mut out = core::mem::take(&mut v6.tcp_out);
         v6.tcp.output(now_ms, room, &mut out);
         for segment in out.drain(..) {
-            let length = wire::tcp_length(segment.mss, segment.payload.len());
+            let options = if segment.window_scale.is_some() { 4 } else { 0 };
+            let length = wire::tcp_length(segment.mss, segment.payload.len()) + options;
             let mut bytes = vec![0; length];
             let pseudo = wire6::pseudo(ours, segment.peer, wire6::NEXT_TCP, length);
-            wire::write_tcp_in(
+            wire::write_tcp_scaled_in(
                 &mut bytes,
                 pseudo,
                 segment.local_port,
@@ -753,10 +830,11 @@ impl Engine {
                 segment.flags,
                 segment.window,
                 segment.mss,
+                segment.window_scale,
                 &segment.payload,
             );
             // Refused here is lost as on the wire; retransmission recovers.
-            let _ = self.send_ip6(segment.peer, wire6::NEXT_TCP, &bytes, now_ms, segment.own);
+            let _ = self.send_ip6(segment.peer, wire6::NEXT_TCP, &bytes, now_ms, segment.own, None);
         }
         if let Some(v6) = self.v6.as_mut() {
             v6.tcp_out = out;
@@ -965,12 +1043,12 @@ impl Engine {
         let pseudo = wire6::pseudo(ours, peer, wire6::NEXT_UDP, segment.len());
         wire::write_udp_in(&mut segment, pseudo, local_port, peer_port, payload);
         self.clock(now_ms);
-        match self.send_ip6(peer, wire6::NEXT_UDP, &segment, now_ms, true) {
+        match self.send_ip6(peer, wire6::NEXT_UDP, &segment, now_ms, true, Some(handle)) {
             Ok(()) => {
                 bump(&mut self.counters.udp_sent);
                 Ok(())
             }
-            Err(Drop::Ipv6Tentative) => Err(UdpError::Again),
+            Err(Drop::Ipv6Tentative | Drop::ArpQueueFull) => Err(UdpError::Again),
             Err(_) => Err(UdpError::Exhausted),
         }
     }
@@ -1004,6 +1082,8 @@ impl Engine {
     pub fn udp6_close(&mut self, handle: UdpHandle) -> Result<(), UdpError> {
         self.endpoint6(handle)?;
         if let Some(v6) = self.v6.as_mut() {
+            v6.nd.retain_frames(|frame| frame.udp != Some(handle));
+            self.tx.retain(|frame| frame.udp != Some(handle));
             v6.endpoints[handle.slot] = None;
         }
         Ok(())

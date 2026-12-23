@@ -94,6 +94,8 @@ impl Msix {
 pub struct Capabilities {
     pub msi: Option<Msi>,
     pub msix: Option<Msix>,
+    /// PCIe header with Device Capabilities and Device Control in bounds.
+    pub express: Option<u8>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -208,6 +210,12 @@ pub fn discover(config: &mut impl ConfigSpace) -> Result<Capabilities, Error> {
         let next = (value >> 8) as u8;
         let control = (value >> 16) as u16;
         let bytes = match kind {
+            0x10 => {
+                if result.express.replace(at).is_some() {
+                    return Err(Error::Duplicate(kind));
+                }
+                12
+            }
             CAP_MSI => {
                 if result.msi.is_some() {
                     return Err(Error::Duplicate(kind));
@@ -543,7 +551,7 @@ mod tests {
 
     #[test]
     fn duplicate_interrupt_capabilities_refuse() {
-        for kind in [CAP_MSI, CAP_MSIX] {
+        for kind in [CAP_MSI, CAP_MSIX, 0x10] {
             let mut config = Config::new();
             config.cap(0x40, kind, 0x80, 0);
             config.cap(0x80, kind, 0, 0);

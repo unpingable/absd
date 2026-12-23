@@ -1,0 +1,35 @@
+--- a/unstr.c
++++ b/unstr.c
+@@ -44,7 +44,7 @@
+  */
+ 
+ #include <sys/param.h>
+-#include <sys/endian.h>
++#include <endian.h>
+ #include <ctype.h>
+ #include <err.h>
+ #include <stdio.h>
+@@ -90,8 +90,8 @@
+ 	tbl.str_longlen = be32toh(tbl.str_longlen);
+ 	tbl.str_shortlen = be32toh(tbl.str_shortlen);
+ 	tbl.str_flags = be32toh(tbl.str_flags);
+-	if (!(tbl.str_flags & (STR_ORDERED | STR_RANDOM)))
+-		errx(1, "nothing to do -- table in file order");
++	if (tbl.str_version != VERSION || tbl.str_numstr == 0)
++		errx(1, "%s: invalid fortune index", Datafile);
+ 	Delimch = tbl.str_delim;
+ 	order_unstr(&tbl);
+ 	fclose(Inf);
+@@ -108,8 +108,10 @@
+ 	char buf[BUFSIZ];
+ 
+ 	for (i = 0; i < tbl->str_numstr; i++) {
+-		fread(&pos, 1, sizeof(pos), Dataf);
+-		fseeko(Inf, be64toh(pos), SEEK_SET);
++		if (fread(&pos, sizeof(pos), 1, Dataf) != 1 ||
++		    be64toh(pos) > INT64_MAX ||
++		    fseeko(Inf, be64toh(pos), SEEK_SET) != 0)
++			errx(1, "%s: invalid fortune offset", Datafile);
+ 		if (i != 0)
+ 			printf("%c\n", Delimch);
+ 		for (;;) {

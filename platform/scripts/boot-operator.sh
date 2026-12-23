@@ -13,6 +13,8 @@
 # QEMU status 0 with the kernel's S5 line in this launch's console), a
 # halt-only ISO halts through debug-exit ("the machine halted", status 3).
 # `reboot` resets it and the same image boots again.
+# ABSD_QEMU_AUDIODEV selects the host backend for VirtIO Sound. "none"
+# (default) keeps a device attached on headless hosts; "off" omits it.
 # Other QEMU exit statuses are reported and returned (7: the boot failed,
 # for instance sshd refused a malformed /etc file; see OUT/console.log).
 #
@@ -37,12 +39,14 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-usage() { printf '%s\n' "usage: boot-operator.sh [--local-only] [--console] OUT [HOST_PORT]" >&2; }
+usage() { printf '%s\n' "usage: boot-operator.sh [--no-ssh] [--local-only] [--console] OUT [HOST_PORT]" >&2; }
 local_only=0
+no_ssh=0
 console_stdio=0
 while [ "$#" -gt 0 ]; do
     case $1 in
         --local-only) local_only=1; shift ;;
+        --no-ssh) no_ssh=1; shift ;;
         --console) console_stdio=1; shift ;;
         --help) usage; exit 0 ;;
         --) shift; break ;;
@@ -58,6 +62,8 @@ fi
 out=$1
 port=${2:-2222}
 qemu=${ABSD_QEMU:-qemu-system-x86_64}
+qemu_dns=${ABSD_QEMU_USER_DNS:-}
+case $qemu_dns in *[!0-9.]*) printf '%s\n' 'boot-operator: ABSD_QEMU_USER_DNS must be a dotted IPv4 address' >&2; exit 2 ;; esac
 test -f "$out/absd-operator.iso"
 test -f "$out/absd-operator.img"
 # An invalid profile must refuse before creating launch bookkeeping.
@@ -71,6 +77,19 @@ if ! flock -n 9; then
 fi
 # A selection may have published a different ISO before we took the lock.
 python3 -I "$root/scripts/operator_cpus.py" check "$out/absd-operator.iso" $qemu || exit 7
+# MANIFEST supplies the expected selection. Verify the named ISO under
+# the recovery lock before using the no-SSH launch path.
+manifest_worker=
+if [ -f "$out/MANIFEST" ]; then
+    manifest_worker=$(sed -n 's/^worker //p' "$out/MANIFEST")
+fi
+if [ "$manifest_worker" = "absd-served-no-ssh.elf" ]; then
+    python3 -I "$root/scripts/image_flavor.py" check-no-ssh-iso "$out" || exit 7
+    no_ssh=1
+elif [ "$no_ssh" = 1 ]; then
+    printf '%s\n' "boot-operator: --no-ssh, but $out/MANIFEST names worker '${manifest_worker:-none}', not absd-served-no-ssh.elf; build the image with build-operator-image.sh --no-ssh" >&2
+    exit 2
+fi
 # This launch's console: the previous one is kept beside it.
 if [ -f "$out/console.log" ]; then
     rotated=$out/console-$(date -u +%Y%m%dT%H%M%SZ)-$$.log
@@ -102,13 +121,23 @@ else
     set -- $endpoint
     guest=$1 guest_port=$2
     net=$(printf '%s\n' "$guest" | awk -F. '{print $1 "." $2 "." $3 ".0/24"}')
-    printf '%s\n' "boot-operator: ssh -p $port operator@127.0.0.1 reaches $guest:$guest_port; console in $console"
+    if [ "$no_ssh" = 1 ]; then
+        printf '%s\n' "boot-operator: no-SSH worker; NIC enabled without host forwarding; console in $console"
+    else
+        printf '%s\n' "boot-operator: ssh -p $port operator@127.0.0.1 reaches $guest:$guest_port; console in $console"
+    fi
 fi
 set -- -cpu max,vendor=GenuineIntel,+rdrand -rtc base=utc
 if [ "$local_only" = 1 ]; then
     set -- "$@" -nic none
+elif [ "$no_ssh" = 1 ]; then
+    set -- "$@" -netdev "user,id=n0,net=$net${qemu_dns:+,dns=$qemu_dns}" -device e1000,netdev=n0
 else
     set -- "$@" -netdev user,id=n0,net=$net,hostfwd=tcp:127.0.0.1:$port-$guest:$guest_port -device e1000,netdev=n0
+fi
+audio=${ABSD_QEMU_AUDIODEV:-none}
+if [ "$audio" != off ]; then
+    set -- "$@" -audiodev "$audio,id=absd-pcm" -device virtio-sound-pci,audiodev=absd-pcm
 fi
 set -- "$@" -display none
 if [ "$console_stdio" = 1 ]; then
@@ -121,6 +150,6 @@ set -- "$@" -device isa-debug-exit,iobase=0xf4,iosize=0x04
 # classification. QEMU never inherits descriptor 9; stdin is inherited only
 # for the explicitly requested UART console.
 exec python3 -I "$root/scripts/boot_operator_supervisor.py" "$out" "$console" "$id" "$console_stdio" \
-    python3 -I "$root/scripts/served_ram.py" -- python3 -I "$root/scripts/operator_cpus.py" launch $qemu \
+    python3 -I "$root/scripts/served_ram.py" --operator python3 -I "$root/scripts/operator_cpus.py" launch $qemu \
     -cdrom "$out/absd-operator.iso" -drive file="$out/absd-operator.img",format=raw,if=ide,index=0 \
     "$@"

@@ -10,7 +10,7 @@ use absd_net::NetError;
 use absd_net::serve::Service;
 
 use super::link::*;
-use super::support::*;
+use super::common::*;
 use crate::adapter::{Config, NativeStack};
 use crate::services::{self, PORTS, Services};
 use crate::{Limits, TcpHandle};
@@ -275,4 +275,35 @@ fn probe_udp6_echo_answers_only_its_granted_peer() {
     let captured = wire.borrow().captured.clone();
     assert!(captured.iter().any(|f| f[12..14] == [0x86, 0xdd] && f[20] == 17));
     assert!(!captured.iter().any(|f| f[12..14] == [0x08, 0x00] && f[23] == 17));
+}
+
+#[test]
+fn local_echo_shares_the_owner_and_retires_only_its_request() {
+    use absd_net::serve::{EchoStatus::*, Host, LocalEcho::*};
+    let wire = wire();
+    let mut server = services::open(End { wire: wire.clone(), side: 0, mac: OUR_MAC }, crate::Secret::from_test_seed(2)).unwrap();
+    let mut client = NativeStack::open_with(
+        End { wire: wire.clone(), side: 1, mac: PEER_MAC },
+        Config { address: PEER_IP, prefix_len: 24, gateway: Some(GATEWAY_IP) },
+        Limits::standard(),
+        crate::Secret::from_test_seed(3),
+    ).unwrap();
+    let start = |id| Start { id, peer: OUR_IP, until: 500 };
+    assert_eq!(client.local_echo(Start {id:1,peer:REMOTE_IP,until:500}),Unavailable);
+    assert_eq!(client.local_echo(start(1)),Pending);
+    assert_eq!(client.local_echo(start(2)),Unavailable);
+    assert_eq!(client.local_echo(Cancel(2)),Unavailable);
+    assert_eq!(client.local_echo(Observe(1)),Pending);
+    assert_eq!(client.local_echo(Cancel(1)),Unavailable);
+    assert_eq!(client.engine().arp_queued(),0);
+    for _ in 0..4 {client.poll();server.poll();}
+    assert_eq!(client.local_echo(start(2)),Pending);
+    for _ in 0..4 {client.poll();server.poll();}
+    assert_eq!(client.local_echo(Observe(2)),Reply(0));
+    assert_eq!(client.local_echo(Observe(2)),Unavailable);
+    assert_eq!(client.local_echo(start(3)),Pending);
+    wire.borrow_mut().now_ms=500;
+    client.poll();
+    assert_eq!(client.local_echo(Observe(3)),NoReply);
+    assert_eq!(client.engine().tx_queued(),0);
 }

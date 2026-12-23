@@ -25,7 +25,8 @@ sys.path.insert(0, str(ROOT))
 import served_ram
 
 LAUNCHERS = {
-    'native_installer_igner.py': 1,
+    "mwm-console-run.py": 1,
+    'native_installer_e2e_overwrite.py': 1,
     'app-a-vm-runner.py': 1,
     'maintenance-native.py': 2,
     'app-replacement-qualification.py': 1,
@@ -71,9 +72,6 @@ LAUNCHERS = {
     'native-echo-wire-matrix.py': 1,
     'native-ipv6-echo-boundary.py': 1,
     'native-ipv6-tcp-server-matrix.py': 1,
-    'native-tcp-mtu-matrix.py': 1,
-    'native-tcp-mtu-boundary-matrix.py': 1,
-    'native-tcp-mtu-delegated-matrix.py': 1,
     'native-netstack-dns-matrix.py': 1,
 }
 
@@ -283,6 +281,14 @@ class ServedRamTests(unittest.TestCase):
             (nested / 'launcher.sh').write_text('"$kernel/scripts/durable-boot.sh" "$iso" "$image" "$log" 120 "$qemu"\n')
             with self.assertRaises(ValueError):
                 audit_tree(root)
+
+    def test_operator_default_preserves_explicit_sizes(self):
+        for args, env, expected in [
+                (["qemu"], {}, "512M"),
+                (["qemu", "-m", "256M"], {}, "256M"),
+                (["qemu"], {"ABSD_GUEST_RAM": "320M"}, "320M"),
+                (["qemu", "-m=1G"], {}, "1G")]:
+            self.assertEqual(served_ram.served_qemu(args, env=env, operator=True)[-1], expected)
 
     def test_default_and_upward_overrides(self):
         self.assertEqual(served_ram.served_qemu('qemu -cpu host', env={}),

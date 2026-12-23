@@ -75,6 +75,96 @@ class IsoClockReproducibility(unittest.TestCase):
             self.assertEqual(outputs[0], outputs[1], "constructor elapsed time changed ISO bytes")
 
 
+class ShippedIsoBoot(unittest.TestCase):
+    """media.py operator-image ships a rebuild of the kernel's ISO tree; its
+    kernel and grub.cfg must be the ISO operator_image checked (Codex r5)."""
+
+    def test_rebuild_with_an_extra_grub_command_is_refused(self):
+        import operator_boot_binding as ob
+        from test_p2_boot_binding import iso as iso_image
+        kernel = b"\x7fELF shipped fixture kernel"
+        good = ob.durable_grub(ob.durable_boot_line(0, "net fsd served acpi-poweroff"))
+        checked = iso_image(kernel, good)
+        media_operator.require_same_boot(checked, iso_image(kernel, good))
+        for label, rebuilt in (
+                ("extra GRUB command", iso_image(kernel, good.replace(b"  boot\n", b"  set debug=all\n  boot\n"))),
+                ("other kernel", iso_image(kernel + b"!", good)),
+                ("not an ISO", b"not an iso")):
+            with self.subTest(label), self.assertRaisesRegex(media.Refused, "iso_boot_differs"):
+                media_operator.require_same_boot(checked, rebuilt)
+
+    def fixture(self, root, rebuilt_grub, manifest_iso=None):
+        import operator_boot_binding as ob
+        from test_p2_boot_binding import iso as iso_image
+        kernel = b"\x7fELF shipped fixture kernel"
+        profile = media_operator.load_operator_profile("vm-operator")
+        good = ob.durable_grub(profile["expect"]["grub_entry"])
+        checked = iso_image(kernel, good)
+        (root / media_operator.ISO).write_bytes(checked)
+        digest = hashlib.sha256(checked).hexdigest() if manifest_iso is None else manifest_iso
+        (root / media_operator.MANIFEST).write_text(f"platform p\niso {digest}\n")
+        rebuilt = root / "a.iso"
+        rebuilt.write_bytes(iso_image(kernel, rebuilt_grub(good)))
+        return rebuilt, profile
+
+    def test_installed_rebuild_is_the_validated_one(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            rebuilt, profile = self.fixture(root, lambda good: good)
+            want = sha(rebuilt)
+            checked = sha(root / media_operator.ISO)
+            self.assertEqual(media_operator.install_validated_rebuild(rebuilt, root, profile), (want, checked))
+            self.assertEqual(sha(root / media_operator.ISO), want)
+
+    def test_records_take_the_validated_digest_and_a_late_swap_is_refused(self):
+        # R6 replay: a swap while MANIFEST was written printed MEDIA OPERATOR
+        # BUILT with MANIFEST and the receipt disagreeing. Both now take the
+        # validated digest, and the readback refuses before BUILT.
+        with tempfile.TemporaryDirectory() as temp:
+            out = pathlib.Path(temp)
+            iso = b"validated rebuild"
+            validated = hashlib.sha256(iso).hexdigest()
+            for name in media_operator.ARTIFACTS:
+                (out / name).write_bytes(b"fixture " + name.encode())
+            (out / media_operator.ISO).write_bytes(iso)
+            (out / media_operator.MANIFEST).write_text("platform p\niso " + "0" * 64 + "\nfile x y\n")
+            iso_sha, artifacts = media_operator.publish_operator_records(out, validated, lambda a: {"artifacts": a})
+            self.assertEqual(iso_sha, validated)
+            receipt = json.loads((out / media_operator.RECEIPT).read_text())
+            self.assertEqual(receipt["artifacts"][media_operator.ISO]["sha256"], validated)
+            self.assertIn(f"iso {validated}", (out / media_operator.MANIFEST).read_text().splitlines())
+
+            def swap(artifacts):
+                (out / media_operator.ISO).write_bytes(b"swapped during MANIFEST write")
+                return {"artifacts": artifacts}
+            with self.assertRaisesRegex(media.Refused, "is not the recorded"):
+                media_operator.publish_operator_records(out, validated, swap)
+            receipt = json.loads((out / media_operator.RECEIPT).read_text())
+            self.assertEqual(receipt["artifacts"][media_operator.ISO]["sha256"], validated)
+
+    def test_extra_command_stale_original_and_swap_are_refused(self):
+        cases = {
+            "extra GRUB command in the final bytes": dict(rebuilt_grub=lambda good: good.replace(b"  boot\n", b"  set debug=all\n  boot\n")),
+            "ISO in OUT is not the MANIFEST-bound one": dict(rebuilt_grub=lambda good: good, manifest_iso="0" * 64),
+        }
+        for label, kwargs in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as temp:
+                root = pathlib.Path(temp)
+                rebuilt, profile = self.fixture(root, **kwargs)
+                with self.assertRaisesRegex(media.Refused, "iso_boot_differs|iso_content"):
+                    media_operator.install_validated_rebuild(rebuilt, root, profile)
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            rebuilt, profile = self.fixture(root, lambda good: good)
+            real = media_operator.os.replace
+            def swap(source, destination):
+                real(source, destination)
+                pathlib.Path(destination).write_bytes(b"swapped after validation")
+            with mock.patch.object(media_operator.os, "replace", side_effect=swap), \
+                 self.assertRaisesRegex(media.Refused, "not the validated"):
+                media_operator.install_validated_rebuild(rebuilt, root, profile)
+
+
 @unittest.skipUnless(S4 is not None and (S4 / "inputs/COMPONENTS.json").is_file(), "S4 candidate not present")
 class S4Equivalence(unittest.TestCase):
     def setUp(self):
@@ -957,7 +1047,7 @@ class Profiles(unittest.TestCase):
         # The profile names the operator recipe's own boot words (acpi-poweroff default).
         import operator_image
         self.assertEqual(profile["expect"]["grub_entry"],
-                         f"multiboot2 /boot/absd-kernel durable=0 {operator_image.OPERATOR_OPTIONS} nvme-write=absd")
+                         __import__("operator_boot_binding").durable_boot_line(0, operator_image.OPERATOR_OPTIONS))
         self.assertEqual(profile["iso"]["locales"], "")
         for package in ("grub-pc-bin", "grub-efi-amd64-bin", "xorriso", "mtools", "faketime", "util-linux"):
             self.assertIn(package, profile["pins"]["packages"])

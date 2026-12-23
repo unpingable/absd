@@ -1,0 +1,60 @@
+schema = 1
+name = "dos"
+distribution = "separate"
+licence = "GPL-3.0-only"
+payload = "bin/dosbox"
+notices = [
+    "notices/README.md", "notices/GPL-3", "notices/DOSBox-COPYING",
+    "notices/SDL-COPYING", "notices/Picolibc-COPYING",
+    "notices/Apache-2.0", "notices/LLVM-LICENSE",
+]
+relink = [
+    "rebuild.sh", "recipe.tar.gz", "link.map", "link.toolchain",
+    "sources/absd-runtime.tar.gz", "sources/absd-utils.tar.gz",
+    "kit/BUILT-FROM", "kit/bin/absd-cc", "kit/lib/crt0.o", "kit/lib/libabs.a",
+    "kit/lib/libabs_builtins.a", "kit/lib/libc.a", "kit/lib/libm.a",
+    "cxx/BUILT-FROM", "cxx/absd-emulator.ld", "cxx/include/c++/v1/__config_site",
+    "cxx/lib/libc++.a", "cxx/lib/libc++abi.a", "cxx/lib/libunwind.a",
+    "lib/libabsd-posix.a", "lib/libclang_rt.builtins-x86_64.a",
+]
+# Package identities for the base file import check.
+base_names = ["dos", "dosbox", "dosbox.elf", "dos1", "fdos_image.o", "fd13flop.img",
+              "fd13-floppy.img", "freedos-notice.txt", "dosbox-copying", "sdl-copying"]
+base_markers = ["DOS-GAME STORAGE REFUSED:", "DOSBox version %s, copyright 2002-2019 DOSBox Team."]
+
+[notice_sha256]
+"notices/GPL-3" = "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+
+[[component]]
+name = "DOSBox"
+licence = "GPL-2.0-or-later"
+archive = "sources/dosbox-0.74-3.tar.gz"
+sha256 = "c0d13dd7ed2ed363b68de615475781e891cd582e8162b5c3669137502222260a"
+member = "dosbox-0.74-3/COPYING"
+notice = "notices/DOSBox-COPYING"
+source_notice = "compat/dosbox/COPYING"
+source_paths = ["compat/dosbox/COPYING", "compat/dosbox/PIN",
+    "compat/dosbox/host/config.h", "compat/dosbox/patches/*.patch",
+    "LICENSES/GPL-2.0-or-later.txt"]
+
+[[component]]
+name = "SDL headers"
+licence = "LGPL-2.1-or-later"
+archive = "sources/SDL-1.2.15.tar.gz"
+sha256 = "d6d316a793e5e348155f0dd93b979798933fb98aa1edebcc108829d6474aad00"
+member = "SDL-1.2.15/COPYING"
+notice = "notices/SDL-COPYING"
+source_notice = "compat/dosbox/SDL-COPYING"
+source_paths = ["compat/dosbox/SDL-COPYING", "compat/dosbox/SDL-PIN",
+    "LICENSES/LGPL-2.1-or-later.txt"]
+
+[[component]]
+name = "Picolibc"
+licence = """BSD-2-Clause AND BSD-3-Clause AND SunPro AND (Apache-2.0 OR BSL-1.0) AND \
+Apache-2.0 WITH LLVM-exception AND LicenseRef-picolibc-FreeBSD-1 AND LicenseRef-picolibc-Other-1 AND \
+LicenseRef-picolibc-Other-15 AND LicenseRef-picolibc-Other-16 AND LicenseRef-picolibc-Other-4 AND \
+LicenseRef-picolibc-Other-5 AND LicenseRef-picolibc-UCB-1 AND LicenseRef-picolibc-UCB-2"""
+archive = "sources/picolibc-1.8.12.tar.xz"
+sha256 = "64e8c412e1c40fa6eb1a72d2b5cdbcbfe6ceca4cbea454edbad54557ffc747fa"
+member = "picolibc-1.8.12/COPYING.picolibc"
+notice = "notices/Picolibc-COPYING"

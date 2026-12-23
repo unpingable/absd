@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)).
-.Dd December 3, 2026
+.Dd December 22, 2026
 .Dt CC 1
 .Os ABSD
 .Sh NAME
@@ -18,21 +18,21 @@
 .Fl o Ar program
 .Sh DESCRIPTION
 .Nm
-is an absd-sh script installed with the native C toolchain, on an image built
-with the native C materials (the release whose eligibility list names them, or
-a private development image). It runs the resident LLVM 18 front end, object generator and
+is an absd-sh script installed with the native C toolchain.
+It runs the resident LLVM 18 front end, object generator and
 linker in sequence, using the installed ABSD headers, startup object and
 libraries. It compiles at optimization level zero and produces a static ABSD
 executable. It does not upload tools or invoke a host compiler.
 .Pp
-In absd-sh, the bare name
-.Nm
-finds the installed
+In absd-sh, use
+.Ql which cc
+to check which program your
+.Ev PATH
+selects.
+Use
 .Pa /bin/cc
-script through the shell's fixed
-.Pa /bin
-lookup. The shell interprets it with its existing authority to spawn the
-compiler stages; PATH does not configure this lookup.
+to invoke the installed script directly.
+The shell interprets it with its existing authority to spawn the compiler stages.
 A plain SSH exec request beginning with
 .Nm
 or
@@ -44,12 +44,14 @@ use absolute source and output paths or change directory in the shell.
 Run it from a writable directory, for example:
 .Bd -literal -offset indent
 cd /home/operator
-ed hello.c
-cc hello.c -o hello
-\&./hello
+echo '#include <stdio.h>' > hello.c
+echo 'int main(void) { puts("Hello from ABSD"); return 0; }' >> hello.c
+cc hello.c -o hello && ./hello
 .Ed
 .Pp
-After editing, run the same compile command again. The source and executable
+The program prints
+.Ql Hello from ABSD .
+After editing, run the same command again. The source and executable
 live on the persistent disk and remain available after a clean reboot.
 The compiler is part of the selected release and remains resident too.
 .Pp
@@ -128,8 +130,9 @@ It contains bin/cc1-fe-o0, bin/llc, bin/lld, cc1.rsp, include and lib.
 Zero means that the object or executable was installed. A failing compiler stage's
 status is preserved. Invalid arguments return status 2.
 .Sh NOTES
-The profile is built with a 512m or 2g disk; the default 128 MiB disk
-cannot hold the toolchain.
+The native C development image needs
+.Ql --disk-profile 2g
+to provide successor headroom for the toolchain.
 A single-file compile has been observed at 256 MiB to 2 GiB of guest
 memory; larger builds below 2 GiB have not been measured, and 2 GiB remains
 the comfortable configuration.

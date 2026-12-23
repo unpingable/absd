@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd November 26, 2026
+.Dd December 14, 2026
 .Dt ABSD-SH 1
 .Os ABSD
 .Sh NAME
@@ -8,7 +8,7 @@
 .Sh SYNOPSIS
 .Nm
 .Op Fl e
-.Op Fl c Ar command Op Ar name Op Ar argument ...
+.Op Fl l | Fl c Ar command Op Ar name Op Ar argument ...
 .Nm
 .Op Fl e
 .Fl s
@@ -17,12 +17,25 @@
 .Op Fl e
 .Ar file
 .Op Ar argument ...
+.Nm
+.Fl -edit-prompt
 .Sh DESCRIPTION
+With
+.Fl -edit-prompt ,
+the graphical terminal supplies raw input through a pipe.
+The shell edits and echoes only its prompts.
+Do not enable this option on an already echoing terminal.
+.Pp
 .Nm
 is the native ABSD shell, also installed as
 .Pa /bin/sh .
 Without arguments it reads interactive commands with the prompt
 .Ql absd$ .
+The
+.Ic clear
+builtin clears the display and moves the cursor home.
+At an edited prompt, Ctrl-L redraws the current line on a clear screen
+without running it.
 An unfinished quote or compound command continues at
 .Ql > .
 Interactive reads stop at each command newline, leaving following pasted bytes
@@ -43,7 +56,9 @@ bounded spawn right, so it can start programs itself, within the session's
 ceilings; see
 .Xr process 7 .
 In the legacy profile every directly spawned native command loses the spawn
-right; if such a command tries to start a program itself, the start is
+right, except for one-shot delegation to
+.Pa /bin/pkg Cm run ;
+if such a command tries to start a program itself, the start is
 refused and a Rust program reports
 .Dq this process has no spawn right: it was started without one (see process(7)) .
 Interpreted scripts run inside the authority-holding shell and can compose
@@ -67,7 +82,7 @@ Assignments preceding a native command apply to that command's environment;
 the previous shell values are restored afterward.
 Export assignment arguments preserve spaces.
 Supported parameters include $name, ${name}, $?, $0, $1 and later positions,
-$#, $@, $*, $$ and ${#name}.
+$#, $@, $*, $$, $! and ${#name}.
 Quoted "$@" preserves individual argument boundaries, including empty ones.
 Default, alternative, assignment and required-value forms are supported:
 ${name:-word}, ${name:+word}, ${name:=word}, ${name:?message},
@@ -88,18 +103,228 @@ a writable working directory.
 Outside this session policy, the shell retains its HOME=/ fallback when
 no HOME is supplied. Setting HOME grants no additional filesystem access.
 .Pp
-Commands are looked up in /bin, or relative to the shell's working directory
-when their name contains a slash. PATH is passed to children but is not a
-shell search-path configuration.
+For a command name without a slash, the shell searches
+.Ev PATH
+from left to right within its own filesystem view.
+The shell skips directories and files without an ELF or shebang header.
+The default when unset is
+.Pa /bin .
+Relative and empty entries refer to the shell's current directory.
+Add a personal directory with
+.Ic export PATH="$HOME/bin:$PATH" .
+A name containing a slash is used directly, relative to the current directory
+if needed. A missing bare command reports the search path.
+.Pp
+.Ic which Op Fl Fl
+.Ar name ...
+prints the first executable path for each name, returning 1 if any name
+was unavailable. It looks for external programs only.
+Use
+.Ic command Fl v Ar name
+to include shell functions and builtins.
 .Pp
 Command substitutions $(commands) and backticks collect standard output,
 remove trailing newlines and preserve shell variables, arguments and cwd.
 The output limit is 1 MiB; overflow is an error.
 Arithmetic expansion supports integers, variables, +, -, *, /, %,
 parentheses and unary +, - and ! with checked overflow and division.
+.Ss Cleanup actions
+.Ic trap Ar action EXIT
+runs the action once when the shell exits, including when it reaches EOF.
+The action sees the pending exit status in
+.Ql $? .
+An explicit
+.Ic exit
+in the action may change that status.
+Use
+.Ic trap - EXIT
+to remove the action, or
+.Ql 0
+as another name for
+.Dv EXIT .
+.Pp
+.Dv INT
+controls managed Ctrl-C during execution. By default the shell ends the
+foreground job, returns status 130 and stops the current script or command
+list. With
+.Ic trap Ar action INT ,
+the action sees status 130 in
+.Ql $?
+and the script resumes after the interrupted operation when the action
+returns. An explicit
+.Ic exit
+in the action ends the current shell or script.
+.Ic trap \&'' INT
+leaves the foreground job running and preserves the command's status.
+Terminal cancellation can still discard queued input and retire a keyboard
+lease.
+Subshells, command substitutions, nested scripts and shell pipeline stages
+inherit ignored INT and TERM. A caught action resets to the default in
+those contexts. The supervisor leaves native foreground children running
+when INT arrives under the ignored disposition.
+.Ic trap
+with no arguments lists the installed actions in reusable form.
+.Dv TERM
+is a cleanup hook that runs when the shell observes the legacy session
+supervisor's explicit END notification, before the EXIT action.
+.Ic trap \&'' TERM
+suppresses the hook. Ending the session is unconditional even when INT is
+ignored or a hook is installed. The accounted supervisor ends the process
+tree through the kernel. Cleanup builtins can use the shell's remaining
+authority after an explicit notification. Child launches require a live
+session. End the session to stop a job that ignores Ctrl-C.
+.Ss Background commands
+Append
+.Ql &
+to a simple command or a pipeline of simple commands to start it asynchronously.
+An interactive launch entered directly at the prompt prints its job ID to
+standard error. Scripts and nested evaluations omit the automatic notice.
+.Ql $!
+is the ID of the last successful background launch, using the final
+stage's process ID for a pipeline.
+Without input redirection, the first stage reads end-of-file on standard input.
+Its output uses the usual streams and redirections.
+The
+.Ic graphical
+command requires a foreground launch.
+.Pp
+.Ic jobs
+lists the shell job number in brackets and the final-stage PID. It lists
+running jobs and lists each completed job once with a
+.Sq done
+marker. A completed job's status remains available until collected.
+Faults in background stages are reported on standard error by the next
+primary prompt or when collected by
+.Ic wait .
+.Ic wait Ar id
+collects a job's status, even if it finished before the wait.
+For a pipeline, the status is the last stage's status, or the rightmost
+nonzero status if pipefail was enabled at launch.
+An invalid, unknown or already collected ID returns status 127.
+.Ic wait
+with no operand collects all jobs and returns zero on success.
+Managed Ctrl-C interrupts an active wait with status 130 and leaves the
+background jobs running and available for another wait. An ignored INT leaves
+the wait running.
+.Pp
+.Ic kill Ar pid
+or
+.Ic kill Cm % Ns Ar number
+ends the job's live stages using handles held by this shell.
+Use the PID from
+.Ql $!
+or a shell job number from
+.Ic jobs .
+The job number remains assigned until
+.Ic wait
+collects the job.
+The plain form and
+.Fl 9 ,
+.Fl KILL ,
+.Fl SIGKILL ,
+and their
+.Fl s
+forms request the same unconditional end.
+A cooperative TERM request is unavailable. The shell rejects
+.Fl TERM ,
+.Fl SIGTERM ,
+.Fl 15 ,
+and their
+.Fl s
+forms with a diagnostic directing callers to
+.Ic kill Fl 9 .
+An unknown job, refused signal, or failed termination returns 1.
+Successful termination returns zero from
+.Ic kill ;
+a subsequent
+.Ic wait Ar id
+reports 128 for a killed job. A job that already completed keeps its
+observed status. With legacy process accounting, killing a stage ends
+the direct child only. See
+.Xr process 7 .
+.Pp
+The shell retains up to 64 jobs. Use
+.Ic wait
+to collect finished jobs and free their entries.
+Background work belongs to the session. Logout or a dropped connection
+ends live session-owned jobs and finishes copying buffered job output
+where possible. Unresolved cleanup is reported. Jobs detached through a
+separate mechanism have their own lifetime. This shell provides no detach
+command.
+Cooked terminal input reports that Ctrl-Z is unsupported.
+There is no stop/continue job control.
+.Ss Login startup and aliases
+The stock SSH PTY shell and authenticated local console start a login shell.
+The
+.Fl l
+option requests the same interactive startup when invoking
+.Nm
+directly.
+The shell reads
+.Pa $HOME/.profile
+once, in its own environment and working directory, before the first prompt.
+A missing file is skipped. Other read or parse errors are reported and the
+shell still prompts. A failure that stops the profile under
+.Ic set -e
+is reported. The login prompt then starts with the earlier errexit setting.
+An explicit
+.Ic exit
+ends the login.
+Ordinary interactive invocations, script files,
+.Fl s ,
+.Fl c ,
+SSH exec and SSH shell channels without a PTY skip startup.
+.Pp
+Set
+.Ev PS1
+to change the primary prompt. Assignments expand as usual.
+The prompt expands shell parameters at each primary prompt without
+field splitting or pathname generation. Use a single-quoted assignment
+such as
+.Ql "PS1='$PWD $ '"
+to delay expansion until display. Expanded values are displayed as text.
+Command substitution and arithmetic expansion in the template are refused.
+Parameter pattern removal is supported in PS1 templates.
+The prompt may be empty. Control characters, including terminal escapes,
+and templates or results exceeding 1024 bytes are reported and the default
+prompt is used.
+Continuations use
+.Ql > .
+.Pp
+.Ic alias Ar name=value
+defines a shortcut. Quote a value containing shell spaces or syntax.
+.Ic alias Ar name
+shows a definition and
+.Ic alias
+lists the current definitions.
+.Ic unalias Ar name
+removes a definition.
+.Ic unalias Fl a
+removes all definitions.
+For example:
+.Bd -literal -offset indent
+alias ll='ls -l'
+PS1='work$ '
+.Ed
+An alias replaces an unquoted literal command word as the command is
+evaluated, so a definition can affect later commands on the same line.
+A replacement may be empty or contain one command name and its arguments.
+Lists, redirections, leading assignments and the POSIX trailing-blank
+rule for expanding the following word are unsupported in replacements.
+Child shells invoked for scripts start with an empty alias table.
+.Pp
 .Ss Commands and control flow
-Pipelines connect native commands; an output builtin may start a pipeline.
-The pipeline status is its last command's status.
+Pipelines connect native commands, builtins and shell functions.
+Shell stages run in an isolated environment. Their changes to variables and
+working directory stay in the stage. Stage processes and the programs they
+launch use the session's normal process and filesystem authority.
+Commands that require the shell's session control channel must run in the
+foreground shell.
+The pipeline status is its last command's status by default.
+.Ic set -o pipefail
+makes it the rightmost nonzero stage status, or zero when all stages succeed.
+.Ic set +o pipefail
+restores the default. Pipeline negation tests the resulting status.
 Lists support semicolon, newline, &&, || and pipeline negation !.
 Control flow includes if/elif/else, for, while, until, case,
 brace groups, isolated parenthesized groups and function definitions.
@@ -121,14 +346,53 @@ Outside a function or dot file, it reports usage status 2 and the shell
 continues, even with errexit enabled.
 .Pp
 Builtins are cd, pwd, echo (including -n), exit, status, help, lastcrash,
-true, false, :, export, unset, set (-e, +e or --), shift, break, continue, return,
-sh and dot (source).
+true, false, :, export, unset, set, shift, break, continue, return,
+command, trap, jobs, wait, kill, sh and dot (source).
+.Pp
+.Ic help
+shows a short list of everyday commands with one description per command.
+.Ic help shell
+shows the command and script reference, including builtins, redirection
+and shell limits.
+.Pp
+.Ic command
+.Op Fl p
+.Ar name
+.Op Ar argument ...
+runs a builtin, script, or native program with function lookup skipped.
+It passes the arguments and returns the invoked command's status.
+.Ic command Fl v Ar name
+prints the bare name of a keyword, function, or builtin, or the absolute
+path of a file found by the shell's command lookup.
+.Ic command Fl V Ar name
+describes the same result for a human reader.
+Both queries return 0 when found and 1 with no output when absent.
+The file probe checks the header of a visible file.
+The launcher or script evaluator validates the selected file.
+.Fl p
+searches
+.Pa /bin
+instead of the current
+.Ev PATH .
+The builtin accepts
+.Fl -
+to end option parsing and is subject to the shell's existing pipeline restrictions.
+.Pp
 Plain ps asks the session server for this session's process list;
 ps with arguments invokes /bin/ps when that command is installed.
 The shell does not supply machine-wide process inspection itself.
 Shutdown, reboot, clock and svc ask the session server, which applies its own authority
 and command policy; svc's requests go on to init
 .Pq Xr svc 8 .
+Use
+.Ic hostname
+to show the saved computer name or
+.Ic hostname Ar name
+to change it persistently.
+Use ASCII letters and digits with optional internal hyphens.
+Dots separate labels of up to 63 characters each, 253 characters total.
+The name appears at the next ordinary interactive login.
+Renaming leaves the installation identity, SSH keys and DNS unchanged.
 See clock(1) for boot-local civil time and configured synchronization.
 A shell without session control cannot make those requests.
 .Ss Exit on command failure
@@ -140,10 +404,21 @@ enables errexit;
 .Ql set +e
 disables it. These set options may be followed by
 .Ql --
-and new positional arguments. Other set options are refused.
+and new positional arguments.
+.Ic set Fl o
+lists the supported options
+.Pq errexit and pipefail
+and their current settings.
+.Ic set +o
+prints those settings as shell commands.
 With errexit enabled, a nonzero pipeline status exits the current shell
 with that status before the next command.
-An earlier pipeline stage failing does not suffice: the last stage owns status.
+By default the last stage owns the pipeline status.
+Use
+.Ic set Fl o Cm pipefail
+to use the rightmost nonzero stage status, or zero when all stages succeed.
+An interpreted pipeline stage inherits errexit when the pipeline's
+status is untested.
 .Pp
 Errexit is ignored in if, elif, while and until conditions,
 in every nonfinal command of an && or || list, and throughout a ! pipeline.
@@ -166,9 +441,10 @@ Both -e -c COMMAND and -ec COMMAND are accepted; -e also applies to FILE and -s.
 The existing restrictions on pipeline members, nested stdin shells and shebang
 flags still apply and are diagnosed explicitly.
 .Ss Scripts and files
-Use sh FILE ARG..., ./FILE ARG..., or the bare name of a script installed in /bin.
-Bare script names use the same fixed /bin lookup as native commands, regardless
-of PATH; the resolved /bin path becomes the script's $0.
+Use sh FILE ARG..., ./FILE ARG..., or a bare script name on
+.Ev PATH .
+Bare script names use the same search as native commands.
+The resolved path becomes the script's $0.
 An explicit script path keeps its original spelling as $0.
 A directly invoked script must begin with exactly
 .Ql #!/bin/sh
@@ -183,7 +459,7 @@ A shell parsing or evaluation error inside sh, a direct script or dot
 becomes status 2 for that
 invocation; the caller may handle it with if, && or ||.
 Errors whose command names depend on expansion are diagnosed when expanded.
-A script run with sh, a direct path or a bare /bin name has its own variable, argument,
+A script run with sh, a direct path or a bare name on PATH has its own variable, argument,
 function and working-directory scope.
 .Pp
 Native commands accept < FILE, > FILE, >> FILE, 2> FILE and 2>> FILE.
@@ -247,7 +523,7 @@ See
 .Xr access 1 .
 .Pp
 The prefix net
-.Pq for example Ql net https-fetch URL FILE
+.Pq for example Ql net fetch http://example.com/ FILE
 hands one native command one of the session's two network request
 channels; its standard streams, pipelines and redirections are unchanged.
 The word grants nothing: the issuer in the network-interface holder decides
@@ -265,13 +541,13 @@ the channel's holders change), when the session ends, when the link goes
 down, or after a short drain when the system shuts down or its
 configuration changes.
 At most two net commands run at once; builtins cannot take it.
-This is the first slice of application networking (absd-coord #225):
+This grant supports
 outbound IPv4 TCP only, with no listening, UDP, IPv6 or host
 firewall, served by sshd for now.
-A grant carries bytes and adds no TLS; a command that needs it brings its
-own, as
-.Xr https-fetch 1
-does.
+A grant carries bytes and adds no TLS. TLS is handled by the client, such
+as the optional
+.Ic https-fetch
+command on images that include it.
 File output uses one shared 4 KiB buffer per opened endpoint, including
 stdout/stderr aliases. The copier flushes pending bytes when full, when its
 pipe is idle, or after 16 monotonic ticks between copier steps.
@@ -361,11 +637,14 @@ if or sh, runs through absd-sh -c. That text is interpreted
 with the same command permissions as an interactive shell; quoted or patterned
 arguments are not passed as uninterpreted words. Plain native commands such as
 cat FILE retain direct execution.
+.Ss Command recall
+At the primary local or SSH prompt, Ctrl-P recalls the previous command.
+Ctrl-N moves forward and restores the draft after the newest entry.
 .Ss SSH terminal editing and history
 At a controlled shell prompt transition, SSH drains up to 1 MiB from the
 combined output pipe before enabling bracketed paste and replying to the shell.
 All bytes captured by that drain precede the enable sequence.
-If a detached command keeps writing beyond this limit, its remaining output
+If a background command keeps writing beyond this limit, its remaining output
 can appear after the next prompt. SSH output backpressure can delay delivery
 of captured bytes and the next prompt.
 SSH PTY terminals support left and right arrows, Home, End and Delete.
@@ -374,19 +653,39 @@ end of the line. Ctrl-B and Ctrl-F move back and forward by one character.
 Backspace removes the preceding character, Ctrl-W the preceding word and
 Ctrl-U the current line. Ctrl-K erases from the cursor to the end of the
 line at a primary or continuation prompt outside staged paste.
-At a primary prompt, Tab in command-name position
-uses candidates that the shell read from the actual /bin directory with its
-own filesystem authority. A unique match replaces the unfinished command-name
-prefix and remains editable. Enter alone submits it. For an ambiguous prefix,
-Tab lists up to 16 candidates and restores the current draft and cursor.
+At a primary prompt, Tab completes command names using the shell's
+current
+.Ev PATH .
+In arguments and file redirections, Tab completes literal paths using
+the shell's current directory and filesystem authority.
+A unique match replaces the incomplete word and adds a slash for a directory.
+An ambiguous match extends to the shared prefix and rings. A second Tab
+lists the first 16 sorted matches and redraws the draft.
 Candidate names use printable escapes and end with an ellipsis when their
 display exceeds 64 columns. An ellipsis on its own marks omitted candidates.
-Outside command-name position or with no match, Tab remains literal and is
-displayed as ^I.
-Path, option and variable completion are not provided. If the bounded
-candidate request cannot carry the directory's names, completion is unavailable
-and Tab retains its literal behavior. Continuation input, staged paste,
-application input and login input do not request candidates or enter command history.
+Keys typed while the shell looks up a match apply after its answer.
+A repeated primary-prompt notification preserves those keys.
+A change to another input mode cancels the lookup and reports any held
+keys it discards.
+Enter submits the completed line.
+If the query cannot be sent, input ends or the 64 KiB typeahead buffer
+fills and another byte arrives, the terminal rings and processes the
+waiting keys without completing the word.
+Ctrl-C can interrupt a pending lookup.
+.Pp
+With no match, Tab rings. The shell searches up to 4096 directory entries
+per request and up to 64 PATH directories. It rings without extending
+the word if the scan exceeds either limit. The filesystem service returns
+a directory snapshot and may refuse a listing that exceeds its reply budget.
+Quoted and backslash-escaped names and HOME-relative paths are supported.
+Completion works at a word boundary in a simple command within the first
+2048 bytes of the draft. Substitutions, expansions, compound syntax and
+non-UTF-8 or control-character names are outside this operation.
+.Pp
+Ctrl-V at a shell prompt inserts the next character literally, including
+Tab. The physical line terminators and NUL are refused as literal input.
+Plain Tab also inserts a tab at a continuation prompt.
+Staged paste and foreground input retain their input rules.
 Editing handles single-column UTF-8 characters; wide and combining character
 layout and wrapped-line cursor motion are not implemented.
 PTY input must be valid UTF-8. A line longer than 65536 bytes or invalid
@@ -492,9 +791,13 @@ A malformed or refused SSH resize keeps the previous known dimensions
 and leaves the session running.
 .Ss Interrupt and bounds
 At a prompt, Ctrl-C cancels the whole unfinished command, including earlier
-continuation lines, and restores the primary prompt with status 130.
-In a managed session, Ctrl-C ends and reaps the shell's running children.
-Builtin loops poll the same control channel and stop with status 130.
+continuation lines, and restores the primary prompt. The default sets
+status 130. Ignoring INT preserves the previous status.
+During execution, the default disposition ends and reaps the foreground
+children. Builtin loops poll the same control channel and stop by default
+with status 130. Trapping or ignoring INT changes this behavior as described
+under
+.Sx Cleanup actions .
 Each builtin command performs a timed control check.
 The one-tick timeout can span two timer periods before scheduling delay;
 it is not a wall-clock response guarantee.
@@ -504,7 +807,10 @@ Idle commands retain timed control checks.
 Loss of an established control channel ends the managed session and reaps
 its native children, as an explicit session END does.
 Session end also ends children before the shell exits.
-There is no background-job syntax, fork, Unix signals or process groups.
+There is no stop/continue job control, fork, Unix signals or process groups.
+The package intermediary is asked to reap its package child before forced
+session teardown; an accounted package child inherits the session account's
+binding.
 .Pp
 A script or continued interactive command is limited to 1 MiB.
 On the managed local console, unterminated input past that limit refuses the
@@ -523,14 +829,14 @@ exceeding a limit reports an error rather than continuing indefinitely.
 These are operating limits, not a complete POSIX compatibility claim.
 .Ss Unsupported forms
 Unsupported forms report a diagnostic and status 2:
-background jobs, descriptor closure (such as 2>&-),
+asynchronous compound commands, negated pipelines, AND/OR lists or
+commands in substitutions, descriptor closure (such as 2>&-),
 input descriptor duplication, output descriptor numbers other than 1 and 2,
 nonliteral descriptor-duplication targets,
-script builtins/functions/compound commands inside native pipelines,
-compound input redirection, parameter pattern removal, unsupported
-arithmetic operators, shell options beyond set --, numeric break/continue,
-read, trap, exec, eval, wait, local, getopts, ulimit, umask,
-jobs, fg and bg.
+compound commands inside pipelines,
+compound input redirection, parameter pattern removal outside PS1, unsupported
+arithmetic operators, shell options beyond errexit and pipefail, numeric break/continue,
+read, exec, eval, local, getopts, ulimit, umask, fg and bg.
 These reserved unsupported builtin names fail with status 2 rather than
 falling through to an executable lookup.
 Unknown command names follow ordinary executable lookup and report 127 if
@@ -566,6 +872,36 @@ Obtaining this path does not create a temporary file.
 Use atomic exclusive creation, such as Rust's
 .Fn OpenOptions::create_new ,
 and handle a name collision or access refusal.
+.Ss Graphical foreground commands
+.Cm graphical Ar program Op Ar argument ...
+runs one native client with a display grant and raw keys on a managed local
+terminal. Use the client's quit command to return to the console.
+Ctrl-C withdraws the graphical grants before ending the client.
+.Bl -tag -width "130"
+.It 0
+The child quit normally.
+.It 130
+The shell confirmed display and input revocation and reaped the child.
+An interrupt before graphical acquisition also has status 130.
+.It 2
+The graphical client API reports an ordinary failure with this status.
+Other program errors retain their nonzero status. The shell treats an
+unconfirmed child exit with the reserved status 130 as a failure with status 2.
+.El
+.Cm why graphical
+on its own line prints the last recorded graphical termination in this shell.
+The report gives the program, reason and status. It persists across subsequent
+commands in the same shell until another graphical command completes.
+A confirmed forced end prints no error diagnostic.
+The next line shows the available pointer producer for foreground Sessions.
+The report also gives the boot's completed packet resynchronization count
+when a PS/2 pointer was successfully probed.
+Pointer motion and held buttons are delivered to the current graphical child.
+Graphical clients can submit logical frames for centred, integer-fit
+presentation with black borders. Clients can select centred one-to-one
+presentation instead.
+See
+.Xr why 1 .
 .Sh EXAMPLES
 Create a script in a writable directory with the line editor:
 .Bd -literal -offset indent
@@ -623,6 +959,67 @@ status
 .Ed
 The first command has a nonzero numeric status but prints no native
 diagnostic or extra shell exit-status line.
+.Sh LOCAL PASSWORD AND NETWORK
+On a working installation, use
+.Ic passwd recovery
+to enroll or rotate a separate local repair password.
+Prove your current login password and enter a different recovery password twice.
+Keep it separately.
+Use
+.Ic passwd revoke-recovery
+to remove repair access.
+This grants only the offline login profile repair described in
+.Xr local-console 7 .
+.Pp
+Use
+.Ic passwd
+without arguments on the active local console.
+Enter the current password, then the new password twice.
+Wait for each hidden prompt.
+See
+.Xr local-console 7 .
+.Pp
+.Ic network
+reports the link, installed IPv4 address, whether a router answered,
+and whether saved settings await a restart or confirmation.
+.Pp
+Background checks run while networking is active, the link is up, and
+an IPv4 address and an on-link default router are available.
+Each check broadcasts up to three ARP requests on the local link for the
+router's IPv4 address, using the machine's current IPv4 and Ethernet
+addresses as the sender.
+Requests in a check are at least one second apart.
+After a reply or a completed check with no reply, the next check waits
+30 seconds.
+An interrupted check can retry after one second.
+.Pp
+ARP replies are unauthenticated.
+.Dq Router answered: yes
+means some host on the local link recently answered for that address.
+.Dq Router answered: no
+means the reply window after three requests closed without a reply or
+a known receive failure.
+.Dq Router answered: not confirmed
+means the check is in progress or the evidence is missing or inconclusive.
+.Pp
+While automatic IPv4 is obtaining its first lease, including the address
+conflict check before installation, the first sixty seconds are reported as
+.Dq Getting an address from the network.
+and
+.Dq Router answered: not yet checked.
+When the network offered an address this system will not use, the line says
+.Dq The network offered an address this system cannot use yet
+followed by the reason in parentheses: its router is outside the offered
+network, its router has the same address as the one offered, the offered
+network has no room for a separate router, or the offer failed a safety check.
+After that, after a conflicting or expired lease, or with no
+automatic addressing, the line says
+.Dq No IPv4 address.
+.Pp
+Entering
+.Ic status
+alone at the prompt adds this information after the numeric status.
+Scripts and redirected status output remain numeric.
 .Sh DIAGNOSTICS
 Zero indicates success; a native command's nonzero status is preserved.
 A failed native command with unredirected stderr may print an exit-status
@@ -657,6 +1054,95 @@ A command run directly by sshd
 is reported the same way by sshd, with status 128.
 A command killed by the shell reports
 .Dq ended abnormally .
+.Sh SUPERVISED WORK
+An authenticated operator on a normal installed system can leave one task
+running after disconnecting.
+Ordinary background jobs still end with the shell.
+Eight attempts can be retained, including the active one.
+.Bd -literal -offset indent
+task submit --key check1 sha256sum /home/operator/Documents/report
+task lookup check1
+task status
+task status 1
+task output 1
+task retry 1 check2
+task cancel 2
+task forget 1
+.Ed
+.Pp
+Use the numbers printed at submission.
+Use a unique request key (1 to 40 letters, digits, dots, underscores or
+hyphens, starting with a letter, digit or underscore).
+After a lost reply, look up that key and inspect the recorded command
+before trying again. Reusing a retained key refuses a second launch.
+Forgetting a record releases its key and output and leaves files alone.
+A missing record cannot prove that an operation never ran.
+.Ss Commands and authority
+The shortcuts sleep (1 to 300 seconds), wc and sha256sum still work.
+The latter two take one absolute file path below
+.Pa /home/operator/Documents .
+For other commands, name document paths and use a double dash
+before an installed program. For example, enter this as one line:
+.Bd -literal -offset indent
+task submit --key copy1 --read /home/operator/Documents/report --write-dir /home/operator/Documents/out -- cp /home/operator/Documents/report /home/operator/Documents/out/report :: sha256sum /home/operator/Documents/out/report
+.Ed
+.Pp
+Use up to six disjoint paths strictly below the Documents directory.
+Use simple path components (letters, digits, underscores, dots and
+hyphens, without leading dots). The grant path itself excludes credential and startup names.
+A directory grant does not filter names inside the directory.
+.Fl Fl read
+grants read access to a file or subtree.
+.Fl Fl write-dir
+requires a request key and grants read and write access to the entire
+named subtree, including replacement and deletion.
+Preparation may create that directory and its parents before launch.
+Choose a separate output directory. Do not grant a tree containing secrets.
+Paths identify the contents present at execution time. They are not snapshots.
+.Pp
+All steps share those named grants plus read access to
+.Pa /bin .
+Each step invokes a program in that directory directly with its arguments.
+Separate up to four steps with
+.Ql :: .
+Only a successful exit followed by pipe drain permits the next step.
+The supervisor supplies no shell expansion, subprocess right, terminal,
+network channel or session controls. Standard input is closed.
+Use printable ASCII, at most 32 words per step and 1536 bytes for the
+plan including separators. The ledger stores the arguments. Omit secrets.
+A program needing more authority can fail.
+.Ss Results and interruption
+Status shows the newest attempt and a summary of earlier attempts.
+Specify a number for details. The 310 second limit requests cancellation
+across the whole attempt. It does not guarantee a deadline for retirement.
+CPU time sums sampled process times. The resident peak is the highest
+sample observed. Short steps and activity between samples may be missed.
+Elapsed time and combined standard output and error bytes are separate.
+.Pp
+The first 8192 bytes of combined output are checkpointed at 4096 byte
+boundaries, step completion and ordinary shutdown.
+Use
+.Ic task output Ar ID Op Ar byte-offset
+after completion. Pages cover up to 1024 bytes.
+Backslashes are doubled and control or non-ASCII bytes other than tabs
+and newlines display as hexadecimal escapes.
+.Pp
+Cancellation is a request. A normal exit can win the race.
+A shutdown or lost supervisor can leave the outcome unknown.
+Only the last saved costs and output survive interruption.
+No attempt resumes or repeats automatically.
+A failed, cancelled or unknown attempt with write access may have
+changed files. Wait for retirement, inspect those paths and reconcile
+partial effects before recording
+.Ic task settle Ar ID Cm inspected .
+This acknowledges inspection only. It neither verifies nor undoes writes.
+.Ic task retry Ar ID Ar NEWKEY
+authorizes a new attempt from step one with the same paths and arguments
+against current files. Earlier records remain available until forgotten.
+.Pp
+The first ledger update converts the previous single record.
+Older supervisors cannot use the new ledger and should refuse task service.
+Keep the current system available for inspecting retained work.
 .Sh SEE ALSO
 .Xr ed 1 ,
 .Xr ps 1 ,

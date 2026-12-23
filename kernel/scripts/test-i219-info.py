@@ -92,9 +92,11 @@ def main():
     source = (ROOT / "src/i219_device.rs").read_text()
     if source.count(SIGNATURE) != 1:
         raise SystemExit("expected exactly one production info function")
-    # info is currently the final item. Include its unchanged source tail;
-    # unexpected future dependencies fail compilation instead of using a copy.
-    info = source[source.index(SIGNATURE):]
+    # The unindented closing brace ends this rustfmt-formatted function.
+    # Following driver items have their own dependencies outside the snapshot.
+    start = source.index(SIGNATURE)
+    end = source.index("\n}", start) + len("\n}")
+    info = source[start:end]
     fixed = "if n.disabled.is_none() && link"
     if info.count(fixed) != 1:
         raise SystemExit("negative-control substitution no longer matches production")

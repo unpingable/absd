@@ -14,8 +14,9 @@ in order:
                 taken-over controller's engines stay stopped)
   device-error  blkdebug fails one read (LBA 100): recover, keep serving
   timeout       fixture: a completed command judged timed out: retire,
-                bus mastering off, buffers reusable
-  stuck-stop    fixture: that, and the stop judged failed: buffers retired
+                BME reads clear, buffers retained
+  stuck-stop    fixture: that, and the stop judged failed: buffers retired,
+                unclean halt 3 and power-off refused
   first-read    blkdebug fails every read: the proving read fails, the port
                 is withdrawn, no backend, no fallback
   not-emulated  ahci-write=absd naming a disk whose model is not QEMU's: the
@@ -26,8 +27,11 @@ in order:
                 writes, no engine stopped, no IDENTIFY)
   decode-off    fixture: memory decoding judged off: refused before any register
                 access, with zero counted writes (enabling decode would be one)
-  bare-write    ahci-write=absd with the CPUID hypervisor bit cleared: refused
-                before any controller is touched
+  bare-write    ahci-write=absd with the CPUID hypervisor bit cleared: the
+                bind planner refuses the driver (no dev-vm profile without the
+                bit, docs/GENERIC-X86.md), the firmware-left bus mastering is
+                quiesced by the stop sequence alone, and the driver never takes
+                the controller (Refused(Binding))
   bare-read     ahci-disk=absd likewise: no takeover outside a VM in either
                 access mode
 
@@ -82,12 +86,34 @@ NO_BACKEND = literal('AHCI QUALIFY FAILED no ahci backend lba=0')
 # idle, and they are stopped before any IDENTIFY.
 # SeaBIOS also leaves bus mastering on; the takeover turns it off, then stops
 # both ports' idle engines, before any IDENTIFY.
-BME_OFF = (rf'AHCI CONTROLLER pci={PCI} bus mastering found on: turned off at takeover',
-           'AHCI CONTROLLER pci=00:04.0 bus mastering found on: turned off at takeover')
-ADMITTED = [BME_OFF] + [literal(f'AHCI PORT {n} STOPPED idle engines firmware left running cmd=0000c017') for n in (0, 1)]
+BME_OFF = (rf'AHCI CONTROLLER pci={PCI} TAKEOVER inherited-bme=on bme-clear=requested bme-readback=clear',
+           'AHCI CONTROLLER pci=00:04.0 TAKEOVER inherited-bme=on bme-clear=requested bme-readback=clear')
+ADMITTED = [BME_OFF] + [literal(f'AHCI PORT {n} TAKEOVER stop=requested engines=device-reported-stopped inherited-cmd=0000c017') for n in (0, 1)]
 NOT_EMULATED_DISK = (rf'AHCI DISK pci={PCI} port=1 serial="absd" model="Samsung SSD 870 EVO 1TB" selected=yes',
                      'AHCI DISK pci=00:04.0 port=1 serial="absd" model="Samsung SSD 870 EVO 1TB" selected=yes')
 SERVING = ADMITTED + [OTHER, SELECTED, CONTROLLER]
+EXIT_STOP = (rf'DMA STOP pci={PCI} path=ahci-exit outcome=stopped-device-reported bme=clear r4=confirmed',
+             'DMA STOP pci=00:04.0 path=ahci-exit outcome=stopped-device-reported bme=clear r4=confirmed')
+EXIT_WITHDRAWAL = literal('AHCI PORT WITHDRAWN reason=exit outcome=stopped-device-reported buffers=retained bme-readback=clear')
+EXIT = [EXIT_STOP, EXIT_WITHDRAWAL]
+UNCLEAN = literal('ABSD UNCLEAN device-stop unconfirmed. Power-off refused.')
+NO_CLEAN_END = ['DEVICE END', 'safe to switch off', 'ACPI S5 POWEROFF']
+# A failed probe already exits nonzero. Its stop does not override that
+# status. A passing retirement fixture instead gets downgraded to halt 3.
+PROBE_STOP = (rf'DMA STOP pci={PCI} path=ahci-probe-failure outcome=stop-unconfirmed bme=clear r4=attempted-unconfirmed step=device-stop',
+              'DMA STOP pci=00:04.0 path=ahci-probe-failure outcome=stop-unconfirmed bme=clear r4=attempted-unconfirmed step=device-stop')
+# Outside a VM (hypervisor bit clear) the C7 bind planner refuses AHCI before
+# the driver runs: no dev-vm profile without the bit, and no experimental
+# selection (docs/GENERIC-X86.md, owner ruling 2026-12-04). The firmware-left
+# bus mastering is stopped by the stop sequence (src/device_stop.rs) and read
+# back clear; the driver itself then reports the binding refusal.
+BARE = [(r'BIND FACTS fns=\d+ planned=\d+ hv-bit=no dev-vm=off\(no-hv-bit\) exp=off sel=0',
+         'BIND FACTS fns=7 planned=7 hv-bit=no dev-vm=off(no-hv-bit) exp=off sel=0'),
+        (rf'RECORD DMA QUIESCE pci={PCI} class=010601 cleared seq=ahci-port-stop idle=confirmed bus_master=0 read-back',
+         'RECORD DMA QUIESCE pci=00:04.0 class=010601 cleared seq=ahci-port-stop idle=confirmed bus_master=0 read-back'),
+        (rf'DMA BIND HINT append dma-experimental dma-uncontained=ahci@{PCI}',
+         'DMA BIND HINT append dma-experimental dma-uncontained=ahci@00:04.0'),
+        literal('AHCI UNAVAILABLE Refused(Binding)'), NO_DEVICE, NO_BACKEND]
 
 # name: (ISO, blkdebug rule or None, image, exit, required lines in order,
 #        forbidden substrings, patterned LBAs of the absd image afterwards)
@@ -99,42 +125,47 @@ CASES = {
                          literal(f'AHCI BLOCK OK lbas=13 sectors={SECTORS}'),
                          literal('AHCI FLUSH OK flush_commands=1'),
                          (r'AHCI BOUNDS OK kernel=OutOfRange device_tfd=0x[0-9a-f]{8} recovered=1',
-                          'AHCI BOUNDS OK kernel=OutOfRange device_tfd=0x00000441 recovered=1')],
-              ['RETIRED', 'WITHDRAWN', 'AHCI QUALIFY FAILED'], oracle.WRITE_BOOT),
+                          'AHCI BOUNDS OK kernel=OutOfRange device_tfd=0x00000441 recovered=1')] + EXIT,
+              ['RETIRED', 'AHCI QUALIFY FAILED'], oracle.WRITE_BOOT),
     'verify': ('verify', None, 'same', 3,
                SERVING + [RO, READ_OK, literal('BLOCK BACKEND ahci access=read-only'), FENCE_RO,
-                          literal('AHCI REINIT OK lbas=13'), literal('AHCI READ ONLY OK')],
-               ['RETIRED', 'WITHDRAWN', 'AHCI QUALIFY FAILED'], oracle.WRITE_BOOT),
+                          literal('AHCI REINIT OK lbas=13'), literal('AHCI READ ONLY OK')] + EXIT,
+               ['RETIRED', 'AHCI QUALIFY FAILED'], oracle.WRITE_BOOT),
     'other': ('other', None, 'same', 7,
               ADMITTED + [OTHER, UNSELECTED, literal('AHCI UNAVAILABLE Refused(NotFound)'), NO_DEVICE, NO_BACKEND],
               ['AHCI CONTROLLER pci=00:04.0 vendor', 'BLOCK BACKEND', 'AHCI READ'], oracle.WRITE_BOOT),
     'not-emulated': ('write', None, 'fresh', 7,
-                     ADMITTED + [OTHER, NOT_EMULATED_DISK,
-                                 literal('AHCI UNAVAILABLE Refused(WriteNotEmulated)'), NO_DEVICE, NO_BACKEND],
-                     ['AHCI CONTROLLER pci=00:04.0 vendor', 'BLOCK BACKEND', 'AHCI READ'], ''),
+                     ADMITTED + [OTHER, NOT_EMULATED_DISK, PROBE_STOP,
+                                 literal('AHCI UNAVAILABLE Refused(WriteNotEmulated)'), NO_DEVICE, NO_BACKEND, UNCLEAN],
+                     [' vendor=', 'BLOCK BACKEND', 'AHCI READ'] + NO_CLEAN_END, ''),
     'device-error': ('device-error', '[inject-error]\nevent = "read_aio"\nerrno = "5"\nsector = "100"\nonce = "on"\n',
                      'fresh', 3,
                      SERVING + [RW, READ_OK, literal('BLOCK BACKEND ahci access=read-write'),
                                 (r'AHCI DEVICE ERROR OK tfd=0x[0-9a-f]{8} recovered=1 then=read,write,flush',
-                                 'AHCI DEVICE ERROR OK tfd=0x00000441 recovered=1 then=read,write,flush')],
-                     ['RETIRED', 'WITHDRAWN', 'AHCI QUALIFY FAILED'], '5'),
+                                 'AHCI DEVICE ERROR OK tfd=0x00000441 recovered=1 then=read,write,flush')] + EXIT,
+                     ['RETIRED', 'AHCI QUALIFY FAILED'], '5'),
     'timeout': ('timeout', None, 'fresh', 3,
                 SERVING + [RW, READ_OK, literal('BLOCK BACKEND ahci access=read-write'),
-                           (r'AHCI PORT 1 RETIRED after=timeout tfd=[0-9a-f]{8} stop=confirmed buffers=reusable dma=off',
-                            'AHCI PORT 1 RETIRED after=timeout tfd=00000050 stop=confirmed buffers=reusable dma=off'),
-                           literal('AHCI TIMEOUT OK retired=yes buffers=reusable dma=off later=refused reprobe=refused')],
-                ['dma=on', 'stop=failed', 'AHCI QUALIFY FAILED'], ''),
-    'stuck-stop': ('stuck-stop', None, 'fresh', 3,
+                           (rf'DMA STOP pci={PCI} path=ahci-retire outcome=stopped-device-reported bme=clear r4=confirmed',
+                            'DMA STOP pci=00:04.0 path=ahci-retire outcome=stopped-device-reported bme=clear r4=confirmed'),
+                           (r'AHCI PORT 1 RETIRED after=timeout tfd=[0-9a-f]{8} stop=device-reported buffers=retained command=outcome-unknown bme-readback=clear',
+                            'AHCI PORT 1 RETIRED after=timeout tfd=00000050 stop=device-reported buffers=retained command=outcome-unknown bme-readback=clear'),
+                           literal('AHCI TIMEOUT OK retired=yes buffers=retained bme-readback=clear later=refused reprobe=refused')],
+                ['bme-readback=on', 'stop=unconfirmed', 'buffers=reusable', 'stopped-settled', 'AHCI QUALIFY FAILED'], ''),
+    'stuck-stop': ('stuck-stop', None, 'fresh', 15,
                    SERVING + [RW, READ_OK, literal('BLOCK BACKEND ahci access=read-write'),
-                              (r'AHCI PORT 1 RETIRED after=timeout tfd=[0-9a-f]{8} stop=failed buffers=retired dma=off',
-                               'AHCI PORT 1 RETIRED after=timeout tfd=00000050 stop=failed buffers=retired dma=off'),
-                              literal('AHCI STUCK STOP OK retired=yes buffers=retired dma=off later=refused reprobe=refused')],
-                   ['dma=on', 'stop=confirmed', 'buffers=reusable', 'AHCI QUALIFY FAILED'], ''),
+                              (rf'DMA STOP pci={PCI} path=ahci-retire outcome=stop-unconfirmed bme=clear r4=attempted-unconfirmed step=device-stop',
+                               'DMA STOP pci=00:04.0 path=ahci-retire outcome=stop-unconfirmed bme=clear r4=attempted-unconfirmed step=device-stop'),
+                              (r'AHCI PORT 1 RETIRED after=timeout tfd=[0-9a-f]{8} stop=unconfirmed buffers=retained command=outcome-unknown bme-readback=clear',
+                               'AHCI PORT 1 RETIRED after=timeout tfd=00000050 stop=unconfirmed buffers=retained command=outcome-unknown bme-readback=clear'),
+                              literal('AHCI STUCK STOP OK retired=yes buffers=retained bme-readback=clear later=refused reprobe=refused'), UNCLEAN],
+                   ['bme-readback=on', 'stop=device-reported', 'buffers=reusable', 'blocked-unresolved', 'stopped-settled',
+                    'AHCI QUALIFY FAILED'] + NO_CLEAN_END, ''),
     'first-read': ('verify', '[inject-error]\nevent = "read_aio"\nerrno = "5"\n', 'fresh', 7,
                    SERVING + [RO,
                               (r'AHCI READ FAILED lba=0 Command\(TaskFile \{ tfd: [1-9][0-9]* \}\)',
                                'AHCI READ FAILED lba=0 Command(TaskFile { tfd: 1105 })'),
-                              literal('AHCI PORT WITHDRAWN reason=first-read stop=confirmed dma=off'),
+                              literal('AHCI PORT WITHDRAWN reason=first-read outcome=stopped-device-reported buffers=retained bme-readback=clear'),
                               literal('BLOCK DEVICE FAILED: Device')],
                    ['AHCI READ OK', 'BLOCK BACKEND', 'BLOCK DEVICE OK', 'ABSD BOOT OK', 'RETIRED', 'NVME'], ''),
     'pending': ('pending', None, 'fresh', 7,
@@ -145,24 +176,60 @@ CASES = {
                  (rf'AHCI CONTROLLER pci={PCI} REFUSED a port is not idle: no exclusive takeover command=0107 pci_config_writes=0 ahci_register_writes=0 \(left as found\)',
                   'AHCI CONTROLLER pci=00:04.0 REFUSED a port is not idle: no exclusive takeover command=0107 pci_config_writes=0 ahci_register_writes=0 (left as found)'),
                  literal('AHCI UNAVAILABLE Refused(NoController)'), NO_DEVICE, NO_BACKEND],
-                ['STOPPED', 'bus mastering found on', 'AHCI DISK', 'BLOCK BACKEND', 'AHCI PORT 0 PENDING'], ''),
+                ['TAKEOVER', 'AHCI DISK', 'BLOCK BACKEND', 'AHCI PORT 0 PENDING'], ''),
     'decode-off': ('decode-off', None, 'fresh', 7,
                    [(rf'AHCI CONTROLLER pci={PCI} REFUSED memory decoding off: enabling it would write before eligibility command=0107 pci_config_writes=0 ahci_register_writes=0 \(left as found\)',
                      'AHCI CONTROLLER pci=00:04.0 REFUSED memory decoding off: enabling it would write before eligibility command=0107 pci_config_writes=0 ahci_register_writes=0 (left as found)'),
                     literal('AHCI UNAVAILABLE Refused(NoController)'), NO_DEVICE, NO_BACKEND],
-                   ['STOPPED', 'bus mastering found on', 'AHCI DISK', 'BLOCK BACKEND', 'PENDING'], ''),
-    'bare-write': ('write', None, 'fresh', 7,
-                   [literal('AHCI UNAVAILABLE Refused(OutsideVm)'), NO_DEVICE, NO_BACKEND],
-                   ['AHCI DISK', 'AHCI PORT', 'AHCI CONTROLLER', 'BLOCK BACKEND'], ''),
-    'bare-read': ('verify', None, 'fresh', 7,
-                  [literal('AHCI UNAVAILABLE Refused(OutsideVm)'), NO_DEVICE, NO_BACKEND],
-                  ['AHCI DISK', 'AHCI PORT', 'AHCI CONTROLLER', 'BLOCK BACKEND'], ''),
+                   ['STOPPED', 'bus mastering found on', 'TAKEOVER', 'AHCI DISK', 'BLOCK BACKEND', 'PENDING'], ''),
+    'bare-write': ('write', None, 'fresh', 7, BARE,
+                   ['AHCI DISK', 'AHCI PORT', 'AHCI CONTROLLER', 'BLOCK BACKEND', 'Refused(OutsideVm)'], ''),
+    'bare-read': ('verify', None, 'fresh', 7, BARE,
+                  ['AHCI DISK', 'AHCI PORT', 'AHCI CONTROLLER', 'BLOCK BACKEND', 'Refused(OutsideVm)'], ''),
 }
 # The selected disk's model per case (QEMU's default otherwise).
 MODEL = {'not-emulated': 'Samsung SSD 870 EVO 1TB'}
 # Extra QEMU words per case: the bare cases hide the hypervisor bit.
 EXTRA = {'bare-write': ['-cpu', 'qemu64,-hypervisor'], 'bare-read': ['-cpu', 'qemu64,-hypervisor']}
-ALWAYS_FORBIDDEN = ['PANIC', 'KERNEL FAULT']
+ALWAYS_FORBIDDEN = ['PANIC', 'KERNEL FAULT', 'SHUTDOWN INCOMPLETE']
+
+
+def bare_device(lines):
+    """The bare refusal names one controller in the producer's order: the
+    planner's refusal, its port stop and cleared record, the driver's refusal,
+    then its grant hint and the driver's Binding refusal (src/ahci_block.rs)."""
+    refused = re.compile(rf'DMA BIND REFUSED driver=ahci pci=({PCI}) reason=(\S+)')
+    found = [(i, m) for i, line in enumerate(lines) if (m := refused.fullmatch(line))]
+    if sum(line.startswith('DMA BIND REFUSED driver=ahci') for line in lines) != len(found):
+        return 'malformed AHCI refusal'
+    if len(found) != 2 or any(m.group(2) != 'not-selected' for _, m in found):
+        return 'not exactly two AHCI not-selected refusals'
+    (first, a), (second, b) = found
+    pci = a.group(1)
+    if b.group(1) != pci:
+        return 'the two AHCI refusals name different controllers'
+    stop = f'DMA QUIESCE stopping pci={pci} seq=ahci-port-stop'
+    record = f'RECORD DMA QUIESCE pci={pci} class=010601 cleared seq=ahci-port-stop idle=confirmed bus_master=0 read-back'
+    stops = [line for line in lines if line.startswith(f"DMA QUIESCE stopping pci={pci} ")]
+    if stops != [stop] or lines.count(record) != 1 or not first < lines.index(stop) < lines.index(record) < second:
+        return 'the port stop and its record are not once between the refusals for that controller'
+    hint = f'DMA BIND HINT append dma-experimental dma-uncontained=ahci@{pci}'
+    if lines[second + 1:second + 3] != [hint, 'AHCI UNAVAILABLE Refused(Binding)']:
+        return 'the driver refusal is not followed by its hint and Refused(Binding)'
+    return None
+
+
+# Cases whose required lines also bind to one device (bare_device).
+SAME_DEVICE = ('bare-write', 'bare-read')
+BARE_SAMPLE = [
+    'BIND FACTS fns=7 planned=7 hv-bit=no dev-vm=off(no-hv-bit) exp=off sel=0',
+    'DMA BIND REFUSED driver=ahci pci=00:04.0 reason=not-selected',
+    'DMA QUIESCE stopping pci=00:04.0 seq=ahci-port-stop',
+    'RECORD DMA QUIESCE pci=00:04.0 class=010601 cleared seq=ahci-port-stop idle=confirmed bus_master=0 read-back',
+    'DMA BIND REFUSED driver=ahci pci=00:04.0 reason=not-selected',
+    'DMA BIND HINT append dma-experimental dma-uncontained=ahci@00:04.0',
+    'AHCI UNAVAILABLE Refused(Binding)',
+]
 
 
 def judge(name, log, status):
@@ -170,6 +237,7 @@ def judge(name, log, status):
     if status != want:
         raise ValueError(f'{name}: exit {status}, expected {want}')
     lines = log.splitlines()
+    exits = required[-1] == EXIT_WITHDRAWAL
     positions = []
     for pattern, _ in required:
         found = [index for index, line in enumerate(lines) if re.fullmatch(pattern, line)]
@@ -178,19 +246,64 @@ def judge(name, log, status):
         positions.append(found[0])
     if positions != sorted(positions):
         raise ValueError(f'{name}: required lines out of order')
+    # The first-read failure has its own required withdrawal before refusal.
+    # Only serving cases retain a live port through the end of qualification.
+    if log.count('WITHDRAWN') != int(exits or name == 'first-read'):
+        raise ValueError(f'{name}: unexpected withdrawal count')
+    if log.count('path=ahci-exit') != int(exits):
+        raise ValueError(f'{name}: unexpected exit stop count')
+    # Exactly one stop must explain each unclean halt. The probe refusal
+    # never reaches a serving CONTROLLER line, so bind to takeover there.
+    unclean = required[-1] == UNCLEAN
+    if log.count('ABSD UNCLEAN') != int(unclean):
+        raise ValueError(f'{name}: unexpected unclean halt count')
+    if unclean and (log.count('DMA STOP') != 1 or log.count('RETIRED') != int(name == 'stuck-stop')):
+        raise ValueError(f'{name}: ambiguous retirement')
+    if exits or unclean:
+        stop = next(i for i, pos in enumerate(positions) if lines[pos].startswith('DMA STOP '))
+        if positions[stop:] != list(range(positions[stop], len(lines))):
+            raise ValueError(f'{name}: stop outside terminal sequence')
+        pci = lines[positions[stop]].split()[2]
+        for record in (BME_OFF, CONTROLLER, NOT_EMULATED_DISK, SELECTED):
+            if record in required and lines[positions[required.index(record)]].split()[2] != pci:
+                raise ValueError(f'{name}: stopped another controller')
     for token in forbidden + ALWAYS_FORBIDDEN:
         if token in log:
             raise ValueError(f'{name}: unexpected {token!r}')
+    if name in SAME_DEVICE and (reason := bare_device(lines)):
+        raise ValueError(f'{name}: {reason}')
 
 
 def sample(name):
-    return '\n'.join(['ABSD KERNEL BOOT'] + [example for _, example in CASES[name][4]] + [''])
+    if name in SAME_DEVICE:
+        lines = BARE_SAMPLE + [example for _, example in CASES[name][4][4:]]
+        return '\n'.join(['ABSD KERNEL BOOT'] + lines + [''])
+    lines = [example for _, example in CASES[name][4]]
+    return '\n'.join(['ABSD KERNEL BOOT'] + lines + [''])
 
 
 def controls(name, log, status):
     """Negative controls on a passing log: each must be rejected."""
     _, _, _, _, required, forbidden, _ = CASES[name]
-    negatives = {'wrong exit': (log, status ^ 4)}
+    negatives = {'wrong exit': (log, status ^ 4),
+                 'extra withdrawal': ('WITHDRAWN\n' + log, status),
+                 'unrelated failure': ('ABSD UNCLEAN other\n' + log, status)}
+    if required[-1] == UNCLEAN:
+        stop = next(line for line in log.splitlines() if line.startswith('DMA STOP '))
+        negatives['wrong halt'] = (log, 3 if name == 'stuck-stop' else 15)
+        negatives['second stop'] = (stop.replace('stop-unconfirmed', 'stopped-device-reported') + '\n' + log, status)
+        negatives['second retirement'] = ('AHCI PORT 0 RETIRED\n' + log, status)
+        negatives['intervening activity'] = (log.replace(stop, stop + '\nextra activity'), status)
+    if required[-1] == EXIT_WITHDRAWAL:
+        stop, withdrawal = log.splitlines()[-2:]
+        negatives['early exit'] = (stop + '\n' + withdrawal + '\n' + '\n'.join(log.splitlines()[:-2]), status)
+        negatives['unconfirmed stop'] = (log.replace('r4=confirmed', 'r4=attempted-unconfirmed'), status)
+        negatives['bad withdrawal'] = (log.replace('reason=exit', 'reason=first-read'), status)
+    if required[-1] in (EXIT_WITHDRAWAL, UNCLEAN):
+        negatives['late activity'] = (log + 'AHCI READ OK\n', status)
+        pci = stop.split()[2]
+        other = 'pci=00:05.0' if pci != 'pci=00:05.0' else 'pci=00:06.0'
+        negatives['wrong controller'] = (log.replace(stop, stop.replace(pci, other)), status)
     for pattern, _ in required:
         line = next(line for line in log.splitlines() if re.fullmatch(pattern, line))
         negatives['missing ' + line] = (log.replace(line + '\n', '', 1), status)
@@ -203,6 +316,19 @@ def controls(name, log, status):
         negatives['order'] = (swapped, status)
     for token in forbidden + ALWAYS_FORBIDDEN:
         negatives['forbidden ' + token] = (log + token + '\n', status)
+    if name in SAME_DEVICE:
+        refusal = 'DMA BIND REFUSED driver=ahci pci=00:04.0 reason=not-selected'
+        negatives['old stop'] = (log.replace(BARE_SAMPLE[2], BARE_SAMPLE[2] + ' (dma-quiesce=off skips)'), status)
+        negatives['both refusals missing'] = (log.replace(refusal + '\n', ''), status)
+        negatives['first refusal missing'] = (log.replace(refusal + '\n', '', 1), status)
+        negatives['wrong reason'] = (log.replace(refusal, refusal.replace('not-selected', 'vm-only'), 1), status)
+        negatives['contradictory refusal'] = (log + refusal.replace('not-selected', 'not-containable') + '\n', status)
+        for line in BARE_SAMPLE[1:6]:
+            negatives['other controller in ' + line] = (log.replace(line, line.replace('00:04.0', '00:05.0'), 1), status)
+        head, _, tail = log.rpartition(refusal)
+        negatives['driver refusal other controller'] = (head + refusal.replace('00:04.0', '00:05.0') + tail, status)
+        negatives['hint not after the refusal'] = (log.replace(BARE_SAMPLE[5] + '\n', '').replace(
+            'AHCI UNAVAILABLE Refused(Binding)\n', 'AHCI UNAVAILABLE Refused(Binding)\n' + BARE_SAMPLE[5] + '\n'), status)
     for label, (negative, code) in negatives.items():
         try:
             judge(name, negative, code)

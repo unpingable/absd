@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import hashlib
 import io
+import contextlib
 import os
 from pathlib import Path
 import subprocess
@@ -84,7 +85,9 @@ class OwePackagingTests(unittest.TestCase):
         for profile in ("core", "full"):
             self.assertIn("commands/owe", self.artifacts(profile))
         prepare = (ROOT / "scripts/prepare-and-build.sh").read_text()
-        strip = next(line for line in prepare.splitlines() if line.startswith("for command in "))
+        # One list, stripped once for each image selection.
+        strip = next(line for line in prepare.splitlines() if line.startswith('image_commands="'))
+        self.assertIn("for command in $image_commands; do", prepare)
         self.assertIn(" owe ", strip)
         check_all = (ROOT / "scripts/check-all.sh").read_text()
         self.assertLess(check_all.index("stage-utils.sh"), check_all.index("test-owe.py"))
@@ -127,19 +130,23 @@ class OwePackagingTests(unittest.TestCase):
             environments.append(env)
             return Process(command, **kwargs)
 
-        build_env = {"PATH": "/test/bin", "ABSD_FSD_ACCOUNTED": "1"}
+        build_env = {"PATH": "/test/bin", "ABSD_FSD_ACCOUNTED": "1", "MAKEFLAGS": "n", "MFLAGS": "-q", "GNUMAKEFLAGS": "-t"}
+        # An inherited dry-run/question/touch flag never reaches the durable build.
+        made_env = {"PATH": "/test/bin", "ABSD_FSD_ACCOUNTED": "1"}
         with tempfile.TemporaryDirectory() as work, \
              mock.patch.dict(os.environ, build_env, clear=True), \
              mock.patch.object(oi, "kernel_make", return_value=["make"]), \
+             mock.patch.object(oi, "take_built_iso"), \
+             mock.patch.object(oi.va, "build_tree_lock", return_value=contextlib.nullcontext()), \
              mock.patch.object(oi.subprocess, "Popen", popen):
             oi.kernel_iso(Path("/kernel"), 0, "worker", work=Path(work))
             self.assertIn("LOGD_FAULT=0", commands[-1])
             self.assertNotIn("LOGD_FAULT=1", commands[-1])
-            self.assertIsNone(environments[-1])
+            self.assertEqual(environments[-1], made_env)
             oi.kernel_iso(Path("/kernel"), 0, "worker", work=Path(work), logd_fault="1",
                           fsd_accounted="0")
             self.assertIn("LOGD_FAULT=1", commands[-1])
-            self.assertEqual(environments[-1], dict(build_env, ABSD_FSD_ACCOUNTED="0"))
+            self.assertEqual(environments[-1], dict(made_env, ABSD_FSD_ACCOUNTED="0"))
             self.assertEqual(dict(os.environ), build_env)
             before = len(commands)
             before_inputs = set(Path(work).glob("input-*.bin"))

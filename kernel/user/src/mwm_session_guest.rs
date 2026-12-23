@@ -1,3 +1,7 @@
+#[path = "mwm_pending_stop.rs"]
+mod pending_stop;
+pub(crate) use pending_stop::UNREAPED;
+
 use absd_user::mwm_decorations::{
     CLIENT_X, DecorationOutput, Decorations, SURFACE_Y, TITLE_HEIGHT, TITLE_Y,
     strip_with_decoration,
@@ -33,7 +37,7 @@ fn line(console: Console, args: core::fmt::Arguments<'_>) -> Result<(), &'static
 struct Peer {
     reader: Pipe,
     input: Option<Pipe>,
-    child: Child,
+    child: Option<Child>,
     bytes: [u8; 256],
     used: usize,
     length: usize,
@@ -60,11 +64,12 @@ fn channel() -> Result<(Pipe, Pipe), &'static str> {
 
 impl Peer {
     fn spawn(
+        slot: &mut Option<Self>,
         console: Console,
         session: u64,
         generation: u64,
         role: u64,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<(), &'static str> {
         let (reader, writer) = channel()?;
         let (config, control) = match channel() {
             Ok(pair) => pair,
@@ -104,49 +109,58 @@ impl Peer {
                 return Err("client spawn");
             }
         };
-        let peer = Self {
+        *slot = Some(Self {
             reader,
             input: Some(input_writer),
-            child,
+            child: Some(child),
             bytes: [0; 256],
             used: 0,
             length: 0,
-        };
+        });
         let configured = [session, generation, role, 0, 0]
             .iter()
             .try_for_each(|word| control.write_all(&word.to_le_bytes()));
         let config_closed = close(control.raw());
         if closed.is_err() || configured.is_err() || config_closed.is_err() {
-            let _ = peer.retire(console, session);
             return Err("client configuration");
         }
-        Ok(peer)
+        Ok(())
     }
 
-    fn retire(self, console: Console, session: u64) -> Result<Outcome, &'static str> {
-        let closed = close(self.reader.raw());
-        let input_closed = self.input.map(|pipe| close(pipe.raw())).unwrap_or(Ok(()));
+    fn retire(&mut self, console: Console, session: u64) -> Result<Outcome, &'static str> {
+        let child = self.child.ok_or("client already reaped")?;
+        let closed = self.reader.raw() == 0 || close(self.reader.raw()).is_ok();
+        if closed {
+            self.reader = Pipe::from_raw(0);
+        }
+        let input_closed = self.input.is_none_or(|pipe| close(pipe.raw()).is_ok());
+        if input_closed {
+            self.input = None;
+        }
         let mut killed = false;
-        let outcome = match wait_timeout(Some(self.child), WAIT) {
+        let outcome = match wait_timeout(Some(child), WAIT) {
             Ok(outcome) => Ok(outcome),
             Err(Error::Timeout) => {
                 killed = true;
-                kill(self.child).map_err(|_| "client kill")?;
-                wait_timeout(Some(self.child), WAIT)
+                let _ = kill(child);
+                wait_timeout(Some(child), WAIT)
             }
             Err(error) => Err(error),
         };
+        if outcome.is_ok() {
+            self.child = None;
+        }
         line(
             console,
             format_args!(
                 "MWM SESSION RETIRE session={} closed={} killed={} outcome={:?}\n",
-                session,
-                closed.is_ok(),
-                killed,
-                outcome
+                session, closed, killed, outcome
             ),
         )?;
-        if closed.is_ok() && input_closed.is_ok() {
+        if outcome == Ok(Outcome::Exited(absd_user::mwm_jobs::JOBS_UNREAPED_STATUS)) {
+            return Err("client job outcome unknown");
+        }
+        if closed && input_closed {
             outcome.map_err(|_| "client wait")
         } else {
             Err("client retirement")
@@ -180,6 +194,24 @@ impl Stream for Peer {
 }
 
 struct Source(Option<Peer>);
+impl Source {
+    fn retire(&mut self, console: Console, session: u64) -> Result<Outcome, &'static str> {
+        let peer = self.0.as_mut().ok_or("missing client")?;
+        let outcome = peer.retire(console, session);
+        if peer.child.is_none() {
+            self.0 = None;
+        }
+        outcome
+    }
+
+    fn settle_pending(&mut self, console: Console) -> Result<(), &'static str> {
+        if let Some(child) = self.0.as_ref().and_then(|peer| peer.child) {
+            pending_stop::reap(console, child, WAIT)?;
+            self.0 = None;
+        }
+        Ok(())
+    }
+}
 impl Stream for Source {
     fn poll(&mut self, consumer: &mut Consumer) -> Result<(), End> {
         self.0.as_mut().ok_or(End::Io)?.poll(consumer)
@@ -373,21 +405,15 @@ pub fn run(console: Console) -> Result<(), &'static str> {
         for (index, session) in [17, 29].into_iter().enumerate() {
             clients[index].grant(session, 1).map_err(|_| "grant")?;
         }
-        let terminal = Peer::spawn(console, 17, 1, 1)?;
-        let operator = match Peer::spawn(console, 29, 1, 2) {
-            Ok(peer) => peer,
-            Err(error) => {
-                let _ = terminal.retire(console, 17);
-                return Err(error);
-            }
-        };
-        let mut peers = [Source(Some(terminal)), Source(Some(operator))];
+        let mut peers = [Source(None), Source(None)];
         let mut input = FocusRouter::new(SESSIONS).map_err(|_| "input sessions")?;
         let mut pump = Pump::new();
         let mut last_presented = [None, None];
         let mut ready = false;
         let sessions = SESSIONS;
         let scenario = (|| {
+            Peer::spawn(&mut peers[0].0, console, sessions[0], 1, 1)?;
+            Peer::spawn(&mut peers[1].0, console, sessions[1], 1, 2)?;
             loop {
                 service_keyboard(console, &mut keyboard, &mut input, &mut trace, &mut peers)?;
                 pump.turn(clients, &mut peers, &mut display)
@@ -403,21 +429,17 @@ pub fn run(console: Console) -> Result<(), &'static str> {
                     }
                     if pump.retired[index] {
                         input.retire(index);
-                        if let Some(peer) = peers[index].0.as_mut()
-                            && let Some(pipe) = peer.input.take()
+                        if peers[index].0.is_some()
+                            && let Err(error) = peers[index].retire(console, sessions[index])
                         {
-                            let _ = close(pipe.raw());
-                        }
-                        if let Some(peer) = peers[index].0.take()
-                            && let Err(error) = peer.retire(console, sessions[index])
-                        {
-                            line(
+                            let _ = line(
                                 console,
                                 format_args!(
                                     "MWM SESSION RETIRE FAILED session={} error={}\n",
                                     sessions[index], error
                                 ),
-                            )?;
+                            );
+                            return Err(error);
                         }
                     } else if let Some(peer) = peers[index].0.as_mut() {
                         flush_input(console, &mut input, index, peer)?;
@@ -459,18 +481,26 @@ pub fn run(console: Console) -> Result<(), &'static str> {
             }
         })();
         let mut cleanup = Ok(());
-        for (index, source) in peers.into_iter().enumerate() {
-            if let Some(peer) = source.0 {
+        for (index, source) in peers.iter_mut().enumerate() {
+            if source.0.is_some() {
                 clients[index].end(End::Io);
-                if peer.retire(console, sessions[index]).is_err() {
-                    cleanup = Err("session cleanup");
+                if source.retire(console, sessions[index]).is_err() {
+                    cleanup = cleanup.and(Err("session cleanup"));
                 }
             }
-            ledger(console, index, &clients[index])?;
+            cleanup = cleanup.and(ledger(console, index, &clients[index]));
         }
+        let mut pending = Ok(());
+        for source in &mut peers {
+            pending = pending.and(source.settle_pending(console));
+        }
+        pending?;
         scenario?;
         cleanup
     })();
+    if result == Err(UNREAPED) {
+        return result;
+    }
     if let Some(session) = keyboard.as_mut() {
         session.retire();
     }

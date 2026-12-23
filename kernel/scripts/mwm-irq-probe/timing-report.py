@@ -210,7 +210,7 @@ def main():
     def ms(cycles):
         return 1000 * cycles / hz
 
-    print(f"Measured in development on larry KVM, TSC {hz} Hz")
+    print(f"Measured in development under KVM, TSC {hz} Hz")
     print(f"first full terminal frame: {tx[1][0]} records, {tx[1][0] * 256} bytes, {ms(tx[1][1]):.4f} ms")
     detailed = all(tx[seq][2] is not None for seq, _ in first)
     columns = " prepare-ms records-ms copy-ms space-waits" if detailed else ""

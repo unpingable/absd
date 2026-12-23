@@ -16,6 +16,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'scripts'))
 import operator_image as oi
+import operator_build_receipt as obr
 
 
 def load(name):
@@ -45,9 +46,17 @@ class CommandInventoryTests(unittest.TestCase):
         for name in names:
             data = ('fixture C port ' + name).encode()
             (self.root / 'ports' / name).write_bytes(data)
-            rows.append('\t'.join([name, 'sbase-0.1', name + '.c', 'absd/' + name,
+            upstream = 'awk-20260426' if name == 'awk' else 'sbase-0.1'
+            rows.append('\t'.join([name, upstream, name + '.c', 'absd/' + name,
                                    hashlib.sha256(data).hexdigest(), hashlib.sha256(data).hexdigest(), str(len(data))]))
-            (self.root / 'man' / (name + '.1')).write_text('.Xr sbase 7\n')
+            manual = self.root / 'man' / (name + '.1')
+            if name == 'awk':
+                shutil.copyfile(ROOT / 'man' / 'awk.1', manual)
+                notice = self.root / oi.AWK_NOTICE
+                notice.parent.mkdir(parents=True, exist_ok=True)
+                notice.write_text('fixture notice\n')
+            else:
+                manual.write_text('.Xr sbase 7\n')
         (self.root / 'userland/PORTS.tsv').write_text('\n'.join(rows) + '\n')
         for name in ('sbase', 'toybox', 'pdpmake'):
             (self.root / 'man' / (name + '.7')).write_text('fixture manual\n')
@@ -80,6 +89,11 @@ class CommandInventoryTests(unittest.TestCase):
                 path.write_bytes(b'changed product bytes')
                 self.assertNotEqual(hashes(), original)
                 path.write_bytes(b'original product bytes')
+
+    def test_receipt_outputs_cover_the_canonical_native_inventory(self):
+        expected = set(oi.NATIVE) | {'absd-sh', 'sh-probe', *oi.ALIASES}
+        self.assertEqual(set(obr.COMMANDS), expected)
+        self.assertIn('commands/mwm', obr.OUTPUTS)
 
     def test_current_canonical_inventory_passes_actual_host_check(self):
         self.fixture()
@@ -152,6 +166,14 @@ class CommandInventoryTests(unittest.TestCase):
         self.fixture()
         (self.root / 'man/printf.1').unlink()
         with self.assertRaisesRegex(matrix.HostCheckFailed, 'man/printf.1 missing'):
+            matrix.host_check(self.root)
+        self.fixture()
+        (self.root / 'man/awk.1').write_text('fixture manual with no installed notice reference\n')
+        with self.assertRaisesRegex(matrix.HostCheckFailed, 'man/awk.1 does not name its installed notice'):
+            matrix.host_check(self.root)
+        self.fixture()
+        (self.root / oi.AWK_NOTICE).unlink()
+        with self.assertRaisesRegex(matrix.HostCheckFailed, r'cports/awk/awk\.LICENSE missing'):
             matrix.host_check(self.root)
 
 

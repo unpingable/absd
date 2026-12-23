@@ -5,7 +5,11 @@ use absd_net::datagram::{
     self as d,
     channel::{Channel, KernelPipe},
 };
-use absd_net::{Config, Connection, NicLink, Stack};
+use absd_net::{
+    Config, NicLink,
+    serve::{Host, Service},
+};
+use absd_netstack::{TcpHandle as Connection, adapter::NativeStack as Stack};
 use absd_runtime::{
     RIGHT_READ, RIGHT_WRITE,
     process::{SPAWN_NO_SPAWN, spawn_image_raw},
@@ -148,7 +152,8 @@ fn spawn(stack: &mut Stack<NicLink>, index: u16, mode: u8) -> Result<Client, Str
 fn run() -> Result<(), String> {
     absd_runtime::link_anchor();
     let link = NicLink::from_startup().map_err(|e| format!("NIC {e:?}"))?;
-    let mut stack = Stack::open(link, Config::qemu_user()).map_err(|e| format!("stack {e:?}"))?;
+    let mut stack =
+        Stack::open_net(link, Config::qemu_user()).map_err(|e| format!("stack {e:?}"))?;
     let listener = stack.listen(7000, 2).map_err(|e| format!("TCP {e:?}"))?;
     let mut connections: Vec<Connection> = Vec::new();
     let mut clients = Vec::new();
@@ -269,9 +274,9 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("unlisten {e:?}"))?;
     println!(
         "DNS SERVICE DONE native=3 partial=1 interrupted=1 fresh=1 tcp_bytes={tcp_bytes} sockets={}",
-        stack.socket_count()
+        stack.socket_count() + stack.endpoint_count()
     );
-    if stack.socket_count() != 0 {
+    if stack.socket_count() + stack.endpoint_count() != 0 {
         return Err("sockets retained".into());
     }
     Ok(())

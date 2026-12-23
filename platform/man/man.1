@@ -34,7 +34,9 @@ The pages are plain text, written in mdoc and rendered on the build host
 with a pinned GNU groff; ABSD itself has no roff formatter.
 Interactive output uses a bounded shared pager: Space advances a page,
 Enter advances a line, and q exits successfully.
-The default 20-line prompt says the display size is unknown, not measured.
+The pager uses the reported terminal size, leaving space for the prompt,
+up to 64 lines and 256 columns.
+When the size is unknown it uses 20 lines and 80 columns.
 Unsupported bytes are rendered as
 .Ql . .
 Page selection and missing-page errors happen before keyboard acquisition.

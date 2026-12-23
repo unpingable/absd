@@ -3,6 +3,9 @@
 //! liveness and fencing. One declared difference: the engine runs DAD
 //! (RFC 4862), so for `engine::DAD_MS` after `configure_ipv6` the address
 //! is tentative and a send answers `Again`; the reference does no DAD.
+//! Configuration returns `Again` if the solicitation cannot be queued,
+//! submission fails or the full observation interval cannot be timed.
+//! Retry configuration once the queue, link and clock permit a fresh probe.
 //!
 //! The explicit route (`absd_net::ipv6::routing`) as the reference's: one
 //! /128 peer through an on-prefix router, installed once before any IPv6
@@ -30,6 +33,7 @@ pub(super) struct Endpoints6 {
     entries: Vec<Entry6>,
     next_epoch: u64,
     last_ms: Option<u64>,
+    pub(super) dad_missed: u64,
     /// Failed link I/O so far: the feedback generation is one more (the
     /// reference's `Feedback::lost` counter, which a FEEDBACK stamp names).
     lost: u64,
@@ -64,7 +68,7 @@ fn udp_error(error: UdpError) -> Error {
         UdpError::Denied => Error::Denied,
         UdpError::InUse => Error::InUse,
         UdpError::Stale => Error::Stale,
-        UdpError::Oversize => Error::Oversize,
+        UdpError::Oversize | UdpError::PathMtu { .. } => Error::Oversize,
         UdpError::Again => Error::Again,
         UdpError::TooSmall { needed } => Error::TooSmall { needed },
         UdpError::Exhausted => Error::Exhausted,
@@ -93,6 +97,7 @@ impl<L: Link> NativeStack<L> {
         if result.is_err() {
             self.fence6();
             if rewind {
+                self.engine.interrupt_dad();
                 self.datagram_fence();
                 self.stream_fence();
             }
@@ -114,19 +119,46 @@ impl<L: Link> NativeStack<L> {
     pub fn ipv6_endpoint_count(&self) -> usize {
         self.engine.udp6_open_count()
     }
+
+    /// Install the IPv6 address with a fixed TCP IP MTU (1280..=1500).
+    pub fn configure_ipv6_tcp_mtu(&mut self, config: Config, mtu: usize) -> Result<(), Error> {
+        let before = self.link.read();
+        if let Some(error) = super::link_error(before) {
+            return Err(error);
+        }
+        let missed = before.ok_or(Error::LinkUnknown)?.rx_missed;
+        let config = Ipv6Config { address: config.address, prefix_len: config.prefix_len, scope: config.scope };
+        let now = self.link.now_ms();
+        self.engine.configure_ipv6_tcp_mtu(config, now, mtu).map_err(|error| match error {
+            crate::Ipv6Error::Denied => Error::Denied,
+            crate::Ipv6Error::InUse => Error::InUse,
+            crate::Ipv6Error::Again => Error::Again,
+        })?;
+        // Configuration appends exactly one solicitation to the FIFO. No
+        // poll or ingress runs before the drain, so its result is the last.
+        let submitted = self.flush_last_submission();
+        let after = self.link.read();
+        if let Some(error) = super::link_error(after) {
+            self.engine.finish_dad_submission(now, None);
+            return Err(error);
+        }
+        let submitted = submitted.filter(|_| after.is_some_and(|r| r.rx_missed == missed));
+        if !self.engine.finish_dad_submission(now, submitted) {
+            return Err(Error::Again);
+        }
+        self.v6.dad_missed = missed;
+        self.v6.last_ms = submitted;
+        Ok(())
+    }
+
+    pub fn ipv6_tcp_mtu(&self) -> Option<usize> {
+        self.engine.tcp6().map(|table| usize::from(table.local_mss()) + 60)
+    }
 }
 
 impl<L: Link> ipv6::Service for NativeStack<L> {
     fn configure_ipv6(&mut self, config: Config) -> Result<(), Error> {
-        let config = Ipv6Config { address: config.address, prefix_len: config.prefix_len, scope: config.scope };
-        let now = self.link.now_ms();
-        self.engine.configure_ipv6(config, now).map_err(|error| match error {
-            crate::Ipv6Error::Denied => Error::Denied,
-            crate::Ipv6Error::InUse => Error::InUse,
-        })?;
-        self.v6.last_ms = Some(now);
-        self.flush();
-        Ok(())
+        self.configure_ipv6_tcp_mtu(config, 1500)
     }
 
     fn ipv6_config(&self) -> Option<Config> {

@@ -3,9 +3,7 @@
 //! trusted service/PID label; FSD's collector persists it and maintains the
 //! legacy /var/log/sshd projection. The producer never synchronously opens,
 //! rotates or writes a log through the very service it is diagnosing.
-pub fn line(text: String) {
-    eprintln!("{text}");
-}
+pub use crate::stderr_line::line;
 
 /// Known routine information. Init assigns info priority from stdout;
 /// producer text cannot forge the trusted service/PID metadata.
@@ -104,6 +102,7 @@ pub fn notice(text: &str) {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::stderr_line::write_line;
 
     #[test]
     fn captured_actual_reporting_distinguishes_success_failure_and_unknown_wait() {
@@ -149,6 +148,82 @@ mod tests {
             assert!(err.contains(expected), "missing warning: {expected}");
             assert!(!out.contains(expected), "warning became info: {expected}");
         }
+    }
+
+    #[test]
+    fn line_writes_one_stderr_record_including_its_newline() {
+        use std::os::{fd::OwnedFd, unix::net::UnixDatagram};
+        use std::process::{Command, Stdio};
+
+        // A datagram socket preserves the individual writes that an ordinary
+        // pipe capture could coalesce.
+        let (reader, writer) = UnixDatagram::pair().unwrap();
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "oplog::tests::emit_one_line", "--nocapture"])
+            .env("ABSD_OPLOG_TEST_CHILD", "1")
+            .stderr(Stdio::from(OwnedFd::from(writer)))
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        reader.set_nonblocking(true).unwrap();
+        let mut bytes = [0; 128];
+        let size = reader.recv(&mut bytes).unwrap();
+        assert_eq!(&bytes[..size], b"SSH OFFLINE startup policy refused\n");
+        assert_eq!(
+            reader.recv(&mut bytes).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn emit_one_line() {
+        if std::env::var_os("ABSD_OPLOG_TEST_CHILD").is_some() {
+            line("SSH OFFLINE startup policy refused".into());
+        }
+    }
+
+    #[test]
+    fn user_diagnostics_use_the_single_write_reporter() {
+        for (name, source) in [
+            ("absd.rs", include_str!("absd.rs")),
+            ("admission.rs", include_str!("admission.rs")),
+            ("fsd_main.rs", include_str!("fsd_main.rs")),
+            ("fsd_server.rs", include_str!("fsd_server.rs")),
+            ("linux.rs", include_str!("linux.rs")),
+            ("main.rs", include_str!("main.rs")),
+            ("service_journal.rs", include_str!("service_journal.rs")),
+            ("sshtest.rs", include_str!("sshtest.rs")),
+        ] {
+            assert!(
+                !source.lines().any(|line| {
+                    !line.trim_start().starts_with("//") && line.contains("eprintln!")
+                }),
+                "{name}: use the single-write stderr reporter for diagnostics"
+            );
+        }
+    }
+
+    /// Records each `write` call, as init's pipe reader would see them.
+    struct Writes(Vec<Vec<u8>>);
+    impl std::io::Write for Writes {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.push(bytes.to_vec());
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_diagnostic_line_is_one_write_with_its_newline() {
+        let mut out = Writes(Vec::new());
+        write_line(&mut out, "SSH OFFLINE startup policy refused".into()).unwrap();
+        write_line(&mut out, String::new()).unwrap();
+        assert_eq!(
+            out.0,
+            [b"SSH OFFLINE startup policy refused\n".to_vec(), b"\n".to_vec()]
+        );
     }
 
     #[test]

@@ -17,7 +17,7 @@ def item(text, marker):
     while depth:
         depth += (text[end]=='{') - (text[end]=='}');end+=1
     return text[start:end]
-server_source=(ROOT/'ssh/src/absd.rs').read_text()
+server_source=(ROOT/'served/src/absd.rs').read_text()
 reader=item(server_source,'    fn read_request(&mut self, now: Instant)')
 server_control=item(server_source,'struct Control {')
 server_control_impl=item(server_source,'impl Control {')
@@ -27,22 +27,17 @@ absd_constructor=item(item(source,'impl Absd {'),'    pub fn new(')
 foreground_source=(ROOT/'src/sh_foreground.rs').read_text()
 foreground_codecs='\n'.join(item(foreground_source, marker) for marker in (
     "fn error(", "pub fn decode_event(", "pub fn encoded("))
-request_type=item((ROOT/'ssh/src/conn.rs').read_text(),'#[derive(Clone, Debug, PartialEq, Eq)]\npub enum ControlRequest')
+request_type=item((ROOT/'served-core/src/session.rs').read_text(),'#[derive(Clone, Debug, PartialEq, Eq)]\npub enum ControlRequest')
 # #225: the reader holds a mutating configuration request while an
 # application grant drains; this harness's session has no grant (appnet
 # None), so the actual classifier runs and the request passes at once.
-configuration_holds=item((ROOT/'ssh/src/appnet_session.rs').read_text(),'pub fn configuration_holds(')
+configuration_holds=item((ROOT/'served-core/src/appnet_session.rs').read_text(),'pub fn configuration_holds(')
 max_nets=re.search(r'^pub const MAX_NETS: usize = (\d+);$',(ROOT/'broker/src/lib.rs').read_text(),re.M).group(1)
 assert 'pub const MAX: usize = absd_broker::MAX_NETS;' in (ROOT/'runtime/src/netchan.rs').read_text()
 
-control=source[source.index('struct Control {'):source.index('impl Drop for Control {')] + item(source,'impl Drop for Control {')
-start=source.index('    fn prompt_input(&mut self, mode: u8) {')
-end=start+source[start:].index('{')+1
-depth=1
-while depth:
-    depth += (source[end]=='{') - (source[end]=='}')
-    end+=1
-method=item(source,'    fn command_candidates(&mut self) -> Vec<String> {')+source[start:end]
+control='\n'.join(item(source, marker) for marker in (
+    'struct Control {', 'enum Heard {', 'impl Control {', 'impl Drop for Control {'))
+method=item(source,'    fn prompt_input(&mut self, mode: u8) {')
 start=source.index('    fn discard_pending_input(&mut self) {')
 end=start+source[start:].index('{')+1
 depth=1
@@ -58,6 +53,7 @@ while depth:
     end+=1
 read=source[start:end]
 shell_source=(ROOT/'sh/src/lib.rs').read_text()
+control = item(shell_source, '#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]\npub enum InterruptDisposition') + '\n' + control
 plain_start=shell_source.index('pub fn read_interactive_plain(')
 plain_end=shell_source.index('\n}\n',plain_start)+2
 plain_read=shell_source[plain_start:plain_end]
@@ -113,7 +109,9 @@ mod receiver {
 }
 '''.replace('CONTROL_REQUEST',request_type).replace('SERVER_CONTROL',server_control).replace('SERVER_CONSTRUCTOR',server_constructor).replace('READ_REQUEST',reader)
 harness=r'''
-use std::io;
+use std::{collections::BTreeMap, io};
+struct Background;
+mod tty { #[path="COMPLETION_PATH"] pub mod completion; }
 SERVER_READER
 #[path="CONTROL_PATH"] mod control;
 #[path="PIPE_READ_PATH"] mod pipe_read;
@@ -344,7 +342,7 @@ fn main() {
     assert!(shell.ended);
     assert!(shell.control.as_ref().unwrap().prompt_cancelled,"failed ack cleared cancellation");
 }
-'''.replace('CONTROL_PATH',str(ROOT/'ssh/src/control.rs')).replace('PIPE_READ_PATH',str(ROOT/'ssh/src/pipe_read.rs')).replace('KEY_WIRE_PATH',str(ROOT/'runtime/src/keyboard_wire.rs')).replace('KEYBOARD_PATH',str(ROOT/'src/sh_keyboard.rs')).replace('FOREGROUND_CODECS',foreground_codecs).replace('ABSD_STRUCT',absd_struct).replace('ABSD_CONSTRUCTOR',absd_constructor).replace('CONTROL_SOURCE',control).replace('PROMPT_METHOD',method).replace('DISCARD_METHOD',discard).replace('READ_METHOD',read).replace('PLAIN_LIMIT',plain_limit).replace('BIN_DIR_CONST',bin_dir).replace('PLAIN_READ',plain_read).replace('REQUEST_METHOD',request_method).replace('SESSION_REQUEST',request_enum).replace('SERVER_READER',reader_module).replace('CONFIG_REQUEST_PATH',str(ROOT/'ssh/src/config_request.rs')).replace('CONFIGURATION_HOLDS',configuration_holds).replace('MAX_NETS',max_nets)
+'''.replace('COMPLETION_PATH',str(ROOT/'ssh/terminal/src/completion.rs')).replace('CONTROL_PATH',str(ROOT/'served-core/src/control.rs')).replace('PIPE_READ_PATH',str(ROOT/'served-core/src/pipe_read.rs')).replace('KEY_WIRE_PATH',str(ROOT/'runtime/src/keyboard_wire.rs')).replace('KEYBOARD_PATH',str(ROOT/'src/sh_keyboard.rs')).replace('FOREGROUND_CODECS',foreground_codecs).replace('ABSD_STRUCT',absd_struct).replace('ABSD_CONSTRUCTOR',absd_constructor).replace('CONTROL_SOURCE',control).replace('PROMPT_METHOD',method).replace('DISCARD_METHOD',discard).replace('READ_METHOD',read).replace('PLAIN_LIMIT',plain_limit).replace('BIN_DIR_CONST',bin_dir).replace('PLAIN_READ',plain_read).replace('REQUEST_METHOD',request_method).replace('SESSION_REQUEST',request_enum).replace('SERVER_READER',reader_module).replace('CONFIG_REQUEST_PATH',str(ROOT/'served-core/src/config_request.rs')).replace('CONFIGURATION_HOLDS',configuration_holds).replace('MAX_NETS',max_nets)
 with tempfile.TemporaryDirectory(prefix='absd-prompt-ack-') as temp:
     src=Path(temp)/'test.rs'; binary=Path(temp)/'test';src.write_text(harness)
     subprocess.run(['rustc','--edition=2024','-Adead_code',str(src),'-o',str(binary)],check=True)

@@ -7,6 +7,7 @@
 .Sh SYNOPSIS
 .Nm
 .Cm show
+.Op Fl v | Fl Fl verbose
 .Op Ar component
 .Nm
 .Cm check Ar component file
@@ -43,7 +44,12 @@ The shell reads the named file with its existing filesystem authority.
 Native commands receive no configuration administration capability.
 .Pp
 .Cm show
-reports the selector revision, stored confirmed and pending generation IDs,
+summarizes current state on a terminal, including the revision and any pending change.
+Component contents follow unchanged. Use
+.Fl v
+or
+.Fl Fl verbose
+for the full header, also the default in nonterminal sessions. It reports the selector revision, stored confirmed and pending generation IDs,
 observed active generation, runtime availability, monotonic time remaining,
 and storage errors. With a component it also prints its desired input.
 Stored selection and observed working configuration are separate facts.
@@ -113,6 +119,14 @@ requirements; this command does not claim recovery from an unreadable disk.
 cancels only the current pending ID. It cannot reactivate an older confirmed
 key generation. To restore earlier contents, submit them as a new validated
 Apply with the current revision and an explicit operator basis.
+.Pp
+After adding the first SSH public key on a locally installed machine,
+check
+.Ic svc status sshd .
+Applying the key does not start an offline transport.
+See
+.Xr svc 8
+for the local start procedure.
 .Ss Application network policy
 .Cm net-access
 is the policy the SSH server applies to every
@@ -318,7 +332,10 @@ IPv4 configuration.
 .It Pa /etc/sshd.conf
 SSH service settings.
 .It Pa /ssh/authorized_keys
-Public operator keys.
+Public operator keys. This internal path is hidden from operator sessions.
+Use
+.Ic config show authorized-keys
+to inspect the desired list.
 .It Pa /etc/hostname
 Hostname reported by uname.
 .It Pa /etc/net-access.conf

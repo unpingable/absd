@@ -16,17 +16,30 @@
 //! completed before it is stable. Only 512-byte LBA formats without
 //! metadata are accepted; anything else is refused by name.
 //!
-//! Writes are refused unless the boot names this controller's serial number
-//! with `nvme-write=SERIAL`: a physical machine's disk is read-only unless
-//! the operator explicitly selects it as a sacrificial target.
+//! Raw selection requires `nvme-write=SERIAL`. Portable inventory keeps
+//! every queue read-only until the chosen namespace is re-identified.
+//! Its installed binding gates the extra reset for local recovery.
+//!
+//! Contained (lane nvme-contain-20261203): in an AMD-Vi `dma-contain` boot
+//! the operator names the function (`contain::named`), and the probe runs
+//! `absd_kernel::nvme_contain`'s order: the controller disabled, then the
+//! operator's take, the set prepared, the grant (`absd_kernel::nvme_grant`:
+//! exactly this set, each page with its direction) exposed and admitted,
+//! and only then bus mastering and CC.EN. A refusal at any of these ends
+//! the probe; nothing falls back to an uncontained arm.
 
+use core::fmt::Write;
 use core::sync::atomic::{Ordering, fence};
 
+use absd_kernel::amdvi::scope::Driver;
 use absd_kernel::dma_policy;
+use absd_kernel::native_installer::storage::Cause;
+use absd_kernel::nvme_contain::{self, Sequence, Step};
 use absd_kernel::nvme_ready;
 use absd_kernel::pci_interrupt::{
     self, ConfigSpace, ConfigSpaceWrite, NvmePolledError, NvmePolledMask,
 };
+use absd_kernel::stop_authority::{self as authority, Basis, Path};
 use absd_kernel::syscall::BLOCK_SECTOR_BYTES;
 
 use crate::{mmio, pci};
@@ -84,6 +97,9 @@ pub enum Refusal {
     },
     /// The DMA seam refused bus mastering.
     Dma(crate::dma::Refused),
+    /// The binding planner binds no NVMe function in this boot
+    /// (`bind::choose` printed why); nothing was claimed or touched.
+    Binding,
     /// No ABSD domain contains the function now (#116 `read_raw`).
     NotContained,
     /// CAP.CSS lacks the NVM command set.
@@ -107,12 +123,16 @@ pub enum NvmeError {
     Timeout(&'static str),
     /// CSTS.CFS was set, or an earlier timeout left the queues unusable.
     Fatal,
-    /// A completion with nonzero status (`SCT << 8 | SC`), or one that
-    /// answers a different command.
+    /// The CQ entry did not answer the outstanding command.
+    OutcomeUnknown(&'static str),
+    /// A matching completion with nonzero status (`SCT << 8 | SC`).
     Command {
         opcode: u8,
         status: u16,
     },
+    /// A mutating command was refused before its doorbell: the device was
+    /// never asked to do it, and the queues are no longer used.
+    NotSubmitted,
     /// No `nvme-write=` option named this controller.
     ReadOnly,
     OutOfRange,
@@ -122,12 +142,21 @@ pub enum NvmeError {
 struct Page([u8; PAGE]);
 
 /// The driver's whole DMA surface, per buffer set: admin SQ, admin CQ, I/O
-/// SQ, I/O CQ, the identify page and the PRP bounce page. Set 0 is the one
-/// every boot uses; set 1 exists only for a restart after a revocation in
-/// the AMD-Vi two-device boot (#111 DESIGN §4: a restart never reuses a
-/// revoked set). Nothing else is ever handed to the controller.
+/// SQ, I/O CQ, the identify page and the PRP bounce page. The AMD-Vi
+/// restart path reserves a second set so it never reuses a revoked set.
+/// Direct discovery instead assigns a distinct set to each inventoried
+/// controller, including parked controllers.
 pub const DMA_PAGES: usize = 6;
 pub const DMA_SETS: usize = 2;
+const _: () = assert!(DMA_PAGES == absd_kernel::nvme_grant::PAGES);
+const _: () = assert!(
+    ADMIN_SQ == absd_kernel::nvme_grant::ADMIN_SQ
+        && ADMIN_CQ == absd_kernel::nvme_grant::ADMIN_CQ
+        && IO_SQ == absd_kernel::nvme_grant::IO_SQ
+        && IO_CQ == absd_kernel::nvme_grant::IO_CQ
+        && IDENTIFY == absd_kernel::nvme_grant::IDENTIFY
+        && BOUNCE == absd_kernel::nvme_grant::BOUNCE
+);
 const ADMIN_SQ: usize = 0;
 const ADMIN_CQ: usize = 1;
 const IO_SQ: usize = 2;
@@ -135,8 +164,11 @@ const IO_CQ: usize = 3;
 const IDENTIFY: usize = 4;
 const BOUNCE: usize = 5;
 
-static mut DMA: [[Page; DMA_PAGES]; DMA_SETS] =
-    [const { [const { Page([0; PAGE]) }; DMA_PAGES] }; DMA_SETS];
+// The inventory never reuses a peer's queues, even after a confirmed stop.
+const INVENTORY_SETS: usize = crate::storage_scan::CONTROLLERS;
+const _: () = assert!(INVENTORY_SETS == absd_kernel::amdvi::FAMILY_BANKS);
+static mut DMA: [[Page; DMA_PAGES]; INVENTORY_SETS] =
+    [const { [const { Page([0; PAGE]) }; DMA_PAGES] }; INVENTORY_SETS];
 
 fn page(set: usize, index: usize) -> *mut Page {
     unsafe { core::ptr::addr_of_mut!(DMA[set][index]) }
@@ -178,7 +210,7 @@ impl Queue {
 }
 
 /// What the controller and namespace said about themselves.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Identity {
     pub pci: pci::Function,
     pub vendor: u16,
@@ -190,6 +222,7 @@ pub struct Identity {
     pub namespace: u32,
     pub sectors: u64,
     pub writable: bool,
+    pub reset_checked: bool,
 }
 
 impl Identity {
@@ -222,12 +255,24 @@ struct Controller {
     /// Set by a timeout or a completion for the wrong command: the queue
     /// positions are no longer known, so every later command fails at once.
     failed: bool,
+    local: bool,
+    // Stays with the queue, even while another controller is inspected.
+    inspected: Option<nvme_ready::Media>,
+    bar: u64,
     ready_limit: u64,
     /// The buffer set this controller instance uses.
     set: usize,
 }
 
 static mut CONTROLLER: Option<Controller> = None;
+/// R1 of a contained controller's revocation (or the operator's terminal
+/// transition): nothing is submitted and no register is touched through
+/// the driver again; only [`contain_stop`] (R4) reaches the controller.
+static QUARANTINED: [core::sync::atomic::AtomicBool; INVENTORY_SETS] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; INVENTORY_SETS];
+/// The probe brought this controller up inside an operator domain.
+static CONTAINED: [core::sync::atomic::AtomicBool; INVENTORY_SETS] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; INVENTORY_SETS];
 /// Commands completed successfully, and FLUSH commands among them.
 static mut COMPLETED: u64 = 0;
 static mut FLUSHES: u64 = 0;
@@ -235,6 +280,7 @@ static mut FLUSHES: u64 = 0;
 fn controller() -> Option<&'static mut Controller> {
     crate::kernel_lock::assert_bsp_device_access();
     unsafe { (*core::ptr::addr_of_mut!(CONTROLLER)).as_mut() }
+        .filter(|c| !QUARANTINED[c.set].load(Ordering::Acquire))
 }
 
 /// `(completed commands, completed FLUSH commands)` since boot.
@@ -248,8 +294,28 @@ pub fn completed() -> (u64, u64) {
     }
 }
 
+/// Command and ready bounds run on the installer's millisecond clock when
+/// this boot calibrated one (see `tick_wait::storage_clock`).
 fn ticks() -> u64 {
-    crate::timer_ticks.load(core::sync::atomic::Ordering::Relaxed)
+    absd_kernel::tick_wait::storage_clock(
+        crate::xhci::milliseconds(),
+        crate::timer_ticks.load(core::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// The controller's registers as the stop sequences read them.
+struct StopRegs<'a>(&'a Controller);
+
+impl absd_kernel::device_stop::Regs for StopRegs<'_> {
+    fn read32(&mut self, offset: u32) -> u32 {
+        self.0.read32(u64::from(offset))
+    }
+    fn write32(&mut self, offset: u32, value: u32) {
+        self.0.write32(u64::from(offset), value)
+    }
+    fn delay_ms(&mut self, milliseconds: u32) -> bool {
+        crate::i219_device::delay_ms(milliseconds)
+    }
 }
 
 impl Controller {
@@ -257,8 +323,10 @@ impl Controller {
         unsafe { core::ptr::read_volatile((self.registers + offset) as *const u32) }
     }
 
+    /// Every register store, doorbells included, through the device gate
+    /// (`device_mmio`, Codex review r3).
     fn write32(&self, offset: u64, value: u32) {
-        unsafe { core::ptr::write_volatile((self.registers + offset) as *mut u32, value) }
+        crate::device_mmio::write32(self.identity.pci, self.registers + offset, value);
     }
 
     fn read64(&self, offset: u64) -> u64 {
@@ -304,38 +372,86 @@ impl Controller {
 
     /// Do not change EN while an inherited enable is still in progress.
     /// Disabled-but-still-ready is also a transition: wait before page reuse.
-    fn disable_before_probe(&self, limits: nvme_ready::Timeouts) -> Result<(), NvmeError> {
-        let configuration = self.read32(REG_CC);
-        if configuration & CC_ENABLE != 0 {
-            self.wait_ready(true, limits.for_configuration(configuration))
-                .map_err(|error| match error {
-                    NvmeError::Timeout(_) => NvmeError::Timeout("inherited enable"),
-                    other => other,
-                })?;
-            let status = self.read32(REG_CSTS);
-            if !nvme_ready::may_clear_enable(configuration, status) {
-                return Err(NvmeError::Timeout("inherited enable"));
+    ///
+    /// Codex bind-migrate r4, high 5: an enabled controller firmware left
+    /// is shut down normally first (CC.SHN, CSTS.SHST complete), so a
+    /// firmware write still in a volatile cache is flushed, then disabled:
+    /// the one sequence the unbound stop runs (`device_stop::nvme`). A
+    /// controller in fatal state, or whose shutdown does not complete, is
+    /// refused and not reset.
+    ///
+    /// Bus Master Enable is cleared only after the shutdown and disable
+    /// (`device_stop::nvme_handoff`, Codex r5 high 4); a refusal leaves it
+    /// as firmware left it.
+    fn disable_before_probe(
+        &self,
+        limits: nvme_ready::Timeouts,
+        function: pci::Function,
+    ) -> Result<(), NvmeError> {
+        // A takeover, not a stop: the controller was never given DMA by
+        // this boot. Bus Master Enable is cleared only through the
+        // takeover's permission, once the shutdown and disable confirmed
+        // the controller idle (`nvme_handoff` calls this only then).
+        let takeover = crate::contain::takeover(
+            authority::TakeoverPath::NvmeHandoff,
+            function,
+            Some(absd_kernel::dma_contain::Name::Nvme),
+            // NVMe has no firmware-ownership signal (src/device_stop.rs).
+            true,
+        )
+        .ok_or(NvmeError::Refused(Refusal::NotContained))?;
+        absd_kernel::device_stop::nvme_handoff(&mut StopRegs(self), || {
+            if let Some(quiet) = takeover.quiet(true) {
+                pci::clear_bus_master(function, quiet);
             }
-            self.write32(REG_CC, 0);
-        }
+        })
+        .map_err(|failure| match failure {
+            absd_kernel::device_stop::Failure::FirmwareOwned(why)
+            | absd_kernel::device_stop::Failure::Unconfirmed(why) => NvmeError::Timeout(why),
+        })?;
         self.wait_ready(false, limits.with_media)
     }
 
-    /// A refused initialization never leaves new DMA enabled. Keep the
-    /// static queue/identify pages dedicated for this boot even if stop
-    /// cannot be confirmed: BME-off is not cancellation of pending DMA.
-    fn abandon_probe(&self, ready_limit: u64) -> bool {
-        // EN=1/RDY=0 may be enable-in-progress; clearing EN then has undefined
-        // results. Only request a reset after observing RDY=1. Otherwise
-        // contain new DMA and report that controller stop is unconfirmed.
-        let status = self.read32(REG_CSTS);
-        let stopped = if status & CSTS_READY != 0 {
-            self.write32(REG_CC, 0);
-            self.wait_ready(false, ready_limit).is_ok()
-        } else {
-            false
+    /// Any end of this controller after its probe began (a failed bring-up,
+    /// a failed first read, the oracle's revocation, the operator's end),
+    /// through the one stop authority (lane
+    /// generic-contain-consolidate-20261204). The caller has closed
+    /// submission (R1). [`crate::contain::stop`] runs R2 and R3 now in a
+    /// contain boot (registration dropped, DTE or context entry blocked and
+    /// the invalidation waited for) and gives a token only when that
+    /// completed on a usable unit; `nvme_contain::undo`'s order, for every
+    /// driver. Returns whether the stop was confirmed.
+    fn abandon(&self, path: Path, ready_limit: u64) -> bool {
+        self.stop_with(crate::contain::stop(path, self.identity.pci), ready_limit)
+    }
+
+    /// R4 with what the stop authority decided. With a token: CC.EN cleared
+    /// only after RDY=1 was observed (EN=1/RDY=0 may be an enable in
+    /// progress, and clearing EN then has undefined results), RDY=0 waited
+    /// within the controller's bound, and Bus Master Enable cleared through
+    /// the token once that was confirmed (`contain::run`). Refused: no
+    /// register access at all. Under enforcement the end is recorded and
+    /// the set's pages are kept unless it is outcome (i): BME-off is not
+    /// cancellation of pending DMA.
+    fn stop_with(
+        &self,
+        decided: Result<authority::Stop, authority::Outcome>,
+        ready_limit: u64,
+    ) -> bool {
+        let pci = self.identity.pci;
+        let enforced = !matches!(&decided, Ok(token) if token.basis() == Basis::Unenforced);
+        let mut status = 0;
+        let (outcome, reclaim) = match decided {
+            Ok(token) => crate::contain::run(token.for_set(self.set_id()), pci, || {
+                status = self.read32(REG_CSTS);
+                status & CSTS_READY != 0 && {
+                    self.write32(REG_CC, 0);
+                    self.wait_ready(false, ready_limit).is_ok()
+                }
+            }),
+            Err(outcome) => (outcome, None),
         };
-        pci::disable_dma(self.identity.pci);
+        let stopped = outcome.device_stopped();
         crate::serial::write("NVME PROBE CLEANUP csts=");
         crate::serial::hex_digits(u64::from(status), 8);
         crate::serial::write(if status & CSTS_READY != 0 {
@@ -343,21 +459,44 @@ impl Controller {
         } else {
             " reset=skipped stop="
         });
-        crate::serial::write(if stopped { "confirmed" } else { "unconfirmed" });
-        crate::serial::write(if pci::bus_master(self.identity.pci) {
-            " dma=on\n"
-        } else {
-            " dma=off\n"
+        crate::serial::write(match outcome {
+            authority::Outcome::Stopped => "confirmed",
+            authority::Outcome::StoppedDeviceReported => "device-reported",
+            _ => "unconfirmed",
         });
+        if outcome == authority::Outcome::Lost {
+            crate::serial::write(" r4=skipped");
+        }
+        crate::serial::write(" ");
+        crate::serial::write(authority::bme_readback_word(pci::bus_master(pci)));
+        crate::serial::write("\n");
+        if enforced {
+            finish(Some((pci, self.set)), outcome, reclaim);
+        }
         stopped
+    }
+
+    fn set_id(&self) -> u64 {
+        set_id(self.set)
+    }
+
+    fn command_outcome_unknown(&mut self, reason: &'static str, error: NvmeError) -> NvmeError {
+        self.failed = true;
+        let _ = writeln!(
+            crate::serial::Serial,
+            "NVME COMMAND outcome-unknown reason={reason}"
+        );
+        retire_contained(self);
+        error
     }
 
     /// Submits one command on `io` (or the admin queue) and polls for its
     /// completion. Returns completion dword 0.
     fn execute(&mut self, io: bool, mut command: [u32; 16]) -> Result<u32, NvmeError> {
-        if self.failed {
+        if self.failed || QUARANTINED[self.set].load(Ordering::Acquire) {
             return Err(NvmeError::Fatal);
         }
+        self.check_session()?;
         // The read-only build submits nothing but these, on either queue:
         // no write, flush, format, or any other command can reach a device.
         if !crate::block::WRITES_BUILT
@@ -374,6 +513,7 @@ impl Controller {
         command[0] = u32::from(opcode) | (u32::from(identifier) << 16);
         let stride = self.stride;
         let registers = self.registers;
+        let pci = self.identity.pci;
         let queue = if io { &mut self.io } else { &mut self.admin };
         let slot = (queue.submission + u64::from(queue.tail) * 64) as *mut u32;
         for (index, word) in command.iter().enumerate() {
@@ -383,7 +523,20 @@ impl Controller {
         // The entry must be in memory before the controller sees the tail.
         fence(Ordering::SeqCst);
         let doorbell = registers + DOORBELLS + u64::from(2 * queue.id) * stride;
-        unsafe { core::ptr::write_volatile(doorbell as *mut u32, u32::from(queue.tail)) };
+        if io && opcode != IO_READ && crate::storage_scan::requested() {
+            let submitted = crate::dma::with_contain_submission(|| {
+                !QUARANTINED[self.set].load(Ordering::Acquire)
+                    && crate::ahci_block::InstallerPath::for_disk(pci, true)
+                        .is_some_and(|path| path.live())
+                    && crate::device_mmio::write32(pci, doorbell, u32::from(queue.tail))
+            });
+            if !submitted {
+                self.failed = true;
+                return Err(NvmeError::NotSubmitted);
+            }
+        } else {
+            crate::device_mmio::write32(pci, doorbell, u32::from(queue.tail));
+        }
         crate::smp_fixture::device_first_poll(crate::kernel_lock::WaitSite::Nvme);
 
         let entry = (queue.completion + u64::from(queue.head) * 16) as *const u32;
@@ -400,30 +553,41 @@ impl Controller {
                 continue;
             }
             if ticks().wrapping_sub(start) > COMMAND_TICKS {
-                self.failed = true;
-                return Err(NvmeError::Timeout("command"));
+                return Err(self.command_outcome_unknown("timeout", NvmeError::Timeout("command")));
             }
             if !crate::block::poll_for_tick(crate::kernel_lock::WaitSite::Nvme) {
+                return Err(self.command_outcome_unknown(
+                    "clock-stalled",
+                    NvmeError::Timeout("clock stalled"),
+                ));
+            }
+            // Quarantined while waiting (R1): no doorbell write follows.
+            if QUARANTINED[self.set].load(Ordering::Acquire) {
                 self.failed = true;
-                return Err(NvmeError::Timeout("clock stalled"));
+                crate::serial::write("NVME COMMAND outcome-unknown reason=quarantined\n");
+                return Err(NvmeError::Fatal);
             }
         };
         fence(Ordering::SeqCst);
+        if QUARANTINED[self.set].load(Ordering::Acquire) {
+            self.failed = true;
+            crate::serial::write("NVME COMMAND outcome-unknown reason=quarantined\n");
+            return Err(NvmeError::Fatal);
+        }
+        let Some(status) = nvme_contain::completion_status(identifier, status_word) else {
+            return Err(self.command_outcome_unknown(
+                "command-id-mismatch",
+                NvmeError::OutcomeUnknown("command-id-mismatch"),
+            ));
+        };
         let result = unsafe { core::ptr::read_volatile(entry) };
         queue.head = (queue.head + 1) % queue.entries;
         if queue.head == 0 {
             queue.phase ^= 1;
         }
         let doorbell = registers + DOORBELLS + u64::from(2 * queue.id + 1) * stride;
-        unsafe { core::ptr::write_volatile(doorbell as *mut u32, u32::from(queue.head)) };
-        let status = ((status_word >> 17) & 0x7ff) as u16;
-        if status_word & 0xffff != u32::from(identifier) {
-            self.failed = true;
-            return Err(NvmeError::Command {
-                opcode,
-                status: 0xffff,
-            });
-        }
+        crate::device_mmio::write32(pci, doorbell, u32::from(queue.head));
+        self.check_session()?;
         if status != 0 {
             return Err(NvmeError::Command { opcode, status });
         }
@@ -436,6 +600,224 @@ impl Controller {
         Ok(result)
     }
 
+    fn domain_live(&self) -> bool {
+        let f = self.identity.pci;
+        crate::contain::flash()[self.set] == Some(f)
+            && crate::contain::enforced(f)
+            && crate::contain::flash_exposed(f)
+            && crate::contain::installer_holds()
+    }
+
+    fn path_live(&self) -> bool {
+        let id = &self.identity;
+        let f = id.pci;
+        !self.failed
+            && !QUARANTINED[self.set].load(Ordering::Acquire)
+            && !crate::contain::remapper_identity_lost()
+            && (if crate::storage_scan::requested() {
+                crate::ahci_block::InstallerPath::for_disk(f, true).is_some_and(|p| p.live())
+                    && (crate::storage_scan::direct() || self.domain_live())
+            } else if crate::contain::enforced(f) {
+                self.domain_live()
+            } else {
+                !crate::dma::enforced() && crate::bind::installed_uncontained(f)
+            })
+            && pci::ids(f) == (id.vendor, id.device)
+            && pci::read32(f, 8) >> 8 == 0x010802
+            && pci::memory_bar0(f).ok() == Some(self.bar)
+            && pci::memory_enabled(f)
+            && pci::bus_master(f)
+    }
+
+    // Use the same sticky failure as timeouts. A later good sample cannot
+    // revive the session after any observed loss.
+    fn check_session(&mut self) -> Result<(), NvmeError> {
+        if self.local
+            && !(self.path_live() && nvme_ready::online(self.read32(REG_CC), self.read32(REG_CSTS)))
+        {
+            return Err(self.command_outcome_unknown("session-lost", NvmeError::Fatal));
+        }
+        Ok(())
+    }
+
+    fn report_sharing(reason: &str) {
+        crate::serial::write("NVME FENCE unavailable: ");
+        crate::serial::write(reason);
+        crate::serial::write(". Cannot resume writes after an unclean shutdown.\n");
+    }
+
+    fn confirm_local(
+        &mut self,
+        limits: nvme_ready::Timeouts,
+        clock: u64,
+        prepare: impl FnOnce(&Controller),
+        first: nvme_ready::Media,
+    ) -> Result<bool, NvmeError> {
+        if let Some(reason) = first.sharing {
+            Self::report_sharing(reason);
+            return Ok(false);
+        }
+        // Probe owns the unpublished controller. All Identify completions
+        // have been consumed synchronously. No I/O queue exists yet.
+        let quiet = self.admin.head == self.admin.tail && self.io.head == self.io.tail;
+        let mut start = None;
+        let mut rebuild = Some(prepare);
+        let mut stalled = false;
+        let reset = nvme_ready::reset(quiet, limits, clock, |action| {
+            if (stalled && action.is_none()) || !self.path_live() {
+                return None;
+            }
+            if let Some(enable) = action {
+                if enable {
+                    self.admin = Queue::new(
+                        0,
+                        self.admin.submission,
+                        self.admin.completion,
+                        self.admin.entries,
+                    );
+                    rebuild.take()?(self);
+                }
+                start = Some(crate::tsc_ordered());
+                let cc = CC_QUEUE_ENTRY_SIZES | u32::from(enable);
+                if !crate::device_mmio::write32(self.identity.pci, self.registers + REG_CC, cc) {
+                    return None;
+                }
+            } else if start.is_some() {
+                // A stalled poll may still leave a usable controller.
+                // Take one last sample, with no credit and no more waits.
+                stalled = !crate::block::poll_for_tick(crate::kernel_lock::WaitSite::Nvme);
+                if !self.path_live() {
+                    return None;
+                }
+            }
+            let cc = self.read32(REG_CC);
+            let status = self.read32(REG_CSTS);
+            Some((
+                cc,
+                status,
+                if stalled {
+                    u64::MAX
+                } else {
+                    start.map_or(0, |t| crate::tsc_ordered().wrapping_sub(t))
+                },
+            ))
+        });
+        let mut checked = match reset {
+            nvme_ready::Reset::Checked => true,
+            nvme_ready::Reset::Plain => {
+                crate::serial::write(
+                    "NVME FENCE unavailable: reset timing unconfirmed. Reprobing.\n",
+                );
+                false
+            }
+            nvme_ready::Reset::Failed => {
+                crate::serial::write("NVME RECOVERY REFUSED unsafe reset state\n");
+                return Err(NvmeError::Fatal);
+            }
+        };
+        // A completed Identify with bad status or unusable data can be
+        // retried once. Never revive an unknown command or a lost session.
+        let second = match self.identify_media() {
+            Err(NvmeError::Command { .. } | NvmeError::Refused(_)) if checked => {
+                self.check_session()?;
+                crate::serial::write("NVME FENCE unavailable: Identify failed. Reprobing.\n");
+                checked = false;
+                self.identify_media()?
+            }
+            result => result?,
+        };
+        self.check_session()?;
+        if crate::storage_scan::requested() && first != second {
+            crate::serial::write("NVME RECOVERY REFUSED identity changed during reset\n");
+            return Err(NvmeError::Fatal);
+        }
+        if !first.matches(&second) {
+            crate::serial::write("NVME FENCE unavailable: identity changed. Read-only.\n");
+            self.identity.namespace = second.nsid;
+            self.identity.sectors = second.sectors;
+            self.identity.writable = false;
+            checked = false;
+        }
+        if let Some(reason) = second.sharing {
+            Self::report_sharing(reason);
+            return Ok(false);
+        }
+        if checked {
+            crate::serial::write("NVME RESET RDY=1->0->1 identity matched\n");
+        } else {
+            crate::serial::quiet_notice(
+                "NVMe recovery fence unavailable. Cannot resume writes after an unclean shutdown.\n",
+            );
+        }
+        Ok(checked)
+    }
+
+    fn identify_media(&mut self) -> Result<nvme_ready::Media, NvmeError> {
+        let controller_data = self.identify(IDENTIFY_CONTROLLER, 0)?;
+        self.identity
+            .serial
+            .copy_from_slice(&controller_data[4..24]);
+        self.identity
+            .model
+            .copy_from_slice(&controller_data[24..64]);
+        // Copy CMIC before the next command reuses the Identify page.
+        let cmic = controller_data[76];
+        self.identity.volatile_write_cache = controller_data[525] & 1 != 0;
+
+        // The first active namespace; controllers older than NVMe 1.1 may not
+        // list them, and then namespace 1 is tried.
+        let mut single = false;
+        let namespace = match self.identify(IDENTIFY_ACTIVE_NAMESPACES, 0) {
+            Ok(list) => {
+                single = list[4..8] == [0; 4];
+                u32::from_le_bytes([list[0], list[1], list[2], list[3]])
+            }
+            Err(NvmeError::Command { .. })
+                if !self.local || self.identity.version < 0x0001_0100 =>
+            {
+                1
+            }
+            Err(other) => return Err(other),
+        };
+        if namespace == 0 {
+            return Err(NvmeError::Refused(Refusal::NoNamespace));
+        }
+        let data = self.identify(IDENTIFY_NAMESPACE, namespace)?;
+        let sectors = u64::from_le_bytes(data[0..8].try_into().unwrap_or([0; 8]));
+        if sectors == 0 {
+            return Err(NvmeError::Refused(Refusal::NoNamespace));
+        }
+        // FLBAS bits 3:0 select the format, and bits 6:5 extend the index when
+        // the namespace offers more than 16 formats (NLBAF is zero-based).
+        let flbas = data[26];
+        let format = usize::from(flbas & 0xf) | (usize::from((flbas >> 5) & 3) << 4);
+        if format > usize::from(data[25]) {
+            return Err(NvmeError::Refused(Refusal::LbaFormat {
+                lba_bytes: 0,
+                metadata_bytes: 0,
+            }));
+        }
+        let descriptor = 128 + 4 * format;
+        let metadata_bytes = u16::from_le_bytes([data[descriptor], data[descriptor + 1]]);
+        let lba_shift = data[descriptor + 2];
+        if lba_shift != 9 || metadata_bytes != 0 {
+            return Err(NvmeError::Refused(Refusal::LbaFormat {
+                lba_bytes: 1u64.checked_shl(u32::from(lba_shift)).unwrap_or(0),
+                metadata_bytes,
+            }));
+        }
+        Ok(nvme_ready::Media {
+            serial: self.identity.serial,
+            model: self.identity.model,
+            nsid: namespace,
+            sectors,
+            capacity: u64::from_le_bytes(data[8..16].try_into().unwrap()),
+            format: flbas,
+            single,
+            sharing: nvme_ready::sharing(cmic, data[30]),
+        })
+    }
+
     fn identify(
         &mut self,
         structure: u32,
@@ -444,6 +826,7 @@ impl Controller {
         let mut command = [0u32; 16];
         command[0] = u32::from(ADMIN_IDENTIFY);
         command[1] = namespace;
+        zero(page(self.set, IDENTIFY));
         let data = address(page(self.set, IDENTIFY));
         command[6] = data as u32;
         command[7] = (data >> 32) as u32;
@@ -561,39 +944,250 @@ fn polled_interrupts(function: pci::Function) -> Result<NvmePolledMask, NvmeErro
     decision.map_err(NvmeError::Refused)
 }
 
+pub struct Selection<'a> {
+    pub write_serial: Option<&'a [u8]>,
+    pub recovery_clock: Option<u64>,
+}
+
+// Serial selection can authorize a writer at probe. Inventory can only
+// request a reset before queue creation and must always park read-only.
+enum ProbeRequest<'a> {
+    Serial(Selection<'a>),
+    Inventory(Option<absd_kernel::root_binding::Request>),
+}
+
 /// Driver ownership still begins with probe's PCI claim.
-pub fn probe(write_serial: Option<&[u8]>) -> Result<Identity, NvmeError> {
-    probe_set(write_serial, 0)
+pub fn probe(
+    selection: Selection<'_>,
+    refusals: &mut crate::block::Refusals,
+) -> Result<Identity, NvmeError> {
+    probe_at(ProbeRequest::Serial(selection), 0, None, refusals)
 }
 
 /// [`probe`] on buffer set `set`. A later set re-probes a controller this
 /// driver already claimed (a restart after a revocation, #116).
 pub fn probe_set(write_serial: Option<&[u8]>, set: usize) -> Result<Identity, NvmeError> {
+    probe_at(
+        ProbeRequest::Serial(Selection {
+            write_serial,
+            recovery_clock: None,
+        }),
+        set,
+        None,
+        &mut crate::block::Refusals::default(),
+    )
+}
+
+// Like CONTROLLER, these slots are exclusively BSP-owned. Move a queue
+// into its own slot only between driver calls. Only the selected controller
+// returns to the active slot, with its original queue cursors and pages.
+static mut STOP_VIEW: [Option<Controller>; INVENTORY_SETS] = [None; INVENTORY_SETS];
+static mut PARKED: [Option<Controller>; INVENTORY_SETS] = [None; INVENTORY_SETS];
+
+fn park() -> bool {
     crate::kernel_lock::assert_bsp_device_access();
-    if set >= DMA_SETS {
+    // SAFETY: boot inventory is serialized and holds no controller borrow.
+    unsafe {
+        let current = &mut *core::ptr::addr_of_mut!(CONTROLLER);
+        if let Some(c) = current.as_ref() {
+            let slot = &mut *core::ptr::addr_of_mut!(PARKED[c.set]);
+            if slot.is_some() || c.identity.writable {
+                return false;
+            }
+            *slot = current.take();
+        }
+    }
+    true
+}
+
+pub fn probe_inventory(
+    f: pci::Function,
+    slot: usize,
+    request: Option<absd_kernel::root_binding::Request>,
+) -> Result<Identity, NvmeError> {
+    let selection = ProbeRequest::Inventory(request);
+    let refusals = &mut crate::block::Refusals::default();
+    if crate::contain::flash().get(slot) != Some(&Some(f)) {
+        return Err(NvmeError::Refused(Refusal::Binding));
+    }
+    if !park() {
+        return Err(NvmeError::Refused(Refusal::Binding));
+    }
+    probe_at(selection, slot, Some(f), refusals)
+}
+
+fn activate_inventory(id: Identity) -> bool {
+    if id.writable || !park() {
+        return false;
+    }
+    // SAFETY: same exclusive boot ownership as park(). Remove the
+    // controller from inventory before publishing it to the driver.
+    unsafe {
+        let slots = &mut *core::ptr::addr_of_mut!(PARKED);
+        let Some(slot) = slots
+            .iter_mut()
+            .find(|c| c.is_some_and(|c| c.identity == id))
+        else {
+            return false;
+        };
+        *core::ptr::addr_of_mut!(CONTROLLER) = slot.take();
+    }
+    true
+}
+
+pub fn stop_direct() {
+    crate::kernel_lock::assert_bsp_device_access();
+    // SAFETY: terminal BSP path, after all driver borrows ended.
+    let current = unsafe { (*core::ptr::addr_of_mut!(CONTROLLER)).take() };
+    let parked = unsafe {
+        core::mem::replace(
+            &mut *core::ptr::addr_of_mut!(PARKED),
+            [None; INVENTORY_SETS],
+        )
+    };
+    for c in parked.into_iter().chain([current]).flatten() {
+        if !crate::storage_scan::direct_endpoint(c.identity.pci, "nvme")
+            || !c.abandon(Path::NvmeAbandon, c.ready_limit)
+        {
+            crate::contain::stop_incomplete();
+        }
+    }
+}
+
+fn probe_at(
+    selection: ProbeRequest<'_>,
+    set: usize,
+    inventory: Option<pci::Function>,
+    refusals: &mut crate::block::Refusals,
+) -> Result<Identity, NvmeError> {
+    crate::kernel_lock::assert_bsp_device_access();
+    if set
+        >= if inventory.is_some() {
+            INVENTORY_SETS
+        } else {
+            DMA_SETS
+        }
+    {
         return Err(NvmeError::OutOfRange);
     }
-    let function =
-        pci::find(CLASS_MASS_STORAGE, SUBCLASS_NVM, INTERFACE_NVME).ok_or(NvmeError::Absent)?;
+    // A surface that did not end stopped and settled keeps its pages, and
+    // once the unit is lost so does every set ever granted behind it
+    // (steward ruling 2026-12-05 on outcome (iii), condition 3).
+    if !authority::may_reuse(
+        EXPOSED_SETS.load(Ordering::Acquire) & (1 << set) != 0,
+        RETAINED_SETS.load(Ordering::Acquire) & (1 << set) == 0,
+        crate::contain::unit(),
+    ) {
+        return Err(NvmeError::Refused(Refusal::NotContained));
+    }
+    // In a contain boot the operator's word names the function (the
+    // planner's contained binding, or an explicit word checked against the
+    // plan); nothing else is probed.
+    let contained = crate::contain::active();
+    let function = if let Some(at) = inventory {
+        if !(if contained {
+            crate::contain::flash()[set] == Some(at) && pci::read32(at, 0x08) >> 8 == 0x01_0802
+        } else {
+            crate::storage_scan::direct_endpoint(at, "nvme")
+        }) {
+            return Err(NvmeError::Refused(Refusal::Binding));
+        }
+        at
+    } else if contained {
+        match crate::contain::named(Driver::Nvme) {
+            Some(function)
+                if pci::read32(function, 0x08) >> 8
+                    == u32::from_be_bytes([
+                        0,
+                        CLASS_MASS_STORAGE,
+                        SUBCLASS_NVM,
+                        INTERFACE_NVME,
+                    ]) =>
+            {
+                function
+            }
+            _ => return Err(NvmeError::Absent),
+        }
+    } else {
+        // The planner names the function, before anything is claimed or
+        // written: the QEMU development profile, or this device's own
+        // selection inside the experimental profile. A boot with no storage
+        // word no longer takes the first NVMe function it finds.
+        match refusals.choose(dma_policy::NVME.owner) {
+            absd_kernel::bind_admit::Choice::Today => {
+                pci::find(CLASS_MASS_STORAGE, SUBCLASS_NVM, INTERFACE_NVME)
+                    .ok_or(NvmeError::Absent)?
+            }
+            absd_kernel::bind_admit::Choice::Bind(function) => function,
+            absd_kernel::bind_admit::Choice::Absent => return Err(NvmeError::Absent),
+            absd_kernel::bind_admit::Choice::Refused => {
+                return Err(NvmeError::Refused(Refusal::Binding));
+            }
+        }
+    };
+    probe_controller(function, contained, selection, set, refusals).inspect_err(|error| {
+        use crate::block::DriverRefusal;
+        match *error {
+            NvmeError::Refused(Refusal::Dma(refused)) => {
+                refusals.dma("nvme", function, refused.reason);
+            }
+            NvmeError::Refused(reason) => {
+                refusals.record(
+                    "nvme",
+                    function,
+                    Cause::Controller(DriverRefusal::Nvme(reason)),
+                );
+            }
+            _ => {}
+        }
+    })
+}
+
+fn probe_controller(
+    function: pci::Function,
+    contained: bool,
+    selection: ProbeRequest<'_>,
+    set: usize,
+    refusals: &mut crate::block::Refusals,
+) -> Result<Identity, NvmeError> {
+    let (write_serial, recovery_clock, installed) = match selection {
+        ProbeRequest::Serial(s) => (s.write_serial, s.recovery_clock, None),
+        ProbeRequest::Inventory(request) => (
+            None,
+            request.and_then(|r| r.cycles_per_ms),
+            request.map(|r| r.root),
+        ),
+    };
+    let mut sequence = Sequence::new(contained);
+    if contained && crate::contain::flash().get(set) != Some(&Some(function)) {
+        // One buffer set per contained function: a restart would need a second
+        // grant, which the operator does not give a target.
+        return Err(NvmeError::OutOfRange);
+    }
     let (vendor, device) = pci::ids(function);
     match pci::claim(function, "nvme") {
         Ok(()) => {}
-        Err(pci::ClaimError::Owned("nvme")) if set > 0 => {}
+        Err(pci::ClaimError::Owned("nvme"))
+            if set > 0 && !contained && !crate::storage_scan::direct() => {}
         Err(error) => return Err(NvmeError::Refused(Refusal::Claim(error))),
     }
     // Ownership/DMA containment does not establish inherited MSI-X masking.
-    // Mask inherited MSI-X or refuse with BME off, before controller accesses.
-    pci::disable_dma(function);
+    // Mask inherited MSI-X (configuration space) or refuse, before
+    // controller accesses. Bus Master Enable stays as firmware left it
+    // until the controller is shut down (`disable_before_probe`, Codex r5
+    // high 4): outstanding work keeps its bus access.
     let interrupt_mask = polled_interrupts(function)?;
-    let bar =
-        pci::memory_bar0(function).map_err(|error| NvmeError::Refused(Refusal::Bar(error)))?;
+    // An unassigned BAR may be given an address; any refusal below undoes it.
+    let (bar, assigned) = pci::memory_bar_or_assign(function, 0, "nvme")
+        .map_err(|error| NvmeError::Refused(Refusal::Bar(error)))?;
     let map = |length| {
         mmio::map(bar, length, mmio::Cache::Uncached)
             .map_err(|error| NvmeError::Refused(Refusal::Map { error, bar }))
     };
     let registers = map(DOORBELLS + 0x1000)?;
-    // Firmware may have left commands and DMA descriptors active. Keep bus
-    // mastering off until the old controller has completed its disable.
+    // Firmware may have left commands and DMA descriptors active: they
+    // complete before the shutdown does, and bus mastering is cleared only
+    // after it.
     pci::enable_memory(function);
     let mut found = Controller {
         registers,
@@ -622,8 +1216,12 @@ pub fn probe_set(write_serial: Option<&[u8]>, set: usize) -> Result<Identity, Nv
             namespace: 0,
             sectors: 0,
             writable: false,
+            reset_checked: false,
         },
         failed: false,
+        local: false,
+        inspected: None,
+        bar,
         ready_limit: 500,
         set,
     };
@@ -653,72 +1251,109 @@ pub fn probe_set(write_serial: Option<&[u8]>, set: usize) -> Result<Identity, Nv
 
     // Reset: firmware may have left the controller enabled with its own
     // queues. Everything below is rebuilt from scratch.
-    found.disable_before_probe(limits)?;
-    for index in [ADMIN_SQ, ADMIN_CQ, IO_SQ, IO_CQ] {
-        zero(page(set, index));
+    found.disable_before_probe(limits, function)?;
+    sequence.advance(Step::Disabled);
+    // Contained: the operator takes the function only now, with the
+    // controller disabled (CC.EN=0, CSTS.RDY=0) and its DTE still blocked:
+    // scope, Bus Master Enable cleared and read back, ordering corrected.
+    if contained {
+        if let Err(reason) = crate::contain::take_result(Driver::Nvme, function) {
+            refusals.record("nvme", function, Cause::Containment(reason));
+            sequence.refuse();
+            return Err(NvmeError::Refused(Refusal::NotContained));
+        }
+        sequence.advance(Step::Taken);
     }
-    if interrupt_mask == NvmePolledMask::Intms {
-        found.write32(REG_INTMS, u32::MAX);
-    }
-    let size = u32::from(entries - 1);
-    found.write32(REG_AQA, (size << 16) | size);
-    found.write64(REG_ASQ, found.admin.submission);
-    found.write64(REG_ACQ, found.admin.completion);
-    fence(Ordering::SeqCst);
+    let prepare = |found: &Controller| {
+        for index in [ADMIN_SQ, ADMIN_CQ, IO_SQ, IO_CQ, BOUNCE] {
+            zero(page(set, index));
+        }
+        if interrupt_mask == NvmePolledMask::Intms {
+            found.write32(REG_INTMS, u32::MAX);
+        }
+        let size = u32::from(entries - 1);
+        found.write32(REG_AQA, (size << 16) | size);
+        found.write64(REG_ASQ, found.admin.submission);
+        found.write64(REG_ACQ, found.admin.completion);
+        fence(Ordering::SeqCst);
+    };
+    prepare(&found);
+    sequence.advance(Step::Prepared);
     // One Result boundary owns every post-enable refusal, including ? and
     // early returns. Publish only after initialization has succeeded.
+    let writes = absd_kernel::nvme_grant::write_capable(
+        crate::block::WRITES_BUILT,
+        write_serial,
+        crate::storage_scan::requested(),
+    );
     let initialized = (|| -> Result<(), NvmeError> {
+        // Contained: the grant is exactly this set (nvme_grant), exposed
+        // and admitted before bus mastering; a refusal ends the probe.
+        if contained {
+            let grant = absd_kernel::nvme_grant::grant(&dma_pages(set), writes)
+                .map_err(|_| NvmeError::Refused(Refusal::NotContained))?;
+            // Retained from before its exposure until outcome (i).
+            retain_set(set);
+            if let Err(reason) =
+                crate::contain::expose_result(Driver::Nvme, function, grant.pages())
+            {
+                refusals.record("nvme", function, Cause::Containment(reason));
+                sequence.refuse();
+                return Err(NvmeError::Refused(Refusal::NotContained));
+            }
+            sequence.advance(Step::Exposed);
+            if let Err(reason) = crate::contain::admit_result(Driver::Nvme, function) {
+                refusals.record("nvme", function, Cause::Containment(reason));
+                sequence.refuse();
+                return Err(NvmeError::Refused(Refusal::NotContained));
+            }
+            sequence.advance(Step::Admitted);
+        }
+        if !sequence.advance(Step::Armed) {
+            return Err(NvmeError::Refused(Refusal::NotContained));
+        }
         crate::dma::arm(function, &dma_policy::NVME).map_err(dma_refused)?;
         found.write32(REG_CC, CC_QUEUE_ENTRY_SIZES | CC_ENABLE);
         found.wait_ready(true, ready_limit)?;
+        sequence.advance(Step::Enabled);
 
-        let controller_data = found.identify(IDENTIFY_CONTROLLER, 0)?;
-        found
-            .identity
-            .serial
-            .copy_from_slice(&controller_data[4..24]);
-        found
-            .identity
-            .model
-            .copy_from_slice(&controller_data[24..64]);
-        found.identity.volatile_write_cache = controller_data[525] & 1 != 0;
-
-        // The first active namespace; controllers older than NVMe 1.1 may not
-        // list them, and then namespace 1 is tried.
-        let namespace = match found.identify(IDENTIFY_ACTIVE_NAMESPACES, 0) {
-            Ok(list) => u32::from_le_bytes([list[0], list[1], list[2], list[3]]),
-            Err(NvmeError::Command { .. }) => 1,
-            Err(other) => return Err(other),
+        let degraded = !contained
+            && crate::bind::installed_uncontained(function)
+            && !crate::contain::enforced(function)
+            && !crate::contain::remapper_identity_lost()
+            && !crate::dma::enforced()
+            && crate::bind::binds(dma_policy::NVME.owner, function);
+        if degraded {
+            crate::serial::write(
+                "NVME RECOVERY DEGRADED no IOMMU reported. Controller uncontained. DMA isolation unavailable.\n",
+            );
+            crate::serial::quiet_notice("NVMe disk running without DMA memory protection.\n");
+        }
+        found.local = writes
+            && (installed.is_some()
+                || (recovery_clock.is_some() && (degraded || (contained && found.domain_live()))));
+        let first = found.identify_media()?;
+        found.identity.namespace = first.nsid;
+        found.identity.sectors = first.sectors;
+        found.identity.writable = writes && write_serial == Some(found.identity.serial());
+        // DMA fetch permission is independent of this gate. No inventory
+        // namespace becomes writable until its own queue is selected.
+        let attempt = if let Some(root) = installed {
+            found.inspected = Some(first);
+            let id = crate::ahci_block::Identity::namespace(found.identity);
+            first.single
+                && recovery_clock.is_some_and(|clock| clock != 0)
+                && root
+                    .check_device(&crate::native_install::device(&id, true))
+                    .is_ok()
+                && crate::storage_scan::recovery_path(function, true)
+        } else {
+            found.identity.writable
         };
-        if namespace == 0 {
-            return Err(NvmeError::Refused(Refusal::NoNamespace));
+        if found.local && attempt {
+            found.identity.reset_checked =
+                found.confirm_local(limits, recovery_clock.unwrap_or(0), prepare, first)?;
         }
-        let data = found.identify(IDENTIFY_NAMESPACE, namespace)?;
-        let sectors = u64::from_le_bytes(data[0..8].try_into().unwrap_or([0; 8]));
-        if sectors == 0 {
-            return Err(NvmeError::Refused(Refusal::NoNamespace));
-        }
-        // FLBAS bits 3:0 select the format, and bits 6:5 extend the index when
-        // the namespace offers more than 16 formats (NLBAF is zero-based).
-        let flbas = data[26];
-        let format = usize::from(flbas & 0xf) | (usize::from((flbas >> 5) & 3) << 4);
-        if format > usize::from(data[25]) {
-            return Err(NvmeError::Refused(Refusal::LbaFormat {
-                lba_bytes: 0,
-                metadata_bytes: 0,
-            }));
-        }
-        let descriptor = 128 + 4 * format;
-        let metadata_bytes = u16::from_le_bytes([data[descriptor], data[descriptor + 1]]);
-        let lba_shift = data[descriptor + 2];
-        if lba_shift != 9 || metadata_bytes != 0 {
-            return Err(NvmeError::Refused(Refusal::LbaFormat {
-                lba_bytes: 1u64.checked_shl(u32::from(lba_shift)).unwrap_or(0),
-                metadata_bytes,
-            }));
-        }
-        found.identity.namespace = namespace;
-        found.identity.sectors = sectors;
 
         let queue_size = u32::from(entries - 1) << 16;
         let mut create = [0u32; 16];
@@ -735,20 +1370,160 @@ pub fn probe_set(write_serial: Option<&[u8]>, set: usize) -> Result<Identity, Nv
         create[11] = (u32::from(IO_QUEUE) << 16) | 1;
         found.execute(false, create)?;
 
-        // An empty option or an all-blank serial never selects a namespace.
-        found.identity.writable = crate::block::WRITES_BUILT
-            && write_serial.is_some_and(|name| !name.is_empty() && name == found.identity.serial());
         Ok(())
     })();
     if let Err(error) = initialized {
-        found.abandon_probe(ready_limit);
+        found.abandon(Path::NvmeAbandon, ready_limit);
         return Err(error);
     }
     let identity = found.identity;
+    if let Some(assigned) = assigned {
+        assigned.keep();
+    }
+    if contained {
+        // Freeze only the shutdown view. R4 can run while the live queue
+        // is borrowed, so it must never look through CONTROLLER or PARKED.
+        unsafe {
+            *core::ptr::addr_of_mut!(STOP_VIEW[set]) = Some(found);
+        }
+    }
+    CONTAINED[set].store(contained, Ordering::Release);
     unsafe {
         *core::ptr::addr_of_mut!(CONTROLLER) = Some(found);
     }
     Ok(identity)
+}
+
+/// A contained controller's command failed (timeout, stalled clock): its
+/// surface is retired (R2 now: registration dropped, no register written;
+/// R3 at the operator's next poll). The controller is not stopped here:
+/// outcome (ii) at best, its pages kept (audit #15). Nothing in any other
+/// boot.
+fn retire_contained(c: &Controller) {
+    if CONTAINED[c.set].load(Ordering::Acquire) {
+        crate::contain::retire_flash(c.identity.pci);
+    }
+}
+
+/// R1 (lane nvme-contain-20261203): the contained controller's I/O is
+/// quarantined. Nothing more is submitted and no register is touched
+/// through the driver; later block operations find no controller. Safe
+/// from inside a driver operation: it only sets flags.
+fn bank(function: pci::Function) -> Option<usize> {
+    crate::contain::flash()
+        .iter()
+        .position(|f| *f == Some(function))
+}
+
+pub fn contain_close(function: pci::Function) {
+    let Some(set) = bank(function) else {
+        crate::contain::stop_incomplete();
+        return;
+    };
+    if !QUARANTINED[set].swap(true, Ordering::AcqRel) && CONTAINED[set].load(Ordering::Acquire) {
+        crate::serial::write("NVME CONTROLLER QUARANTINED reason=revoke\n");
+    }
+}
+
+/// R4 of the operator's end of the NVMe target (`contain::end`), with what
+/// the stop authority decided: the bounded controller disable only with
+/// its token, no register access without one. Only after R1
+/// ([`contain_close`]).
+pub fn contain_stop(function: pci::Function, decided: Result<authority::Stop, authority::Outcome>) {
+    // No longer counted as contained whatever the outcome (Kimi r1a).
+    let Some(set) = bank(function) else {
+        crate::contain::stop_incomplete();
+        return;
+    };
+    if !QUARANTINED[set].load(Ordering::Acquire) || !CONTAINED[set].swap(false, Ordering::AcqRel) {
+        return;
+    }
+    match unsafe { (*core::ptr::addr_of_mut!(STOP_VIEW[set])).take() }
+        .filter(|c| c.identity.pci == function && c.set == set)
+    {
+        Some(found) => {
+            found.stop_with(decided, found.ready_limit);
+        }
+        None => {
+            finish(
+                None,
+                decided.err().unwrap_or(authority::Outcome::Blocked),
+                None,
+            );
+        }
+    }
+}
+
+/// Buffer sets whose granted pages are retained: every set exposed to a
+/// contained controller, from its exposure. A later probe of such a set is
+/// refused, so no queue, identify or bounce page is reused. Only
+/// [`release_set`] gives one back, and only with the `Reclaim` that outcome
+/// (i) alone carries (stopped with DMA settlement); (ii) and (iii) keep it
+/// for the boot. Reuse is not representable without the reclaim.
+static RETAINED_SETS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// Every set ever exposed to a contained controller; never cleared.
+static EXPOSED_SETS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+fn retain_set(set: usize) {
+    RETAINED_SETS.fetch_or(1 << set, Ordering::AcqRel);
+    EXPOSED_SETS.fetch_or(1 << set, Ordering::AcqRel);
+}
+
+fn set_id(set: usize) -> u64 {
+    address(page(set, ADMIN_SQ))
+}
+
+fn release_set(pci: pci::Function, set: usize, reclaim: authority::Reclaim) -> bool {
+    if !reclaim.releases(pci::requester(pci), set_id(set)) {
+        return false;
+    }
+    RETAINED_SETS.fetch_and(!(1 << set), Ordering::AcqRel);
+    true
+}
+
+/// The end of a contained surface, whichever path ended it (revoke,
+/// terminal, failed bring-up), as the stop authority gave it: reported, and
+/// the pages given back only with its reclaim. Never reports isolation
+/// restored otherwise.
+fn finish(
+    target: Option<(pci::Function, usize)>,
+    outcome: authority::Outcome,
+    reclaim: Option<authority::Reclaim>,
+) -> authority::Outcome {
+    let reusable = target
+        .zip(reclaim)
+        .is_some_and(|((pci, set), reclaim)| release_set(pci, set, reclaim));
+    crate::serial::write("NVME CONTAIN END outcome=");
+    crate::serial::write(outcome.word());
+    crate::serial::write(if reusable {
+        " pages=reusable\n"
+    } else {
+        " pages=retained\n"
+    });
+    outcome
+}
+
+/// What the controller line says about containment: `amd-vi` only while a
+/// live domain holds the function (`nvme_contain::containment`).
+pub fn containment(function: pci::Function) -> nvme_contain::Containment {
+    // A lost unit holds nothing, whatever the registry says (audit #5).
+    let held = crate::contain::unit() == absd_kernel::stop_authority::Unit::Holding;
+    nvme_contain::containment(
+        crate::contain::active(),
+        crate::dma::domain_for(function, dma_policy::NVME.owner).filter(|_| held),
+    )
+}
+
+/// As on contained exit, take the serving queues away before disabling
+/// the controller. No second attempt through a quarantined controller.
+pub fn shutdown() {
+    if !crate::contain::active()
+        && let Some(found) = controller()
+    {
+        QUARANTINED[found.set].store(true, Ordering::Release);
+        found.abandon(Path::NvmeExit, found.ready_limit);
+    }
 }
 
 /// A proving read failed before the block backend became available. Withdraw
@@ -757,7 +1532,7 @@ pub fn withdraw_failed_probe() {
     crate::kernel_lock::assert_bsp_device_access();
     let previous = unsafe { (*core::ptr::addr_of_mut!(CONTROLLER)).take() };
     if let Some(found) = previous {
-        found.abandon_probe(found.ready_limit);
+        found.abandon(Path::NvmeAbandon, found.ready_limit);
         crate::serial::write("NVME CONTROLLER WITHDRAWN reason=first-read\n");
     }
 }
@@ -778,11 +1553,13 @@ pub fn withdraw() -> Option<Withdrawn> {
 pub struct Withdrawn(Controller);
 
 impl Withdrawn {
-    /// Requests the controller's disable (CC.EN=0) when it is ready, waits
-    /// bounded for RDY=0, and keeps Bus Master Enable clear. Returns
-    /// whether the stop was confirmed. Register evidence only.
-    pub fn reset(self) -> bool {
-        self.0.abandon_probe(self.0.ready_limit)
+    /// R4, only with the stop authority's token: requests the
+    /// controller's disable (CC.EN=0) when it is ready, waits bounded for
+    /// RDY=0, and clears Bus Master Enable through the token once that was
+    /// confirmed. Returns whether the stop was confirmed. Register evidence
+    /// only.
+    pub fn reset(self, token: authority::Stop) -> bool {
+        self.0.stop_with(Ok(token), self.0.ready_limit)
     }
 }
 
@@ -906,4 +1683,98 @@ pub fn read_unchecked(lba: u64) -> Result<(), NvmeError> {
     controller()
         .ok_or(NvmeError::Absent)?
         .transfer(IO_READ, lba, 1)
+}
+
+// A portable installation uses the single active namespace only. Recheck
+// the controller, active list and 512-byte format before enabling writes
+// and again before the installer compares the token.
+fn matches_namespace(
+    c: &mut Controller,
+    serial: &[u8],
+    model: &[u8],
+    sectors: u64,
+) -> Result<bool, NvmeError> {
+    let ns = c.identity.namespace;
+    let d = c.identify(IDENTIFY_CONTROLLER, 0)?;
+    if trim(&d[4..24]) != serial || trim(&d[24..64]) != model {
+        return Ok(false);
+    }
+    let active = c.identify(IDENTIFY_ACTIVE_NAMESPACES, 0)?;
+    if active[..4] != ns.to_le_bytes() || active[4..8] != [0; 4] {
+        return Ok(false);
+    }
+    let d = c.identify(IDENTIFY_NAMESPACE, ns)?;
+    let format = usize::from(d[26] & 15) | (usize::from((d[26] >> 5) & 3) << 4);
+    let at = 128 + format * 4;
+    Ok(d[..8] == sectors.to_le_bytes()
+        && format <= usize::from(d[25])
+        && d[at..at + 3] == [0, 0, 9])
+}
+
+pub fn select_namespace(
+    id: Identity,
+    inspected: Option<absd_kernel::root_binding::Inspected>,
+) -> Option<absd_kernel::storage_fence::Fence> {
+    use absd_kernel::storage_fence::{self, Backend, Declaration, Fence};
+    let direct = crate::storage_scan::direct();
+    if !activate_inventory(id) {
+        return None;
+    }
+    let c = controller()?;
+    if c.failed
+        || c.identity != id
+        || id.writable
+        || !crate::block::WRITES_BUILT
+        || !crate::ahci_block::InstallerPath::for_disk(id.pci, true).is_some_and(|p| p.live())
+        || (!direct && !CONTAINED[c.set].load(Ordering::Acquire))
+    {
+        return None;
+    }
+    let local = if let Some(root) = inspected {
+        let first = c.inspected?;
+        c.check_session().ok()?;
+        let current = c.identify_media().ok()?;
+        if !first.single || first != current || c.identity != id || c.check_session().is_err() {
+            c.failed = true;
+            return None;
+        }
+        let fresh = crate::ahci_block::Identity::namespace(c.identity);
+        c.local
+            && c.identity.reset_checked
+            && root
+                .check(&crate::native_install::device(&fresh, true))
+                .is_ok()
+            && crate::storage_scan::recovery_path(id.pci, true)
+    } else {
+        if c.inspected.is_some()
+            || !matches!(
+                matches_namespace(c, id.serial(), id.model(), id.sectors),
+                Ok(true)
+            )
+        {
+            return None;
+        }
+        false
+    };
+    c.identity.writable = true;
+    Some(if local {
+        Fence::LocalNvme
+    } else {
+        storage_fence::classify(Backend::Nvme, true, Declaration::None, true)
+    })
+}
+
+pub fn same_namespace(device: &absd_kernel::native_installer::Device<'_>) -> bool {
+    controller().is_some_and(|c| {
+        c.identity.writable
+            && matches!(
+                matches_namespace(c, device.serial, device.model, device.sectors),
+                Ok(true)
+            )
+    })
+}
+
+pub fn session_intact() -> bool {
+    controller()
+        .is_some_and(|c| !c.failed && c.identity.writable && c.read32(REG_CSTS) & 3 == CSTS_READY)
 }

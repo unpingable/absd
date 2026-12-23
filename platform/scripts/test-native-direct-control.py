@@ -36,7 +36,7 @@ def methods(text, names):
 
 
 def prepare(work):
-    source = ROOT / "ssh/src/absd.rs"
+    source = ROOT / "served/src/absd.rs"
     native = source.read_text()
     trait = native.split("impl SessionChild for AbsdChild {", 1)[1].split("impl AbsdChild {", 1)[0]
     inherent = native.split("impl AbsdChild {", 1)[1].split("impl Drop for AbsdChild {", 1)[0]
@@ -79,7 +79,7 @@ def prepare(work):
     shutil.copyfile(ROOT / golden, stage / golden)
     crate_inputs[str(golden)] = hashlib.sha256((ROOT / golden).read_bytes()).hexdigest()
     links = {}
-    for destination, target in [(ssh / "tree", ROOT / "ssh/tree"), *[(stage / name, ROOT / name) for name in ["sh", "runtime", "fs", "fsd", "broker", "release", "net", "vendor", "operator", "target"]]]:
+    for destination, target in [(ssh / "tree", ROOT / "ssh/tree"), *[(stage / name, ROOT / name) for name in ["sh", "served-core", "src", "tree", "runtime", "fs", "fsd", "broker", "release", "net", "vendor", "operator", "target"]]]:
         destination.symlink_to(target, target_is_directory=True)
         links[str(destination.relative_to(stage))] = {"target": str(target), "sha256_link_text": hashlib.sha256(os.fsencode(str(target))).hexdigest(), "resolved_target": str(target.resolve())}
     # Record each generated dependency alias as well as its containing tree.
@@ -91,7 +91,7 @@ def prepare(work):
     conn = ssh / "src/conn.rs"
     conn.write_text(conn.read_text() + '\n#[cfg(test)]\n#[path="native_direct_control_fixture.rs"]\nmod native_direct_control_fixture;\n')
     hashes = {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
-              for p in [source, ROOT / "ssh/src/conn.rs", ROOT / "ssh/src/child_wait.rs", ROOT / "ssh/src/pipe_write.rs", ROOT / "ssh/src/pipe_read.rs", ROOT / "ssh/src/foreground.rs", ROOT / "ssh/tests/fixtures/native_direct_control.rs", ROOT / "scripts/check-all.sh", ROOT / "docs/FOREGROUND-KEYBOARD.md", Path(__file__).resolve()]}
+              for p in [source, ROOT / "ssh/src/conn.rs", ROOT / "served-core/src/child_wait.rs", ROOT / "served-core/src/pipe_write.rs", ROOT / "served-core/src/pipe_read.rs", ROOT / "served-core/src/foreground.rs", ROOT / "ssh/tests/fixtures/native_direct_control.rs", ROOT / "scripts/check-all.sh", ROOT / "docs/FOREGROUND-KEYBOARD.md", Path(__file__).resolve()]}
     (work / "SOURCE.json").write_text(json.dumps({
         "source_revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
         "source_sha256": hashes,

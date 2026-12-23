@@ -71,7 +71,7 @@ macro_rules! fault_program {
     };
 }
 
-pub static PROGRAMS: [EmbeddedProgram; 46] = [
+pub static PROGRAMS: [EmbeddedProgram; 47] = [
     EmbeddedProgram {
         name: "init",
         bytes: include_bytes!(env!("ABSD_USER_INIT_ELF")),
@@ -214,6 +214,16 @@ pub static PROGRAMS: [EmbeddedProgram; 46] = [
         name: "maintenance-inspector",
         bytes: include_bytes!(env!("ABSD_USER_MAINTENANCE_INSPECTOR_ELF")),
     },
+    #[cfg(absd_transport)]
+    EmbeddedProgram {
+        name: "ssh-transport",
+        bytes: include_bytes!(env!("ABSD_USER_SSH_TRANSPORT_ELF")),
+    },
+    #[cfg(not(absd_transport))]
+    EmbeddedProgram {
+        name: "reserved",
+        bytes: &[],
+    },
 ];
 
 /// The embedded image for a catalog number, or `None` for an out-of-range
@@ -239,6 +249,7 @@ pub const fn uses_multi_start(index: usize) -> bool {
         || index == absd_abi::program::BLOCK_PROBE as usize
         || index == absd_abi::program::EXTERNAL_READER as usize
         || index == absd_abi::program::FILE_SERVER as usize
+        || index == absd_abi::program::SSH_TRANSPORT as usize
         || index == absd_abi::program::LOGD as usize
         // The platform's std programs (file server, logd, the maintenance
         // inspector) start from the ordered handle vector; init spawns the
@@ -287,6 +298,9 @@ mod tests {
     ];
 
     fn unavailable(index: usize) -> bool {
+        if index == absd_abi::program::SSH_TRANSPORT as usize {
+            return !cfg!(absd_transport);
+        }
         if cfg!(feature = "test-init") || !SUITE_ONLY.contains(&(index as u64)) {
             return false;
         }
@@ -324,7 +338,10 @@ mod tests {
         ];
         for (index, program) in PROGRAMS.iter().enumerate() {
             assert_eq!(program.bytes.is_empty(), unavailable(index), "{index}");
-            let expected = if cfg!(feature = "test-init") {
+            let expected = if !unavailable(index)
+                && (cfg!(feature = "test-init")
+                    || index == absd_abi::program::SSH_TRANSPORT as usize)
+            {
                 absd_abi::program::NAMES[index]
             } else if unavailable(index) {
                 "reserved"
@@ -382,7 +399,9 @@ mod tests {
 
     #[test]
     fn extracted_catalog_availability_preserves_all_ids() {
-        assert_eq!(PROGRAMS.len(), 46);
+        assert_eq!(PROGRAMS.len(), 47);
+        assert!(uses_multi_start(46));
+        assert_eq!(lookup(46).is_some(), cfg!(absd_transport));
         assert_eq!(
             [
                 absd_abi::program::FUZZ as usize,

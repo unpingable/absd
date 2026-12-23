@@ -141,8 +141,14 @@ pub enum Object {
     Machine,
     #[cfg(feature = "native-pcm-experiment")]
     Playback,
-    #[cfg(feature = "mwm-experiment")]
+    #[cfg(any(target_arch = "x86_64", feature = "mwm-experiment"))]
     Display(u64),
+    /// Delegable ability to reserve the physical display for a foreground job.
+    #[cfg(any(target_arch = "x86_64", feature = "mwm-experiment"))]
+    DisplayPermit,
+    /// Unique nontransferable controller of one display reservation.
+    #[cfg(any(target_arch = "x86_64", feature = "mwm-experiment"))]
+    DisplayController(u64),
     /// The #218 user-space device owner's function and its generation.
     #[cfg(feature = "udev-experiment")]
     Udev(u32),
@@ -164,7 +170,16 @@ impl Object {
                 | Self::KeyboardRead(_)
                 | Self::FsdEscrowIssuer(_)
         ) && !self.is_udev()
+            && !self.display_controller()
     }
+    const fn display_controller(self) -> bool {
+        #[cfg(any(target_arch = "x86_64", feature = "mwm-experiment"))]
+        if matches!(self, Self::DisplayController(_)) {
+            return true;
+        }
+        false
+    }
+
     const fn is_udev(self) -> bool {
         #[cfg(feature = "udev-experiment")]
         if matches!(self, Self::Udev(_)) {
@@ -184,8 +199,10 @@ impl Object {
             | Self::KeyboardRead(_) => RIGHT_READ,
             #[cfg(feature = "native-pcm-experiment")]
             Self::Playback => RIGHT_READ | RIGHT_WRITE,
-            #[cfg(feature = "mwm-experiment")]
+            #[cfg(any(target_arch = "x86_64", feature = "mwm-experiment"))]
             Self::Display(_) => RIGHT_READ | RIGHT_WRITE,
+            #[cfg(any(target_arch = "x86_64", feature = "mwm-experiment"))]
+            Self::DisplayPermit | Self::DisplayController(_) => RIGHT_WRITE,
             #[cfg(feature = "udev-experiment")]
             Self::Udev(_) => RIGHT_READ | RIGHT_WRITE,
             #[cfg(feature = "memory-object-experiment")]
@@ -636,7 +653,20 @@ impl HandleTable {
         issued: &mut [u64],
         write: impl FnOnce(&[u64]) -> Result<(), ()>,
     ) -> Result<(), SpawnAttachError> {
-        if issued.len() < requested.len() {
+        self.attach_spawn_transfers_from(default_console, requested.iter().copied(), issued, write)
+    }
+
+    /// As above, borrowing the staged transfer records instead of materializing
+    /// a second maximum-sized array of objects on the kernel stack.
+    pub(crate) fn attach_spawn_transfers_from(
+        &mut self,
+        default_console: u64,
+        requested: impl ExactSizeIterator<Item = (Object, Rights)> + Clone,
+        issued: &mut [u64],
+        write: impl FnOnce(&[u64]) -> Result<(), ()>,
+    ) -> Result<(), SpawnAttachError> {
+        let count = requested.len();
+        if issued.len() < count {
             return Err(SpawnAttachError::Handles);
         }
         let original = if default_console == 0 {
@@ -654,15 +684,15 @@ impl HandleTable {
             Some((index, handle))
         };
         let result =
-            self.install_spawn_transfers(original.map(|_| default_console), requested, issued);
+            self.install_spawn_transfers_from(original.map(|_| default_console), requested, issued);
         let write_failed = if result.is_ok() {
-            write(&issued[..requested.len()]).is_err()
+            write(&issued[..count]).is_err()
         } else {
             false
         };
         if result.is_err() || write_failed {
             if result.is_ok() {
-                for &handle in &issued[..requested.len()] {
+                for &handle in &issued[..count] {
                     let _ = self.close(handle);
                 }
             }
@@ -900,6 +930,7 @@ impl HandleTable {
         #[cfg(not(feature = "memory-object-experiment"))]
         let memory = false;
         if matches!(handle.object, Object::FsdEscrowIssuer(_))
+            || handle.object.display_controller()
             || (handle.noncopyable() && !lifecycle_only)
             || handle.rights & NONPROPAGATING_RIGHTS != 0 && !lifecycle_only && !memory
             || rights & NONPROPAGATING_RIGHTS != 0
@@ -998,8 +1029,8 @@ impl HandleTable {
             | Object::FsdEscrowIssuer(_) => true,
             #[cfg(feature = "native-pcm-experiment")]
             Object::Playback => true,
-            #[cfg(feature = "mwm-experiment")]
-            Object::Display(_) => true,
+            #[cfg(any(target_arch = "x86_64", feature = "mwm-experiment"))]
+            Object::Display(_) | Object::DisplayPermit | Object::DisplayController(_) => true,
             // The device and its MSI vector are BSP-owned.
             #[cfg(feature = "udev-experiment")]
             Object::Udev(_) => true,
@@ -1051,7 +1082,12 @@ impl HandleTable {
     }
     /// Whether any slot refers to exactly `object`.
     pub fn holds(&self, object: Object) -> bool {
-        self.slots.iter().any(|slot| slot.object == object)
+        self.holds_with(object, 0)
+    }
+    pub fn holds_with(&self, object: Object, rights: Rights) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| slot.object == object && slot.rights & rights == rights)
     }
     pub fn may_observe_process(&self, pid: u64, right: Rights) -> bool {
         self.slots
@@ -1333,19 +1369,33 @@ mod tests {
                 Object::FsdEscrowIssuer(_) => Some(11),
                 #[cfg(feature = "native-pcm-experiment")]
                 Object::Playback => Some(12),
-                #[cfg(all(feature = "native-pcm-experiment", feature = "mwm-experiment"))]
-                Object::Display(_) => Some(13),
-                #[cfg(all(not(feature = "native-pcm-experiment"), feature = "mwm-experiment"))]
-                Object::Display(_) => Some(12),
+                #[cfg(any(target_arch = "x86_64", feature = "mwm-experiment"))]
+                Object::Display(_) => {
+                    Some(12 + usize::from(cfg!(feature = "native-pcm-experiment")))
+                }
+                #[cfg(any(target_arch = "x86_64", feature = "mwm-experiment"))]
+                Object::DisplayPermit => {
+                    Some(13 + usize::from(cfg!(feature = "native-pcm-experiment")))
+                }
+                #[cfg(any(target_arch = "x86_64", feature = "mwm-experiment"))]
+                Object::DisplayController(_) => {
+                    Some(14 + usize::from(cfg!(feature = "native-pcm-experiment")))
+                }
                 #[cfg(feature = "udev-experiment")]
                 Object::Udev(_) => Some(
                     12 + usize::from(cfg!(feature = "native-pcm-experiment"))
-                        + usize::from(cfg!(feature = "mwm-experiment")),
+                        + 3 * usize::from(cfg!(any(
+                            target_arch = "x86_64",
+                            feature = "mwm-experiment"
+                        ))),
                 ),
                 #[cfg(feature = "memory-object-experiment")]
                 Object::Memory(_) => Some(
                     12 + usize::from(cfg!(feature = "native-pcm-experiment"))
-                        + usize::from(cfg!(feature = "mwm-experiment"))
+                        + 3 * usize::from(cfg!(any(
+                            target_arch = "x86_64",
+                            feature = "mwm-experiment"
+                        )))
                         + usize::from(cfg!(feature = "udev-experiment")),
                 ),
             }
@@ -1380,8 +1430,12 @@ mod tests {
             }),
             #[cfg(feature = "native-pcm-experiment")]
             Object::Playback,
-            #[cfg(feature = "mwm-experiment")]
+            #[cfg(any(target_arch = "x86_64", feature = "mwm-experiment"))]
             Object::Display(1),
+            #[cfg(any(target_arch = "x86_64", feature = "mwm-experiment"))]
+            Object::DisplayPermit,
+            #[cfg(any(target_arch = "x86_64", feature = "mwm-experiment"))]
+            Object::DisplayController(1),
             #[cfg(feature = "udev-experiment")]
             Object::Udev(1),
             #[cfg(feature = "memory-object-experiment")]

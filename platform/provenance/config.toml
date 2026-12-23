@@ -54,7 +54,6 @@ target_vendor = "unknown"
 target_feature = ["sse", "sse2"]
 target_has_atomic = ["8", "16", "32", "64", "ptr"]
 panic = "abort"
-getrandom_backend = "rdrand"
 
 # Licences that may be taken without a further decision, in order of
 # preference when upstream offers a choice. A component whose terms offer no
@@ -80,6 +79,7 @@ owner_projects = ["ag-*", "pulse-*", "nq-*", "nightshift*", "absd-*"]
 # changes spdx-check reports as adapted material, and whose original bill is
 # cports/pdpmake/UPSTREAM.json. A new snapshot needs a new decision.
 "pdpmake-make snapshot.02f03e29" = "LicenseRef-pdpmake-public-domain-dedication"
+"awk-awk 20260426" = "LicenseRef-Lucent-Awk"
 # Owner 2026-11-29 (OQ-20261128T180618Z): CDLA-Permissive-2.0 for exactly this dataset crate, the
 # root store compiled into https-fetch (the webpki-roots-ccadb-dataset
 # exception below). The term is on no allowed or preferred list; another
@@ -123,8 +123,8 @@ distributed = true
     "absd_sh", "echo", "pwd", "ls", "cat", "printenv", "uname", "mkdir",
     "rm", "mv", "cp", "head", "tail", "wc", "sha256sum", "stat", "df",
     "access", "sync", "man", "more", "date", "uptime", "release", "sysinfo", "health",
-    "net-status", "fetch", "terminal-size", "ps", "interfaces", "ifconfig", "netstat", "dmesg", "effects", "logs", "owe", "hinv", "alibi",
-    "du", "realpath", "top",
+    "net-status", "fetch", "host", "file", "fuser", "versions", "ping", "terminal-size", "ps", "top", "absd-top", "interfaces", "ifconfig", "netstat", "dmesg", "effects", "logs", "owe", "who", "hinv", "alibi", "pkg", "mwm",
+    "du", "realpath",
   ]
 
   # /bin ports: unmodified crates.io programs, one pinned lock each.
@@ -151,7 +151,7 @@ distributed = true
   pin = "userland/PIN"
   # Toybox's diff and hexdump copies carry the same upstream LICENSE bytes.
   # Select by pinned upstream; never copy both upstreams into every port.
-  notice_files = { "sbase-0.1" = ["userland/sbase.LICENSE"], "toybox-0.8.15" = ["userland/diff/LICENSE"], "pdpmake-snapshot.02f03e29" = ["cports/pdpmake/upstream/LICENSE"] }
+  notice_files = { "sbase-0.1" = ["userland/sbase.LICENSE"], "toybox-0.8.15" = ["userland/diff/LICENSE"], "pdpmake-snapshot.02f03e29" = ["cports/pdpmake/upstream/LICENSE"], "awk-20260426" = ["cports/awk/awk.LICENSE", "cports/awk/FIXES"] }
 
   # The sftp worker installed on disk (/bin/absd-sftp): its own package in
   # the root workspace, built by scripts/build-ssh.sh into target/sftp.
@@ -176,6 +176,20 @@ distributed = true
   manifest_dir = ["ssh", "."]
   evidence = "ssh/target/x86_64-unknown-absd/release/deps"
   evidence_exact = true
+
+  # The transport-neutral worker. Its default feature set includes the SSH
+  # frontend; the no-SSH image selects the same package without that frontend.
+  [[artifact.unit]]
+  name = "served-worker"
+  lock = "served/Cargo.lock"
+  package = "absd-served"
+  manifest_dir = ["served", "."]
+  evidence = "served/target/x86_64-unknown-absd/release/deps"
+  evidence_exact = true
+
+  # The core lock supports standalone host tests. Shipping dependencies are
+  # reached and inventoried from served-worker and the SSH frontend instead;
+  # no separate artifact unit is needed for those host-only tests.
 
   # The Rust standard library as built for the target (-Z build-std with
   # build-std-features = optimize_for_size; the std patch removes the default
@@ -288,6 +302,20 @@ distributed = true
     "BSD-3-Clause clause 2: reproduce Intel's notice (the header of kernel src/i219.rs, carried here verbatim) with any image whose kernel contains the I219 driver.",
   ]
 
+  # OpenBSD rge(4) notice for the kernel's RTL8125 driver (src/rtl8125.rs is
+  # compiled into the shipped kernel). A changed kernel header needs a fresh copy.
+  [[artifact.component]]
+  name = "OpenBSD rge(4) shared code (kernel RTL8125 driver)"
+  version = "if_rge.c 1.48 and if_rgereg.h 1.20"
+  origin = "kernel-adapted"
+  license = "ISC"
+  use = "included"
+  source = "absd-kernel eefc5d60b0e9b63251a9efda3b3fbf3a0d7927a7 src/rtl8125.rs, adapted from OpenBSD rge(4); header lines 1-19 copied verbatim"
+  notice_files = ["provenance/kernel-notices/rtl8125-openbsd-ISC.NOTICE"]
+  actions = [
+    "ISC: reproduce Kevin Lo's notice (the header of kernel src/rtl8125.rs, carried here verbatim) with any image whose kernel contains the RTL8125 driver.",
+  ]
+
   # Built and audited in the kernel repository: the paired-audit record
   # states that repository's distribution gate result for the commit it names.
   [[artifact.component]]
@@ -323,6 +351,12 @@ distributed = false
   # the rest of this artifact, not inventoried crate by crate.
   # The C kit's runtime staticlib is held in the private native C payload.
   # The native-c-toolchain artifact records its linked closure.
+  [[artifact.unit]]
+  name = "installed-upgrade-host-worker"
+  lock = "tools/installed-upgrade/Cargo.lock"
+  listed = false
+  note = "Host worker for scripts/installed_upgrade.py. No worker binary ships in the operator image."
+
   [[artifact.unit]]
   name = "shell-host-workflows"
   lock = "sh/Cargo.lock"
@@ -494,6 +528,7 @@ distributed = false
   license = "Apache-2.0 WITH LLVM-exception"
   use = "linked"
   source = "cxx/PIN llvm-project-18.1.8.src.tar.xz sha256:0b58557a6d32ceee97c8d533a59b9212d87e0fc4d2833924eb6c611247db2f2a, ABSD patches and glue (provenance.toml); /share/absd-clang/bin/cc1-fe-o0 sha256:c1351d1f, llc sha256:b19a825b, lld sha256:7823deb4 (scripts/native_c.py PINS, relink/BUILT-FROM)"
+  notice_root = "provenance/linked-notices/native-c-197"
   notice_files = ["provenance/linked-notices/native-c-197/llvm/LICENSE.TXT", "provenance/linked-notices/native-c-197/clang/LICENSE.TXT", "provenance/linked-notices/native-c-197/lld/LICENSE.TXT"]
   actions = ["Carry the LICENSE.TXT texts (with the legacy University of Illinois/NCSA text they contain; CSKYTargetParser.cpp still carries the legacy NCSA header) and identify these as modified, relinked LLVM tools (cxx/patches/llvm, BUILT-FROM)."]
 
@@ -504,6 +539,7 @@ distributed = false
   license = "Apache-2.0 WITH LLVM-exception"
   use = "linked"
   source = "retained-cxx/lib/libc++.a sha256:907b4109, libc++abi.a sha256:81796368 (relink/BUILT-FROM); 28 members linked per the link maps; not shipped as libraries"
+  notice_root = "provenance/linked-notices/native-c-197"
   notice_files = ["provenance/linked-notices/native-c-197/libcxx/LICENSE.TXT", "provenance/linked-notices/native-c-197/libcxxabi/LICENSE.TXT"]
 
   [[artifact.component]]
@@ -634,7 +670,7 @@ distributed = false
   origin = "toolchain"
   license = "MIT OR Apache-2.0"
   use = "linked"
-  source = "rust-src-1.95.0.tar.xz sha256:67b09138c8db96afc4bbfc69ea771ac9a091fd777698acb43f6dfd9fb7dea363 (build-std core, alloc); libabs.a sha256:fed0b93f"
+  source = "rust-src-1.95.0.tar.xz sha256:67b09138c8db96afc4bbfc69ea771ac9a091fd777698acb43f6dfd9fb7dea363 (build-std core, alloc); libabs.a sha256:2866b969"
   notice_files = ["~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu/share/doc/rust/COPYRIGHT-library.html"]
   actions = ["Installed at /share/absd-clang/notices/rust/COPYRIGHT-library.html by a build-time copy from the pinned 1.95.0 toolchain ($ABSD_RUST_TOOLCHAIN), refused unless its sha256 is 90567e2718bf7fd65a71a3a43c5596488e80e5f51ed02bfea6fec54458b5f3d1 (scripts/native_c.py RUST_LIBRARY_NOTICE); not a tracked file, so no gate-wording exemption."]
 
@@ -645,6 +681,7 @@ distributed = false
   license = "MIT AND Apache-2.0 WITH LLVM-exception AND (MIT OR Apache-2.0)"
   use = "linked"
   source = "rust-src 1.95.0 library/compiler-builtins; libabs_builtins.a sha256:b68948d2, linked into the tools"
+  notice_root = "provenance/linked-notices/native-c-197"
   notice_files = ["provenance/linked-notices/native-c-197/rust/compiler_builtins-0.1.160/LICENSE.txt", "provenance/linked-notices/native-c-197/rust/libm-0.2.16/LICENSE.txt"]
 
   [[artifact.component]]
@@ -654,6 +691,7 @@ distributed = false
   license = "MIT OR Apache-2.0"
   use = "linked"
   source = "sha2 0.10.9, digest 0.10.7, block-buffer 0.10.4, crypto-common 0.1.7, cpufeatures 0.2.17, cfg-if 1.0.4, typenum 1.20.1: lock checksums verified by the #121 licence-intake packet; members of libabs.a"
+  notice_root = "provenance/linked-notices/native-c-197"
   notice_files = ["provenance/linked-notices/native-c-197/rust/sha2-0.10.9/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/digest-0.10.7/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/block-buffer-0.10.4/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/crypto-common-0.1.7/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/cpufeatures-0.2.17/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/cfg-if-1.0.4/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/typenum-1.20.1/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/LICENSE-APACHE", "provenance/linked-notices/native-c-197/rust/INDEX.txt"]
 
   [[artifact.component]]
@@ -682,6 +720,18 @@ distributed = false
   use = "included"
   source = "/bin/cc (operator/cc), cc1.rsp, crt0.o, absd-c.ld, include/absd/*.h, the first-party crates and C objects of libabs.a, and libabsd-posix.a (c/posix, linked into the tools, not shipped as a library)"
   notice_files = ["LICENSE"]
+
+# The Linux personality is an explicit kernel/platform development build.
+[[artifact]]
+name = "linux-personality"
+distributed = false
+
+  [[artifact.unit]]
+  name = "linux-personality"
+  lock = "examples/linux-personality/Cargo.lock"
+  manifest_dir = "examples/linux-personality"
+  package = "linux-personality"
+  features = ["session-pointer", "session-pcm"]
 
 # The host SDK candidate (scripts/package-sdk.py, docs/HOST-SDK.md): held,
 # not distributed; its packaging records licences as pending-qualification.
@@ -713,6 +763,7 @@ distributed = false
   license = "MIT OR Apache-2.0"
   use = "included"
   source = "libabs.a and libabs_builtins.a: Rust core/alloc 1.95.0, compiler_builtins 0.1.160 (MIT AND Apache-2.0 WITH LLVM-exception AND (MIT OR Apache-2.0)), libm 0.2.16 (MIT), generic-array 0.14.7 (MIT) and seven MIT OR Apache-2.0 crates"
+  notice_root = "provenance/linked-notices/native-c-197"
   notice_files = ["provenance/linked-notices/native-c-197/rust/block-buffer-0.10.4/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/cfg-if-1.0.4/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/cfg-if-1.0.4/LICENSE-APACHE", "provenance/linked-notices/native-c-197/rust/cpufeatures-0.2.17/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/crypto-common-0.1.7/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/digest-0.10.7/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/sha2-0.10.9/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/LICENSE-APACHE", "provenance/linked-notices/native-c-197/rust/INDEX.txt", "provenance/linked-notices/native-c-197/rust/typenum-1.20.1/LICENSE", "provenance/linked-notices/native-c-197/rust/typenum-1.20.1/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/typenum-1.20.1/LICENSE-APACHE", "provenance/linked-notices/native-c-197/rust/generic-array-0.14.7/LICENSE", "provenance/linked-notices/native-c-197/rust/getrandom-0.4.3/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/getrandom-0.4.3/LICENSE-APACHE", "provenance/linked-notices/native-c-197/rust/compiler_builtins-0.1.160/LICENSE.txt", "provenance/linked-notices/native-c-197/rust/libm-0.2.16/LICENSE.txt", "~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu/share/doc/rust/COPYRIGHT-library.html"]
 
   [[artifact.component]]
@@ -723,6 +774,7 @@ distributed = false
   use = "included"
   optional = "cxx"
   source = "cxx/lib/libc++.a, libc++abi.a and include/c++/v1 when packaged with --cxx"
+  notice_root = "provenance/linked-notices/native-c-197"
   notice_files = ["provenance/linked-notices/native-c-197/libcxx/LICENSE.TXT", "provenance/linked-notices/native-c-197/libcxxabi/LICENSE.TXT"]
 
   [[artifact.component]]
@@ -793,6 +845,8 @@ features = ["root-store"]
 # LICENSES/blessing.txt (sha256 06545a6ec25fbbff6c62f205f94a35be49e38f33bea827a8cfb07d7b82e4b083).
 # This adds one identifier; other terms and the sqlite-src mixed tree stay unchanged.
 [licence_policy]
+optional_packages = ["compat/dosbox/package.toml"]
+historical_base_links = { path = "provenance/historical-base-links.json", sha256 = "ec140c346f0071dd47c96898631f6490ea8c1c659bc39d8a6940fbca92872897" }
 # The release documentation the gate reads for the acknowledgements accepted
 # terms require (owner 2026-11-12, #121): each must be a line of this tracked
 # file, or the distribution fails.
@@ -805,7 +859,7 @@ allowed = [
   "BSD-3-Clause",      # curve25519/ed25519/x25519-dalek, subtle, encoding_rs; kernel src/i219.rs (Intel)
   "BSD-2-Clause",      # Picolibc headers and sources linked into the userland ports (c/picolibc/PROVENANCE.tsv)
   "ISC",               # ring (with Apache-2.0), rustls-webpki, untrusted, is_ci
-  "0BSD",              # smoltcp, managed, sunset; Toybox diff and hexdump
+  "0BSD",              # sunset; Toybox diff and hexdump
   "Zlib",              # foldhash, zlib-rs
   "blessing",          # SQLite 3.54.0 core and carried clock context; owner 2026-11-05
   "Unicode-3.0",       # icu_* and the zerovec family
@@ -976,6 +1030,18 @@ decision = "Owner, 2026-10-29 (second): FreeBSD-1 accepted, interpreted as BSD-2
 # source states); a path exception to exact paths and the wording families it
 # covers there. Nothing else may be added without an owner decision.
 [[licence_policy.exception]]
+id = "awk-lucent"
+closure = true
+component = "awk-awk"
+version = "20260426"
+artifacts = ["operator-image"]
+source = "https://codeload.github.com/onetrueawk/awk/tar.gz/refs/tags/20260426 sha256:7ae5b9fc6a8149bc45ea0ba3ba434a69a16d1460d19f6d01b6f04cc885b8e02b cports/awk"
+licence = "LicenseRef-Lucent-Awk"
+scope = "/bin/awk and its installed awk(1) manual from the pinned One True Awk 20260426 archive; the exact Lucent notice is installed at /share/ports/awk.LICENSE"
+paths = ["cports/awk/awk.LICENSE", "cports/awk/FIXES", "LICENSES/LicenseRef-Lucent-Awk.txt", "man/awk.1"]
+decision = "Owner 2026-12-04 private W3 and Preview 5 #329 image assignment. Owner 2026-12-22 permits this exact component in the proposed public Preview 5 kit with the installed notice, full copyright, permission and disclaimer in supporting documentation, original FIXES and no promotional use of the licensor name. Publication remains separately governed."
+
+[[licence_policy.exception]]
 id = "pdpmake"
 # The one exception that covers a closure row (a C port), by exact source.
 closure = true
@@ -987,6 +1053,15 @@ licence = "LicenseRef-pdpmake-public-domain-dedication"
 scope = "/bin/make built from the frozen standalone pdpmake snapshot 02f03e29 (cports/pdpmake); the GPLv2 upstream testsuite is excluded and not in the tree"
 paths = ["cports/pdpmake/upstream/*.c", "cports/pdpmake/upstream/make.h", "cports/pdpmake/upstream/LICENSE", "cports/pdpmake/upstream/**", "LICENSES/LicenseRef-pdpmake-public-domain-dedication.txt"]
 decision = "Owner, 2026-11-16: the pdpmake dedication for exactly this component and source; not generalized to other public-domain texts, not CC0 or Unlicense"
+
+# Only the frozen traditional fortune selection. Keep the general allowed list
+# free of a blanket public-domain exception.
+[[licence_policy.exception]]
+id = "absd-games-traditional-fortunes"
+licence = "LicenseRef-Public-Domain"
+scope = "Optional absd-games only: the five entries from FreeBSD src e05f78b8316cc4c48131cbc9093827a26f204680 games/fortune/datfiles/fortunes2, selected corpus SHA-256 0c2e6eeb09906f9b9d08307480d39062cb7cd161d2c2632f20317c43c5e55eb5"
+paths = ["cports/absd-games/data/fortunes", "LICENSES/LicenseRef-Public-Domain.txt"]
+decision = "Owner direction, 2026-12-12, absd-coord #355: ship traditional fortunes with redistributable texts in the optional package. These five entries are documented in cports/absd-games/SOURCES.md."
 
 # https-fetch's built-in root store: one dataset, by exact identity. The owner
 # approved CDLA-Permissive-2.0 for this dataset only (2026-11-29, OQ-20261128T180618Z); the term is
@@ -1086,6 +1161,15 @@ read_as = "BSD-2-Clause"
 reason = "libc/include/sys/tree.h (Niels Provos, label BSD2-4): conditions 1 and 2 and the disclaimer; no views sentence"
 decision = "Owner direction 2026-11-12 (#121): classify each deprecated tag by its words"
 
+[[licence_policy.tag_reading]]
+path = "c/picolibc/NOTICES.txt"
+line_number = 67
+line = " * SPDX\u002DLicense-Identifier: BSD-2-Clause-FreeBSD"
+tag = "BSD-2-Clause-FreeBSD"
+read_as = "BSD-2-Clause"
+reason = "libc/include/sys/_timeval.h (Mike Barcroft, label BSD2-1): conditions 1 and 2 and the disclaimer; no views sentence"
+decision = "Owner direction 2026-11-12 (#121): classify each deprecated tag by its words"
+
 # The SPDX licence library the gate validates every expression with: a
 # versioned policy input, not a routine tool. Its wheels' sha256, its version
 # and the SPDX licence list version it embeds define which identifiers the
@@ -1153,6 +1237,136 @@ expression = "MIT OR Apache-2.0 OR LGPL-2.1-or-later"
 elected = "MIT"
 decision = "Owner, 2026-10-29: elect MIT for r-efi (not built for ABSD; recorded so a future build takes the same terms)"
 
+# These exact compiler inputs are from the pinned rust-src 1.95.0 libm.
+# Where the source offers two permitted terms, elect MIT and retain both notices.
+[[licence_policy.election]]
+component = "file:.staged-sysroot/lib/rustlib/src/rust/library/compiler-builtins/libm/src/math/generic/fmax.rs"
+versions = ["68d923950c3f1eab68baeab24679ab50918b663904839bc349ef666d9467518f"]
+expression = "MIT OR Apache-2.0"
+elected = "MIT"
+decision = "Pinned libm source in rust-src 1.95.0 under the existing base allowlist"
+
+[[licence_policy.election]]
+component = "file:.staged-sysroot/lib/rustlib/src/rust/library/compiler-builtins/libm/src/math/generic/fmaximum.rs"
+versions = ["c4b8b7080821a2dc65d0a50baf717ccd9ee20b813ce6d6d3f9f01b5700b674fa"]
+expression = "MIT OR Apache-2.0"
+elected = "MIT"
+decision = "Pinned libm source in rust-src 1.95.0 under the existing base allowlist"
+
+[[licence_policy.election]]
+component = "file:.staged-sysroot/lib/rustlib/src/rust/library/compiler-builtins/libm/src/math/generic/fmaximum_num.rs"
+versions = ["2f2d41e1f0160eb73469fa63db27d881b5b8eabc6d62fae7ca1b4b03eb35c5d5"]
+expression = "MIT OR Apache-2.0"
+elected = "MIT"
+decision = "Pinned libm source in rust-src 1.95.0 under the existing base allowlist"
+
+[[licence_policy.election]]
+component = "file:.staged-sysroot/lib/rustlib/src/rust/library/compiler-builtins/libm/src/math/generic/fmin.rs"
+versions = ["9bbdece9606e5eac57f3a91a5db7aab814c8e2b28b6df1813723c6b5715efc55"]
+expression = "MIT OR Apache-2.0"
+elected = "MIT"
+decision = "Pinned libm source in rust-src 1.95.0 under the existing base allowlist"
+
+[[licence_policy.election]]
+component = "file:.staged-sysroot/lib/rustlib/src/rust/library/compiler-builtins/libm/src/math/generic/fminimum.rs"
+versions = ["a6a33085356610eced23957ca86456b7dbe95e0f9d916298d59ce8bd90076b02"]
+expression = "MIT OR Apache-2.0"
+elected = "MIT"
+decision = "Pinned libm source in rust-src 1.95.0 under the existing base allowlist"
+
+[[licence_policy.election]]
+component = "file:.staged-sysroot/lib/rustlib/src/rust/library/compiler-builtins/libm/src/math/generic/fminimum_num.rs"
+versions = ["f5db65654e690adea16da83839d62a707cc814c998fd4a77e63caaaea1472256"]
+expression = "MIT OR Apache-2.0"
+elected = "MIT"
+decision = "Pinned libm source in rust-src 1.95.0 under the existing base allowlist"
+
+[[licence_policy.election]]
+component = "file:.staged-sysroot/lib/rustlib/src/rust/library/compiler-builtins/libm/src/math/generic/fmod.rs"
+versions = ["11aae62d08d656d815184eafd78a3b2d5764b6ce308b89e3819cd049bc491fe7"]
+expression = "MIT OR Apache-2.0"
+elected = "MIT"
+decision = "Pinned libm source in rust-src 1.95.0 under the existing base allowlist"
+
+[[licence_policy.election]]
+component = "file:.staged-sysroot/lib/rustlib/src/rust/library/compiler-builtins/libm/src/math/support/int_traits/narrowing_div.rs"
+versions = ["5f5378e33f1da56090d0dce2514926ab465dce65b89ad4ee2f7da07a92f8d5de"]
+expression = "MIT OR Apache-2.0"
+elected = "MIT"
+decision = "Pinned libm source in rust-src 1.95.0 under the existing base allowlist"
+
+[[licence_policy.election]]
+component = "file:.staged-sysroot/lib/rustlib/src/rust/library/compiler-builtins/libm/src/math/support/modular.rs"
+versions = ["cf6a562d6bdf16336f31d41c59e828ad47f85388849d20d6d3b59fc1c3e388a2"]
+expression = "MIT OR Apache-2.0"
+elected = "MIT"
+decision = "Pinned libm source in rust-src 1.95.0 under the existing base allowlist"
+
+# Keep crates.io libm elections separate from the staged rust-src tree.
+# The crate archive is pinned in the Rust ports' locks.
+[[licence_policy.election]]
+component = "file:registry/libm-0.2.16/src/math/generic/fmax.rs"
+versions = ["68d923950c3f1eab68baeab24679ab50918b663904839bc349ef666d9467518f"]
+expression = "MIT OR Apache-2.0"
+elected = "MIT"
+decision = "Pinned crates.io libm 0.2.16 source under the existing base allowlist"
+
+[[licence_policy.election]]
+component = "file:registry/libm-0.2.16/src/math/generic/fmaximum.rs"
+versions = ["c4b8b7080821a2dc65d0a50baf717ccd9ee20b813ce6d6d3f9f01b5700b674fa"]
+expression = "MIT OR Apache-2.0"
+elected = "MIT"
+decision = "Pinned crates.io libm 0.2.16 source under the existing base allowlist"
+
+[[licence_policy.election]]
+component = "file:registry/libm-0.2.16/src/math/generic/fmaximum_num.rs"
+versions = ["2f2d41e1f0160eb73469fa63db27d881b5b8eabc6d62fae7ca1b4b03eb35c5d5"]
+expression = "MIT OR Apache-2.0"
+elected = "MIT"
+decision = "Pinned crates.io libm 0.2.16 source under the existing base allowlist"
+
+[[licence_policy.election]]
+component = "file:registry/libm-0.2.16/src/math/generic/fmin.rs"
+versions = ["9bbdece9606e5eac57f3a91a5db7aab814c8e2b28b6df1813723c6b5715efc55"]
+expression = "MIT OR Apache-2.0"
+elected = "MIT"
+decision = "Pinned crates.io libm 0.2.16 source under the existing base allowlist"
+
+[[licence_policy.election]]
+component = "file:registry/libm-0.2.16/src/math/generic/fminimum.rs"
+versions = ["a6a33085356610eced23957ca86456b7dbe95e0f9d916298d59ce8bd90076b02"]
+expression = "MIT OR Apache-2.0"
+elected = "MIT"
+decision = "Pinned crates.io libm 0.2.16 source under the existing base allowlist"
+
+[[licence_policy.election]]
+component = "file:registry/libm-0.2.16/src/math/generic/fminimum_num.rs"
+versions = ["f5db65654e690adea16da83839d62a707cc814c998fd4a77e63caaaea1472256"]
+expression = "MIT OR Apache-2.0"
+elected = "MIT"
+decision = "Pinned crates.io libm 0.2.16 source under the existing base allowlist"
+
+[[licence_policy.election]]
+component = "file:registry/libm-0.2.16/src/math/generic/fmod.rs"
+versions = ["11aae62d08d656d815184eafd78a3b2d5764b6ce308b89e3819cd049bc491fe7"]
+expression = "MIT OR Apache-2.0"
+elected = "MIT"
+decision = "Pinned crates.io libm 0.2.16 source under the existing base allowlist"
+
+[[licence_policy.election]]
+component = "file:registry/libm-0.2.16/src/math/support/int_traits/narrowing_div.rs"
+versions = ["5f5378e33f1da56090d0dce2514926ab465dce65b89ad4ee2f7da07a92f8d5de"]
+expression = "MIT OR Apache-2.0"
+elected = "MIT"
+decision = "Pinned crates.io libm 0.2.16 source under the existing base allowlist"
+
+[[licence_policy.election]]
+component = "file:registry/libm-0.2.16/src/math/support/modular.rs"
+versions = ["cf6a562d6bdf16336f31d41c59e828ad47f85388849d20d6d3b59fc1c3e388a2"]
+expression = "MIT OR Apache-2.0"
+elected = "MIT"
+decision = "Pinned crates.io libm 0.2.16 source under the existing base allowlist"
+
 # The picolibc code the userland ports link (decision 2026-10-29: file-level
 # review): each linked libc.a member and every file it was compiled from,
 # generated by scripts/picolibc-provenance.py from the pinned tarball and
@@ -1176,7 +1390,7 @@ labels = "c/picolibc/LICENCE-LABELS.tsv"
 # The pinned source the notice is verified against (its sha256 must be the
 # receipt's source_sha256); $ABSD_SOURCE_ARCHIVE_PICOLIBC overrides.
 source_archives = ["../picolibc/dl/picolibc-1.8.12.tar.xz"]
-receipt_sha256 = "7466b1e46c11041763a69de5a3d7b02e4ba03c3bd706249569d7c08d232b15d4"
+receipt_sha256 = "d43b6049807a80a4eaaa0ac70850315b30589a844b727c70a9c3bd6443f1d6a1"
 
 # Build variants the gate does not cover: refused while selected.
 [[licence_policy.variant]]
@@ -1204,7 +1418,7 @@ decision = "Owner hold #121, in force; 2026-11-12 decisions do not clear it"
 
 # Lock roots and staged copies have no checksum in their lock: the checksum
 # each one's own pin records (compat/programs.tsv SHA256, the crates.io
-# checksum; scripts/stage-ssh.sh for sunset, scripts/stage-smoltcp.sh for smoltcp).
+# checksum; scripts/stage-ssh.sh for sunset).
 [licence_policy.crate_checksums]
 "ripgrep 15.2.0" = "a30750b6d0743bfdd2656ebbaf4555aa278c43144b84bc389bcbfa399485ec71"
 "uu_base64 0.12.0" = "bd6b72f857b343f12c7f4be39917343a00d214a8250eaf49509cf9df6f6c8ddc"
@@ -1215,7 +1429,6 @@ decision = "Owner hold #121, in force; 2026-11-12 decisions do not clear it"
 "uu_seq 0.12.0" = "ad149ba156667c2ce8d1d87411e091632db5608d5c8777fbe1a134856e89eae0"
 "uu_uniq 0.12.0" = "53c59563ff6419f674e2cd5b50cef9f3a0f0e73a06291dd635c006fc253ad268"
 "sunset 0.6.0" = "3b52312b804ac95f10d3963f6ef5889117ad678bd6ce977be4aa4cf491bad78f"
-"smoltcp 0.14.0" = "b6f8b28ad56c6e35524a37dd492af5d1a47e31e1a4d175cd12f89c075f01980f"
 
 # Host tools (README.md "Host tools"): run on the build or test host, never
 # distributed. Distributing one is a separate decision with these obligations.
@@ -1269,6 +1482,34 @@ obligation = "the linked standard library's notices (provenance/obligations.toml
 # 2026-10-29): its wording is listed in the inventory, not failed. Licence
 # tags are judged in every file whatever this list says.
 [[licence_policy.marker_exempt]]
+path = ".gitattributes"
+lines = { "13" = "LICENSES/LGPL-2.1-or-later.txt whitespace=-blank-at-eol" }
+reason = "preserve whitespace in the verbatim SDL licence text"
+
+[[licence_policy.marker_exempt]]
+path = "docs/DOS-EMULATOR.md"
+reason = "emulator design and component licence discussion"
+
+[[licence_policy.marker_exempt]]
+path = "docs/superpowers/specs/2026-11-05-dos0-application-design.md"
+reason = "DOS-0 design and component licence discussion"
+
+[[licence_policy.marker_exempt]]
+path = "compat/dosbox/package.toml"
+record = true
+reason = "optional package declaration, validated by the package and provenance gates"
+
+[[licence_policy.marker_exempt]]
+path = "compat/dosbox/README.md"
+reason = "describes the separate DOS package and its component licences"
+
+# The annotations' expressions are parsed structurally.
+[[licence_policy.marker_exempt]]
+path = "REUSE.toml"
+record = true
+reason = "licence annotations are parsed and judged by the REUSE check"
+
+[[licence_policy.marker_exempt]]
 path = "provenance.toml"
 record = true
 reason = "the file-level record; every rule's licence fields are judged"
@@ -1316,6 +1557,21 @@ reason = "the gate's counterexample corpus: describes reproductions that quote d
 path = "docs/APP-A-VM-RUNNER.md"
 reason = "host-tool notes: names the licences of QEMU's Python helpers the VM runner uses on the host (a host tool above)"
 
+[[licence_policy.marker_exempt]]
+path = "docs/DOOM-MEDIA.md"
+reason = "terms of the separately built Doom application or its test data (owner decision, 2026-12-10)"
+lines = { "22" = "package carries the upstream GPL-2.0 text and original terms. The engine's", "23" = "compiled `doomgeneric/sha1.c` is GPL-3.0-or-later, and the GPLv2-or-later" }
+
+[[licence_policy.marker_exempt]]
+path = "scripts/doom-media.py"
+reason = "terms of the separately built Doom application or its test data (owner decision, 2026-12-10)"
+lines = { "134" = "return f\"\"\"Doom for ABSD. The combined executable is distributed under GPL-3.0.", "135" = "Doomgeneric retains its upstream terms and GPL-2.0 text. The linked sha1.c", "136" = "from GnuPG is GPL-3.0-or-later. The ABSD runtime, libabs C objects and POSIX", "138" = "Apache-2.0 is compatible with GPL-3.0 and incompatible with GPL-2.0-only.", "142" = "Accompany this executable with doom-source.tar.gz (GPL-3.0 section 6).", "160" = "verify(args.gpl3, GPL3, \"GPL-3.0 text\")", "205" = "(\"COPYING.GPL-2.0\", work / \"engine/LICENSE\"),", "206" = "(\"COPYING.GPL-3.0\", args.gpl3),", "255" = "shutil.copyfile(engine / \"LICENSE\", licence_dir / \"COPYING.GPL-2.0\")", "256" = "shutil.copyfile(args.gpl3, licence_dir / \"COPYING.GPL-3.0\")", "278" = "\"license\": \"GPL-3.0\", \"startup_authority\": \"graphical foreground with an explicit read-only IWAD binding\"," }
+
+[[licence_policy.marker_exempt]]
+path = "scripts/test-doom-media.py"
+reason = "terms of the separately built Doom application or its test data (owner decision, 2026-12-10)"
+lines = { "47" = "for required in (\"GPL-3.0\", \"GPL-2.0\", \"Apache-2.0\", \"statically linked\"," }
+
 # A verbatim upstream notice: one exact reviewed tuple (path, sha256, PIN row,
 # archive sha256, member); changing it is a reviewed change. The archive must
 # be on this machine, else no exemption. Its wording is listed, not
@@ -1329,6 +1585,18 @@ upstream = { pin = "c/picolibc/PIN", pin_row = "picolibc 1.8.12", archive_sha256
 reason = "Picolibc's upstream aggregate COPYING, carried verbatim as the Picolibc component's notice; it names terms of upstream files ABSD does not build"
 decision = "Owner, 2026-11-01: scanner exception for verified verbatim upstream notice files, restricted to identified notice files with pinned provenance; per-member Picolibc licence expressions stay authoritative"
 
+# Host-only tests are not distributed. Their lock is named for accounting but
+# never resolved into the operator image's production dependency closure.
+[[artifact]]
+name = "served-core-host-tests"
+distributed = false
+
+[[artifact.unit]]
+name = "served-core-host-tests"
+lock = "served-core/Cargo.lock"
+listed = false
+note = "Transport-neutral core host tests only; served-worker and absd-sshd inventory the production dependency closure."
+
 # The provenance tools are one implementation in the kernel and platform
 # repositories. Both configurations pin the same sha256; scripts/provenance.py
 # check fails on drift, so the files and both pins change together.
@@ -1338,7 +1606,7 @@ decision = "Owner, 2026-11-01: scanner exception for verified verbatim upstream 
 peer_required = true
 
 [shared_tools.sha256]
-"scripts/provenance.py" = "05cf88f15ec389188ff020de6c075cdfda3f7aa6ae660dbeb8f1de847626c8d1"
+"scripts/provenance.py" = "c2f2bfee0653493df68a62ed74200d7c1c98c5c717409f5acd21be8c0e9175dd"
 "scripts/spdx-check.py" = "c2f2d8e1d7d6af4b1bc0fe6cad0ce2b361a0e53186c087b85cbb6cc746211c93"
 "scripts/provenance-counterexamples.toml" = "39a72947d8a004595bd8892345c9a23fccc327a87ffafcf846639b4c0a1c9f34"
-"scripts/test_provenance.py" = "8dbae21cf4d97c6ded01f9920ff82a17729ed60c96d79fb7444a495068179e23"
+"scripts/test_provenance.py" = "309f2902a97994ac3254408efd5dd0ee48c7a225627cb236d33080cf7f2985ce"

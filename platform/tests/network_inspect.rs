@@ -191,6 +191,8 @@ fn supported_forms_and_help_are_explicit() {
         assert_eq!(parse_args(Tool::Ifconfig, &a), Ok(Action::Inspect));
     }
     for a in [
+        vec![],
+        args(&["-n"]),
         args(&["-i"]),
         args(&["-in"]),
         args(&["-ni"]),
@@ -214,7 +216,7 @@ fn unsupported_and_mutating_forms_never_select_inspection() {
         assert!(parse_args(Tool::Ifconfig, &a).is_err());
     }
     for a in [
-        vec![],
+        args(&["-nn"]),
         args(&["-r"]),
         args(&["-a"]),
         args(&["-i", "selected"]),

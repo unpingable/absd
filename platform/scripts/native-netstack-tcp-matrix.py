@@ -26,7 +26,7 @@ Modes:
   --dry-run WORK    --self-test plus the launch plan (PLAN.json).
   WORK --kernel DIR --elf PROBE
                     the guest run: root in the disposable lab VM only;
-                    refuses to run on crow.
+                    refuses to run on development-host.
   --peer WORK       internal: the client process inside the namespace.
 
 The product is never compiled here (scripts/build-native-netstack-tcp.sh).
@@ -835,8 +835,8 @@ def main():
         peer(args.work.resolve(), dns)
         return
     work = args.work.resolve()
-    if not args.dry_run and socket.gethostname().split(".")[0] == "crow":
-        raise SystemExit("refused: QEMU never runs on crow")
+    if not args.dry_run:
+        raise SystemExit("private guest execution unavailable in the source snapshot")
     work.mkdir(mode=0o700, parents=True, exist_ok=False)
     if args.dry_run:
         tested = self_test()

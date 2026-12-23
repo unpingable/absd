@@ -33,6 +33,8 @@ pub mod object;
 pub mod fsd_escrow;
 #[path = "SOURCE_ROOT/src/owner_lock.rs"]
 pub mod owner_lock;
+#[path = "SOURCE_ROOT/src/accounting.rs"]
+pub mod accounting;
 #[path = PROCESS_BINDING]
 pub mod process;
 // ProcessTable::claim records the authority trace ring's next sequence (answer floor).
@@ -91,8 +93,10 @@ mod kernel_lock {
 mod clock {
     use super::*;
     pub static TICKS: AtomicU64 = AtomicU64::new(100);
+    pub static NO_IRQ: AtomicBool = AtomicBool::new(false);
+    pub static POLLS_WITHOUT_IRQ: AtomicU64 = AtomicU64::new(0);
     pub fn tsc() -> u64 {
-        (TICKS.load(Ordering::Relaxed) - 100) << 32
+        (TICKS.load(Ordering::Relaxed) - 100 + POLLS_WITHOUT_IRQ.load(Ordering::Relaxed)) << 32
     }
 }
 mod smp_startup {
@@ -176,8 +180,20 @@ mod smp_user {
         assert!(unsafe { crate::modern_smp::queues() }.key(1).is_none());
     }
     pub fn idle_wait() {
+        assert!(
+            !clock::NO_IRQ.load(Ordering::Relaxed),
+            "startup halted waiting for an interrupt"
+        );
+        startup_pause();
+    }
+    pub fn startup_pause() {
         kernel_lock::assert_held(0);
         kernel_lock::release();
+        if clock::NO_IRQ.load(Ordering::Relaxed) {
+            clock::POLLS_WITHOUT_IRQ.fetch_add(1, Ordering::Relaxed);
+            kernel_lock::acquire();
+            return;
+        }
         // A BSP PIT interrupt during CPL0 only advances ticks. An AP can run
         // after an IPI, never just because the fixture clock has advanced.
         clock::TICKS.fetch_add(1, Ordering::Relaxed);
@@ -276,19 +292,55 @@ mod sched {
         clock::TICKS.load(Ordering::Relaxed)
     }
     // Real policy below, with unsupported resource effects failing closed.
+    pub static DRAINS: AtomicUsize = AtomicUsize::new(0);
     struct KernelEffects;
     impl session_retirement::Effects for KernelEffects {
         fn table(&mut self) -> &mut ProcessTable { unsafe { table() } }
-        fn drain_resources(&mut self, _:usize, _:u64) -> bool { panic!("bound resource drain outside startup fixture"); }
+        fn drain_resources(&mut self, slot: usize, pid: u64) -> bool {
+            // Stand in for BSP-only display and HDA release.
+            kernel_lock::assert_held(kernel_lock::BSP);
+            assert_eq!(self.table().entries[slot].pid, pid);
+            assert_eq!(DRAINS.fetch_add(1, Ordering::Relaxed), 0);
+            true
+        }
         fn before_reap(&mut self, _:usize, _:u64, _:bool) { panic!("bound reap outside startup fixture"); }
-        fn terminal_ready(&mut self, _:usize, _:u64, _:syscall::Outcome) { panic!("bound terminal publication outside startup fixture"); }
+        fn terminal_ready(&mut self, _: usize, _: u64, outcome: syscall::Outcome) {
+            kernel_lock::assert_held(kernel_lock::BSP);
+            assert_eq!(DRAINS.load(Ordering::Relaxed), 1);
+            assert_eq!(outcome, syscall::Outcome::Exited(3));
+        }
         fn spawn_aborted(&mut self, _:usize, _:u64) { panic!("bound spawn abort outside startup fixture"); }
+    }
+    #[allow(unused_variables, unused_unsafe)]
+    // DRAIN_ENTRY
+    pub fn ordinary_entry(slot: usize) {
+        unsafe { drain_process_resources(slot) };
     }
     // PROGRESS_BOUND_ENDS
     // DEADLINE
     // DRAIN_DEPARTURES
     // WAKE_SLEEPERS
     // STARTUP_DRAIN
+    pub fn check_overflow_timeout() {
+        assert_eq!(deadline(0), None);
+        assert_eq!(deadline(u64::MAX), Some(u64::MAX));
+        assert_eq!(deadline(u64::MAX - now()), Some(u64::MAX));
+        let timeout = deadline(u64::MAX);
+        {
+            let parent = &mut unsafe { table() }.entries[1];
+            parent.block_for_child(0, 0x1000, syscall::OUTCOME_BYTES);
+            parent.wake_at = timeout;
+        }
+        clock::TICKS.store(u64::MAX - 1, Ordering::Relaxed);
+        unsafe { wake_sleepers() };
+        assert_eq!(unsafe { table() }.entries[1].state, ProcessState::Waiting);
+        clock::TICKS.store(u64::MAX, Ordering::Relaxed);
+        unsafe { wake_sleepers() };
+        let parent = &unsafe { table() }.entries[1];
+        assert_eq!(parent.state, ProcessState::Runnable);
+        assert_eq!(parent.task.context[FRAME_RAX] as i64, ERROR_TIMEOUT);
+        assert_eq!(parent.wake_at, None);
+    }
 }
 fn wait_single() {
     // SINGLE_WAIT
@@ -300,6 +352,52 @@ fn main() {
     let case = std::env::args().nth(1).unwrap();
     kernel_lock::acquire();
     let t = unsafe { sched::table() };
+    if case == "ordinary-bsp" {
+        let slot = t.claim(0, 1).unwrap();
+        t.entries[slot].handles.insert(handle::Object::Diagnostics, handle::RIGHT_READ).unwrap();
+        kernel_lock::release();
+        cpu::CURRENT.store(1, Ordering::Relaxed);
+        kernel_lock::acquire();
+        sched::ordinary_entry(slot);
+        unsafe { sched::table() }.entries[slot].handles
+            .insert(handle::Object::DisplayPermit, handle::RIGHT_WRITE).unwrap();
+        let failure = std::panic::catch_unwind(|| sched::ordinary_entry(slot))
+            .expect_err("AP reached first resource effect with display authority");
+        assert_eq!(failure.downcast_ref::<&str>(), Some(&"AP drain with BSP authority"));
+        kernel_lock::release();
+        cpu::CURRENT.store(0, Ordering::Relaxed);
+        kernel_lock::acquire();
+        sched::ordinary_entry(slot);
+        println!("ordinary drain authority: PASS");
+        return;
+    }
+    if case == "bound-bsp" {
+        let slot = t.claim_with_binding(0, 1, u64::MAX - 1, process::SpawnBinding::ParentBoundV1).unwrap();
+        let pid = t.entries[slot].pid;
+        t.entries[slot].state = ProcessState::Runnable;
+        let claim = t.entries[slot].claim_cpu(1);
+        let outcome = syscall::Outcome::Exited(3);
+        assert!(t.begin_bound_end(pid, outcome, 200));
+        unsafe { sched::progress_bound_ends() };
+        assert_eq!(sched::DRAINS.load(Ordering::Relaxed), 0);
+        kernel_lock::release();
+        cpu::CURRENT.store(1, Ordering::Relaxed);
+        kernel_lock::acquire();
+        unsafe { sched::table() }.entries[slot].depart_cpu(claim);
+        unsafe { sched::progress_bound_ends() };
+        assert_eq!(sched::DRAINS.load(Ordering::Relaxed), 0);
+        let p = &unsafe { sched::table() }.entries[slot];
+        assert_eq!(p.pending_end.unwrap().phase, process::DrainPhase::Pending);
+        assert_eq!(p.outcome(), None);
+        kernel_lock::release();
+        cpu::CURRENT.store(0, Ordering::Relaxed);
+        kernel_lock::acquire();
+        unsafe { sched::progress_bound_ends(); sched::progress_bound_ends() };
+        assert_eq!(sched::DRAINS.load(Ordering::Relaxed), 1);
+        assert_eq!(unsafe { sched::table() }.entries[slot].outcome(), Some(outcome));
+        println!("bound retirement after AP departure: PASS");
+        return;
+    }
     let q = unsafe { modern_smp::queues() };
     // One AP, two actors. The even actor has already departed and retired;
     // the odd actor slept at tick100 at the end of its fourth round.
@@ -328,6 +426,12 @@ fn main() {
     assert_eq!(t.entries[1].wake_at, Some(102));
     match case.as_str() {
         "due" | "single" => {}
+        "overflow-timeout" => {
+            sched::check_overflow_timeout();
+            println!("child wait overflow timeout: PASS");
+            return;
+        }
+        "no-irq" => clock::NO_IRQ.store(true, Ordering::Relaxed),
         "not-due" => t.entries[1].wake_at = Some(200),
         "retired" => {
             let old = q.key(1).unwrap();
@@ -384,7 +488,7 @@ fn main() {
         assert_eq!(ap::IPIS.load(Ordering::Relaxed), 0);
         if matches!(
             case.as_str(),
-            "not-due" | "retired" | "stop-requested" | "owned"
+            "not-due" | "retired" | "stop-requested" | "owned" | "no-irq"
         ) {
             assert_eq!(
                 unsafe { sched::table() }.entries[1].state,

@@ -1,12 +1,12 @@
 #![feature(restricted_std)]
 //! The network qualification workload (`scripts/net-matrix.py`): a durable
-//! worker holding the NIC runs `absd-net` (smoltcp) as 10.0.2.15/24.
+//! worker holding the NIC runs `absd-netstack` as 10.0.2.15/24.
 //!
 //! Step 1, frames: ARP and ICMP echo are answered by the stack itself; the
 //! host harness talks to it over `-netdev dgram` with raw frames. Frames of
 //! the local experimental EtherType 0x88b5 are diverted to this program as
 //! control: `S` asks for the counters (answered with an 0x88b5 frame), `Q`
-//! ends the run.
+//! ends the run. `U` queues UDP across a close and immediate port reuse.
 //!
 //! Step 2, TCP behind QEMU's user network: port 7000 echoes every byte back
 //! (reading only as much as it can queue, so a client that does not read
@@ -21,7 +21,23 @@
 use std::io::Write;
 use std::process::ExitCode;
 
-use absd_net::{Config, Connection, NetError, NicLink, Stack};
+use absd_net::{
+    Link, NetError, NicLink,
+    datagram::{self, Service as Datagrams},
+    serve::{Host, Service},
+};
+use absd_netstack::{
+    TcpHandle as Connection,
+    adapter::{Config, NativeStack as Stack},
+};
+
+#[path = "netd_probe/frame_link.rs"]
+mod frame_link;
+const PEER_NETWORK: Config = Config {
+    address: [10, 0, 2, 15],
+    prefix_len: 24,
+    gateway: None,
+};
 
 const CONTROL_ETHERTYPE: u16 = 0x88b5;
 const ECHO_PORT: u16 = 7000;
@@ -32,7 +48,10 @@ const IDLE_MS: u64 = 90_000;
 const DEAD_NIC_MS: u64 = 2_000;
 
 fn mac_text(mac: [u8; 6]) -> String {
-    mac.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(":")
+    mac.iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join(":")
 }
 
 fn say(line: std::fmt::Arguments<'_>) {
@@ -67,17 +86,38 @@ fn main() -> ExitCode {
     }
 }
 
-fn frames(link: NicLink) -> Result<(), String> {
-    let config = Config {
-        gateway: None,
-        rx_buffer: 4096,
-        tx_buffer: 4096,
-        ..Config::qemu_user()
+// Do all of this before the next poll can transmit anything. Exercise
+// both unresolved and already-resolved neighbors on successive calls.
+fn udp_reuse<L: Link>(
+    stack: &mut Stack<L>,
+    live: &mut Vec<datagram::Endpoint>,
+) -> Result<(), datagram::Error> {
+    for endpoint in live.drain(..) {
+        stack.datagram_close(endpoint)?;
+    }
+    let peer = datagram::Address {
+        ip: [10, 0, 2, 2],
+        port: 7070,
     };
-    let mut stack = Stack::open(link, config).map_err(|error| format!("open {error:?}"))?;
-    stack.divert(Some(CONTROL_ETHERTYPE));
-    let mac = stack.mac();
-    let mut link_up = stack.link_up();
+    let grant = |local_port| datagram::Grant { local_port, peer };
+    let old = stack.datagram_bind(grant(7002))?;
+    let independent = stack.datagram_bind(grant(7003))?;
+    stack.datagram_send(old, peer, b"retired")?;
+    stack.datagram_send(independent, peer, b"independent")?;
+    stack.datagram_close(old)?;
+    let replacement = stack.datagram_bind(grant(7002))?;
+    stack.datagram_send(replacement, peer, b"replacement")?;
+    live.extend([independent, replacement]);
+    Ok(())
+}
+
+fn frames(link: NicLink) -> Result<(), String> {
+    let config = PEER_NETWORK;
+    let mut stack = Stack::open(frame_link::FrameLink::new(link), config)
+        .map_err(|error| format!("open {error:?}"))?;
+    let mac = stack.link().mac();
+    let mut link_up = stack.link().link_up();
+    let mut live = Vec::new();
     say(format_args!(
         "NETD FRAMES READY mac={} ip=10.0.2.15/24 link={}",
         mac_text(mac),
@@ -87,16 +127,17 @@ fn frames(link: NicLink) -> Result<(), String> {
     loop {
         stack.poll();
         // Opened with the link down: report the carrier once, when it comes.
-        if !link_up && stack.link_up() {
+        if !link_up && stack.link().link_up() {
             link_up = true;
             say(format_args!("NETD LINK UP"));
         }
-        while let Some(frame) = stack.raw_receive() {
+        while let Some(frame) = stack.link().take() {
             last_heard = absd_runtime::boot_millis();
             if frame.len() < 15 {
                 continue;
             }
             match frame[14] {
+                b'U' => udp_reuse(&mut stack, &mut live).map_err(|e| format!("UDP reuse {e:?}"))?,
                 b'S' => {
                     let stats = stack.stats();
                     let mut reply = Vec::with_capacity(60);
@@ -104,19 +145,40 @@ fn frames(link: NicLink) -> Result<(), String> {
                     reply.extend_from_slice(&mac);
                     reply.extend_from_slice(&CONTROL_ETHERTYPE.to_be_bytes());
                     reply.push(b's');
-                    for word in [stats.rx_frames, stats.tx_frames, stats.link_errors, stats.raw_frames] {
+                    for word in [
+                        stats.rx_frames + stack.link().received.get(),
+                        stats.tx_frames + stack.link().sent.get(),
+                        stats.link_errors,
+                        stack.link().received.get(),
+                    ] {
                         reply.extend_from_slice(&word.to_le_bytes());
                     }
                     reply.resize(60, 0);
-                    stack.raw_send(&reply).map_err(|error| format!("stats reply {error:?}"))?;
+                    stack
+                        .link()
+                        .reply(&reply)
+                        .map_err(|error| format!("stats reply {error:?}"))?;
                 }
                 b'Q' => {
+                    for endpoint in live.drain(..) {
+                        stack
+                            .datagram_close(endpoint)
+                            .map_err(|e| format!("UDP close {e:?}"))?;
+                    }
                     let stats = stack.stats();
                     say(format_args!(
-                        "NETD FRAMES DONE rx_frames={} tx_frames={} link_errors={} raw_frames={} raw_dropped={}",
-                        stats.rx_frames, stats.tx_frames, stats.link_errors, stats.raw_frames, stats.raw_dropped
+                        "NETD FRAMES DONE rx_frames={} tx_frames={} link_errors={} raw_frames={} raw_replied={}",
+                        stats.rx_frames + stack.link().received.get(),
+                        stats.tx_frames + stack.link().sent.get(),
+                        stats.link_errors,
+                        stack.link().received.get(),
+                        stack.link().sent.get()
                     ));
-                    return if stats.link_errors == 0 { Ok(()) } else { Err("link errors".into()) };
+                    return if stats.link_errors == 0 {
+                        Ok(())
+                    } else {
+                        Err("link errors".into())
+                    };
                 }
                 _ => {}
             }
@@ -136,15 +198,12 @@ fn frames(link: NicLink) -> Result<(), String> {
 /// refuses both a spin and a loop that stalls, with the failure counted
 /// and the device reported disabled.
 fn dead_nic(link: NicLink) -> Result<(), String> {
-    let config = Config {
-        gateway: None,
-        ..Config::qemu_user()
-    };
+    let config = PEER_NETWORK;
     let mut stack = Stack::open(link, config).map_err(|error| format!("open {error:?}"))?;
     say(format_args!(
         "NETD DEAD NIC READY link={} disabled={}",
-        if stack.link_up() { "up" } else { "down" },
-        if stack.disabled() { "yes" } else { "no" }
+        if stack.link().link_up() { "up" } else { "down" },
+        if stack.link().disabled() { "yes" } else { "no" }
     ));
     let start = absd_runtime::boot_millis();
     let mut passes = 0u64;
@@ -158,7 +217,7 @@ fn dead_nic(link: NicLink) -> Result<(), String> {
     }
     let elapsed = absd_runtime::boot_millis().saturating_sub(start);
     let stats = stack.stats();
-    let disabled = stack.disabled();
+    let disabled = stack.link().disabled();
     say(format_args!(
         "NETD DEAD NIC DONE passes={passes} ms={elapsed} link_errors={} last_error={} disabled={}",
         stats.link_errors,
@@ -208,16 +267,36 @@ struct Counters {
     largest_echo: u64,
 }
 
+// No outgoing connections. Every accepted handle is tracked in echo/control
+// lists until closed. Retain closing connections until FIN completion or
+// reset, excluding TIME-WAIT as in the worker socket census.
+fn released(stack: &Stack<NicLink>, owned: usize) -> u64 {
+    stack
+        .tcp_counters()
+        .accepted
+        .checked_sub((owned + stack.closing_count()) as u64)
+        .expect("more retained connections than accepts")
+}
+
 fn tcp(link: NicLink) -> Result<(), String> {
-    let mut stack =
-        Stack::open(link, Config::qemu_user()).map_err(|error| format!("open {error:?}"))?;
-    let echo_listener = stack.listen(ECHO_PORT, 2).map_err(|error| format!("listen {error:?}"))?;
-    let control_listener =
-        stack.listen(CONTROL_PORT, 1).map_err(|error| format!("listen {error:?}"))?;
+    let mut stack = Stack::open(
+        link,
+        Config {
+            gateway: Some([10, 0, 2, 2]),
+            ..PEER_NETWORK
+        },
+    )
+    .map_err(|error| format!("open {error:?}"))?;
+    let echo_listener = stack
+        .listen(ECHO_PORT, 2)
+        .map_err(|error| format!("listen {error:?}"))?;
+    let control_listener = stack
+        .listen(CONTROL_PORT, 1)
+        .map_err(|error| format!("listen {error:?}"))?;
     let listening_sockets = stack.socket_count();
     say(format_args!(
         "NETD TCP READY mac={} ip=10.0.2.15/24 gateway=10.0.2.2 echo={ECHO_PORT} control={CONTROL_PORT} sockets={listening_sockets}",
-        mac_text(stack.mac())
+        mac_text(stack.link().mac())
     ));
     let mut echoes: Vec<Echo> = Vec::new();
     let mut controls: Vec<Control> = Vec::new();
@@ -231,11 +310,17 @@ fn tcp(link: NicLink) -> Result<(), String> {
         }
         while let Some(connection) = stack.accept(echo_listener) {
             counters.echo_accepted += 1;
-            echoes.push(Echo { connection, bytes: 0 });
+            echoes.push(Echo {
+                connection,
+                bytes: 0,
+            });
         }
         while let Some(connection) = stack.accept(control_listener) {
             counters.control_accepted += 1;
-            controls.push(Control { connection, state: ControlState::Command(Vec::new()) });
+            controls.push(Control {
+                connection,
+                state: ControlState::Command(Vec::new()),
+            });
         }
         echoes.retain_mut(|echo| match serve_echo(&mut stack, echo, &mut buffer) {
             Ok(true) => true,
@@ -254,11 +339,12 @@ fn tcp(link: NicLink) -> Result<(), String> {
         let live_bytes: u64 = echoes.iter().map(|echo| echo.bytes).sum();
         let mut index = 0;
         while index < controls.len() {
+            let control_count = controls.len();
             let keep = serve_control(
                 &mut stack,
                 &mut controls[index],
                 &counters,
-                (echoes.len(), live_bytes),
+                (echoes.len(), control_count, live_bytes),
                 &mut quitting,
             );
             if keep {
@@ -277,15 +363,16 @@ fn tcp(link: NicLink) -> Result<(), String> {
             }
             let stats = stack.stats();
             say(format_args!(
-                "NETD TCP DONE echo_accepted={} echo_finished={} echo_reset={} echo_bytes={} largest_echo={} control={} released={} resets={} sockets={} listening={} heap_pages={} link_errors={}",
+                "NETD TCP DONE echo_accepted={} echo_finished={} echo_reset={} echo_bytes={} largest_echo={} control={} released={} resets_in={} resets_out={} sockets={} listening={} heap_pages={} link_errors={}",
                 counters.echo_accepted,
                 counters.echo_finished,
                 counters.echo_reset,
                 counters.echo_bytes,
                 counters.largest_echo,
                 counters.control_accepted,
-                stats.released,
-                stats.reset,
+                released(&stack, 0),
+                stack.tcp_counters().resets_in,
+                stack.tcp_counters().resets_out,
                 stack.socket_count(),
                 listening_sockets,
                 absd_runtime::heap_mapped_pages(),
@@ -306,7 +393,11 @@ fn tcp(link: NicLink) -> Result<(), String> {
 
 /// Moves what arrived back out, never more than the send buffer has room
 /// for. `Ok(false)` once the peer finished and the connection was closed.
-fn serve_echo(stack: &mut Stack<NicLink>, echo: &mut Echo, buffer: &mut [u8]) -> Result<bool, NetError> {
+fn serve_echo(
+    stack: &mut Stack<NicLink>,
+    echo: &mut Echo,
+    buffer: &mut [u8],
+) -> Result<bool, NetError> {
     loop {
         let room = stack.send_room(echo.connection)?.min(buffer.len());
         if room == 0 {
@@ -335,7 +426,7 @@ fn serve_control(
     stack: &mut Stack<NicLink>,
     control: &mut Control,
     counters: &Counters,
-    (active, live_bytes): (usize, u64),
+    (active, controls, live_bytes): (usize, usize, u64),
     quitting: &mut bool,
 ) -> bool {
     let connection = control.connection;
@@ -362,15 +453,16 @@ fn serve_control(
                 ["STATS"] => {
                     let stats = stack.stats();
                     let reply = format!(
-                        "STATS echo_accepted={} echo_finished={} echo_reset={} echo_bytes={} active={} live_bytes={live_bytes} sockets={} released={} resets={} heap_pages={} rx_frames={} tx_frames={} link_errors={}\n",
+                        "STATS echo_accepted={} echo_finished={} echo_reset={} echo_bytes={} active={} live_bytes={live_bytes} sockets={} released={} resets_in={} resets_out={} heap_pages={} rx_frames={} tx_frames={} link_errors={}\n",
                         counters.echo_accepted,
                         counters.echo_finished,
                         counters.echo_reset,
                         counters.echo_bytes,
                         active,
                         stack.socket_count(),
-                        stats.released,
-                        stats.reset,
+                        released(stack, active + controls),
+                        stack.tcp_counters().resets_in,
+                        stack.tcp_counters().resets_out,
                         absd_runtime::heap_mapped_pages(),
                         stats.rx_frames,
                         stats.tx_frames,
@@ -393,7 +485,10 @@ fn serve_control(
                 ["SPAWN"] => {
                     // A brokered child while this process holds the NIC:
                     // the SSH server's shape. It runs to completion here.
-                    let reply = match std::process::Command::new("broker-echo").args(["0", "net"]).output() {
+                    let reply = match std::process::Command::new("broker-echo")
+                        .args(["0", "net"])
+                        .output()
+                    {
                         Ok(output) => format!(
                             "SPAWNED status={} stderr={}\n",
                             output.status.code().unwrap_or(-1),
@@ -422,7 +517,10 @@ fn serve_control(
             loop {
                 let room = match stack.send_room(connection) {
                     Ok(room) => room,
-                    Err(_) => return false,
+                    Err(_) => {
+                        let _ = stack.close(connection);
+                        return false;
+                    }
                 };
                 let count = room.min(chunk.len()).min((*total - *sent) as usize);
                 if count == 0 {

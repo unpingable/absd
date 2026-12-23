@@ -13,7 +13,7 @@ SQL_FLAGS := -O2 -DSQLITE_OS_UNIX=1 -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXT
   -DSQLITE_ENABLE_LOCKING_STYLE=0 -DSQLITE_OMIT_WAL -DSQLITE_MAX_MMAP_SIZE=0 \
   -DSQLITE_TEMP_STORE=3 -D_GNU_SOURCE
 SQL_O := $(OBJ)/absd/sqlite
-# Apply the clock refusal adaptation in owned output, never the staged tree.
+# Apply the clock and entropy refusal adaptation in owned output, never the staged tree.
 $(SQL_O)/sqlite3.c: $(SQL_A)/sqlite3.c $(ROOT)/patches/sqlite-3.54.0-clock.patch
 	@mkdir -p $(dir $@)
 	patch --batch --fuzz=0 -o $@.tmp $< < $(ROOT)/patches/sqlite-3.54.0-clock.patch
@@ -42,3 +42,11 @@ $(BIN_LINUX)/speedtest1: $(OBJ)/linux/sqlite3.o $(SQLT_L)/speedtest1.c
 	$(CC_LINUX) $(PREFIX_MAP) $(SQL_FLAGS) -I$(SQL_L) -o $@ $^ -lm
 PRODUCTS += sqlite3
 PRODUCTS += speedtest1
+
+# Explicit private service targets. Not part of the shell/speedtest inventory.
+$(SQL_O)/notebook-a.o $(SQL_O)/notebook-b.o: $(ROOT)/cports/build/notebook.c
+	@mkdir -p $(dir $@)
+	$(CC_ABSD) -c $(PREFIX_MAP) $(SQL_FLAGS) -DNOTEBOOK_B=$(if $(filter notebook-b.o,$(@F)),1,0) -I$(SQL_A) -o $@ $<
+$(BIN_ABSD)/notebook-a $(BIN_ABSD)/notebook-b: $(BIN_ABSD)/%: $(SQL_O)/sqlite3.o $(SQL_O)/%.o $(POSIX_A) | $(BIN_ABSD)
+	$(CC_ABSD) -o $@ $^
+	printf '%s\n' $(SQL_O)/sqlite3.o $(SQL_O)/$*.o > $(OBJ)/absd/$*.objs

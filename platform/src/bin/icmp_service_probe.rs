@@ -5,7 +5,8 @@ use absd_net::datagram::{
     self as d,
     channel::{Channel, KernelPipe},
 };
-use absd_net::{Config, NicLink, Stack};
+use absd_net::{Config, NicLink, serve::Host};
+use absd_netstack::adapter::NativeStack as Stack;
 use absd_runtime::{
     RIGHT_READ, RIGHT_WRITE,
     process::{SPAWN_NO_SPAWN, spawn_image_raw},
@@ -146,7 +147,7 @@ fn spawn(stack: &mut Stack<NicLink>, index: u16) -> Result<Client, String> {
 fn run() -> Result<(), String> {
     absd_runtime::link_anchor();
     let link = NicLink::from_startup().map_err(|e| format!("NIC {e:?}"))?;
-    let mut stack = Stack::open(link, Config::qemu_user()).map_err(|e| format!("stack {e:?}"))?;
+    let mut stack = Stack::open_net(link, Config::qemu_user()).map_err(|e| format!("stack {e:?}"))?;
     let mut clients = vec![spawn(&mut stack, 0)?, spawn(&mut stack, 1)?];
     println!("ICMP SERVICE READY clients=2 dns=42150 udp=42151");
     let start = absd_runtime::boot_millis();
@@ -203,7 +204,7 @@ fn run() -> Result<(), String> {
     }
     stack.datagram_fence();
     stack.poll();
-    if stack.socket_count() != 0 {
+    if stack.socket_count() != 0 || stack.endpoint_count() != 0 || stack.engine().udp_open_count() != 0 {
         return Err("sockets retained".into());
     }
     println!("ICMP SERVICE DONE dns=1 udp=1 sockets=0");

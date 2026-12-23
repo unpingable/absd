@@ -1,5 +1,10 @@
 # Delegated native IPv4 TCP MTU refusal
 
+> Historical smoltcp experiment. Use platform revision
+> `b485456eecf54e082aac228af7ef05def2fc95ca` for the complete probe sources,
+> fixtures and commands below. Current [native TCP](NATIVE-NETSTACK-DIFFERENCES.md)
+> resends smaller segments on the same connection.
+
 This source-only fixture closes the LocalPipe-only consumer gap in existing
 absd-coord #34 and reuses the bounded
 parent/child capability construction from

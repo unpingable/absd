@@ -41,12 +41,15 @@ class Sources(unittest.TestCase):
         self.assertIn(f"pub const STATUS_REFUSED: i32 = {v.STATUS_REFUSED};", shell)
 
     def test_child_row_matches_sshd_format(self):
-        absd = (REPO / "ssh" / "src" / "absd.rs").read_text()
+        absd = (REPO / "served" / "src" / "absd.rs").read_text()
+        # The tag is the image selection's; an SSH build prints `SSH`.
+        presentation = (REPO / "served-core" / "src" / "presentation.rs").read_text()
+        self.assertIn('#[cfg(not(feature = "no-ssh"))]\npub const TAG: &str = "SSH";', presentation)
         self.assertIn('"SSH SESSION CHILD pid={} spawn_right={spawn_right} argv0={} fs_mode=accounted spares=[] '
                       'spawn_source={spawn_source} control={}"', absd)
 
     def test_cancel_rows_match_sshd_formats(self):
-        owner = (REPO / "ssh" / "src" / "start_owner.rs").read_text()
+        owner = (REPO / "served-core" / "src" / "start_owner.rs").read_text()
         for text in ('"SSH SESSION START QUEUED id={id} ahead={ahead}"', '"SSH SESSION START DEQUEUED id={}"',
                      '"SSH SESSION START SETTLED id={id} outcome={word}{detail}"'):
             self.assertIn(text, owner)

@@ -2,16 +2,16 @@
 """Prepare/run one serial #143 OVMF sequence, regular-file disks only.
 
 A pilot artifact (policy whole-disk-blank-only) runs the eight-boot blank-disk
-sequence. A served artifact (policy consent-bound-overwrite, Igner install plan
-S5) runs the Igner sequence: the containment boot word set, inspect with an
+sequence. A served artifact (policy consent-bound-overwrite, hardware install plan
+S5) runs the hardware sequence: the containment boot word set, inspect with an
 independently recomputed token, stale and wrong tokens, the overwrite of a disk
-holding the old Igner install's layout, then two served cold boots of the
+holding the old hardware install's layout, then two served cold boots of the
 installed disk that reach sshd and round-trip files over SSH across an orderly
 shutdown.
 
 Default is offline preparation, with exact QEMU argv saved to COMMANDS.json.
---execute requires the steward's independent apparatus review and host admission.
-This tool never runs QEMU on crow. A fresh --work is required for each attempt.
+This snapshot provides offline preparation only. Guest execution is disabled.
+Use an admitted guest host and a fresh --work for each attempt.
 """
 import argparse
 import ctypes
@@ -29,12 +29,13 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import native_installer as builder
+import negcap as nc
 import install_disk as layout
 import media
 import absd_image
 import absd_fs
 from served_ram import served_qemu
-import native_installer_igner as igner
+import native_installer_e2e_overwrite as overwrite
 
 
 def exit_status(code):
@@ -122,23 +123,34 @@ def verify_artifact(root, expected_plan_sha256):
     return plan
 
 
-def command(qemu, code, vars_file, image, serial, iso=None, other=None, log=None, trace=None):
-    argv = served_qemu([qemu, '-machine', 'pc,accel=kvm', '-cpu', 'max,vendor=GenuineIntel,+rdrand',
+def command(qemu, code, vars_file, image, serial, iso=None, other=None, log=None, trace=None, *, negcap=False):
+    # q35 already has one AHCI controller. Keep installation media off
+    # its ports so the single-link control still exercises real admission.
+    controller = [] if negcap else ['-device', 'ich9-ahci,id=sata']
+    bus = 'ide' if negcap else 'sata'
+    argv = served_qemu([qemu, '-M' if negcap else '-machine',
+            nc.MACHINE if negcap else 'pc,accel=kvm',
+            *(['-accel', 'kvm'] if negcap else []),
+            '-cpu', nc.CPU if negcap else 'max,vendor=GenuineIntel,+rdrand',
             '-smp', '1', '-m', '512', '-nic', 'none', '-display', 'none', '-monitor', 'none',
             '-serial', 'file:'+str(log), '-no-reboot', '-no-shutdown',
             '-trace', 'ide_bus_exec_cmd', '-trace', 'serial_write', '-D', str(trace),
             '-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04',
             '-drive', f'if=pflash,format=raw,readonly=on,file={code}',
             '-drive', f'if=pflash,format=raw,file={vars_file}',
-            '-device', 'ich9-ahci,id=sata',
+            *controller,
             '-drive', f'if=none,id=target,format=raw,file={image}',
-            '-device', f'ide-hd,drive=target,bus=sata.0,serial={serial},bootindex=1'])
+            '-device', f'ide-hd,drive=target,bus={bus}.0,serial={serial},bootindex=1'])
     if iso is not None:
-        argv += ['-drive', f'if=none,id=install-media,media=cdrom,format=raw,readonly=on,file={iso}',
-                 '-device', 'ide-cd,drive=install-media,bus=ide.0,bootindex=0']
+        argv += ['-drive', f'if=none,id=install-media,media=cdrom,format=raw,readonly=on,file={iso}']
+        if negcap:
+            argv += ['-device', 'qemu-xhci,id=mediausb,addr=08.0',
+                     '-device', 'usb-storage,bus=mediausb.0,drive=install-media,bootindex=0']
+        else:
+            argv += ['-device', 'ide-cd,drive=install-media,bus=ide.0,bootindex=0']
     if other is not None:
         argv += ['-drive', f'if=none,id=other,format=raw,file={other}',
-                 '-device', f'ide-hd,drive=other,bus=sata.1,serial={serial}']
+                 '-device', f'ide-hd,drive=other,bus={bus}.1,serial={serial}']
     return argv
 
 
@@ -244,13 +256,18 @@ def inspect_state(image):
 def prepare(args):
     artifact = pathlib.Path(args.artifact).resolve()
     plan = verify_artifact(artifact, args.expected_plan_sha256)
+    negative = plan.get('negcap', False)
+    if negative and (negative is not True or plan['policy'] != 'whole-disk-blank-only'
+                     or plan['sectors'] != (3 << 30)//512
+                     or nc.DISK_WORDS not in plan['installed_kernel_line']):
+        raise layout.Refused('invalid negcap pilot')
+    if args.execute:
+        raise layout.Refused("private guest execution unavailable in the source snapshot")
     work = pathlib.Path(args.work).resolve()
     work.mkdir()
     if ',' in str(work) or ',' in str(artifact): raise layout.Refused('QEMU path contains comma')
     code, vars_source = pathlib.Path(args.ovmf_code).resolve(), pathlib.Path(args.ovmf_vars).resolve()
     if not code.is_file() or not vars_source.is_file(): raise layout.Refused('OVMF files missing')
-    if args.execute and socket.gethostname().split('.')[0] == 'crow':
-        raise layout.Refused('no ABSD QEMU on crow; steward must use an admitted guest host')
     version = qemu_version(args.qemu) if args.execute else None
     if args.execute:
         for path in ('/', str(work)):
@@ -260,18 +277,25 @@ def prepare(args):
     if not layout.SERIAL.fullmatch(serial) or not layout.MIN_SECTORS <= sectors <= (512<<30)//512:
         raise layout.Refused('invalid disk identity')
     if plan.get('policy') == 'consent-bound-overwrite':
-        return igner.run(args, artifact, plan, work, code, vars_source, version)
+        return overwrite.run(args, artifact, plan, work, code, vars_source, version)
     blank = work/'target.img'; wrong = work/'wrong.img'; other = work/'other.img'; nonempty = work/'nonempty.img'
     for image in (blank, wrong, other, nonempty):
         with image.open('xb') as f: f.truncate(sectors*512)
     with nonempty.open('r+b') as f: f.seek(layout.ABSD_FIRST*512+7); f.write(b'PREEXISTING')
-    builder.iso(artifact/'installer.elf', work/'commit.iso', builder.config(serial, int(plan['payload_crc32'],16), True, plan), work/'commit-media', plan, artifact/'payload.bin')
+    commit_plan = dict(plan, negcap_ahci=nc.DISK_AHCI) if negative and 'negcap_ahci' not in plan else plan
+    builder.iso(artifact/'installer.elf', work/'commit.iso',
+                builder.config(serial, int(plan['payload_crc32'], 16), True, plan, negcap=negative),
+                work/'commit-media', commit_plan, artifact/'payload.bin', mode='pilot-commit')
     cases = install_cases(artifact, work, serial)
     commands = []
     for name, image, selected, iso, extra, expected, status in cases:
         vars_file = work/(name+'.vars.fd'); shutil.copyfile(vars_source, vars_file)
         argv = command(args.qemu, code, vars_file, image, selected, iso, extra,
-                       work/(name+'.serial.log'), work/(name+'.trace'))
+                       work/(name+'.serial.log'), work/(name+'.trace'), negcap=negative)
+        if negative:
+            qmp = work/(name+'.qmp')
+            argv += ['-qmp', f'unix:{qmp},server=on,wait=off']
+            argv = nc.lease(name, plan['kernel_source'], work, qmp, argv, image)
         commands.append({'case':name, 'argv':argv, 'expected':expected, 'exit':status})
     (work/'COMMANDS.json').write_text(json.dumps(commands, indent=2)+'\n')
     (work/'APPARATUS.json').write_text(json.dumps({'script_sha256':media.sha(__file__),
@@ -300,10 +324,17 @@ def prepare(args):
             watched = (blank, wrong, other, nonempty) if name in ('inspect','wrong','ambiguous','nonempty','repeat') else ()
             before = {str(p):layout_digest(p) for p in watched}
             with (work/(name+'.qemu.log')).open('xb') as log:
-                result = run_qemu(case['argv'], log)
+                if negative:
+                    result = run_qemu(case['argv'], log, timeout=340)
+                else:
+                    result = run_qemu(case['argv'], log)
             entry['actual_exit'] = result.returncode
             save_receipt()  # preserve the observed exit even if a later check fails
-            check_case_output(case, result.returncode, (work/(name+'.serial.log')).read_bytes())
+            raw = (work/(name+'.serial.log')).read_bytes()
+            if negative:
+                nc.clean((work/(name+'.qemu.log')).read_bytes())
+                nc.check_disk(raw, case['expected'])
+            check_case_output(case, result.returncode, raw)
             def unchanged():
                 after = {path:layout_digest(pathlib.Path(path)) for path in before}
                 if before != after: raise layout.Refused(name+' changed refused target')

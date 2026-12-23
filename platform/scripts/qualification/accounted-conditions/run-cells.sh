@@ -1,5 +1,5 @@
 #!/bin/bash
-# Gojira container route job for the accounted-default condition 4/5 cells.
+# Admitted container route job for the accounted-default condition 4/5 cells.
 #
 #   absd-run [--kvm] $J -- bash $J/platform/scripts/qualification/accounted-conditions/run-cells.sh build|skip CELLS|all EV
 #
@@ -7,7 +7,7 @@
 # the platform's ABSD_UTILS_COMMIT (scripts/inputs.sh). Steps: the platform's
 # prepare-and-build (unless `skip`); the reviewed test-only probe built in a
 # separate clone with only `--bin spawn_guidance` added (the accepted recipe
-# of crow-native-authority-diagnostic-build-01), never in the tree the image
+# of development-host-native-authority-diagnostic-build-01), never in the tree the image
 # is built from; then drive.py on one served boot in the default profile.
 # ABSD_COND_QEMU overrides the QEMU line (default TCG, which widens the queue
 # window the queued-cancel cell needs). Evidence: $J/EV (summary, logs, raw);
@@ -21,7 +21,7 @@ P=$J/platform; S=$J/$EV; Q=scripts/qualification/accounted-conditions
 mkdir "$S"; SUM=$S/summary
 export ABSD_RUST_TOOLCHAIN=$(dirname "$(dirname "$(rustup which --toolchain 1.95.0 rustc)")")
 export ABSD_KERNEL_COMMIT=$(git -C "$J/kernel" rev-parse HEAD) ABSD_UTILS_SOURCE=$J/absd-utils
-export ABSD_PROFILE=core ABSD_INCREMENTAL=0 ABSD_HTTPS_DOCUMENT=0 ABSD_NATIVE_PCM_EXPERIMENT=0 ABSD_RELEASE_ID=dev
+export ABSD_PROFILE=core ABSD_INCREMENTAL=0 ABSD_HTTPS_DOCUMENT=0 ABSD_RELEASE_ID=dev
 export ABSD_OPERATOR_CPUS=1 ABSD_GUEST_RAM=2G PYTHONDONTWRITEBYTECODE=1
 export CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=8 MAKEFLAGS=-j8 CARGO_NET_OFFLINE=true
 unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_TARGET_DIR ABSD_FSD_ACCOUNTED \

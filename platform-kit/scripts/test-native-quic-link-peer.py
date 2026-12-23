@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Q24 actual peer/socket and complete wire controls, authored only on Crow.
+"""Q24 actual peer/socket and complete wire controls, authored only on development-host.
 
 Run on the owned test VM with the exact public peer closure. Synthetic valid
 Initial headers and callback receipts exercise fixture state/custody only;

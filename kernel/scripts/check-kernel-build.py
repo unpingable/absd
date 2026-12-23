@@ -65,6 +65,14 @@ def check_profile(work, profile, features):
         need(any(load['flags'] & 1
                  and load['virtual_address'] <= entry < load['virtual_address'] + load['file_bytes']
                  for load in elf_id['loads']), 'ELF entry is outside the executable file-backed loads')
+        symbols = command(['nm', '--defined-only', '--demangle', executable])
+        data = executable.read_bytes()
+        probe_symbol = bool(re.search(rb'\b(?:exhaustion_test|spawn_probe)\b', symbols))
+        probe_marker = any(b'SPAWN EXHAUSTION' in data[load['offset']:load['offset'] + load['file_bytes']]
+                           for load in elf_id['loads'])
+        need(symbols and not (probe_symbol or probe_marker),
+             f'{profile}: spawn exhaustion probe exclusion failed '
+             f'(symbols available={bool(symbols)}, probe symbol={probe_symbol}, loaded marker={probe_marker})')
         notes = command(['readelf', '--notes', '--wide', executable]).decode()
         build_ids = re.findall(r'\bNT_GNU_BUILD_ID\b[^\n]*\bBuild ID: ([0-9a-f]+)[ \t]*$',
                                notes, re.MULTILINE)

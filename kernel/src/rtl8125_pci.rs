@@ -106,18 +106,23 @@ pub fn admit(mut read: impl FnMut(u8) -> u32) -> Result<Admitted, Refusal> {
 pub struct Envelope {
     /// CPUID.1:ECX bit 31, "hypervisor present".
     hypervisor: bool,
+    /// The boot line asked for the virtual development profile (`dev-vm`).
+    /// Owner 2026-12-03: the hypervisor bit must not silently authorize
+    /// otherwise prohibited DMA, so the bit and its signature are a witness
+    /// only when the operator also asked for the profile (review R2-B1).
+    dev_vm: bool,
     /// CPUID 0x40000000 EBX, ECX, EDX: the hypervisor's vendor signature.
     vendor: [u8; 12],
-    /// Configuration dword 0 of 00:00.0 (device << 16 | vendor).
+    /// Configuration dword 0 of the unique host bridge (device << 16 | vendor).
     host_bridge: u32,
 }
 
 impl Envelope {
     /// CPUID leaf 1 ECX[31] and, when set, leaf 4000_0000h's signature, read
-    /// here; `host_bridge` is 00:00.0's configuration dword 0 (the caller
+    /// here; `host_bridge` is the host bridge's configuration dword 0 (the caller
     /// reads PCI configuration space). Non-x86_64 builds report no
     /// hypervisor.
-    pub fn probe(host_bridge: u32) -> Envelope {
+    pub fn probe(host_bridge: u32, dev_vm: bool) -> Envelope {
         #[cfg(target_arch = "x86_64")]
         let (hypervisor, vendor) = {
             use core::arch::x86_64::__cpuid;
@@ -135,18 +140,29 @@ impl Envelope {
         let (hypervisor, vendor) = (false, [0u8; 12]);
         Envelope {
             hypervisor,
+            dev_vm,
             vendor,
             host_bridge,
         }
     }
 
-    /// A hand-built envelope, for host tests only.
+    /// A hand-built envelope with `dev-vm` given, for host tests only.
     #[cfg(test)]
     pub(crate) fn for_test(hypervisor: bool, vendor: [u8; 12], host_bridge: u32) -> Envelope {
         Envelope {
             hypervisor,
+            dev_vm: true,
             vendor,
             host_bridge,
+        }
+    }
+
+    /// The same envelope on a boot line without `dev-vm`, for host tests.
+    #[cfg(test)]
+    pub(crate) fn without_dev_vm(self) -> Envelope {
+        Envelope {
+            dev_vm: false,
+            ..self
         }
     }
 
@@ -169,6 +185,9 @@ pub enum Uncontained {
     /// No hypervisor: a physical boot that is not a `dma-contain` boot, so
     /// ABSD programs no IOMMU here (#111: no ABSD-uncontained physical DMA).
     NoHypervisor,
+    /// The hypervisor bit without `dev-vm` on the boot line: the bit alone
+    /// authorizes nothing (owner 2026-12-03; review R2-B1).
+    NoDevelopmentProfile,
     /// A hypervisor other than KVM.
     Vendor([u8; 12]),
     /// A host bridge other than QEMU q35's MCH (8086:29c0).
@@ -281,23 +300,27 @@ pub fn ordering(device_control: u16) -> Result<(), Uncontained> {
 
 /// KVM's CPUID signature.
 pub const KVM_SIGNATURE: [u8; 12] = *b"KVMKVMKVM\0\0\0";
-/// QEMU q35 MCH, as larry's `absd-vfio-guest` (`-machine q35`) presents it.
+/// QEMU q35 MCH, as a VFIO guest (`-machine q35`) presents it.
 pub const Q35_HOST_BRIDGE: u32 = 0x29c0_8086;
 
 /// Outside a `dma-contain` boot (there `arm_contained` arms instead), the
-/// only envelope for bus mastering: a KVM guest on QEMU q35, larry's. This
+/// only envelope for bus mastering: a KVM guest on QEMU q35. This
 /// checks that the expected compatibility signals of such a VM are
 /// observed; it does not authenticate the hypervisor (a hostile or emulated
 /// platform can present the same signals). It does not, and cannot from
 /// inside the guest, check that the host's IOMMU actually confines the
 /// passed-through function; that remains the declared external
-/// precondition, and the evidence label is larry-vfio. There is no option
+/// precondition, and the evidence label is VFIO. There is no option
 /// that skips this check. On success it returns the [`VmEnvelopeObserved`]
 /// `dma::arm_in_vm` requires for `dma_policy::RTL8125`; nothing else makes
 /// one.
 pub fn containment(envelope: &Envelope) -> Result<VmEnvelopeObserved, Uncontained> {
     if !envelope.hypervisor {
         return Err(Uncontained::NoHypervisor);
+    }
+    // Mutant: the hypervisor bit (and signature) alone is the witness.
+    if !envelope.dev_vm && !cfg!(absd_mutant_bind_witness_without_profile) {
+        return Err(Uncontained::NoDevelopmentProfile);
     }
     if envelope.vendor != KVM_SIGNATURE {
         return Err(Uncontained::Vendor(envelope.vendor));
@@ -314,6 +337,7 @@ mod tests {
     fn only_a_kvm_guest_on_q35_is_inside_the_envelope() {
         let inside = Envelope {
             hypervisor: true,
+            dev_vm: true,
             vendor: *b"KVMKVMKVM\0\0\0",
             host_bridge: 0x29c0_8086,
         };
@@ -325,6 +349,14 @@ mod tests {
                 ..inside
             }),
             Err(Uncontained::NoHypervisor)
+        );
+        // The bit and KVM on q35 without `dev-vm`: no witness (R2-B1).
+        assert_eq!(
+            containment(&Envelope {
+                dev_vm: false,
+                ..inside
+            }),
+            Err(Uncontained::NoDevelopmentProfile)
         );
         // Other hypervisors and machines are outside the declared envelope.
         for vendor in [*b"TCGTCGTCGTCG", *b"Microsoft Hv", [0; 12]] {
@@ -346,7 +378,7 @@ mod tests {
 
     use super::*;
 
-    /// larry's 02:00.0 as OVMF hands it to the guest: I/O BAR0, 64-bit
+    /// the observed PCI function as OVMF hands it to the guest: I/O BAR0, 64-bit
     /// BAR2 at 0x3800_0000_0000, bus mastering on; PM, MSI, PCIe, MSI-X.
     fn config() -> [u32; 64] {
         let mut c = [0; 64];
@@ -466,7 +498,7 @@ mod tests {
             let map: BTreeMap<u8, u32> = pairs.iter().copied().collect();
             move |offset: u8| map.get(&offset).copied().unwrap_or(0)
         };
-        // larry's chain: PM 0x40 -> MSI 0x50 -> PCIe 0x70 -> 0xb0 -> end.
+        // test host's chain: PM 0x40 -> MSI 0x50 -> PCIe 0x70 -> 0xb0 -> end.
         let larry = [
             (0x34, 0x40),
             (0x40, 0x5001),
@@ -513,7 +545,7 @@ mod tests {
         use std::cell::RefCell;
         use std::collections::BTreeMap;
         use std::vec::Vec;
-        // larry: PCIe cap at 0x70, Device Control 0x203f, status 0x0010.
+        // test host: PCIe cap at 0x70, Device Control 0x203f, status 0x0010.
         let base: BTreeMap<u8, u32> = [
             (0x34, 0x40),
             (0x40, 0x5001),

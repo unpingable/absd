@@ -19,6 +19,30 @@ menuentry 'ABSD' --id absd {{
     boot
 }}
 """
+# The guided installer's menu. The kernel fills one root placeholder, so all
+# entries share one boot line; `$@` is the words an entry adds.
+portable_config = """insmod all_video
+set gfxmode=1024x768,auto
+set gfxpayload=keep
+set default=0
+set timeout=5
+function start_absd {{
+    {kernel_line}
+    boot
+}}
+menuentry 'ABSD' --id absd {{
+    start_absd smp-operator=auto
+}}
+menuentry 'Safe mode (local login, network off)' --id absd-safe {{
+    start_absd smp-operator=auto safe-mode
+}}
+menuentry 'Repair login profile (recovery password)' --id absd-rescue {{
+    start_absd smp-operator=auto safe-mode rescue-media
+}}
+menuentry 'ABSD with one processor' --id absd-one {{
+    start_absd
+}}
+"""
 
 [pins]
 # Checked before the target is opened; a host with another version of any
@@ -30,3 +54,5 @@ gdisk = "1.0.10-1build1"
 grub-common = "2.12-1ubuntu7.3"
 grub-efi-amd64-bin = "2.12-1ubuntu7.3"
 mtools = "4.0.43-1build1"
+# Only the portable installer builds the PC BIOS loader.
+grub-pc-bin = "2.12-1ubuntu7.3"

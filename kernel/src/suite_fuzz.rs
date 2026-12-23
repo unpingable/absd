@@ -26,7 +26,7 @@ pub(super) unsafe fn finish(stats: &RuntimeStats, allocated: usize, table: &Proc
         serial::decimal(stats.unknown_refusals);
         serial::write("\n");
         if stats.init_status != Some(0)
-            || allocated != stats.frame_baseline
+            || allocated != stats.reclamation_frame_target()
             || table.occupied_count() != 0
             || !object_tables_empty()
             || stats.unknown_refusals == 0

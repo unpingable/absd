@@ -66,7 +66,7 @@ fn main() {
     let cli = access::parse_cli(&refs).unwrap_or_else(|error| {
         eprintln!("access: {error}");
         eprintln!("access: usage: access show [PATH]");
-        eprintln!("access: usage: access run (--ro PATH | --hide PATH)... -- COMMAND [ARG...]");
+        eprintln!("access: usage: access run ((--ro PATH | --hide PATH)... | --only PATH) -- COMMAND [ARG...]");
         std::process::exit(2);
     });
     let cwd = std::env::current_dir().unwrap_or_else(|error| {

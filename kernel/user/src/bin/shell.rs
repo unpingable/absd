@@ -68,6 +68,8 @@ fn main(start: Start) -> i32 {
                     shell.run(command);
                     let _ = shell.console.write_str("> ");
                 }
+                // USB Backspace sends DEL. Ctrl-H sends BS.
+                0x7f | 0x08 => length = length.saturating_sub(1),
                 _ if length < LINE_CAPACITY => {
                     line[length] = byte;
                     length += 1;

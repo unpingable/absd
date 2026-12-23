@@ -1,24 +1,92 @@
 //! Polling policy for the private, single-grant fixture parent.
 //! This observes existing authority; it never constructs or renews a grant.
 
-use absd_net::{Link, Stack, datagram::channel::Channel};
+use absd_net::{Link, datagram::channel::Channel, ipv6::Service as _};
+use absd_netstack::{AddressState, adapter::NativeStack as Stack};
+
+/// Q19 holds the network idle through four accepted prefills. Bound the
+/// cold ARP queue for that fixture only.
+pub fn queue_fixture<L: Link>(
+    link: L,
+    secret: absd_netstack::Secret,
+) -> Result<Stack<L>, absd_netstack::ConfigError> {
+    let config = absd_net::Config::qemu_user();
+    Stack::open_with(
+        link,
+        absd_netstack::adapter::Config {
+            address: config.address.octets(),
+            prefix_len: config.prefix_len,
+            gateway: config.gateway.map(|g| g.octets()),
+        },
+        absd_netstack::Limits {
+            arp_queue_per_entry: 4,
+            ..absd_netstack::Limits::standard()
+        },
+        secret,
+    )
+}
+
+/// This owner only delegates datagrams. The TCP host census omits them.
+pub fn socket_count<L: Link>(stack: &Stack<L>) -> usize {
+    stack.endpoint_count() + stack.ipv6_endpoint_count()
+}
+
+/// Complete address acquisition before starting the child or its grant clock.
+pub fn acquire_v6<L: Link>(
+    stack: &mut Stack<L>,
+    config: absd_net::ipv6::Config,
+) -> Result<(), &'static str> {
+    let mut last = stack.link().now_ms();
+    let stop = last.checked_add(3000).ok_or("IPv6 clock overflow")?;
+    stack
+        .configure_ipv6(config)
+        .map_err(|_| "IPv6 configuration refused")?;
+    for _ in 0..4096 {
+        let before = stack.link().now_ms();
+        if before < last || before >= stop {
+            return Err("IPv6 acquisition clock or deadline");
+        }
+        stack.poll();
+        let now = stack.link().now_ms();
+        if now < before || now >= stop {
+            return Err("IPv6 acquisition clock or deadline");
+        }
+        last = now;
+        match stack.engine().ipv6_state() {
+            Some(AddressState::Preferred) => return Ok(()),
+            Some(AddressState::Tentative) => stack.wait(1),
+            _ => return Err("IPv6 address unavailable"),
+        }
+        if stack.link().now_ms() == last {
+            stack.link().pause(1);
+        }
+    }
+    Err("IPv6 acquisition work bound")
+}
 
 pub trait LiveGrant {
     fn live(&self) -> bool;
+    fn bound<L: Link>(&self, stack: &Stack<L>) -> bool;
 }
 impl LiveGrant for Channel {
+    fn bound<L: Link>(&self, stack: &Stack<L>) -> bool {
+        stack.endpoint_count() != 0
+    }
     fn live(&self) -> bool {
         Channel::live(self)
     }
 }
 impl LiveGrant for absd_net::ipv6::channel::Channel {
+    fn bound<L: Link>(&self, stack: &Stack<L>) -> bool {
+        stack.ipv6_endpoint_count() != 0
+    }
     fn live(&self) -> bool {
         absd_net::ipv6::channel::Channel::live(self)
     }
 }
 
 fn usable<L: Link, C: LiveGrant>(stack: &Stack<L>, channel: &C, queue_held: bool) -> bool {
-    !queue_held && channel.live() && stack.socket_count() != 0
+    !queue_held && channel.live() && channel.bound(stack)
 }
 
 /// Enter network processing only while this parent still owns a live socket.
@@ -114,7 +182,12 @@ mod tests {
             now: 1,
             ..Wire::default()
         }));
-        let mut stack = Stack::open(End(wire.clone()), Config::qemu_user()).unwrap();
+        let mut stack = Stack::open_net_with(
+            End(wire.clone()),
+            Config::qemu_user(),
+            absd_netstack::Secret::from_bytes([0x5a; absd_netstack::Secret::BYTES]),
+        )
+        .unwrap();
         let channel = Channel::grant(
             &mut stack,
             d::Grant {
@@ -125,6 +198,34 @@ mod tests {
         .unwrap();
         (wire, stack, channel)
     }
+    #[test]
+    fn cold_queue_holds_four_then_refuses_initial() {
+        use d::Service as _;
+        let wire = Rc::new(RefCell::new(Wire::default()));
+        let mut stack = queue_fixture(
+            End(wire.clone()),
+            absd_netstack::Secret::from_bytes([0x5a; absd_netstack::Secret::BYTES]),
+        )
+        .unwrap();
+        let endpoint = stack
+            .datagram_bind(d::Grant {
+                local_port: 7807,
+                peer: crate::PEER,
+            })
+            .unwrap();
+        for ordinal in 0..4 {
+            assert_eq!(
+                stack.datagram_send(endpoint, crate::PEER, &[ordinal; 16]),
+                Ok(())
+            );
+        }
+        assert_eq!(
+            stack.datagram_send(endpoint, crate::PEER, &[0; 1200]),
+            Err(d::Error::Again)
+        );
+        assert_eq!(wire.borrow().sends, 0);
+    }
+
     fn assert_quiet(
         wire: &Rc<RefCell<Wire>>,
         stack: &mut Stack<End>,
@@ -191,7 +292,7 @@ mod tests {
         assert_eq!(pipe.output.len(), 14);
         assert_eq!(pipe.output[4], 0); // Complete successful CLOSE reply.
         assert!(channel.live());
-        assert_eq!(stack.socket_count(), 0);
+        assert_eq!(socket_count(&stack), 0);
         assert_quiet(&wire, &mut stack, &channel, false);
     }
     #[test]
@@ -215,7 +316,7 @@ mod tests {
     #[test]
     fn held_queue_keeps_actual_pending_frame_untouched() {
         let (wire, mut stack, channel) = granted();
-        assert_eq!(stack.socket_count(), 1);
+        assert_eq!(socket_count(&stack), 1);
         assert_quiet(&wire, &mut stack, &channel, true);
     }
     #[test]
@@ -224,7 +325,7 @@ mod tests {
         pending_datagram(&wire);
         let before = (wire.borrow().receives, wire.borrow().sends);
         fence(&mut stack);
-        assert_eq!(stack.socket_count(), 0);
+        assert_eq!(socket_count(&stack), 0);
         assert_eq!((wire.borrow().receives, wire.borrow().sends), before);
         assert_eq!(wire.borrow().incoming.len(), 1);
         assert!(!poll_if_granted(&mut stack, &channel, false));
@@ -240,13 +341,15 @@ mod tests {
         local[15] = 1;
         let mut remote = local;
         remote[15] = 2;
-        stack
-            .configure_ipv6(v6::Config {
+        acquire_v6(
+            &mut stack,
+            v6::Config {
                 address: local,
                 prefix_len: 64,
                 scope: 7,
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
         let endpoint = stack
             .ipv6_bind(v6::Grant {
                 local_port: 7002,
@@ -257,11 +360,11 @@ mod tests {
                 },
             })
             .unwrap();
-        assert_eq!(stack.socket_count(), 2);
+        assert_eq!(socket_count(&stack), 2);
         pending_datagram(&wire);
         let before = (wire.borrow().receives, wire.borrow().sends);
         fence(&mut stack);
-        assert_eq!(stack.socket_count(), 0);
+        assert_eq!(socket_count(&stack), 0);
         assert_eq!(stack.ipv6_close(endpoint), Err(v6::Error::Stale));
         assert_eq!((wire.borrow().receives, wire.borrow().sends), before);
         assert_eq!(wire.borrow().incoming.len(), 1);
@@ -278,16 +381,25 @@ mod tests {
 
     #[test]
     fn ipv6_actual_close_reply_prevents_later_network_turns() {
+        check_ipv6_close(false);
+        check_ipv6_close(true);
+    }
+
+    fn check_ipv6_close(keep_ipv4: bool) {
         use absd_net::ipv6 as v6;
         let (wire, mut stack, mut old) = granted();
-        old.revoke(&mut stack);
-        stack
-            .configure_ipv6(v6::Config {
+        if !keep_ipv4 {
+            old.revoke(&mut stack);
+        }
+        acquire_v6(
+            &mut stack,
+            v6::Config {
                 address: crate::fixture_family::IPV6_LOCAL,
                 prefix_len: 64,
                 scope: 1,
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
         let mut channel = v6::channel::Channel::grant(
             &mut stack,
             v6::Grant {
@@ -313,12 +425,16 @@ mod tests {
             reply
         });
         assert!(channel.live());
-        assert_eq!(stack.socket_count(), 0);
+        assert_eq!(socket_count(&stack), usize::from(keep_ipv4));
         pending_datagram(&wire);
         let before = (wire.borrow().receives, wire.borrow().sends);
         assert!(!poll_if_granted(&mut stack, &channel, false));
         assert!(!wait_if_granted(&mut stack, &channel, false, 1));
         assert_eq!((wire.borrow().receives, wire.borrow().sends), before);
         assert_eq!(wire.borrow().incoming.len(), 1);
+        if keep_ipv4 {
+            assert!(poll_if_granted(&mut stack, &old, false));
+            assert!(wire.borrow().incoming.is_empty());
+        }
     }
 }

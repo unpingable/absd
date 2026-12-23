@@ -1,4 +1,4 @@
-.Dd November 28, 2026
+.Dd December 22, 2026
 .Dt HTTPS-FETCH 1
 .Os ABSD
 .Sh NAME
@@ -11,6 +11,10 @@
 .Ar output-file
 .Nm net https-fetch
 .Fl -trust
+.Nm net https-fetch
+.Fl -redirect Ar host https-url
+.No | Nm net https-fetch
+.Fl -follow Ar host sha256 output-file
 .Sh DESCRIPTION
 .Nm
 fetches one file over HTTPS and writes it to a pathname that must be unused.
@@ -199,10 +203,32 @@ and reads before 2026; set the time with
 A hardware clock that reads 2026 or later but is wrong is used as it is.
 With a time provider enabled, a successful unauthenticated reply replaces an
 operator's setting and the command returns to the hardware clock.
+.Sh RELEASE ASSETS
+For an HTTPS release link that returns one empty HTTP 302 response,
+use a pipeline with two explicit grants.
+Set the lower-case destination name and obtain the expected SHA-256
+independently from the publisher.
+For example, with the release link in $url and 64 hex digits in $sha,
+run the following in the shell.
+.Bd -literal -offset indent
+host=release-assets.githubusercontent.com
+net https-fetch --redirect "$host" "$url" | net https-fetch --follow "$host" "$sha" asset
+.Ed
+.Pp
+Both names must be permitted by local policy and both certificates must
+pass the active trust checks.
+The first command writes only a validated absolute HTTPS URL to the pipe.
+The URL may contain a temporary download token.
+Keep the pipeline together and do not log its intermediate output.
+The second command accepts one complete URL for that exact host on port 443,
+performs a fresh lookup and TLS handshake, refuses another redirect
+and checks the digest before publishing the file.
+Use only public release assets with this command.
+Each request has its own ten-second timeout.
 .Sh LIMITS
 The client supports TLS 1.3 only and a single HTTP/1.1 response with an
 explicit content length up to 4 MiB.
-It refuses redirects, a response sent in chunks, and incomplete TLS closure,
+Ordinary file requests refuse redirects, chunked responses and incomplete TLS closure,
 so a server that offers only TLS 1.2, or a page generated without a length,
 is refused; a published file normally is not.
 The request names port 443 unless the URL gives another, which the policy

@@ -1,0 +1,117 @@
+--- a/wump.c
++++ b/wump.c
+@@ -57,13 +57,11 @@
+ 
+ #include <err.h>
+ #include <sys/types.h>
+-#include <sys/file.h>
+-#include <sys/wait.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
+-#include "pathnames.h"
++#include "games.h"
+ 
+ /* some defines to spec out what our wumpus cave should look like */
+ 
+@@ -143,8 +141,7 @@
+ {
+ 	int c;
+ 
+-	/* revoke */
+-	setgid(getgid());
++	games_seed();
+ 
+ #ifdef DEBUG
+ 	while ((c = getopt(argc, argv, "a:b:hp:r:t:d")) != -1)
+@@ -505,7 +502,7 @@
+ 		/* each time you shoot, it's more likely the wumpus moves */
+ 		static int lastchance = 2;
+ 
+-		if (random() % level == EASY ? 12 : 9 < (lastchance += 2)) {
++		if (random() % (level == EASY ? 12 : 9) < (lastchance += 2)) {
+ 			move_wump();
+ 			if (wumpus_loc == player_loc)
+ 				wump_kill();
+@@ -531,7 +528,6 @@
+ 	 * than three links, regardless of the quality of the random number
+ 	 * generator that we're using.
+ 	 */
+-	srandomdev();
+ 
+ 	/* initialize the cave first off. */
+ 	for (i = 1; i <= room_num; ++i)
+@@ -562,12 +558,12 @@
+ 			for (k = 0; k < link_num; ++k) {
+ 				/* if duplicate, skip it */
+ 				if (cave[wumplink].tunnel[k] == i)
+-					k = link_num;
++					break;
+ 
+ 				/* if open link, use it, force exit */
+ 				if (cave[wumplink].tunnel[k] == -1) {
+ 					cave[wumplink].tunnel[k] = i;
+-					k = link_num;
++					break;
+ 				}
+ 			}
+ 		}
+@@ -725,51 +721,17 @@
+ 	a = (const int *)va;
+ 	b = (const int *)vb;
+ 
+-	return(a < b ? -1 : 1);
++	return((*a > *b) - (*a < *b));
+ }
+ 
+ void
+ instructions()
+ {
+-	const char *pager;
+-	pid_t pid;
+-	int status;
+-	int fd;
+-
+-	/*
+-	 * read the instructions file, if needed, and show the user how to
+-	 * play this game!
+-	 */
+-	if (!getans("Instructions? (y-n) "))
+-		return;
+-
+-	if (access(_PATH_WUMPINFO, R_OK)) {
+-		(void)printf(
+-"Sorry, but the instruction file seems to have disappeared in a\n\
+-puff of greasy black smoke! (poof)\n");
+-		return;
+-	}
+-
+-	if (!isatty(1))
+-		pager = "cat";
+-	else {
+-		if (!(pager = getenv("PAGER")) || (*pager == 0))
+-			pager = _PATH_PAGER;
+-	}
+-	switch (pid = fork()) {
+-	case 0: /* child */
+-		if ((fd = open(_PATH_WUMPINFO, O_RDONLY)) == -1)
+-			err(1, "open %s", _PATH_WUMPINFO);
+-		if (dup2(fd, 0) == -1)
+-			err(1, "dup2");
+-		(void)execl("/bin/sh", "sh", "-c", pager, (char *)NULL);
+-		err(1, "exec sh -c %s", pager);
+-	case -1:
+-		err(1, "fork");
+-	default:
+-		(void)waitpid(pid, &status, 0);
+-		break;
+-	}
++	if (getans("Instructions? (y-n) "))
++		puts("Follow the numbered tunnels and hunt the Wumpus.\n"
++		    "Type m and a room number to move. Type s and a list of rooms\n"
++		    "to shoot an arrow along that route. Bats carry you to another\n"
++		    "room, and pits end the game. Type q to quit.");
+ }
+ 
+ void

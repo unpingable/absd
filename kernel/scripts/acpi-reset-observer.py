@@ -106,8 +106,7 @@ def product_plan(elf, out):
 
 
 def collect(elf, plan, qemu_args, out, metadata, qemu='qemu-system-x86_64', deadline_seconds=90):
-    if socket.gethostname().split('.')[0] == 'crow':
-        raise ValueError('QEMU is prohibited on crow; use the leased campaign VM')
+    raise ValueError("private guest execution unavailable in the source snapshot")
     out = Path(out).resolve()
     if len(str(out / 'gdb.sock').encode()) >= 104:
         raise ValueError('fresh output path is too long for the scoped UNIX debugger socket')

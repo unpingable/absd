@@ -25,7 +25,7 @@ LOGS = LEGACY + JOURNAL
 PUBLIC = 'ssh-ed25519 AAAAFIXTURE'
 OUTPUT = (f'SSH HOST KEY LOADED {PUBLIC} SHA256:fixture\n'
           'SSH STORAGE VIA FILE SERVER OK block=none control=/ssh:ro,/bin:ro,/etc:ro,/var/log:rw,'
-          '/var/log/journal:ro,/var/log/journal-health:ro,/var/state:ro,/var/state/facts:rw slots=18\n'
+          '/var/log/journal:ro,/var/log/journal-health:ro,/var/state:ro,/var/state/facts:rw,/home/operator/Services/bin/notebook-a:ro,/home/operator/Services/bin/notebook-b:ro,/home/operator/Services/bin/absd_publish:ro slots=18\n'
           'SSH ENTROPY OK source=rdrand\nSSH LISTENING port=22\n')
 
 

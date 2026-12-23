@@ -20,7 +20,7 @@ class GoldenContract(unittest.TestCase):
         import kernel_artifacts
         root = Path(__file__).resolve().parents[1] / 'tests/boot-artifacts-v1'
         self.assertEqual(hashlib.sha256((root / 'kernel.json').read_bytes()).hexdigest(),
-                         '725f05c72b14421a61f6a49880b13dc1312799e9e016c937dae8e096a1d162d0')
+                         '884a47a069eca4a0556e767137564cd3a5db0ad9877f3250ce828454c4f4fb61')
         record = kernel_artifacts.verify(root / 'kernel.boot', root / 'kernel.debug', root / 'kernel.json')
         self.assertEqual(record['schema'], kernel_artifacts.SCHEMA)
 

@@ -28,8 +28,15 @@ Output that is not a managed interactive terminal streams unchanged:
 redirects, pipes and non-PTY SSH output receive no prompts and no keyboard
 reads. Input bytes are never rewritten in this mode.
 .Pp
-The default page budget is 20 lines with an explicit size-unknown prompt;
-it is not a measured display size.
+With
+.Dl dmesg | more
+the pipe supplies the text and the interactive session supplies paging keys.
+A producer that also needs terminal input can prevent paging.
+In that case, save its output to a file first.
+.Pp
+The pager uses the reported terminal size, leaving space for the prompt,
+up to 64 lines and 256 columns.
+When the size is unknown it uses 20 lines and 80 columns.
 .Fl n Ar LINES
 selects an explicit budget from 1 to 64 lines.
 With
@@ -43,8 +50,7 @@ At the last screen, Space or Enter resumes with the next operand or exits.
 Without
 .Fl B ,
 screens are discarded after display.
-Rendering wraps at 80 columns; a line of
-exactly 80 columns takes one row.
+A line exactly as wide as the rendering area takes one row.
 Tabs expand to the next multiple of 8 columns, printable ASCII passes
 through, and other bytes are rendered as
 .Ql . .

@@ -121,7 +121,7 @@ class DeveloperTranche(unittest.TestCase):
                 patch = (ROOT / f'userland/patches/{name}-spawn.patch').read_text()
                 # The patch replaces exec with the unit; no fork, exec or wait remains.
                 self.assertIn('+#include "absd_spawn.h"', patch)
-                self.assertIn('absd_spawn_run(&q)', patch)
+                self.assertIn('absd_spawn_program_run(&program, q)', patch)
                 added = [line for line in patch.splitlines() if line.startswith('+')]
                 self.assertFalse([line for line in added if any(k in line for k in ('fork(', 'execvp(', 'wait('))])
                 self.assertTrue(pin(f'{name}-bad-option').startswith('status 1\n'))

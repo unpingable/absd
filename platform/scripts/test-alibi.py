@@ -153,7 +153,7 @@ def host(work,kernel):
     refusal_controls(work,deps,serde[0])
     with tempfile.TemporaryDirectory(prefix='absd-alibi-command-') as temp:
         t=Path(temp);source=(ROOT/'src/bin/alibi.rs').read_text().replace('#![feature(restricted_std)]','')
-        source=re.sub(r'#\[path\s*=\s*"../(alibi(?:_collect|_sshd_collect)?.rs)"\]', lambda m:f'#[path="{ROOT}/src/{m[1]}"]', source)
+        source=re.sub(r'#\[path\s*=\s*"../(alibi(?:_collect|_worker_collect)?.rs)"\]', lambda m:f'#[path="{ROOT}/src/{m[1]}"]', source)
         # Module docs must precede the fixture module declaration.
         source='\n'.join(line for line in source.splitlines() if not line.startswith('//!'))
         (t/'command.rs').write_text(STUB+source);binary=t/'alibi'

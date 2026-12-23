@@ -20,7 +20,7 @@ GATES = {
         "machine_check_stub:", "exception_stub_\\vector:",
         "spurious_interrupt_stub:", "syscall_stub:", "double_fault_stub:",
         "serial_stub:", "block_stub:", "bsp_ap_ack_stub:",
-        "xhci_interrupt_stub:", "timer_stub:",
+        "xhci_interrupt_stub:", "timer_stub:", "ps2_keyboard_stub:",
     ],
     "ap_user.S": [
         "ap_user_spurious_stub:", "ap_user_syscall_stub:",
@@ -175,7 +175,7 @@ DOCUMENTED = [
     "breakpoint_stub", "page_fault_stub", "nmi_stub", "machine_check_stub",
     "exception_stub_N", "spurious_interrupt_stub", "syscall_stub",
     "double_fault_stub", "serial_stub", "block_stub", "bsp_ap_ack_stub",
-    "xhci_interrupt_stub", "timer_stub", "bsp_user_stop_stub",
+    "xhci_interrupt_stub", "ps2_keyboard_stub", "timer_stub", "bsp_user_stop_stub",
     "udev_interrupt_stub", "linux_syscall_stub", "ap_user_spurious_stub",
     "ap_user_syscall_stub", "ap_user_exception_N", "ap_user_timer_stub",
     "ap_user_stop_stub", "ap_ipi_stub", "ap_spurious_stub",

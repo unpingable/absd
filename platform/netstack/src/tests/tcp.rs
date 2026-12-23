@@ -4,6 +4,8 @@
 use std::vec;
 use std::vec::Vec;
 
+use smoltcp::wire::{EthernetProtocol, IpAddress, IpProtocol, Ipv4Address, Ipv4Packet, Ipv4Repr, TcpPacket, TcpSeqNumber};
+
 use super::support::*;
 use crate::{Disposition, Drop, Engine, Limits, TcpError, TcpHandle, TcpState};
 
@@ -55,6 +57,117 @@ fn established() -> (Engine, TcpHandle, u32, u32) {
     assert_eq!(e.tcp().state(h).unwrap(), TcpState::Established);
     assert!(drain(&mut e).is_empty());
     (e, h, ours, theirs)
+}
+
+fn seg_scaled(seq: u32, ack: u32, flags: u8, window: u16, scale: Option<u8>, payload: &[u8]) -> Vec<u8> {
+    let options = if scale.is_some() { 8 } else { 4 };
+    let tcp_len = 20 + options + payload.len();
+    let mut frame = vec![0; 14 + 20 + tcp_len];
+    ethernet(&mut frame, OUR_MAC, PEER_MAC, EthernetProtocol::Ipv4);
+    Ipv4Repr {
+        src_addr: Ipv4Address::from(PEER_IP),
+        dst_addr: Ipv4Address::from(OUR_IP),
+        next_header: IpProtocol::Tcp,
+        payload_len: tcp_len,
+        hop_limit: 64,
+    }
+    .emit(&mut Ipv4Packet::new_unchecked(&mut frame[14..]), &caps());
+    let mut tcp = TcpPacket::new_unchecked(&mut frame[34..]);
+    tcp.set_src_port(PEER_PORT);
+    tcp.set_dst_port(PORT);
+    tcp.set_seq_number(TcpSeqNumber(seq as i32));
+    tcp.set_ack_number(TcpSeqNumber(ack as i32));
+    tcp.set_header_len((20 + options) as u8);
+    tcp.set_fin(flags & F != 0);
+    tcp.set_syn(flags & S != 0);
+    tcp.set_rst(flags & R != 0);
+    tcp.set_psh(flags & P != 0);
+    tcp.set_ack(flags & A != 0);
+    tcp.set_window_len(window);
+    tcp.set_urgent_at(0);
+    let options = tcp.options_mut();
+    options[0] = 2;
+    options[1] = 4;
+    options[2..4].copy_from_slice(&1460u16.to_be_bytes());
+    if let Some(scale) = scale {
+        options[4] = 3;
+        options[5] = 3;
+        options[6] = scale;
+        options[7] = 1;
+    }
+    tcp.payload_mut().copy_from_slice(payload);
+    tcp.fill_checksum(
+        &IpAddress::Ipv4(Ipv4Address::from(PEER_IP)),
+        &IpAddress::Ipv4(Ipv4Address::from(OUR_IP)),
+    );
+    frame
+}
+
+#[test]
+fn window_scaling_is_negotiated_and_applied() {
+    let mut e = resolved_engine();
+    let listener = e.tcp_listen(PORT, 2).unwrap();
+    e.ingress(&seg_scaled(PEER_ISS, 0, S, 100, Some(1), b""), 0);
+    let synack = drain_tcp(&mut e);
+    assert_eq!(synack.len(), 1);
+    assert_eq!(synack[0].window, 4096);
+    assert_eq!(synack[0].window_scale, Some(1));
+    let ours = synack[0].seq.wrapping_add(1);
+    let theirs = PEER_ISS.wrapping_add(1);
+    e.ingress(&seg_scaled(theirs, ours, A, 100, Some(1), b""), 1);
+    let handle = e.tcp_accept(listener).unwrap().expect("accepted");
+    assert_eq!(e.tcp_send(handle, &[7; 300], 5).unwrap(), 300);
+    let first = drain_tcp(&mut e);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].payload.len(), 200);
+    e.ingress(&seg_scaled(theirs, ours.wrapping_add(200), A, 100, Some(1), b""), 10);
+    let second = drain_tcp(&mut e);
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].payload.len(), 100);
+}
+
+#[test]
+fn slow_start_grows_by_every_newly_acknowledged_byte() {
+    let (mut e, h, ours, theirs) = established();
+    assert!(e.tcp().debug_for_test(h).contains("cwnd=4380"));
+    e.tcp_send(h, &[0; 2 * 1460], 1).unwrap();
+    drain_tcp(&mut e);
+    e.ingress(&seg(theirs, ours.wrapping_add(2 * 1460), A, b""), 2);
+    assert!(e.tcp().debug_for_test(h).contains("cwnd=7300"), "{}", e.tcp().debug_for_test(h));
+}
+
+#[test]
+fn active_open_offers_window_scaling() {
+    let mut e = resolved_engine();
+    e.tcp_connect(49_152, PEER_IP, PORT, 0).unwrap();
+    let syn = drain_tcp(&mut e);
+    assert_eq!(syn.len(), 1);
+    assert_eq!(syn[0].window_scale, Some(1));
+}
+
+#[test]
+fn oversized_peer_window_shift_is_capped_at_fourteen() {
+    let mut e = resolved_engine();
+    let listener = e.tcp_listen(PORT, 2).unwrap();
+    e.ingress(&seg_scaled(PEER_ISS, 0, S, 100, Some(u8::MAX), b""), 0);
+    let synack = drain_tcp(&mut e);
+    assert_eq!(synack[0].window_scale, Some(1));
+    let ours = synack[0].seq.wrapping_add(1);
+    let theirs = PEER_ISS.wrapping_add(1);
+    e.ingress(&seg_scaled(theirs, ours, A, 100, Some(u8::MAX), b""), 1);
+    let handle = e.tcp_accept(listener).unwrap().expect("accepted");
+    e.ingress(&seg_scaled(theirs, ours, A, 2, Some(u8::MAX), b""), 2);
+    assert!(e.tcp().debug_for_test(handle).contains("wnd=32768"), "{}", e.tcp().debug_for_test(handle));
+}
+
+#[test]
+fn no_window_scale_is_not_invented() {
+    let mut e = resolved_engine();
+    e.tcp_listen(PORT, 2).unwrap();
+    e.ingress(&seg_scaled(PEER_ISS, 0, S, 8192, None, b""), 0);
+    let synack = drain_tcp(&mut e);
+    assert_eq!(synack.len(), 1);
+    assert_eq!(synack[0].window_scale, None);
 }
 
 #[test]
@@ -935,6 +1048,7 @@ fn arrive(out: &Out, from: [u8; 4]) -> Segment<'_> {
         flags: out.flags,
         window: out.window,
         mss: out.mss,
+        window_scale: out.window_scale,
         payload: &out.payload,
     }
 }
@@ -975,6 +1089,7 @@ fn syn_ack_after_an_rto_rewind_is_accepted() {
         flags: crate::wire::TCP_SYN | crate::wire::TCP_ACK,
         window: 8192,
         mss: Some(1460),
+        window_scale: None,
         payload: Vec::new(),
         own: true,
     };
@@ -998,6 +1113,7 @@ fn final_ack_after_an_rto_rewind_is_accepted() {
         flags: crate::wire::TCP_SYN,
         window: 8192,
         mss: Some(1460),
+        window_scale: None,
         payload: Vec::new(),
         own: true,
     };
@@ -1013,6 +1129,7 @@ fn final_ack_after_an_rto_rewind_is_accepted() {
         flags: crate::wire::TCP_ACK,
         window: 8192,
         mss: None,
+        window_scale: None,
         payload: Vec::new(),
         own: true,
     };
@@ -1256,4 +1373,149 @@ fn a_reservation_is_released_only_by_its_own_handle() {
     table.unreserve(second);
     table.unreserve(second);
     assert!(!table.reserved(7000));
+}
+
+#[test]
+fn cold_burst_retries_only_locally_refused_syn_on_neighbor_resolution() {
+    let mut e = engine();
+    let held = Limits::standard().arp_queue_per_entry;
+    for i in 0..=held {
+        e.tcp_connect(50_000 + i as u16, PEER_IP, PORT, 0).unwrap();
+    }
+    let retired = e.tcp_connect(51_000, PEER_IP, PORT, 0).unwrap();
+    e.tcp_abort(retired, 0).unwrap();
+    assert_eq!(e.arp_queued(), held);
+    assert_eq!(drain(&mut e).len(), 1);
+    e.ingress(&arp_reply(PEER_MAC, PEER_IP), 1);
+    e.tick(2);
+    let syns = drain_tcp(&mut e);
+    assert!(syns.iter().all(|s| s.syn && s.ack.is_none()));
+    let mut ports: Vec<_> = syns.iter().map(|s| s.sport).collect();
+    ports.sort_unstable();
+    assert_eq!(ports, (50_000..=50_000 + held as u16).collect::<Vec<_>>());
+    e.ingress(&arp_reply(PEER_MAC, PEER_IP), 3);
+    e.tick(100);
+    assert!(drain_tcp(&mut e).is_empty());
+    assert_eq!(e.tcp_counters().retransmits, 0);
+}
+
+#[test]
+fn cold_retry_waits_for_transmit_room_and_keeps_the_wire_loss_timer() {
+    let mut limits = Limits::standard();
+    limits.tx_queue = 1;
+    limits.arp_queue_per_entry = 1;
+    let mut e = Engine::new(config(), limits, crate::Secret::from_test_seed(156), 0).unwrap();
+    e.tcp_connect(50_000, PEER_IP, PORT, 0).unwrap();
+    e.tcp_connect(50_001, PEER_IP, PORT, 0).unwrap();
+    assert_eq!(drain(&mut e).len(), 1);
+    e.tick(1); // second SYN now meets the full neighbor queue
+    assert_eq!(e.arp_queued(), 1);
+    e.ingress(&arp_reply(PEER_MAC, PEER_IP), 10);
+    e.tick(11);
+    let first = drain_tcp(&mut e);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].sport, 50_000);
+    e.tick(12);
+    let second = drain_tcp(&mut e);
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].sport, 50_001);
+    e.tick(1000);
+    assert_eq!(drain_tcp(&mut e)[0].sport, 50_000);
+    e.tick(1001);
+    assert!(drain_tcp(&mut e).is_empty());
+    e.tick(1012);
+    let retry = drain_tcp(&mut e);
+    assert_eq!(retry.len(), 1);
+    assert_eq!((retry[0].sport, retry[0].seq), (50_001, second[0].seq));
+}
+
+#[test]
+fn ipv4_peer_refusal_records_the_checked_segment_and_then_current_reservation() {
+    let mut e = engine();
+    let h = e.tcp_reserve(PORT, PEER_IP, PEER_PORT + 1).unwrap();
+    assert!(matches!(e.tcp_reserve(PORT, PEER_IP, PEER_PORT), Err(TcpError::InUse)));
+    let mut frame = seg(PEER_ISS, 0, S, b"");
+    // The observation includes received Ethernet padding outside the IP length.
+    frame.resize(60, 0);
+    let mut damaged = frame.clone();
+    damaged[14 + 20 + 16] ^= 1;
+    assert_eq!(e.ingress(&damaged, 1), Disposition::Dropped(Drop::TcpChecksum));
+    let mut bad_ip = frame.clone();
+    bad_ip[14 + 10] ^= 1;
+    assert_eq!(e.ingress(&bad_ip, 1), Disposition::Dropped(Drop::Ipv4Checksum));
+    assert_eq!(e.tcp4_peer_refusals(), (0, None));
+    assert_eq!(e.ingress(&frame, 2), Disposition::Dropped(Drop::TcpPeerFilter));
+    assert!(e.transmit().is_none());
+    let (count, last) = e.tcp4_peer_refusals();
+    let last = last.unwrap();
+    assert_eq!(count, 1);
+    assert_eq!((last.source.ip, last.source.port), (PEER_IP, PEER_PORT));
+    assert_eq!((last.destination.ip, last.destination.port), (OUR_IP, PORT));
+    assert_eq!((last.expected_peer.ip, last.expected_peer.port), (PEER_IP, PEER_PORT + 1));
+    assert_eq!((last.tcp_flags, last.tcp_sequence, last.frame_bytes), (S, PEER_ISS, frame.len()));
+    e.tcp_unreserve(h);
+    let _fresh = e.tcp_reserve(PORT, PEER_IP, PEER_PORT).unwrap();
+    assert_eq!(e.ingress(&frame, 3), Disposition::Dropped(Drop::TcpNoConnection));
+    assert_eq!(e.tcp4_peer_refusals(), (1, Some(last)));
+    let other = tcp_frame(PEER_PORT + 1, PORT, 99, 0, S, 8192, None, b"");
+    assert_eq!(e.ingress(&other, 4), Disposition::Dropped(Drop::TcpPeerFilter));
+    let (count, newest) = e.tcp4_peer_refusals();
+    assert_eq!(count, 2);
+    let newest = newest.unwrap();
+    assert_eq!((newest.expected_peer.port, newest.tcp_sequence), (PEER_PORT, 99));
+}
+
+#[test]
+fn zero_mtu_feedback_converges_and_delivers_the_same_stream() {
+    let (mut e, h, ours, theirs) = established();
+    e.tcp_set_nagle(h, false).unwrap();
+    let data: Vec<u8> = (0..1460).map(|i| (i % 251) as u8).collect();
+    assert_eq!(e.tcp_send(h, &data, 1).unwrap(), data.len());
+    let mut flight = drain_tcp(&mut e);
+    assert_eq!(flight[0].payload, data);
+    let mut short = flight[0].clone();
+    short.payload.truncate(536);
+    assert_eq!(e.ingress(&icmp_about(&short, 3, 4, 0), 2), Disposition::Dropped(Drop::IcmpUnmatched));
+    assert!(drain_tcp(&mut e).is_empty());
+    // Model an old router on a 576-byte path. It quotes the first
+    // oversized packet of each flight but supplies no next-hop MTU.
+    for (at, maximum) in [(2, 1452), (3, 966), (4, 536)] {
+        let report = icmp_about(&flight[0], 3, 4, 0);
+        assert_eq!(e.ingress(&report, at), Disposition::Consumed);
+        flight = drain_tcp(&mut e);
+        assert_eq!(flight[0].payload.len(), maximum);
+        let mut offset = 0;
+        for packet in &flight {
+            assert_eq!(packet.seq, ours.wrapping_add(offset as u32));
+            assert!(packet.payload.len() <= maximum);
+            let end = offset + packet.payload.len();
+            assert_eq!(packet.payload, data[offset..end]);
+            offset = end;
+        }
+        assert_eq!(offset, data.len());
+        // A duplicated quote must not force a second reduction or resend.
+        assert_eq!(e.ingress(&report, at), Disposition::Consumed);
+        assert!(drain_tcp(&mut e).is_empty());
+    }
+    assert_eq!(e.tcp_counters().mss_reductions, 3);
+    let end = ours.wrapping_add(data.len() as u32);
+    assert_eq!(e.ingress(&seg(theirs, end, A, b"ok"), 5), Disposition::Delivered);
+    assert_eq!(e.tcp().send_queue(h).unwrap(), 0);
+    assert_eq!(recv_all(&mut e, h, 6), b"ok");
+}
+
+#[test]
+fn zero_mtu_uses_quoted_size_between_plateaus_and_rejects_impossible_length() {
+    let (mut e, h, _, _) = established();
+    e.tcp_set_nagle(h, false).unwrap();
+    e.tcp_send(h, &[1; 1160], 1).unwrap();
+    let sent = drain_tcp(&mut e);
+    assert_eq!(sent[0].payload.len(), 1160);
+    let mut oversized = sent[0].clone();
+    oversized.payload.resize(1461, 0);
+    assert_eq!(e.ingress(&icmp_about(&oversized, 3, 4, 0), 2), Disposition::Dropped(Drop::IcmpUnmatched));
+    assert!(drain_tcp(&mut e).is_empty());
+    assert_eq!(e.ingress(&icmp_about(&sent[0], 3, 4, 0), 3), Disposition::Consumed);
+    let sizes: Vec<_> = drain_tcp(&mut e).iter().map(|s| s.payload.len()).collect();
+    assert_eq!(sizes, [966, 194]);
 }

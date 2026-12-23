@@ -1,8 +1,24 @@
 # Fixed ACPI power button
 
-A served boot with `acpi-poweroff` now arms the FADT-declared fixed power
-button when S5 is available. `acpi` alone still only reports tables. This
-path is disabled in `dma-contain` boots. Hardware-reduced ACPI, memory-mapped
+On served boots the kernel attempts S5 after an orderly shutdown if the
+unique validated FADT describes usable PM1 control ports and the strict
+DSDT root walk accepts `_S5`. Add `acpi-poweroff` to allow sleep types
+from the tolerant search as well. Neither path interprets AML or runs
+`_PTS(5)`. Add `no-poweroff` to disable both S5 and the button, even if
+`acpi-poweroff` is present. `halt-on-exit` only disables QEMU debug exit.
+
+The fixed button requires the same S5 admission on a served boot and
+remains disabled during DMA containment. A button failure leaves the
+shutdown command available. After the device checks pass, serial and
+the framebuffer show `It is now safe to switch off the computer.` before
+the attempt or manual halt. If the machine stays on, wait for that message.
+An incomplete stop gives no permission to remove power.
+The serial log may say `Network shutdown could not be confirmed.` after the
+storage and input checks pass. The system has blocked new network transfers
+to memory. It could not confirm that pending transfers ended. Follow the
+usual switch-off advice.
+
+Hardware-reduced ACPI, memory-mapped
 or unsupported PM1 blocks, and FADT `PWR_BUTTON=1` control-method devices
 refuse the button path. There is no AML interpreter or GPE handler.
 
@@ -104,7 +120,7 @@ own deadline.
 QEMU 8.2.2 q35 routes its powerdown notifier to the fixed PM1 event, rather
 than a control-method/GPE device. Its emulator implementation requires
 PWRBTN_EN even to set PWRBTN_STS. Native confirmation of the exact candidate
-pair is still required. Igner's actual event form has not been observed;
+pair is still required. the test machine's actual event form has not been observed;
 physical short-press behavior is unproven. Events before arming, forced
 long holds and wall-power loss are outside this contract.
 

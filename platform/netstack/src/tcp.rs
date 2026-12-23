@@ -10,13 +10,15 @@
 //!
 //! Supported profile: active and passive open, simultaneous open and
 //! close, half-close, TIME-WAIT; MSS option (sent on SYN, honoured from the
-//! peer, 536 when absent). Window scaling, SACK, timestamps, ECN and urgent
-//! data are not negotiated or interpreted (options are skipped, URG data is
-//! ordinary in-band data). No SYN cookies: a full backlog drops SYNs.
+//! peer, 536 when absent), and one-bit window scaling when offered. SACK,
+//! timestamps, ECN and urgent data are not negotiated or interpreted
+//! (options are skipped, URG data is ordinary in-band data). No SYN cookies:
+//! a full backlog drops SYNs.
 
 use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
+
 
 use crate::wire::{TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN};
 use crate::{Drop, Limits};
@@ -109,11 +111,16 @@ impl ListenHandle {
 /// RFC 5461, RFC 5927).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Advice {
-    Unreachable { code: u8 },
+    Unreachable {
+        code: u8,
+    },
     TimeExceeded,
     /// `mtu` 0: the router gave none; `quoted_length` is the quoted
     /// datagram's IP total length.
-    FragmentationNeeded { mtu: u16, quoted_length: u16 },
+    FragmentationNeeded {
+        mtu: u16,
+        quoted_length: u16,
+    },
 }
 
 /// The smallest MSS PMTU advice may bring a connection to: a 576-byte
@@ -157,6 +164,7 @@ pub struct Segment<'a, A = [u8; 4]> {
     pub flags: u8,
     pub window: u16,
     pub mss: Option<u16>,
+    pub window_scale: Option<u8>,
     pub payload: &'a [u8],
 }
 
@@ -171,6 +179,7 @@ pub struct Out<A = [u8; 4]> {
     pub flags: u8,
     pub window: u16,
     pub mss: Option<u16>,
+    pub window_scale: Option<u8>,
     pub payload: Vec<u8>,
     /// A connection's own traffic may wait for address resolution; a reply
     /// to a stranger (RST, challenge ACK) goes only to a cached address.
@@ -401,13 +410,17 @@ struct Tcb<A> {
     max_snd_wnd: u32,
     syn_acked: bool,
     syn_out: bool,
+    syn_wait_hop: Option<A>,
     /// Bytes from SND.UNA (or ISS+1 before the SYN is acknowledged).
     tx: VecDeque<u8>,
     tx_capacity: usize,
     fin_queued: bool,
     fin_out: bool,
     fin_acked: bool,
+    local_mss: u16,
     mss: u16,
+    local_win_shift: u8,
+    peer_win_scale: Option<u8>,
     nagle: bool,
     // Receive sequence space.
     irs: u32,
@@ -426,6 +439,7 @@ struct Tcb<A> {
     retransmit_at: Option<u64>,
     /// When the oldest unacknowledged sequence was first retransmitted.
     stalled_since: Option<u64>,
+    user_timeout_ms: Option<u64>,
     persist_at: Option<u64>,
     persist_backoff: u64,
     probing: bool,
@@ -478,8 +492,13 @@ impl<A: Addr> Tcb<A> {
         false
     }
 
+    fn offers_window_scale(&self) -> bool {
+        self.rx.capacity >= 2 * usize::from(self.local_mss)
+    }
+
     fn window_field(&self) -> u16 {
-        self.rcv_wnd().min(65_535) as u16
+        let shift = if self.peer_win_scale.is_some() { self.local_win_shift } else { 0 };
+        (self.rcv_wnd().min(65_535) >> shift) as u16
     }
 
     fn may_send(&self) -> bool {
@@ -520,6 +539,7 @@ impl<A: Addr> Tcb<A> {
             flags: TCP_RST | TCP_ACK,
             window: 0,
             mss: None,
+            window_scale: None,
             payload: Vec::new(),
             own: true,
         }
@@ -538,13 +558,17 @@ impl<A: Addr> Tcb<A> {
             flags: TCP_ACK,
             window: self.window_field(),
             mss: None,
+            window_scale: None,
             payload: Vec::new(),
             own: true,
         }
     }
 
     fn synchronized(&self) -> bool {
-        !matches!(self.state, State::SynSent | State::SynReceived | State::Closed)
+        !matches!(
+            self.state,
+            State::SynSent | State::SynReceived | State::Closed
+        )
     }
 
     fn earliest(&self) -> Option<u64> {
@@ -553,7 +577,8 @@ impl<A: Addr> Tcb<A> {
             self.persist_at,
             self.ack_due,
             self.deadline,
-            self.idle_ms.map(|idle| self.last_rx_ms.saturating_add(idle)),
+            self.idle_ms
+                .map(|idle| self.last_rx_ms.saturating_add(idle)),
         ]
         .into_iter()
         .flatten()
@@ -588,6 +613,7 @@ pub struct ReservationHandle {
 
 /// Every TCP connection and listener of one engine.
 pub struct Table<A = [u8; 4]> {
+    local_mss: u16,
     limits: Limits,
     key: [u64; 2],
     connections: Vec<Option<Tcb<A>>>,
@@ -603,6 +629,22 @@ pub struct Table<A = [u8; 4]> {
 impl<A: Addr> Table<A> {
     /// `key` is the table's 128-bit RFC 6528 secret (`Secret`).
     pub fn new(limits: Limits, key: [u64; 2], now_ms: u64) -> Self {
+        Self::with_local_mss(limits, key, now_ms, A::LOCAL_MSS)
+    }
+
+    pub(crate) fn with_mtu(limits: Limits, key: [u64; 2], now_ms: u64, mtu: usize) -> Option<Self> {
+        let mss = u16::try_from(mtu).ok()?.checked_sub(A::HEADERS)?;
+        if !(A::MIN_PMTU_MSS..=A::LOCAL_MSS).contains(&mss) {
+            return None;
+        }
+        Some(Self::with_local_mss(limits, key, now_ms, mss))
+    }
+
+    pub fn local_mss(&self) -> u16 {
+        self.local_mss
+    }
+
+    fn with_local_mss(limits: Limits, key: [u64; 2], now_ms: u64, local_mss: u16) -> Self {
         let mut connections = Vec::with_capacity(limits.tcp_connections);
         connections.resize_with(limits.tcp_connections, || None);
         let mut listeners = Vec::with_capacity(limits.tcp_listeners);
@@ -610,6 +652,7 @@ impl<A: Addr> Table<A> {
         Self {
             limits,
             key,
+            local_mss,
             connections,
             listeners,
             reservations: Vec::new(),
@@ -684,7 +727,7 @@ impl<A: Addr> Table<A> {
         now_ms: u64,
     ) -> Tcb<A> {
         let iss = self.isn(local_port, peer, peer_port, now_ms);
-        let mss = A::LOCAL_MSS;
+        let mss = self.local_mss;
         Tcb {
             generation,
             owner,
@@ -703,12 +746,16 @@ impl<A: Addr> Table<A> {
             max_snd_wnd: 0,
             syn_acked: false,
             syn_out: false,
+            syn_wait_hop: None,
             tx: VecDeque::with_capacity(self.limits.tcp_tx_buffer),
             tx_capacity: self.limits.tcp_tx_buffer,
             fin_queued: false,
             fin_out: false,
             fin_acked: false,
+            local_mss: mss,
             mss,
+            local_win_shift: u8::from(self.limits.tcp_rx_buffer >= 2 * usize::from(self.local_mss)),
+            peer_win_scale: None,
             nagle: true,
             irs: 0,
             rcv_nxt: 0,
@@ -722,6 +769,7 @@ impl<A: Addr> Table<A> {
             rtt_sample: None,
             retransmit_at: None,
             stalled_since: None,
+            user_timeout_ms: Some(self.limits.tcp_user_timeout_ms),
             persist_at: None,
             persist_backoff: 0,
             probing: false,
@@ -773,7 +821,12 @@ impl<A: Addr> Table<A> {
     /// Reserves `port` for one exact peer: segments to it from any other
     /// source are dropped silently, before connection lookup or listener.
     /// At most one reservation per port; bounded by the listener table.
-    pub fn reserve(&mut self, port: u16, peer: A, peer_port: u16) -> Result<ReservationHandle, TcpError> {
+    pub fn reserve(
+        &mut self,
+        port: u16,
+        peer: A,
+        peer_port: u16,
+    ) -> Result<ReservationHandle, TcpError> {
         if port == 0 || peer_port == 0 {
             return Err(TcpError::Invalid);
         }
@@ -785,7 +838,12 @@ impl<A: Addr> Table<A> {
         }
         let generation = self.next_generation;
         self.next_generation = generation.checked_add(1).ok_or(TcpError::Exhausted)?;
-        self.reservations.push(Reservation { port, peer, peer_port, generation });
+        self.reservations.push(Reservation {
+            port,
+            peer,
+            peer_port,
+            generation,
+        });
         Ok(ReservationHandle { port, generation })
     }
 
@@ -796,9 +854,13 @@ impl<A: Addr> Table<A> {
             .retain(|r| (r.port, r.generation) != (handle.port, handle.generation));
     }
 
+    pub(crate) fn reserved_peer(&self, port: u16) -> Option<(A, u16)> {
+        self.reservations.iter().find(|r| r.port == port).map(|r| (r.peer, r.peer_port))
+    }
+
     /// Whether `port` is reserved (for tests and counters).
     pub fn reserved(&self, port: u16) -> bool {
-        self.reservations.iter().any(|r| r.port == port)
+        self.reserved_peer(port).is_some()
     }
 
     /// Releases a connection silently: queues are discarded and no reset
@@ -815,7 +877,10 @@ impl<A: Addr> Table<A> {
         self.listeners[handle.slot] = None;
         let owner = Owner::Backlog(handle.slot, handle.generation);
         for slot in 0..self.connections.len() {
-            if self.connections[slot].as_ref().is_some_and(|t| t.owner == owner) {
+            if self.connections[slot]
+                .as_ref()
+                .is_some_and(|t| t.owner == owner)
+            {
                 self.reset_and_release(slot);
             }
         }
@@ -842,7 +907,9 @@ impl<A: Addr> Table<A> {
             })
         });
         Ok(found.map(|slot| {
-            let tcb = self.connections[slot].as_mut().unwrap_or_else(|| unreachable!());
+            let tcb = self.connections[slot]
+                .as_mut()
+                .unwrap_or_else(|| unreachable!());
             tcb.owner = Owner::App;
             bump(&mut self.counters.accepted);
             TcpHandle {
@@ -863,7 +930,11 @@ impl<A: Addr> Table<A> {
         if local_port == 0 || peer_port == 0 {
             return Err(TcpError::Invalid);
         }
-        if self.listeners.iter().flatten().any(|l| l.port == local_port)
+        if self
+            .listeners
+            .iter()
+            .flatten()
+            .any(|l| l.port == local_port)
             || self.find(local_port, peer, peer_port).is_some()
         {
             return Err(TcpError::InUse);
@@ -903,25 +974,48 @@ impl<A: Addr> Table<A> {
 
     #[cfg(test)]
     pub(crate) fn debug_for_test(&self, handle: TcpHandle) -> alloc::string::String {
-        let Ok(t) = self.peek(handle) else { return "stale".into() };
+        let Ok(t) = self.peek(handle) else {
+            return "stale".into();
+        };
         alloc::format!(
             "{:?} una={} nxt={} max={} wnd={} maxwnd={} cwnd={} syn_acked={} fin_q={} fin_out={} fin_acked={} \
              tx={} probing={} persist={:?} rto_at={:?} rto={} | rcv_nxt={} adv={} rx={} ranges={:?} fin_at={:?} fin_rx={}",
-            t.state, t.snd_una, t.snd_nxt, t.snd_max, t.snd_wnd, t.max_snd_wnd, t.cwnd, t.syn_acked,
-            t.fin_queued, t.fin_out, t.fin_acked, t.tx.len(), t.probing, t.persist_at, t.retransmit_at,
-            t.rto, t.rcv_nxt, t.rcv_adv, t.rx.data.len(),
-            t.rx.ranges.iter().map(|(s, r)| (*s, r.len())).collect::<Vec<_>>(), t.fin_at, t.fin_received
+            t.state,
+            t.snd_una,
+            t.snd_nxt,
+            t.snd_max,
+            t.snd_wnd,
+            t.max_snd_wnd,
+            t.cwnd,
+            t.syn_acked,
+            t.fin_queued,
+            t.fin_out,
+            t.fin_acked,
+            t.tx.len(),
+            t.probing,
+            t.persist_at,
+            t.retransmit_at,
+            t.rto,
+            t.rcv_nxt,
+            t.rcv_adv,
+            t.rx.data.len(),
+            t.rx.ranges
+                .iter()
+                .map(|(s, r)| (*s, r.len()))
+                .collect::<Vec<_>>(),
+            t.fin_at,
+            t.fin_received
         )
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, absd_reference_tests))]
     pub(crate) fn set_dupacks_for_test(&mut self, handle: TcpHandle, n: u32) {
         if let Ok(tcb) = self.get(handle) {
             tcb.dupacks = n;
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, absd_reference_tests))]
     pub(crate) fn dupacks_for_test(&self, handle: TcpHandle) -> u32 {
         self.peek(handle).map_or(0, |t| t.dupacks)
     }
@@ -952,6 +1046,11 @@ impl<A: Addr> Table<A> {
     /// `None` disables the transport timeout (the caller owns deadlines).
     pub fn set_idle_timeout(&mut self, handle: TcpHandle, ms: Option<u64>) -> Result<(), TcpError> {
         self.get(handle)?.idle_ms = ms;
+        Ok(())
+    }
+
+    pub fn set_user_timeout(&mut self, handle: TcpHandle, ms: Option<u64>) -> Result<(), TcpError> {
+        self.get(handle)?.user_timeout_ms = ms;
         Ok(())
     }
 
@@ -1052,16 +1151,23 @@ impl<A: Addr> Table<A> {
                 tcb.state = State::LastAck;
                 Ok(())
             }
-            State::FinWait1 | State::FinWait2 | State::Closing | State::LastAck | State::TimeWait => {
-                Ok(())
-            }
+            State::FinWait1
+            | State::FinWait2
+            | State::Closing
+            | State::LastAck
+            | State::TimeWait => Ok(()),
             State::SynSent | State::Listen | State::Closed => Err(TcpError::Closed),
         }
     }
 
     /// Graceful close: FIN after queued data; the handle is spent and the
     /// engine finishes the close, resetting it after `linger_ms`.
-    pub fn close(&mut self, handle: TcpHandle, linger_ms: u64, now_ms: u64) -> Result<(), TcpError> {
+    pub fn close(
+        &mut self,
+        handle: TcpHandle,
+        linger_ms: u64,
+        now_ms: u64,
+    ) -> Result<(), TcpError> {
         if matches!(self.get(handle)?.state, State::SynSent | State::Closed) {
             self.connections[handle.slot] = None;
             return Ok(());
@@ -1086,6 +1192,13 @@ impl<A: Addr> Table<A> {
         Ok(())
     }
 
+    pub(crate) fn retire_connections(&mut self) {
+        self.pending.clear();
+        for tcb in self.connections.iter_mut().flatten() {
+            tcb.fail(TcpError::Reset);
+        }
+    }
+
     /// Connections the application closed whose close has not finished
     /// (TIME-WAIT excluded, as in the reference stack).
     pub fn closing_count(&self) -> usize {
@@ -1096,7 +1209,12 @@ impl<A: Addr> Table<A> {
             .count()
     }
 
-    pub(crate) fn transport(&self, local_port: u16, peer: A, port: u16) -> Option<absd_net::serve::TcpTransport> {
+    pub(crate) fn transport(
+        &self,
+        local_port: u16,
+        peer: A,
+        port: u16,
+    ) -> Option<absd_net::serve::TcpTransport> {
         use absd_net::serve::TcpTransport;
         self.connections.iter().flatten().find_map(|entry| {
             if entry.local_port != local_port || entry.peer != peer || entry.peer_port != port {
@@ -1110,13 +1228,13 @@ impl<A: Addr> Table<A> {
         })
     }
 
-    /// Connections other than TIME-WAIT (the reference releases a socket
-    /// when it reaches TIME-WAIT).
+    /// Live connections, excluding TIME-WAIT and closed entries retained
+    /// for their handles.
     pub fn live_count(&self) -> usize {
         self.connections
             .iter()
             .flatten()
-            .filter(|t| t.state != State::TimeWait)
+            .filter(|t| !matches!(t.state, State::TimeWait | State::Closed))
             .count()
     }
 
@@ -1138,6 +1256,13 @@ impl<A: Addr> Table<A> {
 
     pub fn listener_count(&self) -> usize {
         self.listeners.iter().flatten().count()
+    }
+
+    pub fn has_listener(&self, port: u16) -> bool {
+        self.listeners
+            .iter()
+            .flatten()
+            .any(|listener| listener.port == port)
     }
 
     /// Bytes held across every connection's buffers (for bound checks).
@@ -1163,8 +1288,8 @@ impl<A: Addr> Table<A> {
         let period = CHALLENGE_REFILL_MS;
         let earned = now_ms.saturating_sub(self.challenge_refilled) / period;
         if earned > 0 {
-            self.challenge_tokens = (self.challenge_tokens as u64 + earned)
-                .min(CHALLENGE_BURST as u64) as u32;
+            self.challenge_tokens =
+                (self.challenge_tokens as u64 + earned).min(CHALLENGE_BURST as u64) as u32;
             self.challenge_refilled = self.challenge_refilled.saturating_add(earned * period);
         }
         if self.challenge_tokens == 0 {
@@ -1201,6 +1326,7 @@ impl<A: Addr> Table<A> {
             flags,
             window: 0,
             mss: None,
+            window_scale: None,
             payload: Vec::new(),
             own: false,
         });
@@ -1214,22 +1340,19 @@ impl<A: Addr> Table<A> {
             return Err(Drop::TcpMalformed);
         }
         if self.reservations.iter().any(|r| {
-            r.port == segment.local_port && (r.peer, r.peer_port) != (segment.peer, segment.peer_port)
+            r.port == segment.local_port
+                && (r.peer, r.peer_port) != (segment.peer, segment.peer_port)
         }) {
             return Err(Drop::TcpPeerFilter);
         }
         if let Some(slot) = self.find(segment.local_port, segment.peer, segment.peer_port) {
             return self.arrive(slot, segment, now_ms);
         }
-        let listener = self
-            .listeners
-            .iter()
-            .enumerate()
-            .find_map(|(i, l)| {
-                l.as_ref()
-                    .filter(|l| l.port == segment.local_port)
-                    .map(|l| (i, l.generation, l.backlog))
-            });
+        let listener = self.listeners.iter().enumerate().find_map(|(i, l)| {
+            l.as_ref()
+                .filter(|l| l.port == segment.local_port)
+                .map(|l| (i, l.generation, l.backlog))
+        });
         let Some((index, generation, backlog)) = listener else {
             self.refuse(segment);
             return Err(Drop::TcpNoConnection);
@@ -1281,11 +1404,14 @@ impl<A: Addr> Table<A> {
     fn learn_syn(tcb: &mut Tcb<A>, segment: &Segment<'_, A>) {
         tcb.irs = segment.seq;
         tcb.rcv_nxt = segment.seq.wrapping_add(1);
-        tcb.rcv_adv = tcb
-            .rcv_nxt
-            .wrapping_add(tcb.rx.capacity.min(65_535) as u32);
+        tcb.rcv_adv = tcb.rcv_nxt.wrapping_add(tcb.rx.capacity.min(65_535) as u32);
         let peer_mss = segment.mss.unwrap_or(A::DEFAULT_MSS).max(64);
-        tcb.mss = peer_mss.min(A::LOCAL_MSS);
+        tcb.mss = peer_mss.min(tcb.local_mss);
+        tcb.peer_win_scale = if tcb.state == State::SynSent && !tcb.offers_window_scale() {
+            None
+        } else {
+            segment.window_scale.map(|scale| scale.min(14))
+        };
         tcb.snd_wnd = u32::from(segment.window);
         tcb.max_snd_wnd = tcb.snd_wnd;
         tcb.snd_wl1 = segment.seq;
@@ -1307,9 +1433,7 @@ impl<A: Addr> Table<A> {
             // RFC 9293 3.10.7.3.
             // SND.MAX, not SND.NXT: a retransmission timeout may have
             // rewound SND.NXT before the SYN went out again.
-            let acceptable = has_ack
-                && lt(tcb.iss, segment.ack)
-                && le(segment.ack, tcb.snd_max);
+            let acceptable = has_ack && lt(tcb.iss, segment.ack) && le(segment.ack, tcb.snd_max);
             if has_ack && !acceptable {
                 if !rst {
                     self.refuse(segment);
@@ -1452,7 +1576,8 @@ impl<A: Addr> Table<A> {
             let fin_seq = seq.wrapping_add(segment.payload.len() as u32);
             if le(tcb.rcv_nxt, fin_seq) && tcb.fin_at.is_none_or(|at| lt(fin_seq, at)) {
                 tcb.fin_at = Some(fin_seq);
-                tcb.rx.clip(tcb.rcv_nxt, fin_seq.wrapping_sub(tcb.rcv_nxt) as usize);
+                tcb.rx
+                    .clip(tcb.rcv_nxt, fin_seq.wrapping_sub(tcb.rcv_nxt) as usize);
             }
             tcb.ack_now = true;
         }
@@ -1477,7 +1602,10 @@ impl<A: Addr> Table<A> {
                 if let Some(fin) = tcb.fin_at {
                     window = window.min(fin.wrapping_sub(tcb.rcv_nxt) as usize);
                 }
-                match tcb.rx.insert(tcb.rcv_nxt, start, &segment.payload[skip..], window) {
+                match tcb
+                    .rx
+                    .insert(tcb.rcv_nxt, start, &segment.payload[skip..], window)
+                {
                     Some(0) => tcb.ack_now = true, // out of order: duplicate ACK
                     Some(advanced) => {
                         tcb.rcv_nxt = tcb.rcv_nxt.wrapping_add(advanced as u32);
@@ -1537,14 +1665,22 @@ impl<A: Addr> Table<A> {
 
     /// The send side of an acceptable ACK: window update, acknowledged
     /// bytes, RTT, congestion control and fast retransmit.
-    fn process_ack(tcb: &mut Tcb<A>, segment: &Segment<'_, A>, now_ms: u64, counters: &mut TcpCounters) {
+    fn process_ack(
+        tcb: &mut Tcb<A>,
+        segment: &Segment<'_, A>,
+        now_ms: u64,
+        counters: &mut TcpCounters,
+    ) {
         let ack = segment.ack;
-        let window = u32::from(segment.window);
+        let scale = if segment.flags & TCP_SYN != 0 {
+            0
+        } else {
+            tcb.peer_win_scale.unwrap_or(0)
+        };
+        let window = u32::from(segment.window) << scale;
         let window_changed = window != tcb.snd_wnd;
         // RFC 9293 3.10.7.4: update the window from newer segments only.
-        if lt(tcb.snd_wl1, segment.seq)
-            || (tcb.snd_wl1 == segment.seq && le(tcb.snd_wl2, ack))
-        {
+        if lt(tcb.snd_wl1, segment.seq) || (tcb.snd_wl1 == segment.seq && le(tcb.snd_wl2, ack)) {
             tcb.snd_wnd = window;
             tcb.max_snd_wnd = tcb.max_snd_wnd.max(window);
             tcb.snd_wl1 = segment.seq;
@@ -1574,7 +1710,7 @@ impl<A: Addr> Table<A> {
                     tcb.recover = None;
                 }
                 None if tcb.cwnd < tcb.ssthresh => {
-                    tcb.cwnd = tcb.cwnd.saturating_add(acked.min(mss));
+                    tcb.cwnd = tcb.cwnd.saturating_add(acked);
                 }
                 None => {
                     tcb.cwnd = tcb
@@ -1660,7 +1796,14 @@ impl<A: Addr> Table<A> {
     /// in synchronized states every error is soft (RFC 5461). Fragmentation
     /// needed lowers the MSS (never below 536) and resends from SND.UNA in
     /// the smaller segments (RFC 1191).
-    pub fn icmp(&mut self, peer: A, local_port: u16, peer_port: u16, seq: u32, advice: Advice) -> bool {
+    pub fn icmp(
+        &mut self,
+        peer: A,
+        local_port: u16,
+        peer_port: u16,
+        seq: u32,
+        advice: Advice,
+    ) -> bool {
         let Some(slot) = self.find(local_port, peer, peer_port) else {
             return false;
         };
@@ -1673,7 +1816,20 @@ impl<A: Addr> Table<A> {
         }
         match advice {
             Advice::FragmentationNeeded { mtu, quoted_length } => {
-                let path = if mtu != 0 { mtu } else { quoted_length.saturating_sub(1).max(576) };
+                let path = if mtu != 0 {
+                    mtu
+                } else {
+                    // Legacy IPv4 routers may omit the next-hop MTU. Step
+                    // down the RFC 1191 table 7-1 plateaus within our
+                    // 576..=1500 profile. Base the guess on the quote so
+                    // a duplicate report cannot drive successive reductions.
+                    match quoted_length {
+                        1493..=1500 => 1492,
+                        1007..=1492 => 1006,
+                        577..=1006 => 576,
+                        _ => return false,
+                    }
+                };
                 let mss = path.saturating_sub(A::HEADERS).max(A::MIN_PMTU_MSS);
                 if mss >= tcb.mss {
                     return true;
@@ -1699,7 +1855,12 @@ impl<A: Addr> Table<A> {
     // ---- Timers ---------------------------------------------------------
 
     pub fn poll_at(&self) -> Option<u64> {
-        let tcb = self.connections.iter().flatten().filter_map(Tcb::<A>::earliest).min();
+        let tcb = self
+            .connections
+            .iter()
+            .flatten()
+            .filter_map(Tcb::<A>::earliest)
+            .min();
         if self.pending.is_empty() {
             tcb
         } else {
@@ -1770,7 +1931,9 @@ impl<A: Addr> Table<A> {
                 }
                 continue;
             }
-            let tcb = self.connections[slot].as_mut().unwrap_or_else(|| unreachable!());
+            let tcb = self.connections[slot]
+                .as_mut()
+                .unwrap_or_else(|| unreachable!());
             if tcb.ack_due.is_some_and(|at| at <= now_ms) {
                 tcb.ack_due = None;
                 tcb.ack_now = true;
@@ -1785,11 +1948,11 @@ impl<A: Addr> Table<A> {
             if tcb.retransmit_at.is_some_and(|at| at <= now_ms) {
                 let stalled = *tcb.stalled_since.get_or_insert(now_ms);
                 let bound = if tcb.synchronized() {
-                    self.limits.tcp_user_timeout_ms
+                    tcb.user_timeout_ms
                 } else {
-                    self.limits.tcp_syn_timeout_ms
+                    Some(self.limits.tcp_syn_timeout_ms)
                 };
-                if now_ms.saturating_sub(stalled) >= bound {
+                if bound.is_some_and(|bound| now_ms.saturating_sub(stalled) >= bound) {
                     bump(&mut self.counters.timeouts);
                     if tcb.owner == Owner::App {
                         let rst = tcb.synchronized().then(|| tcb.reply_rst());
@@ -1827,6 +1990,29 @@ impl<A: Addr> Table<A> {
 
     // ---- Output -----------------------------------------------------------
 
+    /// The SYN was never queued locally. Keep its timer as a fallback
+    /// if resolution fails, and retain no extra packet or socket handle.
+    pub(crate) fn syn_blocked(&mut self, syn: &Out<A>, hop: A) {
+        if let Some(slot) = self.find(syn.local_port, syn.peer, syn.peer_port)
+            && let Some(tcb) = self.connections[slot].as_mut()
+            && tcb.state == State::SynSent && tcb.iss == syn.seq
+        {
+            tcb.syn_wait_hop = Some(hop);
+            tcb.rtt_sample = None;
+        }
+    }
+
+    pub(crate) fn neighbor_ready(&mut self, hop: A) -> bool {
+        let mut ready = false;
+        for tcb in self.connections.iter_mut().flatten() {
+            if tcb.state == State::SynSent && tcb.syn_wait_hop == Some(hop) {
+                tcb.syn_out = false;
+                ready = true;
+            }
+        }
+        ready
+    }
+
     /// Up to `room` segments: pending replies first, then each connection's
     /// SYN, data, FIN or ACK.
     pub fn output(&mut self, now_ms: u64, mut room: usize, out: &mut Vec<Out<A>>) {
@@ -1862,6 +2048,13 @@ impl<A: Addr> Table<A> {
             flags,
             window: tcb.window_field(),
             mss,
+            window_scale: if flags & TCP_SYN == 0 {
+                None
+            } else if tcb.state == State::SynSent {
+                tcb.offers_window_scale().then_some(tcb.local_win_shift)
+            } else {
+                tcb.peer_win_scale.map(|_| tcb.local_win_shift)
+            },
             payload,
             own: true,
         }
@@ -1890,9 +2083,19 @@ impl<A: Addr> Table<A> {
         match tcb.state {
             State::SynSent => {
                 if !tcb.syn_out {
-                    out.push(Self::segment(tcb, tcb.iss, TCP_SYN, Vec::new(), Some(A::LOCAL_MSS)));
+                    out.push(Self::segment(
+                        tcb,
+                        tcb.iss,
+                        TCP_SYN,
+                        Vec::new(),
+                        Some(tcb.local_mss),
+                    ));
                     *room -= 1;
                     tcb.syn_out = true;
+                    if tcb.syn_wait_hop.take().is_some() {
+                        // Restart the clock when output has room for this attempt.
+                        tcb.retransmit_at = None;
+                    }
                     // Karn: time only the first SYN.
                     let first = tcb.snd_max == tcb.iss;
                     Self::sent(tcb, now_ms, tcb.iss.wrapping_add(1), first);
@@ -1906,7 +2109,7 @@ impl<A: Addr> Table<A> {
                         tcb.iss,
                         TCP_SYN | TCP_ACK,
                         Vec::new(),
-                        Some(A::LOCAL_MSS),
+                        Some(tcb.local_mss),
                     ));
                     *room -= 1;
                     tcb.syn_out = true;
@@ -1920,7 +2123,7 @@ impl<A: Addr> Table<A> {
                         tcb.iss,
                         TCP_SYN | TCP_ACK,
                         Vec::new(),
-                        Some(A::LOCAL_MSS),
+                        Some(tcb.local_mss),
                     ));
                     *room -= 1;
                     Self::acked_out(tcb);

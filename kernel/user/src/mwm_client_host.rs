@@ -75,6 +75,7 @@ pub type Hook = Box<dyn FnMut(&mut World)>;
 
 pub struct World {
     pub clock: u64,
+    pub pending_job: Option<Child>,
     /// Every spawn fails with this error: a catalog slot with no image.
     pub spawn_error: Error,
     next_handle: u64,
@@ -102,6 +103,7 @@ pub fn install(clock: u64, pipes: BTreeMap<u64, FakePipe>, hook: Hook) {
     WORLD.with(|w| {
         *w.borrow_mut() = Some(World {
             clock,
+            pending_job: None,
             spawn_error: Error::NotFound,
             next_handle: 100,
             pipes,
@@ -241,6 +243,11 @@ pub fn yield_now() {
     run_hook();
 }
 
+pub fn sleep(ticks: u64) {
+    run_hook();
+    with(|w| w.clock += ticks);
+}
+
 pub fn wait_readable(handles: &[u64], ticks: u64) -> Result<u64, Error> {
     run_hook();
     with(|w| {
@@ -270,16 +277,22 @@ pub fn duplicate(handle: u64, _rights: u64) -> Result<u64, Error> {
     })
 }
 
-pub fn kill(_child: Child) -> Result<(), Error> {
-    unimplemented!("no child is ever started in the scripted world")
+pub fn kill(child: Child) -> Result<(), Error> {
+    with(|w| assert_eq!(w.pending_job, Some(child)));
+    Ok(())
 }
 
 pub fn spawn_captured(_program: u64, _console: u64, _arg: u64) -> Result<Child, Error> {
     with(|w| Err(w.spawn_error))
 }
 
-pub fn wait_timeout(_target: Option<Child>, _ticks: u64) -> Result<Outcome, Error> {
-    unimplemented!("no child is ever started in the scripted world")
+pub fn wait_timeout(target: Option<Child>, ticks: u64) -> Result<Outcome, Error> {
+    with(|w| {
+        assert!(w.pending_job.is_some());
+        assert_eq!(w.pending_job, target);
+        w.clock += ticks;
+        Err(Error::Timeout)
+    })
 }
 
 /// Exposes the client's private `main` as `host_main` for the host test.

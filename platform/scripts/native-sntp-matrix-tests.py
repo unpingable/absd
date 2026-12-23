@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Deterministic artifact predicates, not Linux interoperability or native tests.
 
-Execute later on the resource owner's VM; source-only authoring on crow.
+Execute later on the resource owner's VM; source-only authoring on development-host.
 """
 import importlib.util
 from pathlib import Path
@@ -47,7 +47,7 @@ def arp(operation, outgoing, directed=False):
     source_mac, peer_mac = (matrix.GUEST_MAC, matrix.HOST_MAC) if outgoing else (matrix.HOST_MAC, matrix.GUEST_MAC)
     source, target = (matrix.GUEST, matrix.HOST) if outgoing else (matrix.HOST, matrix.GUEST)
     destination = peer_mac if operation == 2 or directed else b"\xff" * 6
-    target_mac = peer_mac if operation == 2 else b"\xff" * 6 if outgoing else bytes(6)
+    target_mac = peer_mac if operation == 2 else bytes(6)
     return destination + source_mac + b"\x08\x06" + struct.pack("!HHBBH", 1, 0x0800, 6, 4, operation) + source_mac + source + target_mac + target
 
 
@@ -70,13 +70,27 @@ def serial(output=None):
                   f"rtc_unix={SECONDS - 5} boot_rtt_ms=12 auth=none uncertainty=unknown "
                   "unauthenticated_difference=5s attempt=1 denied=1 nic=0\n"
                   "SNTP DONE child=exited sockets=0 observation_only=1\n").encode()
-    return (b"DURABLE status=0 frames=0 processes=0 cells=0 pipes=0 \nDURABLE WORKLOAD OK\n"
+    return (b"NIC CONTROLLER pci=02:1f.1 vendor=8086 device=100e\n"
+            b"DURABLE status=0 frames=0 processes=0 cells=0 pipes=0 \nDURABLE WORKLOAD OK\n"
             b"ABSD BOOT OK\nNETWORK LINK OK fixture\n"
             b"EXTERNAL OUTPUT CHUNK offset=0000000000000000 data=" + output.hex().encode() + b"\n"
-            b"NIC STATS rx_frames=2 tx_frames=2 rx_refused=0 rx_missed=0 tx_refused=0 tx_errors=0\n")
+            b"NIC STATS rx_frames=2 tx_frames=2 rx_refused=0 rx_missed=0 tx_refused=0 tx_errors=0\n"
+            b"DMA STOP pci=02:1f.1 path=e1000-exit outcome=stop-unconfirmed bme=clear "
+            b"r4=attempted-unconfirmed step=device-stop\n"
+            b"NIC DISABLED reason=exit latch=software-disabled rx-tx-stop=requested bme-readback=clear\n")
 
 
 class ArtifactPredicates(unittest.TestCase):
+    def test_exit_matches_live_controller_once_after_outcome(self):
+        raw = serial()
+        body, tail = raw.split(b"DMA STOP ")
+        pair = b"DMA STOP " + tail
+        for changed in (body, pair + body, raw + pair, raw + b"NIC DISABLED reason=fault\n",
+                        body + pair.replace(b"02:1f.1", b"02:1f.2"),
+                        raw.replace(b"bme=clear", b"bme=set"), raw + b"EXTERNAL OUTPUT CHUNK\n"):
+            with self.assertRaises(AssertionError):
+                matrix.native_output(changed, 3)
+
     def test_literal_actual_interface_qualified_socket_and_identity_substitutions(self):
         # Independent peer-only diagnostic1182; no guest or NTP request ran.
         literal = ('UNCONN 0      0      192.0.2.1%sntp-tap0:123 0.0.0.0:* '
@@ -89,25 +103,22 @@ class ArtifactPredicates(unittest.TestCase):
         self.assertEqual(matrix.peer_sockets(literal, 73220), [])
         self.assertEqual(matrix.peer_sockets(literal.replace("%sntp-tap0", ""), 73219), [])
 
-    def test_literal_actual_smoltcp_request_and_directional_target_substitutions(self):
-        # Sealed native DHCP467 PCAP frame12 (zero-based), same Stack::open
-        # producer, guest and peer IPs. Its request contains no peer MAC field.
-        literal = bytes.fromhex(
+    def test_native_request_and_directional_target_substitutions(self):
+        # The ABSD engine broadcasts Ethernet with an unknown (zero) ARP
+        # target address. The earlier smoltcp trace put ff in both fields.
+        native = bytes.fromhex(
             "ffffffffffff52540012345608060001080006040001525400123456c0000264"
-            "ffffffffffffc0000201000000000000000000000000000000000000")
-        packets = frames()
-        packets[0] = literal
-        self.assertEqual(len(self.inspect(packets)["ARP"]), 2)
-        for packet, position, hardware in ((literal, 0, bytes(6)),
-                                           (arp(1, False), 4, b"\xff" * 6)):
-            substituted = packet[:32] + hardware + packet[38:]
-            changed = frames()
-            if position == 0:
-                changed[0] = substituted
-            else:
-                changed.append(substituted)
+            "000000000000c0000201")
+        self.assertEqual(arp(1, True), native)
+        self.inspect([native + bytes(18), *frames()[1:]])
+        for bad in (bytes.fromhex("ffffffffffff"), matrix.HOST_MAC):
             with self.assertRaisesRegex(AssertionError, "ARP request destination"):
-                self.inspect(changed)
+                self.inspect([native[:32] + bad + native[38:], *frames()[1:]])
+        with self.assertRaisesRegex(AssertionError, "ARP request destination"):
+            self.inspect([matrix.HOST_MAC + native[6:], *frames()[1:]])
+        peer = arp(1, False)
+        with self.assertRaisesRegex(AssertionError, "ARP request destination"):
+            self.inspect([*frames(), peer[:32] + b"\xff" * 6 + peer[38:]])
 
     def test_exact_template_has_one_owned_pid_path_and_separate_source_identity(self):
         template = (matrix.ROOT / "fixtures/native-sntp/chrony.conf").read_bytes()

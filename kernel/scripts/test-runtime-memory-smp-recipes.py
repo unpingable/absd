@@ -27,6 +27,14 @@ class RecipeTests(unittest.TestCase):
             2,
         )
 
+    def test_operator_capacity_and_unbound_disk(self):
+        prefix = "external durable=0 net fsd served smp-operator="
+        for n in range(2, 9):
+            recipes.admit(FEATURES, prefix + str(n), n)
+        for words in ("9", "03", "2 nvme-write=absd"):
+            with self.assertRaises(ValueError):
+                recipes.admit(FEATURES, prefix + words, int(words.split()[0]))
+
     def test_leading_space_does_not_create_an_external_prefix(self):
         with self.assertRaisesRegex(ValueError, "mode"):
             recipes.admit(

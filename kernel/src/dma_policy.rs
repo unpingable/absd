@@ -169,6 +169,10 @@ pub enum Refusal {
     NotRegistered,
     /// Contain mode: the unit failed; nothing arms for the rest of the boot.
     Latched,
+    /// The binding planner does not bind this driver to this function
+    Plan(crate::bind_admit::Why),
+    /// A current translation or sibling hold could not be established.
+    Hold(&'static str),
 }
 
 impl Refusal {
@@ -178,6 +182,8 @@ impl Refusal {
             Refusal::WitnessMissing => "witness-missing",
             Refusal::NotRegistered => "not-registered",
             Refusal::Latched => "latched",
+            Refusal::Plan(why) => why.name(),
+            Refusal::Hold(reason) => reason,
         }
     }
 }
@@ -334,6 +340,17 @@ impl<F: Copy + PartialEq, const N: usize> ContainRegistry<F, N> {
         }
     }
 
+    /// How many registrations hold a live domain now: what `contained=N`
+    /// counts (a released or never-granted function is not contained).
+    pub fn live(&self) -> usize {
+        self.slots
+            .iter()
+            .flatten()
+            // Mutant: a released registration still counts as contained.
+            .filter(|slot| slot.3 || cfg!(absd_mutant_bind_contained_counts_released))
+            .count()
+    }
+
     /// The live domain of this function for this owner.
     pub fn domain(&self, function: F, owner: &str) -> Option<u16> {
         self.slots
@@ -383,6 +400,13 @@ pub const VIRTIO_SOUND: Declaration = Declaration {
     environments: "qemu",
     witness: Witness::None,
 };
+/// HDA is offered only with a live ABSD-managed domain, including in QEMU.
+pub const HDA: Declaration = Declaration {
+    owner: "hda",
+    state: State::Unavailable(Unavailability::NoBackend),
+    environments: "qemu physical",
+    witness: Witness::ContainMode,
+};
 pub const ATA_BMIDE: Declaration = Declaration {
     owner: "ata-bmide",
     state: State::Assumed(Assumption::VmTrusted),
@@ -398,28 +422,26 @@ pub const NVME: Declaration = Declaration {
 pub const XHCI: Declaration = Declaration {
     owner: "xhci",
     state: State::Unavailable(Unavailability::NoBackend),
-    environments: "qemu z2 e5",
+    environments: "qemu physical",
     witness: Witness::None,
 };
 pub const AHCI: Declaration = Declaration {
     owner: "ahci-census",
     state: State::Unavailable(Unavailability::NoBackend),
-    environments: "qemu z2 e5",
+    environments: "qemu physical",
     witness: Witness::None,
 };
-/// The AHCI block backend (src/ahci_block.rs): one declared SATA disk. Its
-/// physical target is igner's FCH SATA controller (#123), where AMD-Vi
-/// containment is the next slice; until then it is uncontained.
+/// AHCI without a live containment grant (src/ahci_block.rs).
 pub const AHCI_BLOCK: Declaration = Declaration {
     owner: "ahci",
     state: State::Unavailable(Unavailability::NoBackend),
-    environments: "qemu igner",
+    environments: "qemu physical",
     witness: Witness::None,
 };
 pub const I219: Declaration = Declaration {
     owner: "i219-spt",
     state: State::Unavailable(Unavailability::NoBackend),
-    environments: "z2",
+    environments: "physical",
     witness: Witness::None,
 };
 
@@ -444,7 +466,7 @@ pub const RTL8125: Declaration = Declaration {
 pub const RTL8125_CONTAINED: Declaration = Declaration {
     owner: "rtl8125",
     state: State::Unavailable(Unavailability::NoBackend),
-    environments: "igner larry-vfio",
+    environments: "amd-vi vfio",
     witness: Witness::ContainMode,
 };
 
@@ -469,13 +491,14 @@ pub const VIRTIO_BLK: Declaration = Declaration {
 pub const UDEV: Declaration = Declaration {
     owner: "udev",
     state: State::Assumed(Assumption::VmTrusted),
-    environments: "qemu larry-vfio gojira-vfio",
+    environments: "qemu vfio",
     witness: Witness::VmEnvelopeObserved,
 };
 
-pub const DECLARATIONS: [&Declaration; 10] = [
+pub const DECLARATIONS: [&Declaration; 11] = [
     &E1000,
     &VIRTIO_SOUND,
+    &HDA,
     &ATA_BMIDE,
     &NVME,
     &XHCI,

@@ -57,7 +57,7 @@ pub(crate) fn pair(
         },
     ]
 }
-fn close_servers(pipes: &Rc<RefCell<std::boxed::Box<PipeTable>>>, ids: [PipeId; 2]) {
+pub(crate) fn close_servers(pipes: &Rc<RefCell<std::boxed::Box<PipeTable>>>, ids: [PipeId; 2]) {
     let mut p = pipes.borrow_mut();
     p.release(ids[0], true, false).unwrap();
     p.release(ids[1], false, true).unwrap();

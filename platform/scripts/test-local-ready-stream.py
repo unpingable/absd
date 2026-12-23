@@ -32,15 +32,16 @@ def main():
     gate = source(kernel, 'src/frame_admission.rs')
     obj = source(kernel, 'src/object.rs')
     (work / 'program.rs').write_text(source(kernel, 'abi/src/program.rs'))
+    (work / 'restart_budget.rs').write_text(source(kernel, 'abi/src/restart_budget.rs'))
     (work / 'abi.rs').write_text(source(kernel, 'abi/src/syscall.rs'))
-    (work / 'gate.rs').write_text('use crate::{object::PipeId, program::ServedReadyProbe};\n' + '\n'.join(
+    (work / 'gate.rs').write_text('use crate::{object::PipeId, program::{ServedReadyProbe, TransportReplacement}};\n' + '\n'.join(
         block(gate, marker) for marker in ('pub struct BootstrapAdmission', 'impl BootstrapAdmission', 'pub fn read_request(')))
     (work / 'object.rs').write_text('#[derive(Clone, Copy, Debug, Eq, PartialEq)]\n' + block(obj, 'pub struct PipeId') +
                                   '\npub fn fixture(index:u16,generation:u32)->PipeId {PipeId{index,generation}}\n')
     (work / 'observer.rs').write_text(block(init, 'fn observe_served_ready('))
-    main_source = source(ROOT, 'ssh/src/main.rs')
-    oplog = source(ROOT, 'ssh/src/oplog.rs')
-    backend = source(ROOT, 'ssh/src/absd.rs')
+    main_source = source(ROOT, 'served/src/main.rs')
+    oplog = source(ROOT, 'served-core/src/oplog.rs')
+    backend = source(ROOT, 'served/src/absd.rs')
     emitter = block(main_source, 'macro_rules! say') + '\n' + block(main_source, 'macro_rules! info') + '\n'
     emitter += 'mod oplog {\n' + block(oplog, 'pub fn line(') + '\n' + block(oplog, 'pub fn info(') + '\n}\n'
     # Match the concrete readiness invocations, including their selected macros.

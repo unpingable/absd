@@ -3,8 +3,8 @@
 
 use crate::{ap, cpu, kernel_lock, sched, serial};
 #[cfg(feature = "test-init")]
-use core::sync::atomic::{AtomicBool, AtomicU64};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[cfg(feature = "test-init")]
 #[path = "smp_stopped_wake_fixture.rs"]
@@ -46,6 +46,7 @@ static CREATED_PID: AtomicU64 = AtomicU64::new(0);
 static CREATED_ABORTED: AtomicUsize = AtomicUsize::new(0);
 #[cfg(feature = "test-init")]
 static STOPPED_WAKE_REFUSED: AtomicUsize = AtomicUsize::new(0);
+static WAIT_QUALIFICATION_REQUIRED: AtomicBool = AtomicBool::new(false);
 static WAIT_CASES: AtomicUsize = AtomicUsize::new(0);
 static DEVICE_FIRST_POLL_ARMED: AtomicUsize = AtomicUsize::new(0);
 #[cfg(feature = "test-init")]
@@ -75,8 +76,8 @@ pub fn max_stop_fence_ticks() -> u64 {
     MAX_STOP_FENCE_TICKS.load(Ordering::Acquire)
 }
 
-pub fn wait_cases() -> usize {
-    WAIT_CASES.load(Ordering::Acquire)
+pub fn wait_sites_failed() -> bool {
+    WAIT_QUALIFICATION_REQUIRED.load(Ordering::Acquire) && WAIT_CASES.load(Ordering::Acquire) != 5
 }
 
 /// Opt-in qualification only. The command paths call `device_first_poll`
@@ -102,21 +103,7 @@ pub fn device_first_poll(site: kernel_lock::WaitSite) {
     kernel_lock::assert_held(kernel_lock::BSP);
     assert_ne!(cpu::current(), cpu::NO_TASK, "device wait lacks task owner");
     let before = kernel_lock::wait_evidence(site);
-    let before_ap = ap::lock_probe_count();
-    let before_tick = sched::now();
-    let start = unsafe { core::arch::x86_64::_rdtsc() };
-    ap::start_lock_probe();
-    loop {
-        kernel_lock::wait_for_irq(site);
-        if ap::lock_probe_count() == before_ap + 1 && sched::now() > before_tick {
-            break;
-        }
-        assert!(
-            unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start)
-                < ap::FIXTURE_STOP_TSC_BOUND,
-            "device first-poll progress absent"
-        );
-    }
+    wait_for_probe(site);
     let after = kernel_lock::wait_evidence(site);
     assert!(after.entered > before.entered);
     assert_eq!(
@@ -135,6 +122,24 @@ pub fn device_first_poll(site: kernel_lock::WaitSite) {
     serial::write(" ap_lock=1 owner=BSP completion=unchecked\n");
 }
 
+fn wait_for_probe(site: kernel_lock::WaitSite) {
+    let before_ap = ap::lock_probe_count();
+    let before_tick = sched::now();
+    let deadline = ap::start_lock_probe();
+    if !kernel_lock::wait_for_irq_until(site, deadline, before_ap, before_tick) {
+        // Revalidated, but a device operation may still be outstanding.
+        // End this boot without issuing another probe or resuming the task.
+        serial::write("SMP WAIT REFUSED site=");
+        serial::write(wait_site_name(site));
+        serial::write(" ap_lock=");
+        serial::decimal(ap::lock_probe_count() - before_ap);
+        serial::write(" pit_ticks=");
+        serial::decimal(sched::now() - before_tick);
+        serial::write("\n");
+        crate::exit_qemu(1);
+    }
+}
+
 fn wait_site_name(site: kernel_lock::WaitSite) -> &'static str {
     match site {
         kernel_lock::WaitSite::Ata => "ata",
@@ -142,16 +147,18 @@ fn wait_site_name(site: kernel_lock::WaitSite) -> &'static str {
         kernel_lock::WaitSite::NicProbe => "nic_probe",
         kernel_lock::WaitSite::NicSend => "nic_send",
         kernel_lock::WaitSite::Idle => "idle",
+        kernel_lock::WaitSite::InstallerUsb => "installer_usb",
         kernel_lock::WaitSite::None => panic!("invalid wait qualification site"),
     }
 }
 
 /// Fixed local-VM substitution cases use each production wait boundary with
-/// no device command outstanding. BSP releases serialization in `sti;hlt;cli`;
-/// the AP acquires it once, its IPI wakes BSP, PIT advances, and BSP validates
+/// no device command outstanding. BSP releases serialization while polling with IF set;
+/// the AP acquires it once, PIT advances, and BSP validates
 /// the same continuation on reacquisition. Real device completions are
 /// separately qualified with the ATA/NVMe/NIC test boots.
 pub fn qualify_wait_sites() {
+    WAIT_QUALIFICATION_REQUIRED.store(true, Ordering::Release);
     kernel_lock::assert_held(kernel_lock::BSP);
     assert_eq!(cpu::current(), cpu::NO_TASK);
     for site in [
@@ -162,25 +169,7 @@ pub fn qualify_wait_sites() {
         kernel_lock::WaitSite::Idle,
     ] {
         let before = kernel_lock::wait_evidence(site);
-        let before_ap = ap::lock_probe_count();
-        let before_tick = sched::now();
-        let start = unsafe { core::arch::x86_64::_rdtsc() };
-        ap::start_lock_probe();
-        loop {
-            if site == kernel_lock::WaitSite::Idle {
-                kernel_lock::idle_wait();
-            } else {
-                kernel_lock::wait_for_irq(site);
-            }
-            if ap::lock_probe_count() == before_ap + 1 && sched::now() > before_tick {
-                break;
-            }
-            assert!(
-                unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start)
-                    < ap::FIXTURE_STOP_TSC_BOUND,
-                "AP lock/PIT wait progress did not occur"
-            );
-        }
+        wait_for_probe(site);
         let after = kernel_lock::wait_evidence(site);
         assert!(after.entered > before.entered);
         assert_eq!(

@@ -17,7 +17,7 @@
 use crate::elf_image;
 use crate::freebsd_elf::Image;
 use crate::freebsd_stack::{self, Stack};
-use crate::{Child, Error, Outcome, declared, foreign};
+use crate::{Child, Error, Outcome, declared, foreign, time, timeout_before};
 use absd_abi::declared_image::{
     Begin, Kind, Mutation, Permissions, REGION_MUTATION_BACK, REGION_MUTATION_RELEASE, Region,
     SUPERVISION_CAPABILITY, SUPERVISION_RIGHTS, VERSION_LOW_BASE,
@@ -49,6 +49,7 @@ pub const EMFILE: u64 = 24;
 pub const ENOTTY: u64 = 25;
 pub const EFBIG: u64 = 27;
 pub const ESPIPE: u64 = 29;
+pub const ETIMEDOUT: u64 = 60;
 pub const ENAMETOOLONG: u64 = 63;
 pub const ENOSYS: u64 = 78;
 
@@ -328,6 +329,7 @@ pub struct Supervisor<'a, H: Host> {
     unknown: [u64; 16],
     unknown_count: usize,
     pub requests: u32,
+    deadline: Option<u64>,
 }
 
 impl<'a, H: Host> Supervisor<'a, H> {
@@ -362,6 +364,7 @@ impl<'a, H: Host> Supervisor<'a, H> {
             unknown: [0; 16],
             unknown_count: 0,
             requests: 0,
+            deadline: None,
         }
     }
 
@@ -391,6 +394,9 @@ impl<'a, H: Host> Supervisor<'a, H> {
     ) -> Result<usize, u64> {
         let mut done = 0;
         while done < MAX_PATH {
+            if self.deadline.is_some_and(|end| time() >= end) {
+                return Err(ETIMEDOUT);
+            }
             let at = address.checked_add(done as u64).ok_or(EFAULT)?;
             let piece = ((PAGE - at % PAGE) as usize).min(MAX_PATH - done);
             self.copy_in(request, at, &mut out[done..done + piece])?;
@@ -405,6 +411,9 @@ impl<'a, H: Host> Supervisor<'a, H> {
     fn mutate(&self, request: &ForeignRequestV3, operation: u64, address: u64, pages: u64) -> bool {
         let mut done = 0;
         while done < pages {
+            if self.deadline.is_some_and(|end| time() >= end) {
+                return false;
+            }
             let count = (pages - done).min(512);
             if declared::mutate(
                 self.process.child,
@@ -525,6 +534,9 @@ impl<'a, H: Host> Supervisor<'a, H> {
         };
         let mut done = 0_u64;
         while done < length {
+            if self.deadline.is_some_and(|end| time() >= end) {
+                break;
+            }
             let piece = piece(position, length - done, self.buffer.len());
             if piece == 0 {
                 break;
@@ -576,6 +588,9 @@ impl<'a, H: Host> Supervisor<'a, H> {
         };
         let mut done = 0_u64;
         while done < length {
+            if self.deadline.is_some_and(|end| time() >= end) {
+                break;
+            }
             let piece = piece(position, length - done, self.buffer.len());
             if piece == 0 {
                 if done == 0 {
@@ -665,7 +680,11 @@ impl<'a, H: Host> Supervisor<'a, H> {
     fn getrandom(&mut self, request: &ForeignRequestV3) -> Answer {
         let [buffer, length, ..] = request.args;
         let count = (length as usize).min(self.buffer.len());
+        let deadline = self.deadline;
         for chunk in self.buffer[..count].chunks_mut(16) {
+            if deadline.is_some_and(|end| time() >= end) {
+                return Err(ETIMEDOUT);
+            }
             let draw = self.random.next_child().map_err(|_| ENOSYS)?;
             chunk.copy_from_slice(&draw[..chunk.len()]);
         }
@@ -753,9 +772,12 @@ impl<'a, H: Host> Supervisor<'a, H> {
     /// failed on the supervisor's side.
     pub fn serve(&mut self) -> Result<(Outcome, u64), &'static str> {
         let child = self.process.child.raw();
+        let deadline = time().saturating_add(self.config.end_ticks.saturating_add(1));
+        self.deadline = Some(deadline);
         loop {
             let mut idle = 0_u32;
             let request = loop {
+                timeout_before(deadline).map_err(|_| "service deadline")?;
                 match foreign::read(child) {
                     Ok(request) => break request,
                     Err(Error::Again) => {
@@ -785,9 +807,11 @@ impl<'a, H: Host> Supervisor<'a, H> {
                     &ForeignReplyV3::end(&request, request.args[0] as i32),
                 )
                 .map_err(|_| "end")?;
-                return self.ended(self.config.end_ticks).map_err(|_| "wait");
+                let ticks = timeout_before(deadline).map_err(|_| "service deadline")?;
+                return self.ended(ticks).map_err(|_| "wait");
             }
             let answer = self.answer(&request);
+            timeout_before(deadline).map_err(|_| "service deadline")?;
             foreign::reply(child, &reply_for(&request, answer)).map_err(|_| "reply")?;
         }
     }

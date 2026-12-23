@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd November 19, 2026
+.Dd December 13, 2026
 .Dt SVC 8
 .Os ABSD
 .Sh NAME
@@ -8,6 +8,7 @@
 .Sh SYNOPSIS
 .Nm
 .Cm status
+.Op Fl v | Fl Fl verbose | Fl Fl json
 .Op Ar service
 .Nm
 .Cm history Ar service
@@ -16,9 +17,17 @@
 .Nm
 .Cm kill Ar service Ns @ Ns Ar generation Ns Op : Ns Ar pid
 .Nm
+.Cm start sshd
+.Nm
 .Cm start Ar service Ns @ Ns Ar generation Ns Op : Ns Ar pid
 .Nm
 .Cm restart Ar service Ns @ Ns Ar generation Ns Op : Ns Ar pid
+.Nm
+.Cm offer status
+.Nm
+.Cm offer start Ar program port peer sha256
+.Nm
+.Cm offer stop Ar service
 .Sh DESCRIPTION
 .Nm
 is an authenticated operator shell builtin of
@@ -36,13 +45,110 @@ The services are
 .Cm fsd
 and
 .Cm logd .
-Only
-.Cm logd
-can be stopped and started.
-The SSH server and the file server are essential: a request to stop, kill
-or start them is refused, and they end only with the machine
-.Pq Xr shutdown 8 , Xr reboot 8 .
+The file server and stable session owner remain essential.
+.Cm sshd
+names only the optional SSH transport.
+An enrolled local console can administer it.
+Remote sessions can inspect its status and history.
+.Ss Status output
+On a terminal, status shows each service and its state first. Indented lines describe enablement, control and custody when reported.
+Use
+.Fl v
+or
+.Fl Fl verbose
+for the full service records, also the default away from a terminal.
+Use
+.Fl Fl json
+for a version 1 JSON object with services and processes arrays and string-valued fields.
+.Ss SSH recovery
+At the local console, run
+.Ic svc start sshd
+to start the current offline transport after enrolling a key.
+The shell reads its generation once. If the transport changes before
+the request arrives, inspect its status before trying again.
+An already running transport is left alone.
+If startup is in progress, the shell checks the same generation up to 50 times.
+It returns status 3 if startup remains pending. It never starts a replacement.
+For scripts targeting a specific generation, use the explicit form.
+For example, after generation 4 goes offline, inspect the reason,
+repair the active configuration and wait for a free attempt before starting.
+.Bd -literal -offset indent
+svc status --verbose sshd
+svc history sshd
+svc start sshd@4
+.Ed
 .Pp
+.Cm stop
+disables SSH and cancels a pending retry.
+.Cm kill
+ends the named transport immediately and permits automatic recovery.
+Both end existing remote sessions.
+A completed stop requires exact reap and confirmed settlement.
+Use separate stop and start commands for SSH.
+A start requires the current offline generation and a valid local policy.
+An attempt that failed to spawn has pid zero.
+Start and stop can name its generation alone.
+An absent installation cannot be started.
+.Pp
+Init charges at most three replacements per 600000 boot ticks.
+It waits 1000, 2000 and 4000 ticks in a rapid failure series.
+The initial transport is free.
+Successful startup does not restore attempts.
+Once offline, SSH needs a local start even after attempts become available.
+Reconnect only after the listener is confirmed.
+.Pp
+If the file server does not confirm release of the old sessions in time,
+SSH is held offline instead of being replaced:
+verbose status shows
+.Ql state=held
+with pid zero and deadline zero, and history shows
+.Ql reason=settlement_held .
+The old sessions stay sealed.
+The machine, the local console, files and other services keep running.
+The hold ends only when the same release is confirmed;
+SSH then follows the ordinary retry and attempt rules above.
+If the session owner's file server channel fails during cleanup,
+the owner first tries to finish the outstanding exchange.
+On an accounted boot it can replace a permanently fenced channel
+with the standby pair and read the same sealed session records again.
+Replacing the channel alone never confirms release.
+Without a usable standby, or if the replacement cannot be verified,
+SSH can stay offline until halt or reboot.
+The owner's own file operations and configuration requests can fail
+while its channel is unavailable.
+While SSH is held,
+.Cm start ,
+.Cm stop
+and
+.Cm kill
+of
+.Cm sshd
+are refused with
+.Ql custody_unknown .
+Halting or rebooting while SSH is held is clean only when the file server
+can retire every old session row within its stop limit.
+A row the file server cannot retire, such as one whose kernel lease
+close is refused or one still pinned under a seal,
+ends the file server uncleanly
+.Pq Ql lease cleanup incomplete ,
+and the next boot may then refuse writable storage.
+.Pp
+An unconfirmed reap of the transport still triggers bounded machine
+recovery, and after machine recovery the next boot may refuse writable
+storage
+.Pq Ql RECOVERY WRITABLE REFUSED reason=storage_fence .
+Check the serial console for the actual machine decision.
+.Pp
+Status includes state, generation, pid, remaining attempts, deadline and
+whether automatic replacement is enabled.
+History shows up to eight recent SSH events and SSH requests in the last
+six control records.
+Cleanup pending gives no final count.
+A correlated stopped record carries
+.Ql reaped=yes settlement=complete .
+A started record needs
+.Ql listener=yes .
+.Ss Logger control
 An incarnation is named by its generation, the boot-local count of
 .Cm logd
 processes init has created
@@ -69,7 +175,7 @@ is sent as written, without consulting status, and init alone decides.
 This is how to put a request status would not support in front of init
 (for example
 .Ql svc stop fsd@1:2 ,
-since status lists the essential services without a generation, or a
+since status lists the file server without a generation, or a
 start naming an incarnation that has since been replaced);
 init answers with its refusal, which
 .Nm
@@ -127,6 +233,62 @@ automatic crash replacements nor schedules one.
 The logger stays stopped until an operator starts it again, or until the
 next boot.
 An operator's start does not refund crash replacements already used.
+.Sh APPLICATION SERVICES
+On private network images with the optional workers, use
+.Cm offer
+to run a notebook and a read-only file service alongside SSH.
+These HTTP services are off by default.
+Use only on an isolated trusted link.
+HTTP does not encrypt credentials or contents.
+The address filter is not client authentication.
+.Pp
+Create
+.Pa /home/operator/Services/public
+and put only intended public files there.
+For the notebook, create
+.Pa /home/operator/Services/notes
+with a private file named
+.Pa token
+containing a random 64-digit hexadecimal bearer credential.
+Use a protected transfer to provision it.
+The notebook can read and write this directory.
+.Pp
+Put the worker binaries in
+.Pa /home/operator/Services/bin
+under their exact names
+.Pq absd_publish , notebook-a , notebook-b .
+Use the trusted SHA-256 from the worker build for each start.
+The operator can replace the staging file without changing a running offer.
+The supervisor retains a verified private copy, checks it before each
+launch, and reuses it on a later start with the same digest.
+This copy survives stopping the listener.
+Never use a credential as the digest.
+.Pp
+Choose one private IPv4 client and a TCP port from 1024 through 49151.
+For example, with a trusted client at 192.168.1.20, replace each uppercase digest placeholder with its 64 hex digits:
+.Bd -literal -offset indent
+svc offer start public 8080 192.168.1.20 PUBLIC_SHA256
+svc offer start notebook-a 8081 192.168.1.20 NOTES_SHA256
+svc offer status
+.Ed
+.Pp
+Verify a response from the client before relying on either service.
+Each listener launches one worker at a time, with a 30 second deadline.
+Requests are limited to 16384 bytes and responses to 1 MiB.
+A queued reply does not prove delivery.
+After an interrupted PUT, check the entry by name before retrying.
+To change generations, stop notes, check that listening and activity
+have ended, then start notebook-b on the same directory.
+Generation B adds a sorted index at /notes.
+Use the same stop procedure before rotating the token.
+.Bd -literal -offset indent
+svc offer stop notes
+svc offer stop public
+svc offer status
+.Ed
+.Pp
+After restart, link loss or a change to the installed network binding or
+configuration generation, recheck the address and start offers again.
 .Sh RECORDS
 Every step of a stop, kill or start request is a record in the kernel
 log, readable with
@@ -218,7 +380,7 @@ process pid=19 parent=init program=7 state=waiting custody=reap-only supervisory
 .Pp
 These records are made under the
 .Cm sshd
-service, since in a served boot only SSH sessions start programs.
+service, which also identifies the stable session owner in older logs.
 If init cannot observe the process table, it says so
 .Pq Ql custody=unknown ;
 it never reports custody it does not have.

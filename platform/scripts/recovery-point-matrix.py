@@ -26,6 +26,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import absd_fs
 import recovery_point as rp
+from pre_ready_fixture import charge_before_ready
 import storage_fence_guest as fence
 import storage_fence_state as guard
 from served_ram import served_qemu
@@ -544,6 +545,7 @@ class Matrix:
         failed = self.restore("refused-B")
         self.tool(rel.cmd_stage, release=str(self.B.path), kernel=str(self.kernel), target=str(failed.out))
         self.tool(rel.cmd_select, release=str(self.B.path), kernel=str(self.kernel), target=str(failed.out))
+        clean = rel.sha256_file(failed.image)
         raw, status = self.cold(failed, failed.release_iso(self.A.id), "B-selection-A-image-refused")
         serial = raw.decode(errors="replace")
         require(status == "7" and raw.count(b"ABSD KERNEL BOOT\n") == 1
@@ -551,6 +553,8 @@ class Matrix:
                 "deterministic B startup mismatch was not refused once")
         require("SSH LISTENING" not in fence.captured_complete(raw) and "MACHINE RECOVER RESET" not in serial,
                 "mismatched B generation served or reset")
+        require(clean == rel.sha256_file(failed.image), "mismatched release changed the image")
+        charge_before_ready(failed.image, self.B.path)
         self.failed_hash = rel.sha256_file(failed.image)
         self.mark("P06-B-refused-fenced", self.fenced(failed, failed.iso, "failed-B-cold-refused", "not_ready"))
         rollback = self.restore("fresh-rollback-A")

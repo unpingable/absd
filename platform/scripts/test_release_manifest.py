@@ -180,6 +180,13 @@ class ReleaseManifestTest(unittest.TestCase):
         return rm.build(self.release, self.platform, self.kernel, partial=True, built="2026-10-02T00:00:00Z",
                         toolchain=FAKE_TOOLCHAIN, components=None, **kwargs)
 
+    def test_transport_requires_a_recorded_artifact(self):
+        with self.assertRaises(rm.Failed):
+            self.build(make_vars={"SSH_TRANSPORT_ELF": "ssh-transport.elf"})
+        write(self.release / "ssh-transport.elf", ELF.read_bytes())
+        doc = tomllib.loads(self.build(make_vars={"SSH_TRANSPORT_ELF": "ssh-transport.elf"}))
+        self.assertEqual(doc["artifacts"]["iso"]["embedded_transport"], "ssh-transport.elf")
+
     def test_manifest_binds_original_full_and_boot_artifacts(self):
         doc = tomllib.loads(self.build())
         self.assertEqual(doc["artifacts"]["kernel"]["schema"], "absd-kernel-boot/1")
@@ -392,7 +399,8 @@ class ReconstructionFeaturesTest(unittest.TestCase):
     Only toolchain preflight/comparison and rustc identity are fixture tools.
     Git cloning, the shell recipe and make run normally; no kernel is built.
     """
-    def reconstruction(self, directory, features, document=False, local_console="1", fsd_profile=None):
+    def reconstruction(self, directory, features, document=False, local_console="1", fsd_profile=None,
+                       block_device="nvme", ambient=None, transport=""):
         root = pathlib.Path(directory)
         tools = root / "fixture-tools" / "scripts"
         tools.mkdir(parents=True)
@@ -411,10 +419,18 @@ elif sys.argv[1] != "toolchain-check":
     sys.exit(release_manifest.main())
 ''')
         source = root / "kernel source"
-        write(source / "Makefile", 'durable-iso:\n\t@mkdir -p build/durable\n'
+        write(source / "Makefile", 'BLOCK_DEVICE ?= ata\n'
+              'BLOCK_SELECT = nvme-write=absd\n'
+              'ifeq ($(BLOCK_DEVICE),ahci)\nBLOCK_SELECT = ahci-write=absd\nendif\n'
+              'DURABLE_BOOT_LINE = durable=$(DURABLE_STEP) $(DURABLE_OPTIONS) $(BLOCK_SELECT)\n'
+              'DURABLE_MODULE ?=\n'
+              'durable-iso:\n\t@mkdir -p build/durable\n'
               '\t@printf \'%s\\n\' "$(EXTERNAL_KERNEL_FEATURES)" > build/durable/absd-durable-0.iso\n'
               '\t@printf \'%s\\n\' "$(LOGD_ELF)" "$(LOGD_FAULT)" > build/durable/logger.flags\n'
+              '\t@printf \'%s\\n\' "$(SSH_TRANSPORT_ELF)" > build/durable/transport.flag\n'
               '\t@printf \'%s\\n\' "$(ABSD_LOCAL_CONSOLE)" > build/durable/local-console.flag\n'
+              '\t@printf \'%s\\n\' "$(BLOCK_DEVICE)" > build/durable/block-device.flag\n'
+              '\t@printf \'%s\\n\' "$(DURABLE_BOOT_LINE)" "$(DURABLE_MODULE)" > build/durable/boot.flags\n'
               '\t@printf \'%s\\n\' "$(ABSD_FSD_ACCOUNTED)" > build/durable/fsd-profile.flag\n')
         git(source, "init", "-q")
         git(source, "add", ".")
@@ -426,6 +442,14 @@ elif sys.argv[1] != "toolchain-check":
         products = root / "products"
         products.mkdir()
         variables = dict(rm.KERNEL_MAKE)
+        if block_device is None:
+            variables.pop("BLOCK_DEVICE", None)
+        else:
+            variables["BLOCK_DEVICE"] = block_device
+        if transport is None:
+            variables.pop("SSH_TRANSPORT_ELF")
+        else:
+            variables["SSH_TRANSPORT_ELF"] = transport
         if features is None:
             variables.pop("EXTERNAL_KERNEL_FEATURES")
         else:
@@ -454,13 +478,20 @@ elif sys.argv[1] != "toolchain-check":
         manifest.write_text(rm.toml_dump(doc))
         clone = root / "replayed kernel"
         work = root / "work"
+        env = dict(os.environ, PATH=str(binaries) + os.pathsep + os.environ["PATH"],
+                   EXTERNAL_KERNEL_FEATURES="ambient-feature", ABSD_LOCAL_CONSOLE="ambient-invalid",
+                   ABSD_FSD_ACCOUNTED="ambient-invalid", MAKEFLAGS="-e")
+        env.update(ambient or {})
         result = subprocess.run(["sh", str(tools / "reconstruct-release.sh"), "--workdir", str(work),
                                  "--kernel-dir", str(clone), "--platform-products", str(products), *options, str(manifest)],
-                                env=dict(os.environ, PATH=str(binaries) + os.pathsep + os.environ["PATH"],
-                                         EXTERNAL_KERNEL_FEATURES="ambient-feature", ABSD_LOCAL_CONSOLE="ambient-invalid",
-                                         ABSD_FSD_ACCOUNTED="ambient-invalid", MAKEFLAGS="-e"),
-                                capture_output=True, text=True)
+                                env=env, capture_output=True, text=True)
         return result, clone, work
+
+    def test_pre_split_manifest_has_no_transport(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result, clone, _ = self.reconstruction(directory, served_kernel.RELEASE_FEATURES, transport=None)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((clone / "build/durable/transport.flag").read_text(), "\n")
 
     def test_reconstruction_replays_allowed_features_without_substituting_defaults(self):
         for features in (served_kernel.RELEASE_FEATURES, "fixture-feature,other-feature", ""):
@@ -516,6 +547,23 @@ elif sys.argv[1] != "toolchain-check":
                 result, clone, _ = self.reconstruction(directory, served_kernel.RELEASE_FEATURES, local_console=flag)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual((clone / "build/durable/local-console.flag").read_text(), flag + "\n")
+
+    def test_operator_disk_selection_is_recorded_and_replayed(self):
+        self.assertEqual(rm.KERNEL_MAKE["BLOCK_DEVICE"], "nvme")
+        for recorded, expected, ambient in (
+                ("nvme", "nvme", {"BLOCK_DEVICE": "ahci"}),
+                (None, "ata", {"BLOCK_DEVICE": "ahci"}),
+                (None, "ata", {"BLOCK_DEVICE": "ahci", "MAKEFLAGS": "-e BLOCK_DEVICE=ahci",
+                               "BLOCK_SELECT": "ahci-write=ambient", "DURABLE_BOOT_LINE": "ambient",
+                               "DURABLE_MODULE": "ambient.img"}),
+        ):
+            with self.subTest(recorded=recorded, ambient=ambient), tempfile.TemporaryDirectory() as directory:
+                result, clone, _ = self.reconstruction(directory, served_kernel.RELEASE_FEATURES,
+                                                       block_device=recorded, ambient=ambient)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual((clone / "build/durable/block-device.flag").read_text(), expected + "\n")
+                self.assertEqual((clone / "build/durable/boot.flags").read_text(),
+                                 "durable=0 net fsd served nvme-write=absd\n\n")
 
     def test_unrecorded_or_invalid_console_policy_refuses_before_cloning(self):
         for flag in (None, "yes", "2", ""):

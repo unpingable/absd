@@ -1,0 +1,226 @@
+--- a/src/gui/sdlmain.cpp
++++ b/src/gui/sdlmain.cpp
+@@ -38,7 +38,11 @@
+ 
+ #include "dosbox.h"
+ #include "video.h"
+-#ifdef ABSD_DOS0_FIXTURE
++#ifdef ABSD_DOSBOX_GAME
++#include "dosbox_session.h"
++#include "sdl_absd.h"
++#endif
++#if defined(ABSD_DOS0_FIXTURE) || defined(ABSD_DOSBOX_GAME)
+ #include "dos0_observe.h"
+ #endif
+ #ifdef ABSD_DOS1_FIXTURE
+@@ -1769,7 +1773,7 @@
+ 	}*/
+ 	std::string edit;
+ 	while(control->cmdline->FindString("-editconf",edit,true)) //Loop until one succeeds
+-#if defined(ABSD_DOS0_FIXTURE) || defined(ABSD_DOS1_FIXTURE)
++#if defined(ABSD_DOS0_FIXTURE) || defined(ABSD_DOS1_FIXTURE) || defined(ABSD_DOSBOX_GAME)
+ 		ABSD_DOS0_RefuseExec(edit.c_str(),edit.c_str(),path.c_str());
+ #else
+ 		execlp(edit.c_str(),edit.c_str(),path.c_str(),(char*) 0);
+@@ -1799,7 +1803,7 @@
+ 		exit(1);
+ 	}*/
+ 
+-#if defined(ABSD_DOS0_FIXTURE) || defined(ABSD_DOS1_FIXTURE)
++#if defined(ABSD_DOS0_FIXTURE) || defined(ABSD_DOS1_FIXTURE) || defined(ABSD_DOSBOX_GAME)
+ 	ABSD_DOS0_RefuseExec(edit.c_str(),edit.c_str(),path.c_str());
+ #else
+ 	execlp(edit.c_str(),edit.c_str(),path.c_str(),(char*) 0);
+@@ -1863,7 +1867,36 @@
+ 
+ 
+ //extern void UI_Init(void);
++#ifdef ABSD_DOSBOX_GAME
++extern bool ABSD_DOSGame_Exited();
++
++static void ConfigureDOSGame(Config &config) {
++	config.GetSection("sdl")->HandleInputline("usescancodes=false");
++	config.GetSection("cpu")->HandleInputline("core=normal");
++	config.GetSection("cpu")->HandleInputline("cycles=fixed 30000");
++	config.GetSection("mixer")->HandleInputline("nosound=true");
++	config.GetSection("midi")->HandleInputline("mpu401=none");
++	config.GetSection("midi")->HandleInputline("mididevice=none");
++	config.GetSection("sblaster")->HandleInputline("sbtype=none");
++	config.GetSection("gus")->HandleInputline("gus=false");
++	config.GetSection("speaker")->HandleInputline("pcspeaker=false");
++	config.GetSection("speaker")->HandleInputline("tandy=off");
++	Section *batch = config.GetSection("autoexec");
++	batch->HandleInputline("mount c /home/operator/doom-dos");
++	batch->HandleInputline("config -securemode");
++	batch->HandleInputline("c:");
++	batch->HandleInputline("C:\\SMMU.EXE -IWAD DOOM.WAD -NOSOUND -WARP 1 1");
++	batch->HandleInputline("exit");
++}
++#endif
++
+ int main(int argc, char* argv[]) {
++#ifdef ABSD_DOSBOX_GAME
++	if (argc != 1 || !absd_dos_storage_ready()) {
++		fputs("DOS-GAME STORAGE REFUSED: expected only /home/operator/doom-dos writable and no arguments\n", stderr);
++		return 2;
++	}
++#endif
+ #if defined(ABSD_DOS0_FIXTURE) || defined(ABSD_DOS1_FIXTURE)
+ 	ABSD_DOS0_InstallFailureHooks();
+ #endif
+@@ -1993,6 +2026,9 @@
+ #endif
+ 	sdl.num_joysticks=SDL_NumJoysticks();
+ 
++#ifdef ABSD_DOSBOX_GAME
++	ConfigureDOSGame(*control);
++#else
+ 	/* Parse configuration files */
+ 	std::string config_file,config_path;
+ 	bool parsed_anyconfigfile = false;
+@@ -2056,6 +2092,7 @@
+ #endif
+ 		control->ParseEnv(environ);
+ #endif
++#endif
+ //		UI_Init();
+ //		if (control->cmdline->FindExist("-startui")) UI_Run(false);
+ 		/* Init all the sections */
+@@ -2072,7 +2109,7 @@
+ 		/* Init the keyMapper */
+ 		MAPPER_Init();
+ 		if (control->cmdline->FindExist("-startmapper")) MAPPER_RunInternal();
+-#if defined(ABSD_DOS0_FIXTURE) || defined(ABSD_DOS1_FIXTURE)
++#if defined(ABSD_DOS0_FIXTURE) || defined(ABSD_DOS1_FIXTURE) || defined(ABSD_DOSBOX_GAME)
+ 	ABSD_SDL_InputReady();
+ #endif
+ 		/* Start up main machine */
+@@ -2080,6 +2117,11 @@
+ 		/* Shutdown everything */
+ 	} catch (char * error) {
+ 		GFX_ShowMsg("Exit to error: %s",error);
++#ifdef ABSD_DOSBOX_GAME
++		fprintf(stderr, "DOS-GAME FAILED: %s\n", error);
++		SDL_Quit();
++		return 2;
++#endif
+ #if defined(ABSD_DOS0_FIXTURE) || defined(ABSD_DOS1_FIXTURE)
+ 		ABSD_DOS0_Fail();
+ 		ABSD_DOS0_FlushLogs();
+@@ -2099,6 +2141,11 @@
+ 	}
+ 	catch (int){
+ 		;//nothing pressed killswitch
++#ifdef ABSD_DOSBOX_GAME
++		fputs("DOS-GAME FAILED: emulator stopped before DOS exit\n", stderr);
++		SDL_Quit();
++		return 2;
++#endif
+ 	}
+ 	catch(...){
+ 		//Force visible mouse to end user. Somehow this sometimes doesn't happen
+@@ -2116,6 +2163,12 @@
+ #elif defined(ABSD_DOS1_FIXTURE)
+ 	if (!ABSD_DOS1_FlushGuestText()) ABSD_DOS0_Fail();
+ 	return ABSD_DOS1_ExitStatus();
++#elif defined(ABSD_DOSBOX_GAME)
++	if (!ABSD_DOSGame_Exited()) {
++		fputs("DOS-GAME FAILED: SMMU did not exit cleanly\n", stderr);
++		return 2;
++	}
++	return 0;
+ #else
+ 	return 0;
+ #endif
+--- a/src/dos/dos_execute.cpp
++++ b/src/dos/dos_execute.cpp
+@@ -19,6 +19,9 @@
+ /* $Id: dos_execute.cpp,v 1.68 2009-10-04 14:28:07 c2woody Exp $ */
+ 
+ #include <string.h>
++#ifdef ABSD_DOSBOX_GAME
++#include <strings.h>
++#endif
+ #include <ctype.h>
+ #include "dosbox.h"
+ #include "mem.h"
+@@ -107,7 +110,20 @@
+ 	GFX_SetTitle(-1,-1,false);
+ }
+ 
++#ifdef ABSD_DOSBOX_GAME
++static Bit16u game_psp;
++static bool game_exited;
++
++bool ABSD_DOSGame_Exited() { return game_exited; }
++#endif
++
+ void DOS_Terminate(Bit16u pspseg,bool tsr,Bit8u exitcode) {
++#ifdef ABSD_DOSBOX_GAME
++	if (game_psp && pspseg == game_psp) {
++		game_exited = !tsr && exitcode == 0;
++		game_psp = 0;
++	}
++#endif
+ #ifdef ABSD_DOS0_FIXTURE
+ 	ABSD_DOS0_End(pspseg,exitcode,tsr);
+ #endif
+@@ -489,7 +505,8 @@
+ #endif
+ 		/* Add the filename to PSP and environment MCB's */
+ 		char stripname[8]= { 0 };Bitu index=0;
+-		while (char chr=*name++) {
++		const char *cursor = name;
++		while (char chr=*cursor++) {
+ 			switch (chr) {
+ 			case ':':case '\\':case '/':index=0;break;
+ 			default:if (index<8) stripname[index++]=(char)toupper(chr);
+@@ -508,6 +525,10 @@
+ #ifdef ABSD_DOS0_FIXTURE
+ 	ABSD_DOS0_Started(pspseg);
+ #endif
++#ifdef ABSD_DOSBOX_GAME
++		if (flags == LOADNGO && !strcasecmp(name, "C:\\SMMU.EXE"))
++			game_psp = pspseg;
++#endif
+ 		return true;
+ 	}
+ 	return false;
+--- a/src/misc/setup.cpp
++++ b/src/misc/setup.cpp
+@@ -23,7 +23,7 @@
+ #include "setup.h"
+ #include "control.h"
+ #include "support.h"
+-#if defined(ABSD_DOS0_FIXTURE) || defined(ABSD_DOS1_FIXTURE)
++#if defined(ABSD_DOS0_FIXTURE) || defined(ABSD_DOS1_FIXTURE) || defined(ABSD_DOSBOX_GAME)
+ #include "config_file_absd.h"
+ #endif
+ #include <fstream>
+@@ -774,7 +774,7 @@
+ 
+ bool Config::ParseConfigFile(char const * const configfilename){
+ 	static bool first_configfile = true;
+-#if defined(ABSD_DOS0_FIXTURE) || defined(ABSD_DOS1_FIXTURE)
++#if defined(ABSD_DOS0_FIXTURE) || defined(ABSD_DOS1_FIXTURE) || defined(ABSD_DOSBOX_GAME)
+ 	ABSD_ConfigFile in(configfilename);
+ #else
+ 	ifstream in(configfilename);
+@@ -793,7 +793,7 @@
+ 	string gegevens;
+ 	Section* currentsection = NULL;
+ 	Section* testsec = NULL;
+-#if defined(ABSD_DOS0_FIXTURE) || defined(ABSD_DOS1_FIXTURE)
++#if defined(ABSD_DOS0_FIXTURE) || defined(ABSD_DOS1_FIXTURE) || defined(ABSD_DOSBOX_GAME)
+ 	while (in.ReadLine(gegevens)) {
+ #else
+ 	while (getline(in,gegevens)) {
+@@ -831,7 +831,7 @@
+ 			break;
+ 		}
+ 	}
+-#if defined(ABSD_DOS0_FIXTURE) || defined(ABSD_DOS1_FIXTURE)
++#if defined(ABSD_DOS0_FIXTURE) || defined(ABSD_DOS1_FIXTURE) || defined(ABSD_DOSBOX_GAME)
+ 	if (in.Failed()) { current_config_dir.clear(); return false; }
+ #endif
+ 	current_config_dir.clear();//So internal changes don't use the path information

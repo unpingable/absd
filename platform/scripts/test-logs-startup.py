@@ -33,7 +33,11 @@ def main():
     logs += '\npub fn invoke() { main(); }\n'
     (work/'src/logs.rs').write_text('use crate::FileAdapter as File;\n'+logs.replace('//!', '//', 1))
     owe = (ROOT/'src/bin/owe.rs').read_text().replace('#![cfg_attr(target_os = "absd", feature(restricted_std))]\n', '')
-    owe = owe.replace('target_os = "absd"', 'feature = "absd-host-fixture"')
+    # The host fixture substitutes journal transport. The item syscall has
+    # a separate native fixture and must stay behind its native target guard.
+    owe = '\n'.join(line if '// Native item transport.' in line
+                    else line.replace('target_os = "absd"', 'feature = "absd-host-fixture"')
+                    for line in owe.split('\n'))
     owe = owe.replace('std::process::exit(', 'crate::__absd_std_exit(')
     (work/'src/owe.rs').write_text(owe+'\npub fn invoke() { main(); }\n')
     health = (ROOT/'src/bin/health.rs').read_text().replace('#![feature(restricted_std)]\n', '')

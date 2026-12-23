@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """absd-coord #156 N4 item 4 (N4-NOTE rows 5 and 7): sshd on the ABSD
-engine (sshd-netstack.elf, `NativeStack`) against the default sshd (smoltcp
+engine (sshd-netstack.elf, `NativeStack`) against the reference sshd (smoltcp
 `Stack`), on link-matrix.py's served boot: QEMU user networking with
 `hostfwd` to port 22, the link moved over QMP (`set_link n0`), sshd's
 `SSH NET` and `SERVED CAPACITY` lines, and the in-guest reboot. Cases are
 phases on top of link-matrix.py (frozen by check-storage-fence-frozen.py,
-so imported here, not edited); nothing in them changes the default engine.
+so imported here, not edited); the historical label "default" means the explicit smoltcp control.
 
   compare   four boots, default/native/default/native, each on a fresh
             image: `sshtest zeros` downloads and `/bin/cat` echoes at three
@@ -56,10 +56,10 @@ Modes:
                         a local stand-in. No QEMU.
   --dry-run WORK        --self-test plus PLAN.json (thresholds, cases,
                         commands; footprint of --default-elf/--native-elf
-                        when given). Runs on crow.
+                        when given). Runs on development-host.
   --case CASE --work WORK --native-elf ELF [--default-elf ELF]
       [link-matrix/ssh_absd target arguments: --kernel --shell --qemu]
-                        the guest run (refused on crow); writes
+                        the guest run (refused on development-host); writes
                         WORK/RESULT.json, prints the verdict line.
 """
 
@@ -67,8 +67,10 @@ import hashlib
 import importlib.util
 import itertools
 import json
+import os
 import pathlib
 import re
+import shutil
 import socket
 import statistics
 import struct
@@ -130,6 +132,12 @@ CAPACITY = re.compile(r"(?m)^SERVED CAPACITY boot=[0-9a-f]{32} accepted_reclaime
 OCCUPANCY = ("slots", "pool", "net_sockets", "net_closing", "processes", "handles", "pipes", "cells")
 
 
+def current_journal_ready(worker):
+    ready = worker.rfind("LOGD READY")
+    stopped = max(worker.rfind("LOGD TRANSIENT"), worker.rfind("logd: generation ended"))
+    return ready >= 0 and ready > stopped
+
+
 def capacity_lines(worker):
     out = []
     for m in CAPACITY.finditer(worker):
@@ -143,10 +151,12 @@ def capacity_lines(worker):
 def elf_footprint(path):
     """File size, sum of PT_LOAD memsz and filesz, sha256 (ELF64 LE)."""
     data = pathlib.Path(path).read_bytes()
-    if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
         raise ValueError(f"{path}: not an ELF64 little-endian file")
     phoff, = struct.unpack_from("<Q", data, 0x20)
     phentsize, phnum = struct.unpack_from("<HH", data, 0x36)
+    if phentsize < 56 or phoff > len(data) or phnum > (len(data) - phoff) // phentsize:
+        raise ValueError(f"{path}: malformed ELF program-header table")
     memsz = filesz = 0
     for i in range(phnum):
         p_type, = struct.unpack_from("<I", data, phoff + i * phentsize)
@@ -168,7 +178,7 @@ def slope_kibps(sizes, times_ms):
 
 # ---------------------------------------------------------------- measurement
 
-def measure(run, sizes=ZEROS_SIZES, echo_sizes=ECHO_SIZES, rounds=ROUNDS, login_rounds=LOGIN_ROUNDS):
+def measure(run, sizes=ZEROS_SIZES, echo_sizes=ECHO_SIZES, rounds=ROUNDS, login_rounds=LOGIN_ROUNDS, *, observe=None):
     """One boot's timings. `run(command, stdin, timeout)` -> (rc, out, err).
     Every transfer must be byte-exact; a wrong byte is a failure, not a
     slow sample."""
@@ -176,12 +186,23 @@ def measure(run, sizes=ZEROS_SIZES, echo_sizes=ECHO_SIZES, rounds=ROUNDS, login_
 
     def timed(command, stdin, expect, timeout=300):
         start = time.monotonic()
-        rc, out, err = run(command, stdin, timeout)
-        ms = (time.monotonic() - start) * 1000
-        if rc != 0 or out != expect:
+        def report(outcome, received, elapsed):
+            if observe is not None:
+                observe({"command": command, "expected": len(expect), "received": received,
+                         "elapsed_ms": elapsed, "outcome": outcome})
+
+        try:
+            rc, out, err = run(command, stdin, timeout)
+        except subprocess.TimeoutExpired as error:
+            report("timeout", len(error.output or b""), round((time.monotonic() - start) * 1000, 2))
+            raise
+        ms = round((time.monotonic() - start) * 1000, 2)
+        exact = rc == 0 and out == expect
+        report("exact" if exact else "failed", len(out), ms)
+        if not exact:
             record["exact"] = False
             record["errors"].append(f"{command}: rc={rc} len={len(out)} {err[-200:]!r}")
-        return round(ms, 2)
+        return ms
 
     for _ in range(login_rounds):
         record["login_ms"].append(timed("/bin/sshtest exit 0", b"", b""))
@@ -191,6 +212,48 @@ def measure(run, sizes=ZEROS_SIZES, echo_sizes=ECHO_SIZES, rounds=ROUNDS, login_
         data = hashlib.shake_256(f"echo-{size}".encode()).digest(size)
         record["echo_ms"][size] = [timed("/bin/cat", data, data) for _ in range(rounds)]
     return record
+
+
+def await_ssh_banner(port, alive, timeout=90):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not alive():
+            raise RuntimeError("guest ended before its SSH banner")
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=2) as sock:
+                sock.settimeout(2)
+                banner = sock.recv(256)
+            if banner.startswith(b"SSH-2.0-"):
+                return banner
+        except OSError:
+            pass
+        time.sleep(0.05)
+    raise RuntimeError(f"SSH banner not ready within {timeout} s")
+
+
+def banner_cases(module):
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(2)
+    attempts = []
+
+    def peer():
+        for _ in range(2):
+            connection, _ = listener.accept()
+            attempts.append(1)
+            if len(attempts) == 2:
+                connection.sendall(b"SSH-2.0-fixture\r\n")
+            connection.close()
+
+    thread = threading.Thread(target=peer, daemon=True)
+    thread.start()
+    try:
+        banner = module["await_ssh_banner"](listener.getsockname()[1], lambda: True, timeout=2)
+        require(banner == b"SSH-2.0-fixture\r\n", f"wrong readiness banner {banner!r}")
+    finally:
+        listener.close()
+    thread.join(timeout=1)
+    return len(attempts)
 
 
 def await_authenticated(children, before, alive, what, timeout=120):
@@ -344,7 +407,7 @@ def stale_socket_cases(module, settle_s=0.3):
     return bad
 
 
-# Each reintroduces the 5a5c5cb7 larry run's ambiguity; the cases must catch it.
+# Each reintroduces the 5a5c5cb7 development run's ambiguity; the cases must catch it.
 STALE_MUTANTS = {
     "one read before the reboot (gen-1 KEXINIT left buffered)": ("drain_buffered", [(
         "            data += chunk\n", "            data += chunk\n            break\n")]),
@@ -373,7 +436,7 @@ def staggered(start, n, children):
     """`n` sessions from `start()` (Popen-like), each started once the
     previous one is authenticated, and each still running then: a session
     that ended before its session child was counted means `children` is
-    not counting this boot's sessions (4c0a9b9d larry run: generation 1's
+    not counting this boot's sessions (4c0a9b9d development run: generation 1's
     log after the restart), and is raised, not waited out."""
     procs = []
     for i in range(n):
@@ -721,18 +784,217 @@ def judge_mutants(good, footprint):
     return killed
 
 
+PREFLIGHT_FREE_BYTES = 64_424_509_440
+
+
+def launcher_preflight(link, qemu, work):
+    compiler = os.environ.get("RUSTC") or "rustc"
+    for dependency in ("openssl", link.sm.KEYGEN, compiler, "cargo", "make"):
+        if shutil.which(dependency) is None:
+            raise RuntimeError(f"launcher preflight {dependency} dependency is absent")
+    root_free = shutil.disk_usage("/").free
+    if root_free < PREFLIGHT_FREE_BYTES:
+        raise RuntimeError(f"launcher preflight root free_bytes={root_free} below {PREFLIGHT_FREE_BYTES}")
+    free = shutil.disk_usage(work).free
+    if free < PREFLIGHT_FREE_BYTES:
+        raise RuntimeError(f"launcher preflight free_bytes={free} below {PREFLIGHT_FREE_BYTES}")
+    command = [*link.served_qemu(qemu), "-S", "-display", "none", "-nic", "none",
+               "-qmp", "unix:QMP_SOCKET_PLACEHOLDER,server,nowait"]
+    directory = pathlib.Path(tempfile.mkdtemp(prefix="absd-qmp-preflight-"))
+    path = directory / "qmp.sock"
+    command[-1] = f"unix:{path},server,nowait"
+    process = None
+    try:
+        link.host_rules()
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        deadline = time.monotonic() + 20
+        while not path.exists():
+            rc = process.poll()
+            if rc is not None:
+                detail = process.stdout.read()[-2000:]
+                raise RuntimeError(f"launcher preflight QEMU exited {rc}: {detail}")
+            if time.monotonic() >= deadline:
+                raise RuntimeError("launcher preflight QMP socket timeout")
+            time.sleep(0.05)
+        qmp = link.served.Qmp(str(path), time.monotonic() + 5)
+        qmp.close()
+        return {"free_bytes": free, "qmp": str(path), "command": command}
+    finally:
+        if process is not None:
+            if process.poll() is None:
+                process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=10)
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def preflight_cases():
+    import io
+    import types
+    from unittest import mock
+
+    class Process:
+        def __init__(self, command, stdout, stderr, text=None, **kwargs):
+            self.command = command
+            self.rc = 0 if command[0] == "openssl" else None if command[1] == "running" else 1
+            self.returncode = self.rc
+            self.stdout = io.StringIO("simulated launcher failure")
+            if self.rc is None:
+                pathlib.Path(command[-1].split(":", 1)[1].split(",", 1)[0]).write_text("socket")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def poll(self):
+            return self.rc
+
+        def terminate(self):
+            self.rc = 0
+
+        def wait(self, timeout):
+            return self.rc
+
+    class Qmp:
+        def __init__(self, path, deadline):
+            require(pathlib.Path(path).exists(), "preflight QMP socket missing")
+
+        def close(self):
+            pass
+
+    link = types.SimpleNamespace(
+        served_qemu=lambda qemu: list(qemu),
+        host_rules=lambda: None,
+        served=types.SimpleNamespace(Qmp=Qmp),
+        sm=types.SimpleNamespace(KEYGEN="/configured/ssh-keygen"),
+    )
+    with tempfile.TemporaryDirectory() as directory:
+        work = pathlib.Path(directory)
+        with mock.patch("subprocess.Popen", Process), mock.patch(
+            "shutil.disk_usage", lambda path: types.SimpleNamespace(free=PREFLIGHT_FREE_BYTES)
+        ), mock.patch("shutil.which", lambda name: "/usr/bin/true"):
+            observation = launcher_preflight(link, ["qemu", "running"], work)
+            require(observation["free_bytes"] == PREFLIGHT_FREE_BYTES, "preflight storage observation")
+            require("qmp.sock" in observation["qmp"], "preflight generated QMP path")
+            try:
+                launcher_preflight(link, ["qemu", "failed"], work)
+                require(False, "preflight accepted an early QEMU exit")
+            except RuntimeError as error:
+                require("simulated launcher failure" in str(error), "preflight lost launcher diagnostics")
+        with mock.patch("shutil.disk_usage", lambda path: types.SimpleNamespace(free=0)), \
+                mock.patch("shutil.which", lambda name: "/usr/bin/true"), \
+                mock.patch("subprocess.Popen", Process):
+            try:
+                launcher_preflight(link, ["qemu", "running"], work)
+                require(False, "preflight accepted insufficient storage")
+            except RuntimeError as error:
+                require("free_bytes=0 below" in str(error), "preflight lost insufficient-storage diagnostic")
+        for executable, dependency in (("openssl", "openssl"), (link.sm.KEYGEN, "ssh-keygen"),
+                                       ("rustc", "rustc"), ("cargo", "cargo"), ("make", "make")):
+            with mock.patch("shutil.which", lambda name, missing=executable: None if name == missing else "/usr/bin/true"), \
+                    mock.patch("subprocess.Popen", Process):
+                try:
+                    launcher_preflight(link, ["qemu", "running"], work)
+                    require(False, f"preflight accepted missing {dependency}")
+                except RuntimeError as error:
+                    require(dependency in str(error).lower(), f"preflight lost {dependency} diagnostic")
+        with mock.patch("shutil.which", lambda name: "/usr/local/bin/ssh-keygen" if name == "ssh-keygen"
+                        else None if name == link.sm.KEYGEN else "/usr/bin/true"), \
+                mock.patch("subprocess.Popen", Process):
+            try:
+                launcher_preflight(link, ["qemu", "running"], work)
+                require(False, "preflight accepted an unavailable configured key generator")
+            except RuntimeError as error:
+                require("ssh-keygen" in str(error), "preflight lost configured key-generator diagnostic")
+        with mock.patch.dict(os.environ, {"RUSTC": "/configured/rustc"}), \
+                mock.patch("shutil.which", lambda name: None if name == "/configured/rustc" else "/usr/bin/true"), \
+                mock.patch("subprocess.Popen", Process):
+            try:
+                launcher_preflight(link, ["qemu", "running"], work)
+                require(False, "preflight accepted an unavailable configured compiler")
+            except RuntimeError as error:
+                require("/configured/rustc" in str(error), "preflight lost configured compiler diagnostic")
+        require(PREFLIGHT_FREE_BYTES == 64_424_509_440, "preflight reserve is not the workspace floor")
+        with mock.patch("shutil.disk_usage", lambda path: types.SimpleNamespace(free=PREFLIGHT_FREE_BYTES - 1)), \
+                mock.patch("shutil.which", lambda name: "/usr/bin/true"), mock.patch("subprocess.Popen", Process):
+            try:
+                launcher_preflight(link, ["qemu", "running"], work)
+                require(False, "preflight accepted storage below the reserve")
+            except RuntimeError as error:
+                require("below" in str(error), "preflight lost reserve diagnostic")
+    return 10
+
+
+def preflight_order_cases():
+    import types
+    from unittest import mock
+
+    link = guest_module()
+    args = types.SimpleNamespace(native_elf="native.elf", default_elf=None)
+    called = []
+    with tempfile.TemporaryDirectory() as directory:
+        with mock.patch.object(link.sm.Matrix, "__init__", side_effect=RuntimeError("key generation")):
+            try:
+                make_matrix(link, args, ["--kernel", "/nonexistent/kernel", "--shell", "/nonexistent/sh"],
+                            pathlib.Path(directory), before_matrix=lambda target: called.append(target.qemu))
+                require(False, "matrix construction unexpectedly succeeded")
+            except RuntimeError as error:
+                require("key generation" in str(error), f"unexpected construction error {error}")
+    require(called, "preflight did not run before matrix key generation")
+    return 1
+
+
 def self_test(default_elf=None, native_elf=None):
     result = {}
     with tempfile.TemporaryDirectory() as d:
         synthetic_elf(pathlib.Path(d) / "a.elf", [4096, 8192])
         fp = elf_footprint(pathlib.Path(d) / "a.elf")
         require(fp["elf_load_bytes"] == 12288 and fp["elf_load_file_bytes"] == 6144, f"{fp}")
+        line = (f"NETSTACK ELF OK role=native smoltcp=0 absd_netstack=1 engine_line=1 "
+                f"provenance=guarded-tree sha256={fp['sha256']} {d}/sha256={'b' * 64}")
+        gated = gated_elf_digests([line])
+        require(gated == {"native": fp["sha256"]}, f"gated identity {gated}")
+        require(elf_identity_refusal("native", fp, gated) is None, "gated ELF accepted")
+        synthetic_elf(pathlib.Path(d) / "a.elf", [8192])
+        substituted = elf_footprint(pathlib.Path(d) / "a.elf")
+        require(elf_identity_refusal("native", substituted, gated), "post-gate substitution accepted")
+        synthetic_elf(pathlib.Path(d) / "a.elf", [4096, 8192])
+        snapshots = snapshot_elfs({"native": pathlib.Path(d) / "a.elf"}, pathlib.Path(d), gated)
+        synthetic_elf(pathlib.Path(d) / "a.elf", [8192])
+        require(elf_footprint(snapshots["native"]) == fp, "ISO input changed with the source ELF")
         (pathlib.Path(d) / "b").write_bytes(b"#!/bin/sh\n")
         try:
             elf_footprint(pathlib.Path(d) / "b")
             require(False, "a non-ELF accepted")
         except ValueError:
             pass
+        bad_offset = bytearray(64)
+        bad_offset[:7] = b"\x7fELF\x02\x01\x01"
+        struct.pack_into("<Q", bad_offset, 0x20, 2**64 - 1)
+        struct.pack_into("<HH", bad_offset, 0x36, 56, 1)
+        for name, data in (("four-byte", b"\x7fELF"), ("five-byte", b"\x7fELF\x02"),
+                           ("bad-offset", bytes(bad_offset))):
+            (pathlib.Path(d) / name).write_bytes(data)
+            try:
+                elf_footprint(pathlib.Path(d) / name)
+                require(False, f"{name} ELF accepted")
+            except ValueError:
+                pass
+    with tempfile.TemporaryDirectory() as d:
+        worker = pathlib.Path(d) / "worker"
+        transport = pathlib.Path(d) / "transport"
+        worker.write_bytes(b"worker")
+        transport.write_bytes(b"transport")
+        boot = pathlib.Path(d) / "boot"
+        staged = stage_worker(boot, worker, transport)
+        require(staged.name == "sshd.elf" and staged.read_bytes() == b"worker", "worker staging")
+        require((staged.with_name("ssh-transport.elf")).read_bytes() == b"transport", "transport staging")
+        boot.mkdir()
     footprint = {"default": {"elf_bytes": 1_000_000, "elf_load_bytes": 1_200_000},
                  "native": {"elf_bytes": 950_000, "elf_load_bytes": 1_150_000}}
     for engine, path in (("default", default_elf), ("native", native_elf)):
@@ -747,6 +1009,10 @@ def self_test(default_elf=None, native_elf=None):
             and parsed[1]["accepted_reclaimed"] == 4 and parsed[0]["link"] == "up", f"{parsed}")
     require(capacity_lines(line.replace(" heap_free_pages=12", ""))[0]["heap_free_pages"] is None, "optional field")
     require(not capacity_lines(line.replace("frames=2100", "frames=")), "malformed refused")
+    require(current_journal_ready("LOGD READY boot=ok\n"), "initial collector readiness")
+    require(not current_journal_ready("LOGD READY boot=ok\nLOGD TRANSIENT attachment failed\n"), "collector restart is not ready")
+    require(current_journal_ready("LOGD READY boot=ok\nLOGD TRANSIENT attachment failed\nlogd: generation ended. service=logd\nLOGD READY boot=ok\n"), "replacement collector readiness")
+    require(not current_journal_ready("LOGD READY boot=ok\nlogd: generation ended. service=logd\n"), "ended collector is not ready")
     # Slopes: 4000 KiB/s by construction.
     good = [synthetic_boot("default-1", "default"), synthetic_boot("native-1", "native"),
             synthetic_boot("default-2", "default"), synthetic_boot("native-2", "native")]
@@ -791,6 +1057,24 @@ def self_test(default_elf=None, native_elf=None):
     require(rec["exact"] and not rec["errors"] and len(rec["zeros_ms"][ZEROS_SIZES[-1]]) == 2, f"{rec['errors']}")
     bad = measure(lambda c, s, t: (0, b"x", b""), rounds=1, login_rounds=1)
     require(not bad["exact"] and bad["errors"], "an inexact transfer is recorded")
+    # A timed-out sample must remain a failure. Earlier samples and the
+    # received byte count must survive without writing the payload to logs.
+    samples = []
+
+    def partial(command, stdin, timeout):
+        if command.endswith("exit 0"):
+            return 0, b"", b""
+        raise subprocess.TimeoutExpired(command, timeout, output=b"abc")
+
+    try:
+        measure(partial, sizes=(8,), rounds=1, login_rounds=1, observe=samples.append)
+    except subprocess.TimeoutExpired:
+        pass
+    else:
+        require(False, "timed-out sample accepted")
+    require([(s["outcome"], s["received"], s["expected"]) for s in samples] ==
+            [("exact", 0, 0), ("timeout", 3, 8)], "missing partial measurement")
+    require("abc" not in json.dumps(samples), "partial payload disclosed")
     loaded = load(local_run, itertools.count().__next__)   # local stand-in: authenticated at once
     require(loaded["exact"], f"{loaded}")
     # The per-source pre-auth limit (PREAUTH_PER_SOURCE): every case's
@@ -800,11 +1084,15 @@ def self_test(default_elf=None, native_elf=None):
     require(not preauth, f"pre-auth limit exceeded: {preauth}")
     preauth_killed = preauth_mutants()
     # restart's stale pre-auth socket: generation 1's bytes drained before
-    # the reboot, only bytes after it judged (5a5c5cb7 larry run).
+    # the reboot, only bytes after it judged (5a5c5cb7 development run).
     stale = stale_socket_cases(globals())
     require(not stale, f"stale socket reading: {stale}")
     stale_killed = stale_mutants()
+    require(banner_cases(globals()) == 2, "banner readiness must retry a pre-DHCP connection")
+    preflight = preflight_cases()
+    preflight_order = preflight_order_cases()
     result.update({"thresholds": len(THRESHOLDS), "rejected_cases": len(cases) + 1,
+                   "preflight_controls": preflight, "preflight_order_controls": preflight_order,
                    "ordering_cases": len(ordering), "ordering_mutants_killed": killed,
                    "preauth_per_source": PREAUTH_PER_SOURCE, "preauth_mutants_killed": preauth_killed,
                    "stale_mutants_killed": stale_killed, "local_measure_ms": {
@@ -831,6 +1119,41 @@ def check_elfs(native_elf, default_elf):
     return [gate.check(p, role) for role, p in (("native", native_elf), ("default", default_elf)) if p]
 
 
+def gated_elf_digests(lines):
+    digests = {}
+    for line in lines:
+        match = re.match(r"^NETSTACK ELF OK role=(native|default) smoltcp=\d+ absd_netstack=\d+ "
+                         r"engine_line=\d+ provenance=\S+ sha256=([0-9a-f]{64}) ", line)
+        if not match or match.group(1) in digests:
+            raise ValueError(f"malformed or duplicate ELF gate line: {line!r}")
+        digests[match.group(1)] = match.group(2)
+    return digests
+
+
+def elf_identity_refusal(role, observed, gated):
+    expected = gated.get(role)
+    if expected is None:
+        return f"{role}: no gated artifact identity"
+    actual = observed.get("sha256")
+    if actual != expected:
+        return f"{role}: artifact sha256={actual} differs from gated sha256={expected}"
+    return None
+
+
+def snapshot_elfs(paths, work, gated):
+    destination = work / "gated-inputs"
+    destination.mkdir(mode=0o700)
+    snapshots = {}
+    for role, path in paths.items():
+        snapshot = destination / f"{role}.elf"
+        shutil.copyfile(path, snapshot)
+        refusal = elf_identity_refusal(role, elf_footprint(snapshot), gated)
+        if refusal:
+            raise ValueError(f"snapshot: {refusal}")
+        snapshots[role] = snapshot
+    return snapshots
+
+
 def guest_module():
     spec = importlib.util.spec_from_file_location("link_matrix", here / "link-matrix.py")
     link = importlib.util.module_from_spec(spec)
@@ -838,7 +1161,16 @@ def guest_module():
     return link
 
 
-def make_matrix(link, args, rest, work):
+def stage_worker(boot_directory, worker, transport):
+    directory = boot_directory.with_name(boot_directory.name + "-worker")
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    staged = directory / "sshd.elf"
+    shutil.copy2(worker, staged)
+    shutil.copy2(transport, directory / "ssh-transport.elf")
+    return staged
+
+
+def make_matrix(link, args, rest, work, before_matrix=None):
     ssh_absd = link.ssh_absd
 
     class EngineTarget(link.LinkTarget):
@@ -850,6 +1182,9 @@ def make_matrix(link, args, rest, work):
             return iso
 
     class EngineMatrix(link.LinkMatrix):
+        def boot(self, name, link_up=True, reboot="allow"):
+            return super().boot(name, link_up, reboot, self.work / name / "network.pcap")
+
         def run(self, command, stdin=b"", timeout=300):
             return self.client.run(self.op, command, stdin=stdin, timeout=timeout)
 
@@ -861,9 +1196,11 @@ def make_matrix(link, args, rest, work):
             return lines[0]
 
         def engine_boot(self, name, engine):
-            self.t.sshd_elf = elfs[engine]
+            self.t.sshd_elf = stage_worker(self.work / name, elfs[engine], self.t.root / "ssh-transport.elf")
             pid = self.boot(name)
             self.await_net(1, "up")
+            self.until("current journal collector readiness", lambda: current_journal_ready(self.t.serial()))
+            await_ssh_banner(self.t.port, lambda: self.t.proc.poll() is None)
             worker = self.part()[1]
             return pid, (ENGINE_LINE in worker)
 
@@ -873,7 +1210,10 @@ def make_matrix(link, args, rest, work):
                 name = f"compare-{i + 1}-{engine}"
                 _, line = self.engine_boot(name, engine)
                 idle = self.idle_capacity()
-                rec = measure(lambda c, s, t: self.run(c, s, t))
+                # Diagnostic observations only. A partial series never reaches judge().
+                with (self.work / name / "samples.jsonl").open("x") as samples:
+                    rec = measure(self.run, observe=lambda sample: print(
+                        json.dumps(sample), file=samples, flush=True))
                 done = self.idle_capacity(idle["accepted_reclaimed"] + MEASURE_CONNECTIONS)
                 loaded = load(lambda c, s, t: self.run(c, s, t), self.children)
                 after = self.idle_capacity(done["accepted_reclaimed"] + LOAD_SESSIONS, timeout=300)
@@ -950,7 +1290,7 @@ def make_matrix(link, args, rest, work):
             # PREAUTH_PER_SOURCE: the held session is authenticated (its own
             # child, not any earlier one) before the raw pre-auth socket
             # opens, so the reboot login is the second unauthenticated
-            # connection, not the third (d4e539f5 larry run: refused).
+            # connection, not the third (d4e539f5 development run: refused).
             held, raw = hold_then_open(
                 lambda: subprocess.Popen(self.client.base(self.op) + [t.sleep_command(600)], stdin=subprocess.PIPE,
                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE),
@@ -958,7 +1298,7 @@ def make_matrix(link, args, rest, work):
             self.check("the held session is authenticated", held.poll() is None, f"rc={held.returncode}")
             # Everything generation 1 sends this socket (banner, KEXINIT)
             # is drained and recorded now, so the check after the reboot
-            # judges only bytes sent after it (5a5c5cb7 larry run: one
+            # judges only bytes sent after it (5a5c5cb7 development run: one
             # recv left generation 1's KEXINIT buffered).
             buffered, early_eof = drain_buffered(raw)
             gen1 = ssh_stream_summary(buffered)
@@ -1026,6 +1366,8 @@ def make_matrix(link, args, rest, work):
     base = ssh_absd.target(rest)
     target = EngineTarget.__new__(EngineTarget)
     target.__dict__.update(base.__dict__)
+    if before_matrix is not None:
+        before_matrix(target)
     return EngineMatrix(target, work), target
 
 
@@ -1064,28 +1406,86 @@ def main():
         return
     if not (args.case and args.work and args.native_elf) or (args.case == "compare" and not args.default_elf):
         ap.error("a guest run needs --case, --work, --native-elf (and --default-elf for compare)")
-    if socket.gethostname().split(".")[0] == "crow":
-        raise SystemExit("refused: QEMU never runs on crow")
-    for line in check_elfs(args.native_elf, args.default_elf):
+    raise SystemExit("private guest execution unavailable in the source snapshot")
+    gated_lines = check_elfs(args.native_elf, args.default_elf)
+    for line in gated_lines:
         print(line, flush=True)
     link = guest_module()
     work = args.work.resolve()
-    work.mkdir(mode=0o700, parents=True, exist_ok=False)
-    matrix, target = make_matrix(link, args, rest, work)
-    matrix.result = {}
+    matrix, target = None, None
+    result, preflight = {}, {}
+    owns_work = False
+    preflight_complete = False
     disposition, error = "FAIL", None
+    initial_footprints, gated_digests = {}, {}
+    artifact_snapshots = {}
     try:
+        work.mkdir(mode=0o700, parents=True, exist_ok=False)
+        owns_work = True
+        gated_digests = gated_elf_digests(gated_lines)
+        paths = {role: pathlib.Path(path) for role, path in
+                 (("native", args.native_elf), ("default", args.default_elf)) if path}
+        for role, path in paths.items():
+            initial_footprints[role] = elf_footprint(path)
+            refusal = elf_identity_refusal(role, initial_footprints[role], gated_digests)
+            if refusal:
+                raise ValueError(refusal)
+        snapshots = snapshot_elfs(paths, work, gated_digests)
+        artifact_snapshots = {role: str(path) for role, path in snapshots.items()}
+        run_args = argparse.Namespace(**vars(args))
+        for role, path in snapshots.items():
+            setattr(run_args, f"{role}_elf", str(path))
+        def preflight_target(selected):
+            nonlocal preflight_complete
+            preflight.update(launcher_preflight(link, selected.qemu, work))
+            preflight_complete = True
+        matrix, target = make_matrix(link, run_args, rest, work, before_matrix=preflight_target)
+        matrix.result = {}
+        matrix.preflight = preflight
+        print("NETSTACK ENGINE PREFLIGHT OK", flush=True)
         getattr(matrix, args.case)()
         disposition = matrix.result.get("disposition", "PASS")
-    except (link.sm.Failed, link.ssh_absd.Failed, RuntimeError, link.Refused) as e:
+    except (link.sm.Failed, link.ssh_absd.Failed, RuntimeError, link.Refused, OSError, ValueError,
+            subprocess.CalledProcessError, subprocess.TimeoutExpired, SystemExit) as e:
         error = repr(e)
+        if not preflight_complete and (matrix is None or not matrix.preflight):
+            preflight["error"] = error
+            if matrix is not None:
+                matrix.preflight = preflight
     finally:
-        target.stop()
-        (work / "RESULT.json").write_text(json.dumps({
+        if target is not None:
+            target.stop()
+        if matrix is not None:
+            result = matrix.result
+            preflight = matrix.preflight
+        result["preflight"] = preflight
+        if owns_work:
+            footprints = {}
+            for role, path in (("native", args.native_elf), ("default", args.default_elf)):
+                if not path:
+                    continue
+                try:
+                    footprints[role] = elf_footprint(path)
+                except (OSError, ValueError, struct.error, IndexError, OverflowError) as observation_error:
+                    footprints[role] = {"error": repr(observation_error)}
+            for role, observed in footprints.items():
+                if "error" in observed:
+                    if disposition == "PASS":
+                        disposition = "FAIL"
+                    if error is None:
+                        error = observed["error"]
+                else:
+                    identity_refusal = elf_identity_refusal(role, observed, gated_digests)
+                    if observed != initial_footprints.get(role) or identity_refusal:
+                        disposition = "FAIL"
+                        observed["identity_mismatch"] = True
+                        if error is None:
+                            error = identity_refusal or f"{role} artifact identity changed"
+            (work / "RESULT.json").write_text(json.dumps({
             "schema": "absd-netstack-engine-wire/1", "case": args.case, "disposition": disposition,
-            "error": error, "checks": matrix.checks, "marks": matrix.passed, "result": matrix.result,
-            "elfs": {k: elf_footprint(v) for k, v in (("native", args.native_elf), ("default", args.default_elf))
-                     if v}}, indent=2, default=str) + "\n")
+            "error": error, "checks": matrix.checks if matrix else 0, "marks": matrix.passed if matrix else [],
+            "gated_elf_sha256": gated_digests, "artifact_snapshots": artifact_snapshots,
+            "result": result, "elfs": footprints}, indent=2, default=str) + "\n")
     print(f"NETSTACK ENGINE {args.case.upper()} {disposition}" + (f" {error}" if error else ""))
     sys.exit({"PASS": 0, "INDETERMINATE": 2}.get(disposition, 1))
 

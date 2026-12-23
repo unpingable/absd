@@ -7,10 +7,12 @@ supported kernel: two (pointer, length) pairs, name then image. Fail closed if
 that layout changes. The caller separately binds clean source, builds and launch.
 """
 import hashlib
+import json
 import re
 import struct
+import zlib
 
-NAMES = ('init', 'hello-a', 'hello-b', 'exit7', 'fault', 'fpu', 'trap', 'privileged', 'heap', 'unmapped', 'overflow', 'cell', 'shared', 'readonly', 'watcher', 'piper', 'sleeper', 'shell', 'fuzz', 'multi-handle', 'stack-grow', 'stack-jump', 'orphaner', 'supervised-worker', 'recovery-worker', 'service-client', 'client-service-worker', 'alloc-probe', 'isolation', 'input-stream', 'external-workload', 'block-probe', 'external-reader', 'owner-1', 'owner-2', 'owner-3', 'owner-4', 'nic-probe', 'file-server', 'machine-probe', 'hostile-probe', 'rt-probe', 'fpu-mxcsr', 'smp-user', 'logd', 'maintenance-inspector')
+NAMES = ('init', 'hello-a', 'hello-b', 'exit7', 'fault', 'fpu', 'trap', 'privileged', 'heap', 'unmapped', 'overflow', 'cell', 'shared', 'readonly', 'watcher', 'piper', 'sleeper', 'shell', 'fuzz', 'multi-handle', 'stack-grow', 'stack-jump', 'orphaner', 'supervised-worker', 'recovery-worker', 'service-client', 'client-service-worker', 'alloc-probe', 'isolation', 'input-stream', 'external-workload', 'block-probe', 'external-reader', 'owner-1', 'owner-2', 'owner-3', 'owner-4', 'nic-probe', 'file-server', 'machine-probe', 'hostile-probe', 'rt-probe', 'fpu-mxcsr', 'smp-user', 'logd', 'maintenance-inspector', 'ssh-transport')
 
 RESERVED_NAME = b'reserved'
 # The slots an ordinary production kernel always embeds (kernel #188 slice 4:
@@ -164,8 +166,11 @@ def verify_kernel_catalog(kernel, expected):
             'limit': 'Exact loadable catalog slices; assumes trusted source/compiler/loader and separately bound launch.'}
 
 
-def iso_payload(data):
-    """Read the actual ISO9660/Rock Ridge critical file extents, without mounting."""
+def iso_files(data, *paths):
+    """The bytes of each named regular file (a path under the ISO root, such
+    as 'boot/grub/grub.cfg'), read from the actual ISO9660/Rock Ridge
+    extents without mounting. Each path component must name exactly one
+    entry."""
     pvd = data[16 * 2048:17 * 2048]
     require(len(pvd) == 2048 and pvd[:7] == b'\x01CD001\x01', 'ISO critical member binding failed')
     require(struct.unpack_from('<H', pvd, 128)[0] == struct.unpack_from('>H', pvd, 130)[0] == 2048, 'ISO critical member binding failed')
@@ -206,11 +211,19 @@ def iso_payload(data):
         require(len(found) == 1, 'ISO critical directory/file missing or duplicated')
         return found[0]
     root = pvd[156:156 + pvd[156]]
-    directory = child(root, b'boot')
-    image = child(directory, b'absd-kernel')
-    config = child(child(directory, b'grub'), b'grub.cfg')
-    require(not image[25] & 2 and (not config[25] & 2), 'ISO critical member binding failed')
-    kernel, boot = contents(image), contents(config)
+    files = []
+    for path in paths:
+        record = root
+        for part in path.split('/'):
+            record = child(record, part.encode('ascii'))
+        require(not record[25] & 2, 'ISO critical member binding failed')
+        files.append(contents(record))
+    return files
+
+
+def iso_payload(data):
+    """The kernel and grub.cfg a durable ISO carries."""
+    kernel, boot = iso_files(data, 'boot/absd-kernel', 'boot/grub/grub.cfg')
     require(kernel and data.count(kernel) == 1, 'ISO critical member binding failed')
     return kernel, boot
 
@@ -229,13 +242,50 @@ def verify_iso(iso, kernel, grub):
         raise BindingError('ISO critical member binding failed: ' + str(error)) from error
 
 
-def validate_operator_grub(config, cpus=1):
-    """Accept only the canonical operator boot command sequence.
+# The kernel's durable boot line, the one definition every checker and
+# fixture here uses. Kernel Makefile, durable-iso recipe:
+#   multiboot2 /boot/absd-kernel durable=$(DURABLE_STEP) $(DURABLE_OPTIONS) $(BLOCK_SELECT) dev-vm
+# (`dev-vm` since kernel db2bea62; inert without the hypervisor bit, kernel
+# bind_plan test the_dev_vm_word_changes_nothing_without_the_hypervisor_bit).
+# The words are the recipe's own, spacing included: an empty DURABLE_OPTIONS
+# leaves two spaces. The ISOs operator_image.kernel_iso and maintenance-native
+# build are checked against it on their own bytes (validate_durable_grub);
+# check-operator-boot-line.py --kernel checks the Makefile with the
+# disposable NVMe drive selected by the operator ISO recipe.
+DURABLE_BLOCK_DEVICE = 'nvme'
+DURABLE_BLOCK_SELECT = 'nvme-write=absd'
+DURABLE_TAIL_WORD = 'dev-vm'
 
-    Standalone comments and blank lines are harmless; every other line must
-    match the supported Makefile durable=0 served configuration exactly after
-    surrounding whitespace is removed. No GRUB substitutions or extra commands.
+
+def durable_boot_line(step, options, block_select=DURABLE_BLOCK_SELECT):
+    """The exact GRUB kernel line for the supplied disk selection.
+
+    Operator media selects the fixture NVMe disk. Maintenance media
+    passes an empty selector.
     """
+    return f'multiboot2 /boot/absd-kernel durable={step} {options} {block_select} {DURABLE_TAIL_WORD}'
+
+
+def operator_options(cpus=1, poweroff=None, *, legacy=False):
+    """Require a power policy, or explicitly reconstruct an unmarked legacy line."""
+    if legacy is True and poweroff is None:
+        word = ''
+    elif legacy is False and type(poweroff) is bool:
+        word = ' ' + POWEROFF_WORD if poweroff else ' no-poweroff'
+    else:
+        raise TypeError('select poweroff=True, poweroff=False, or legacy=True')
+    return 'net fsd served' + word + (f' smp-operator={cpus}' if cpus > 1 else '') + ('' if legacy else ' usb-keyboard')
+
+
+def durable_grub(boot_line):
+    """The whole grub.cfg `make durable-iso` writes around `boot_line`."""
+    return ('insmod all_video\nset timeout=0\nmenuentry "ABSD durable step" {\n  '
+            + boot_line + '\n  boot\n}\n').encode('ascii')
+
+
+def grub_commands(config):
+    """The meaningful GRUB lines: ASCII, no control characters; standalone
+    comments and blank lines dropped, surrounding whitespace removed."""
     require(isinstance(config, bytes), 'GRUB config must be bytes')
     try:
         text = config.decode('ascii')
@@ -244,20 +294,256 @@ def validate_operator_grub(config, cpus=1):
     require(all(ord(c) >= 32 or c in '\t\n\r' for c in text) and '\x7f' not in text,
             'GRUB config contains control characters')
     require('\r' not in text.replace('\r\n', ''), 'GRUB config contains bare carriage return')
-    meaningful = [line.strip() for line in text.splitlines()
-                  if line.strip() and not line.lstrip().startswith('#')]
+    return [line.strip() for line in text.splitlines()
+            if line.strip() and not line.lstrip().startswith('#')]
+
+
+def validate_durable_grub(config, step, options, batch_input=False, *,
+                          block_select=DURABLE_BLOCK_SELECT, operator_module=False):
+    """One ISO's own grub.cfg against the recipe (used by
+    operator_image.kernel_iso and maintenance-native): exactly the kernel
+    recipe's command sequence for this step, these options and this
+    BLOCK_SELECT, the RAM operator module and the batch module only when
+    given, nothing else."""
+    expected = ['insmod all_video', 'set timeout=0', 'menuentry "ABSD durable step" {',
+                durable_boot_line(step, options, block_select)]
+    if operator_module:
+        expected.append('module2 /boot/absd-operator.img absd-block')
+    if batch_input:
+        expected.append('module2 /boot/batches.bin absd-import-batches')
+    expected += ['boot', '}']
+    meaningful = grub_commands(config)
+    require(meaningful == expected, f'durable ISO GRUB config differs from step {step} with options {options!r}')
+    return {'config': digest(config), 'commands': meaningful}
+
+
+DMA_BDF = r'[0-9a-fA-F]{2}:[01][0-9a-fA-F]\.[0-7]'
+AHCI_SERIAL = re.compile(r'[A-Za-z0-9._-]{1,20}')
+DISK_OPTIONS = ('block-partition=', 'ahci-write=', 'ahci-disk=', 'nvme-write=', 'nvme-disk=',
+                'virtio-blk=', 'virtio-blk-write=')
+INSTALLER_ID_FIELDS = (('kernel_source', 40), ('platform_source', 40), ('payload_sha256', 64))
+
+
+def pci_bdf(value):
+    require(isinstance(value, str) and re.fullmatch(DMA_BDF, value), 'expected PCI BB:DD.F')
+    return value.lower()
+
+
+def hex_value(value, digits):
+    require(isinstance(value, str) and re.fullmatch(r'[0-9a-f]{%d}' % digits, value),
+            f'expected {digits} lowercase hexadecimal digits')
+    return value
+
+
+def installer_identity_line(serial, model, sectors):
+    require(isinstance(model, str) and re.fullmatch(r'[!-~](?:[ -~]{0,38}[!-~])?', model),
+            'invalid installer disk model')
+    require(type(sectors) is int and sectors > 0, 'invalid installer disk size')
+    # The model is operator input and can contain GRUB metacharacters.
+    label = f'serial={serial} model={model} sectors={sectors}'
+    if re.fullmatch(r'[A-Za-z0-9 ._+,:/@=-]+', model):
+        return f'echo {label}'
+    escaped = re.sub(r'["\\$]', lambda match: '\\' + match[0], label)
+    return f'echo "{escaped}"'
+
+
+def _installer_entry(label, line):
+    return [label, f'multiboot2 /boot/installer.elf {line}',
+            'module2 /boot/payload.bin absd-install-payload', 'boot', '}']
+
+
+def _native_commands(plan, mode='media', overwrite=None):
+    if plan.get('schema') == 'absd-native-install-plan/2':
+        require(mode == 'media' and overwrite is None and plan['policy'] == 'attended-only'
+                and plan['boot_line'] == 'physical', 'invalid guided installer profile')
+        crc = hex_value(plan['payload_crc32'], 8)
+        commands = ['insmod all_video', 'set gfxmode=1024x768,auto', 'set gfxpayload=keep',
+                    'set default=install', 'set timeout_style=menu', 'set timeout=60']
+        for title, name, extra in [('Install ABSD', 'install', ''),
+                                   ('Require device memory protection', 'strict', ' strict-isolation')]:
+            commands.extend([
+                f"menuentry '{title}' --id {name} {{",
+                'set firmware_arg=', 'if [ "$grub_platform" = pc ]; then', 'set firmware_arg=install-bios', 'fi',
+                'set source_arg=', 'set loader_arg=', """if regexp ',' "$root"; then""",
+                'if probe --part-uuid --set=source_id ($root); then',
+                'set source_arg="install-source=$source_id"', 'fi', 'fi',
+                """if regexp --set=1:loader_dev '^[(]([^)]*,[^)]*)[)]' "$cmdpath"; then""",
+                'if probe --part-uuid --set=loader_id ($loader_dev); then',
+                'set loader_arg="loader-source=$loader_id"', 'fi', 'fi',
+                f'multiboot2 /boot/installer.elf native-install dma-contain=storage halt-on-exit{extra} '
+                f'install-payload={crc} install-overwrite=GUIDED $source_arg $loader_arg $firmware_arg',
+                'module2 /boot/payload.bin absd-install-payload', 'boot', '}'])
+        return commands
+    serial = plan['serial']
+    require(isinstance(serial, str) and AHCI_SERIAL.fullmatch(serial), 'invalid AHCI serial')
+    identity = [f'echo {key}={hex_value(plan[key], digits)}' for key, digits in INSTALLER_ID_FIELDS]
+    crc = hex_value(plan['payload_crc32'], 8)
+    policy = plan.get('policy', 'whole-disk-blank-only')
+    if policy == 'whole-disk-blank-only':
+        require(mode in ('media', 'pilot-commit') and overwrite is None, 'wrong pilot installer menu mode')
+        select = f'ahci-disk={serial}'
+        title = 'INSPECT ONLY'
+        if mode == 'pilot-commit':
+            select = f'ahci-write={serial} install-consent={crc}'
+            title = 'ERASE blank exact disk'
+        if plan.get('negcap'):
+            select += f' dma-experimental dma-uncontained=ahci@{pci_bdf(plan["negcap_ahci"])}'
+        return ['serial --unit=0 --speed=115200', 'terminal_input serial console',
+                'terminal_output serial console', 'set timeout=0', *identity,
+                *_installer_entry(f"menuentry 'ABSD native installer: {title}' {{", f'native-install {select}')]
+
+    require(policy == 'consent-bound-overwrite', 'unsupported installer policy')
+    variant = plan['boot_line']
+    require(variant in ('physical', 'rehearsal'), 'unsupported served installer variant')
+    target = f' dma-contain=ahci@{pci_bdf(plan["ahci"])}' if variant == 'physical' else ''
+    line = f'native-install{target} ahci-write={serial} halt-on-exit install-payload={crc}'
+    if mode == 'rehearsal-commit':
+        require(variant == 'rehearsal', 'pre-filled overwrite token requires rehearsal')
+        return ['set timeout=0', *_installer_entry(
+            "menuentry 'ABSD installer: INSTALL (rehearsal commit)' {",
+            f'{line} install-overwrite={hex_value(overwrite, 8)}')]
+    require(overwrite is None and (mode == 'media' or (mode == 'rehearsal-placeholder' and variant == 'rehearsal')),
+            'wrong served installer menu mode')
+    default, timeout = (0, 30) if mode == 'media' else (1, 0)
+    return ['insmod all_video', 'insmod gfxterm', 'set gfxmode=1024x768,auto',
+            'set gfxpayload=keep', 'terminal_output gfxterm', f'set default={default}',
+            f'set timeout={timeout}', *identity, installer_identity_line(serial, plan['model'], plan['sectors']),
+            *_installer_entry("menuentry 'ABSD installer: INSPECT ONLY (writes nothing)' --id inspect {", line),
+            *_installer_entry("menuentry 'ABSD installer: INSTALL (erase exact disk; press e, type the token)' --id commit {",
+                              f'{line} install-overwrite=TYPETOKEN')]
+
+
+def _installed_commands(*, plan=None, options=(), partition=None, serial=None):
+    if plan is not None:
+        require(not options and partition is None and serial is None, 'choose installed plan or explicit inputs')
+        if plan.get('schema') == 'absd-native-install-plan/2':
+            require(plan['policy'] == 'attended-only' and plan['boot_line'] == 'physical',
+                    'invalid guided installed profile')
+            # The template determines whether this generation reserves a
+            # probe field. The installer supplies the location on the target.
+            probe = ' root-probe=--:--.-'
+            if not plan.get('installed_line_template', '').endswith(probe):
+                probe = ''
+            return ['insmod all_video', 'set gfxmode=1024x768,auto', 'set gfxpayload=keep',
+                    'set default=0', 'set timeout=5', 'function start_absd {',
+                    'multiboot2 /BOOT/KERNEL.ELF durable=0 net fsd served dma-contain=storage halt-on-exit '
+                    'acpi-poweroff $@ block-partition=00000000-0000-0000-0000-000000000000'
+                    ' root-bind=v1.00000000-0000-0000-0000-000000000000.' + '0' * 64 + probe, 'boot', '}',
+                    "menuentry 'ABSD' --id absd {", 'start_absd smp-operator=auto', '}',
+                    "menuentry 'Safe mode (local login, network off)' --id absd-safe {",
+                    'start_absd smp-operator=auto safe-mode', '}',
+                    "menuentry 'Repair login profile (recovery password)' --id absd-rescue {",
+                    'start_absd smp-operator=auto safe-mode rescue-media', '}',
+                    "menuentry 'ABSD with one processor' --id absd-one {", 'start_absd', '}']
+        serial, partition = plan['serial'], plan['guids']['absd']
+        policy = plan.get('policy', 'whole-disk-blank-only')
+        require(policy in ('consent-bound-overwrite', 'whole-disk-blank-only'), 'unsupported installer policy')
+        options = ['durable=0']
+        if policy == 'consent-bound-overwrite':
+            options += ['net', 'fsd', 'served']
+            variant = plan['boot_line']
+            require(variant in ('physical', 'rehearsal'), 'unsupported served installer variant')
+            if variant == 'physical':
+                ahci, nic = pci_bdf(plan['ahci']), pci_bdf(plan['nic'])
+                require(ahci != nic, 'AHCI and NIC must select distinct PCI functions')
+                options += [f'dma-contain=ahci@{ahci},rtl8125@{nic}', 'net-rtl8125']
+            options.append('halt-on-exit')
+        elif plan.get('negcap'):
+            options += ['dma-experimental', f'dma-uncontained=ahci@{pci_bdf(plan["negcap_ahci"])}']
+    require(isinstance(serial, str) and AHCI_SERIAL.fullmatch(serial), 'invalid AHCI serial')
+    require(isinstance(partition, str) and re.fullmatch(
+        r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', partition)
+        and partition != '00000000-0000-0000-0000-000000000000', 'invalid installed partition GUID')
+    for word in options:
+        require(not word.startswith(DISK_OPTIONS) and word not in ('block-module', 'native-install')
+                and not word.startswith(('install-overwrite=', 'install-consent=', 'install-payload=')),
+                f'installed-system boot option conflicts with partition selection: {word!r}')
+        require(re.fullmatch(r'[A-Za-z0-9._=-]+', word) or re.fullmatch(
+            rf'dma-(?:contain|uncontained)=(?:[a-z0-9]+@{DMA_BDF})(?:,[a-z0-9]+@{DMA_BDF})*', word),
+            f'invalid installed-system boot option: {word!r}')
+    line = ' '.join(['multiboot2', '/BOOT/KERNEL.ELF', *options, f'block-partition={partition.lower()}',
+                     f'ahci-write={serial}'])
+    return ['insmod all_video', 'set gfxmode=1024x768,auto', 'set gfxpayload=keep',
+            'set default=0', 'set timeout=5', "menuentry 'ABSD' --id absd {", line, 'boot', '}']
+
+
+def validate_native_installer_iso(data, plan):
+    """Validate the shipped ISO against an independently pinned outer plan."""
+    try:
+        boot, kernel, payload, embedded_plan = iso_files(
+            data, 'boot/grub/grub.cfg', 'boot/installer.elf', 'boot/payload.bin', 'PLAN.json')
+        planned = {key: value for key, value in plan.items() if key != 'artifacts'}
+        require(embedded_plan == (json.dumps(planned, indent=2, sort_keys=True) + '\n').encode(),
+                'installer ISO embedded plan differs from pinned plan')
+        result = validate_operator_grub(boot, profile='native-installer', plan=plan)
+        require(digest(kernel) == plan['installer_kernel'], 'installer ISO kernel differs from plan')
+        require(digest(payload)['sha256'] == plan['payload_sha256']
+                and f'{zlib.crc32(payload):08x}' == plan['payload_crc32'], 'installer ISO payload differs from plan')
+        require(digest(data)['sha256'] == plan['artifacts']['installer.iso'], 'installer ISO digest differs from plan')
+    except (IndexError, KeyError, TypeError, struct.error) as error:
+        raise BindingError(f'invalid native installer ISO or plan: {error}') from error
+    return result
+
+
+NATIVE_PROFILES = ('native-installer', 'installed-system')
+
+
+def check_native_media(media, profile, plan_path, expected_plan_sha256):
+    """Offline check of an ISO or an extracted installed GRUB.CFG."""
+    try:
+        plan_bytes = plan_path.read_bytes()
+        require(digest(plan_bytes)['sha256'] == hex_value(expected_plan_sha256, 64),
+                'installer plan digest mismatch')
+        plan = json.loads(plan_bytes)
+        require(plan['schema'] in ('absd-native-install-plan/1', 'absd-native-install-plan/2'), 'unsupported installer plan schema')
+        data = media.read_bytes()
+        if profile == 'native-installer':
+            return validate_native_installer_iso(data, plan)
+        require(profile == 'installed-system', 'unsupported native boot profile')
+        result = validate_operator_grub(data, profile=profile, plan=plan)
+        inventory = 'esp_template_files' if plan['schema'].endswith('/2') else 'esp_files'
+        require(result['config'] == plan[inventory]['BOOT/GRUB.CFG'], 'installed GRUB.CFG differs from plan')
+        return result
+    except BindingError:
+        raise
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise BindingError(f'invalid native media or plan: {error}') from error
+
+
+def validate_operator_grub(config, cpus=1, *, profile='vm-operator', **expectations):
+    """Validate the complete menu against the explicitly selected profile.
+
+    Native media uses structured plan inputs. An installed system can use
+    those same inputs or the disk builder's independently selected options,
+    partition GUID and serial. The default is the served VM operator menu.
+    """
+    meaningful = grub_commands(config)
+    if profile in NATIVE_PROFILES:
+        expected = _native_commands if profile == 'native-installer' else _installed_commands
+        try:
+            commands = expected(**expectations)
+        except (KeyError, TypeError, AttributeError) as error:
+            raise BindingError(f'invalid {profile} expectations: {error}') from error
+        require(meaningful == commands, f'GRUB config differs from {profile} boot commands')
+        return {'config': digest(config), 'commands': meaningful}
+    require(profile == 'vm-operator' and not expectations, 'invalid VM operator GRUB profile')
+    return _validate_vm_operator(config, meaningful, cpus)
+
+
+def _validate_vm_operator(config, meaningful, cpus):
     require(type(cpus) is int and cpus in (1, 2, 4, 6), 'unsupported operator CPU count')
-    option = f' smp-operator={cpus}' if cpus > 1 else ''
-    # Two canonical served lines: the operator recipe's default arms ACPI S5
-    # power-off (`acpi-poweroff`, OPERATOR_OPTIONS); the halt-only line is
-    # the `--no-acpi-poweroff` build and every ISO built before that default.
-    for poweroff in ('', ' ' + POWEROFF_WORD):
+    # Preserve the original halt contract of historical unmarked ISOs.
+    # New halt-only builds must explicitly suppress the kernel's S5 default.
+    policies = ((operator_options(cpus, poweroff=False), False),
+                (operator_options(cpus, poweroff=True), True),
+                (operator_options(cpus, legacy=True), False))
+    for options, poweroff in policies:
         expected = ['insmod all_video', 'set timeout=0',
                     'menuentry "ABSD durable step" {',
-                    'multiboot2 /boot/absd-kernel durable=0 net fsd served' + poweroff + option + ' nvme-write=absd',
+                    durable_boot_line(0, options),
                     'boot', '}']
         if meaningful == expected:
-            return {'config': digest(config), 'commands': meaningful, 'acpi_poweroff': bool(poweroff)}
+            return {'config': digest(config), 'commands': meaningful, 'acpi_poweroff': poweroff}
     raise BindingError('GRUB config differs from canonical operator boot commands')
 
 

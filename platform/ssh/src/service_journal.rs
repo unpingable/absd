@@ -4,6 +4,15 @@ use absd_fs::OpenFlags;
 use absd_fsd::journal::Store;
 use absd_fsd::journal::{HealthPublisher, Journal};
 use absd_runtime::kernel_log::{self, Cursor};
+
+// The worker's names come from the file server library's one selection, so
+// this collector agrees with the kernel's source stamp whichever program
+// includes it (the file server here, logd in the platform package).
+const LEGACY_LOG_PATH: &[u8] = absd_fsd::journal::WORKER_LOG;
+const LEGACY_LOG_NAME: &str = absd_fsd::journal::WORKER_NAME;
+const LEGACY_SERVICE: &str = absd_fsd::journal::WORKER_SOURCE;
+const LEGACY_PREFIX: &str = absd_fsd::console_text::NOTICE_TAG;
+
 pub struct Collector {
     pub journal: Journal,
     cursor: Cursor,
@@ -48,7 +57,7 @@ impl Collector {
             b"/var/log/journal/current.0".as_slice(),
             b"/var/log/journal/previous".as_slice(),
             b"/var/log/journal/previous.0".as_slice(),
-            b"/var/log/sshd".as_slice(),
+            LEGACY_LOG_PATH,
             b"/var/log/journal-health".as_slice(),
         ] {
             if let Ok(h) = fs.open(
@@ -70,7 +79,7 @@ impl Collector {
             announced_error: false,
             started,
             start_retry: absd_runtime::ticks().saturating_add(1000),
-            legacy: absd_fsd::log::LogFile::new(b"/var/log/sshd", "sshd"),
+            legacy: absd_fsd::log::LogFile::new(LEGACY_LOG_PATH, LEGACY_LOG_NAME),
             legacy_lines: Default::default(),
             notice_kernel: None,
             notice_tick: None,
@@ -103,7 +112,7 @@ impl Collector {
         if self.projection_through.checked_add(1) != Some(record.sequence) {
             self.projection_broken = true;
         }
-        if record.source != "service.sshd" {
+        if record.source != LEGACY_SERVICE {
             self.projection_through = record.sequence;
             return;
         }
@@ -124,8 +133,8 @@ impl Collector {
         }
         for text in lines {
             let text = String::from_utf8_lossy(&text);
-            let text = text.strip_prefix("sshd: ").unwrap_or(&text);
-            let line = absd_fsd::log::line(absd_runtime::wall_clock_seconds().ok(), "sshd", text);
+            let text = text.strip_prefix(LEGACY_PREFIX).unwrap_or(&text);
+            let line = absd_fsd::log::line(absd_runtime::wall_clock_seconds().ok(), LEGACY_LOG_NAME, text);
             let _ = self
                 .legacy
                 .append(fs, absd_runtime::wall_clock_seconds().ok(), &line);
@@ -236,7 +245,7 @@ impl Collector {
         }
         let unhealthy = self.journal.sink_error.is_some();
         if unhealthy != self.announced_error {
-            eprintln!("{}", self.journal.health().trim_end());
+            crate::stderr_line::line(self.journal.health().trim_end().to_owned());
             self.announced_error = unhealthy;
         }
         health_written || self.journal.written != written_before

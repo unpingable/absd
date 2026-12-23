@@ -56,6 +56,26 @@ source += r'''
             (*core::ptr::addr_of_mut!(PRDT)).0.fill(0xff);
         }
     }
+    #[test] fn lost_device_and_pit_interrupts_end_the_request() {
+        arm(5, false);
+        assert!(matches!(wait_not_busy(), Err(BlockError::Timeout)));
+        assert_eq!(crate::MOCK.with(|s| s.borrow().waits), 1);
+        arm(5, false);
+        assert!(matches!(wait_data_request(), Err(BlockError::Timeout)));
+        assert_eq!(crate::MOCK.with(|s| s.borrow().waits), 1);
+
+        arm(6, true);
+        let mut output = [0xa5; 512];
+        assert!(matches!(read_sectors(0, &mut output), Err(BlockError::Timeout)));
+        assert_eq!(output, [0xa5; 512]);
+        assert!(device().unwrap().failed);
+        crate::MOCK.with(|s| {
+            let s = s.borrow();
+            // Initial command-register setup and terminal stop both write START=0.
+            assert_eq!((s.starts, s.waits, s.stops, s.disabled), (1, 1, 2, 1));
+            assert!(!s.running);
+        });
+    }
     fn prd(index: usize) -> [u32; 2] {
         let table = core::ptr::addr_of!(PRDT).cast::<u32>();
         unsafe { [table.add(2 * index).read(), table.add(2 * index + 1).read()] }
@@ -128,14 +148,22 @@ harness = r'''
 extern crate self as absd_kernel;
 #[path="RULES"] pub mod ata_dma;
 pub mod syscall { pub const BLOCK_SECTOR_BYTES:usize=512; }
-#[derive(Default)] struct Mock {scenario:u8, starts:usize, stops:usize, disabled:usize, running:bool, counts:Vec<u8>, commands:Vec<u8>}
+#[derive(Default)] struct Mock {scenario:u8, starts:usize, stops:usize, disabled:usize, waits:usize, running:bool, counts:Vec<u8>, commands:Vec<u8>}
 thread_local! {static MOCK: std::cell::RefCell<Mock> = Default::default();}
 fn io_outl(_:u16,_:u32) {}
 mod kernel_lock {#[derive(Clone,Copy)] pub enum WaitSite {Ata} pub fn assert_bsp_device_access(){} pub fn current_stop_requested()->bool{false}}
 mod block {
  #[derive(Debug)] pub enum BlockError {Absent,Timeout,Device,OutOfRange,ReadOnly}
  pub const WRITES_BUILT:bool=true;
- pub fn wait_for_interrupt(_:crate::kernel_lock::WaitSite){}
+ pub fn wait_for_interrupt(_:crate::kernel_lock::WaitSite) -> bool {
+    crate::MOCK.with(|s| {
+        let mut s = s.borrow_mut();
+        s.waits += 1;
+        let advanced = s.scenario < 5;
+        assert!(advanced || s.waits == 1, "ATA polled again after its interrupt wait expired");
+        advanced
+    })
+ }
  pub const MAX_READ_SECTORS:usize=128;
  pub fn transfer_sectors(bytes:usize)->Result<usize,BlockError>{read_transfer_sectors(bytes,8)}
  pub fn read_transfer_sectors(bytes:usize,limit:usize)->Result<usize,BlockError>{if bytes==0||bytes>limit*512||bytes%512!=0{Err(BlockError::OutOfRange)}else{Ok(bytes/512)}}
@@ -144,8 +172,8 @@ mod serial {
  pub fn write(_: &str){} pub fn hex(_:u64){}
  pub unsafe fn outb(port:u16,value:u8){if port==0x1f2{crate::MOCK.with(|s|s.borrow_mut().counts.push(value))} if port==0x1f7{crate::MOCK.with(|s|s.borrow_mut().commands.push(value))} if port==0xc000{crate::MOCK.with(|s|{let mut s=s.borrow_mut();s.running=value&1!=0;if s.running{s.starts+=1}else{s.stops+=1}})}}
  pub unsafe fn inb(port:u16)->u8{crate::MOCK.with(|s|{let s=s.borrow();match port {
-  0x1f7=>if s.scenario==2 {1}else{0x40},
-  0xc002=>match s.scenario{0=>4,1=>2,2=>0,3=>0,4=>if s.running{4}else{1},_=>unreachable!()},
+  0x1f7=>match s.scenario {2=>1, 5=>0x80, _=>0x40},
+  0xc002=>match s.scenario{0=>4,1=>2,2|3|5|6=>0,4=>if s.running{4}else{1},_=>unreachable!()},
   _=>0,
  }})}
 }
@@ -153,9 +181,34 @@ mod pci {
  #[derive(Clone,Copy,Debug,Eq,PartialEq)] pub struct Function{pub bus:u8,pub device:u8,pub function:u8}
  pub fn find_id(_:u16,_:u16)->Option<Function>{None} pub fn read32(_:Function,_:u8)->u32{0}
  pub fn claim(_:Function,_: &'static str)->Result<(),()>{Ok(())}
- pub fn command(_:Function)->u16{5} pub fn disable_dma(_:Function){crate::MOCK.with(|s|s.borrow_mut().disabled+=1)}
+ pub fn command(_:Function)->u16{crate::MOCK.with(|s|if s.borrow().disabled == 0 {5} else {1})}
+ pub fn disable_dma(_:Function){crate::MOCK.with(|s|s.borrow_mut().disabled+=1)}
 }
-pub mod dma_policy {pub struct Declaration; pub const ATA_BMIDE:Declaration=Declaration;}
+pub mod dma_policy {
+    pub struct Declaration { pub owner: &'static str }
+    pub const ATA_BMIDE: Declaration = Declaration { owner: "ata-bmide" };
+}
+mod bind {
+    pub fn permit(owner: &'static str, _: crate::pci::Function) -> bool {
+        assert_eq!(owner, "ata-bmide");
+        // PCI discovery finds no function. Tests install the armed backend directly.
+        false
+    }
+}
+mod stop_authority {
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Path { AtaFailure }
+}
+mod contain {
+    use crate::{pci, stop_authority::Path};
+
+    pub fn fence(path: Path, function: pci::Function, _idle: bool) -> bool {
+        assert_eq!(path, Path::AtaFailure);
+        // On legacy IDE the BME bit is the fence, even without an idle report.
+        pci::disable_dma(function);
+        pci::command(function) & 4 == 0
+    }
+}
 mod dma {pub fn arm_ide(_:crate::pci::Function,_: &'static crate::dma_policy::Declaration)->Result<(),()>{Ok(())}}
 mod smp_fixture {pub fn device_first_poll(_:crate::kernel_lock::WaitSite){}}
 mod smp_startup {pub fn first_poll(_:crate::kernel_lock::WaitSite){}}

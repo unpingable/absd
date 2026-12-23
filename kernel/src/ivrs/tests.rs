@@ -319,6 +319,142 @@ fn bytes_devid(bytes: &[u8]) -> u16 {
 }
 
 #[test]
+fn automatic_entry_rechecks_the_ivhd_function_before_enable() {
+    use crate::bind_admit::inherited_entry_veto;
+    use crate::pci_selection::Function;
+
+    let (result, unit) = parse_full(&syn());
+    assert!(result.is_ok());
+    let remapper = Function {
+        bus: 0,
+        device: 2,
+        function: 1,
+    };
+    let lookalike = Function {
+        function: 2,
+        ..remapper
+    };
+    let mut config = [0; 64];
+    config[0] = 0x1419_1022;
+    config[0x04 / 4] = (1 << 20) | (1 << 2); // Capabilities present, BME set.
+    config[0x08 / 4] = 0x0806_0000;
+    config[0x34 / 4] = 0x40;
+    config[0x40 / 4] = 0x5001; // An earlier capability links to the IVHD offset.
+    config[0x50 / 4] = 0x0003_000f;
+    config[0x54 / 4] = 0xf7f8_0001;
+    let read = |at, offset| {
+        assert!(at == remapper || at == lookalike);
+        config[usize::from(offset) / 4]
+    };
+    assert_eq!(unit.verified_pci_function(read), Some(remapper));
+    assert!(!inherited_entry_veto(&unit, remapper, read));
+    assert!(inherited_entry_veto(&unit, lookalike, read));
+
+    // Each case changes the live configuration after the first gate.
+    for (offset, value, case) in [
+        (0x34, 0, "same BDF with no listed capability"),
+        (0x50, 0x0002_000f, "same BDF with a different type"),
+        (0x50, 0x0003_000e, "same BDF with a different capability ID"),
+        (0x54, 0xf7f0_0001, "same BDF with a different base"),
+        (0x58, 1, "same BDF with a different base high dword"),
+        (0x54, 0xf7f8_0000, "same BDF with disabled base decoding"),
+    ] {
+        let read = |at, reg| if reg == offset { value } else { read(at, reg) };
+        assert!(inherited_entry_veto(&unit, remapper, read), "{case}");
+        assert_eq!(unit.verified_pci_function(read), None, "{case}");
+    }
+}
+
+#[test]
+fn same_bdf_disable_after_last_config_read_blocks_dma_dependents() {
+    use crate::bind_admit::inherited_entry_veto;
+    use crate::pci_selection::Function;
+    use std::cell::{Cell, RefCell};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (result, unit) = parse_full(&syn());
+    assert!(result.is_ok());
+    let remapper = Function {
+        bus: 0,
+        device: 2,
+        function: 1,
+    };
+    let config = RefCell::new([0u32; 64]);
+    {
+        let mut config = config.borrow_mut();
+        config[0] = 0x1419_1022;
+        config[0x04 / 4] = (1 << 20) | (1 << 2);
+        config[0x08 / 4] = 0x0806_0000;
+        config[0x34 / 4] = 0x40;
+        config[0x40 / 4] = 0x5001;
+        config[0x50 / 4] = 0x0003_000f;
+        config[0x54 / 4] = 0xf7f8_0001;
+    }
+    // The r2 review fixture clears Enable after returning the final dword
+    // to the inherited-master gate. The earlier discovery read is stable.
+    let substitute = Cell::new(false);
+    let read = |at, offset| {
+        assert_eq!(at, remapper);
+        let value = config.borrow()[usize::from(offset) / 4];
+        if offset == 0x58 && substitute.replace(false) {
+            config.borrow_mut()[0x54 / 4] &= !1;
+        }
+        value
+    };
+    let admitted = unit.pci_identity(read).unwrap();
+    let enabled = Cell::new(false);
+    let writes = Cell::new(0);
+    let enable = || {
+        enabled.set(true);
+        writes.set(writes.get() + 1);
+    };
+    let identity_lost = AtomicBool::new(false);
+    let stable = unit.enable_and_reverify(admitted, read, enable, &identity_lost);
+    assert!(stable.is_some());
+    assert!(enabled.get());
+    assert!(!identity_lost.load(Ordering::Acquire));
+    enabled.set(false);
+    writes.set(0);
+
+    substitute.set(true);
+    assert!(!inherited_entry_veto(&unit, remapper, read));
+    assert_eq!(config.borrow()[0x54 / 4] & 1, 0);
+    let admitted_after_enable = unit
+        .enable_and_reverify(admitted, read, enable, &identity_lost)
+        .is_some();
+    let ahci = Function {
+        bus: 5,
+        device: 0,
+        function: 1,
+    };
+    assert!(
+        !crate::bind_admit::contain_claim_admits(
+            crate::bind_plan::TABLE,
+            crate::dma_policy::AHCI_BLOCK.owner,
+            |_| admitted_after_enable.then_some(ahci),
+            ahci,
+        ),
+        "changed remapper must block DMA dependents"
+    );
+    assert!(
+        crate::native_installer::protected_storage(admitted_after_enable, true).is_err(),
+        "changed remapper must block protected storage"
+    );
+    assert!(
+        identity_lost.load(Ordering::Acquire),
+        "posture must report loss"
+    );
+    assert!(enabled.get(), "translation remains enabled");
+    assert_eq!(writes.get(), 1, "only the initial IommuEn store");
+    assert!(
+        unit.enable_and_reverify(admitted, read, enable, &identity_lost)
+            .is_none(),
+        "latched loss must also refuse a fresh attempt"
+    );
+    assert_eq!(writes.get(), 1, "zero writes after the mismatch");
+}
+
+#[test]
 fn synthetic_shape_is_one_unit_whose_tail_alias_is_a_deviation() {
     let (result, unit) = parse_full(&syn());
     // The tolerated overlap is accepted and reported, once per block, as a
@@ -1593,4 +1729,102 @@ fn decision_interface_exposes_only_validated_fields() {
         (a.host_levels(), a.window(), a.pre_boot_protection()),
         (b.host_levels(), b.window(), b.pre_boot_protection())
     );
+}
+
+#[test]
+fn storage_handoff_identifies_control_without_claiming_decode() {
+    use crate::bind_admit::{inherited_entry_veto, vetoes_entry};
+    let unit = parse_boxed(&syn()).unwrap();
+    let at = unit.pci_function();
+    let mut cfg = [0; 64];
+    cfg[0] = 0x1419_1022;
+    cfg[1] = (1 << 20) | 4;
+    cfg[2] = 0x0806_0000;
+    cfg[0x34 / 4] = 0x50;
+    cfg[0x50 / 4] = 0x1f03_000f;
+    cfg[0x54 / 4] = unit.base as u32;
+    let read = |f, offset| {
+        assert_eq!(at, f);
+        cfg[usize::from(offset) / 4]
+    };
+    let before = unit.storage_control_identity(read).unwrap();
+    let mut after = before;
+    assert!(!after.storage_decode_matches(before, false));
+    assert!(after.storage_decode_matches(before, true));
+    after.low |= 1;
+    assert!(after.storage_decode_matches(before, false));
+    assert!(!before.storage_decode_matches(after, true));
+    after.ids ^= 1 << 16;
+    assert!(!after.storage_decode_matches(before, true));
+    assert_eq!(unit.storage_control_function(read), Some(at));
+    assert_eq!(unit.verified_pci_function(read), None);
+    assert!(inherited_entry_veto(&unit, at, read));
+    assert!(vetoes_entry(0x080600, true, false));
+    assert!(vetoes_entry(0x020000, true, true));
+    for (offset, bad) in [
+        (0, 0x1419_1234),
+        (8, 0x02000000),
+        (0x34, 0),
+        (0x50, 0x2000f),
+        (0x54, 0),
+        (0x58, 1),
+    ] {
+        assert_eq!(
+            unit.storage_control_function(|f, r| if r == offset { bad } else { read(f, r) }),
+            None
+        );
+    }
+}
+
+#[test]
+fn bridge_range_with_its_own_requester_does_not_hide_independent_devices() {
+    use crate::amdvi::{DeviceRefusal, admit_device};
+    for first in [0x0100, 0x4800, 0x9900] {
+        let last = first + 0x1ff;
+        let group = alias_range(first, last, first);
+        let independent = e4(2, 0x88, 0);
+        let unit =
+            parse_boxed(&with_entries([independent.clone(), group.clone()].concat())).unwrap();
+        assert_eq!(admit_device(&unit, 0x88), Ok(()));
+        assert_eq!(
+            admit_device(&unit, first),
+            Err(DeviceRefusal::SharedRequester(first))
+        );
+        for id in [first, first + 1, last] {
+            assert!(admit_device(&unit, id).is_err());
+        }
+        assert_eq!(
+            admit_device(&unit, last + 1),
+            Err(DeviceRefusal::Undescribed)
+        );
+        assert!(parse_boxed(&with_entries([group.clone(), e4(2, first, 0)].concat())).is_err());
+        assert!(
+            parse_boxed(&with_entries(
+                [group, e8(0x42, 0x90, 0, 0, first, 0)].concat()
+            ))
+            .is_err()
+        );
+        assert!(
+            parse_boxed(&with_entries(
+                [independent, e8(0x42, first, 0, 0, first, 0)].concat()
+            ))
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn repeated_plain_select_and_bridge_select_are_scoped() {
+    for bus in [0x100, 0x1700, 0x6500] {
+        for first in [e4(2, bus, 0), range(bus, bus + 255, 0)] {
+            let bytes = with_entries([first, e4(2, bus, 0)].concat());
+            assert_eq!(parse_boxed(&bytes).unwrap().source(bus), Source::Own);
+        }
+        let group = alias_range(bus, bus + 511, bus);
+        let bytes = with_entries([group.clone(), e4(2, bus + 256, 0)].concat());
+        let u = parse_boxed(&bytes).unwrap();
+        assert_eq!(u.source(bus + 256), Source::Alias(bus));
+        assert!(crate::amdvi::admit_device(&u, bus + 256).is_err());
+        assert!(parse_boxed(&with_entries([group, e4(2, bus + 256, 1)].concat())).is_err());
+    }
 }

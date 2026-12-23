@@ -14,7 +14,9 @@ use absd_runtime::storage::{self, RegionDevice};
 mod service_journal;
 mod fsd_leases;
 
+#[cfg(feature = "ssh")]
 const SEED_PATH: &[u8] = b"/ssh/host_ed25519_seed";
+#[cfg(feature = "ssh")]
 const SEED_STAGING: &[u8] = b"/ssh/host_ed25519_seed.new";
 const ERROR_TIMEOUT: i64 = -110;
 /// The read unit of the management paths (a bind's discard, a withdrawn
@@ -30,7 +32,7 @@ const ENTRY_UNFENCED_STATUS: i32 = 93;
 const ENTRY_STATE_REFUSED_STATUS: i32 = 92;
 
 fn fatal(message: &str) -> ! {
-    eprintln!("FSD FAILED {message}");
+    crate::stderr_line::line(format!("FSD FAILED {message}"));
     std::process::exit(3);
 }
 
@@ -87,6 +89,7 @@ fn ensure_dir(fs: &mut Fs<RegionDevice>, path: &[u8]) -> Result<(), Error> {
 
 /// Loads, or creates, the host key seed. Creation: `.new` create-new, the
 /// seed, sync, rename over the seed (a commit), as sshd did before.
+#[cfg(feature = "ssh")]
 fn host_key(fs: &mut Fs<RegionDevice>, regenerate: bool) -> Result<&'static str, String> {
     ensure_dir(fs, b"/ssh").map_err(|e| format!("/ssh: {e:?}"))?;
     if !regenerate {
@@ -98,7 +101,14 @@ fn host_key(fs: &mut Fs<RegionDevice>, regenerate: bool) -> Result<&'static str,
         }
     }
     let mut seed = [0u8; 32];
-    getrandom::fill(&mut seed).map_err(|e| format!("entropy: {e}"))?;
+    if let Err(e) = getrandom::fill(&mut seed) {
+        // Only an absent initial key can wait. Never serve a clone under
+        // its predecessor's identity if explicit regeneration fails.
+        if regenerate {
+            return Err(format!("entropy: {e}"));
+        }
+        return Ok("DEFERRED entropy unavailable");
+    }
     match fs.unlink(SEED_STAGING) {
         Ok(()) | Err(Error::NotFound) => {}
         Err(error) => return Err(format!("staging: {error:?}")),
@@ -285,7 +295,7 @@ fn report(server: &mut Server<RegionDevice>, log: &mut Log, events: Vec<Event>, 
 fn report_capacity(server: &Server<RegionDevice>, boot: &str) {
     let settled_releases = server.settled();
     let mut rotated_logs = 0usize;
-    for path in [&b"/var/log/fsd.0"[..], &b"/var/log/sshd.0"[..]] {
+    for path in [&b"/var/log/fsd.0"[..], absd_fsd::journal::WORKER_LOG_ROTATED] {
         match server.fs.stat(path) {
             Ok(_) => rotated_logs += 1,
             Err(Error::NotFound) => {}
@@ -350,7 +360,7 @@ fn report_stats(server: &Server<RegionDevice>, phase: &str, timing: Option<(&Idl
 /// reading the released channel until whatever its session left has gone.
 /// A channel dropped something its client sent; the server serves on.
 fn channel_dropped(channel: usize, text: &str) {
-    eprintln!("FSD CHANNEL DROPPED channel={channel} {text}");
+    crate::stderr_line::line(format!("FSD CHANNEL DROPPED channel={channel} {text}"));
 }
 
 fn reset(io: &mut Io) {
@@ -412,6 +422,15 @@ fn finalize(bounded: bool) -> ! {
     }
 }
 
+// Keep the diagnostic line for operators. Status 92 keeps the local
+// explanation visible and never offers inspection of an unverified view.
+// A failure after the writer opened may already have had disk effects.
+fn storage_entry_failed(message: &str) -> ! {
+    crate::stderr_line::line(format!("FSD FAILED {message}"));
+    crate::stderr_line::line("ABSD could not start this disk safely. Keep the disk offline and get help copying your files. Do not reinstall.".into());
+    std::process::exit(ENTRY_STATE_REFUSED_STATUS);
+}
+
 /// Every file-server generation assesses the durable entry guard and
 /// history through a read-only block duplicate. An unclean or unknown
 /// state refuses before any write or flush (docs/WRITABLE-ENTRY.md).
@@ -419,16 +438,17 @@ fn finalize(bounded: bool) -> ! {
 /// the one entry that may be admitted by an operator's resume record
 /// (`Resume::Allowed`, docs/WRITABLE-ENTRY.md "Operator-authorized
 /// resume"); the finalizer, enrollment and bounded updates never are.
-fn refuse_unfenced_recovery() -> write_guard::Admission {
+fn refuse_unfenced_recovery(mode: write_guard::Resume) -> (write_guard::Admission, Vec<u8>) {
     let reader = match storage::mount_read_only_authority() {
         Ok((_, reader)) => reader,
-        Err(e) => fatal(&format!("read-only mount: {e:?}")),
+        Err(e) => storage_entry_failed(&format!("read-only mount: {e:?}")),
     };
-    let mut fs = storage::take_mounted().unwrap_or_else(|| fatal("read-only mount vanished"));
-    let admission = write_guard::assess(&mut fs, write_guard::Resume::Allowed).unwrap_or_else(|refusal| {
+    let mut fs = storage::take_mounted().unwrap_or_else(|| storage_entry_failed("read-only mount vanished"));
+    let admission = write_guard::assess(&mut fs, mode).unwrap_or_else(|refusal| {
         let status = match refusal {
             recovery::Refusal::Unfenced(previous) => {
                 println!("RECOVERY WRITABLE REFUSED reason=storage_fence previous={} fence=none", previous.name());
+                println!("Earlier writes may still reach this disk. Keep it offline for recovery. Do not reinstall.");
                 ENTRY_UNFENCED_STATUS
             }
             recovery::Refusal::Storage(e) => {
@@ -440,15 +460,82 @@ fn refuse_unfenced_recovery() -> write_guard::Admission {
                 ENTRY_STATE_REFUSED_STATUS
             }
         };
+        if status == ENTRY_STATE_REFUSED_STATUS {
+            println!("ABSD could not verify the disk recovery records. Keep the disk offline and get help copying your files.");
+        }
         std::process::exit(status);
     });
+    let release =
+        absd_fsd::release::select(&mut fs, &absd_release::compiled()).unwrap_or_else(|refusal| {
+            println!("RELEASE REFUSED reason={}", refusal.reason());
+            std::process::exit(3);
+        });
     drop(fs);
-    absd_runtime::close(reader).unwrap_or_else(|code| fatal(&format!("read-only handle close: {code}")));
-    admission
+    absd_runtime::close(reader).unwrap_or_else(|code| storage_entry_failed(&format!("read-only handle close: {code}")));
+    (admission, release)
+}
+
+// A separate init invocation with no session channels. Even with a write
+// grant we inspect a read-only mount first, and recheck after authentication.
+fn repair_profile(apply: bool) -> ! {
+    use std::io::Read;
+    use absd_fsd::repair;
+    let (_, reader) = storage::mount_read_only_authority()
+        .unwrap_or_else(|_| fatal("Cannot inspect installation"));
+    let mut fs = storage::take_mounted().unwrap_or_else(|| fatal("Missing rescue mount"));
+    let release = absd_fsd::release::select(&mut fs, &absd_release::compiled())
+        .unwrap_or_else(|_|fatal("Use rescue media matching the installed release"));
+    let checked = repair::inspect(&mut fs).unwrap_or_else(|reason|fatal(reason));
+    println!("Rescue release {}. Operator profile {} bytes.",String::from_utf8_lossy(&release),checked.bytes());
+    if !apply {std::process::exit(0)}
+    let verifier=absd_served_core::local_auth::Verifier::parse(checked.verifier())
+        .filter(|v|v.password()).unwrap_or_else(||fatal("Recovery unavailable"));
+    let mut input=[0u8;129];
+    let mut n=0;
+    while n<input.len(){
+        match std::io::stdin().read(&mut input[n..]) {
+            Ok(0)=>break,
+            Ok(used)=>n+=used,
+            Err(_)=>{input.fill(0);std::process::exit(43)}
+        }
+    }
+    let authorized=n<=128 && verifier.verify(&input[..n]);
+    input.fill(0);
+    if !authorized {std::process::exit(43)}
+    drop(fs);
+    absd_runtime::close(reader).unwrap_or_else(|_|fatal("Cannot close rescue reader"));
+    storage::mount(false,true).unwrap_or_else(|_|fatal("Cannot open rescue writer"));
+    let mut writer=storage::take_mounted().unwrap_or_else(||fatal("Missing rescue writer"));
+    repair::set_aside(&mut writer,checked).unwrap_or_else(|reason|fatal(reason));
+    std::process::exit(0);
 }
 
 fn main() {
     link_anchor();
+    if std::env::args().len()==2 {
+        match std::env::args().nth(1).as_deref() {
+            Some("--inspect-profile")=>repair_profile(false),
+            Some("--repair-profile")=>repair_profile(true),
+            _=>{}
+        }
+    }
+    if std::env::args().any(|arg| arg == "--local-read-only") {
+        readonly::run();
+    }
+    // A separate init child with a read-only block grant. It exits before
+    // the operator decides, without serving or holding any writer.
+    if std::env::args().any(|arg| arg == "--check-local") {
+        let (_, reader) = storage::mount_read_only_authority()
+            .unwrap_or_else(|e| fatal(&format!("check mount: {e:?}")));
+        let mut fs = storage::take_mounted().unwrap_or_else(|| fatal("check mount vanished"));
+        let dirty = write_guard::state(&mut fs)==Ok(write_guard::State::Dirty);
+        let entry = write_guard::check_local(&mut fs)
+            .unwrap_or_else(|e| fatal(&format!("check guard: {e:?}")));
+        println!("LOCAL CHECK fs_seq={} previous={} dirty={dirty}",fs.sequence(),entry.previous.name());
+        drop(fs);
+        absd_runtime::close(reader).unwrap_or_else(|_|fatal("check reader close"));
+        std::process::exit(if entry.needs_confirmation() { 42 } else { 0 });
+    }
     if std::env::args().any(|arg| arg == "--finalize") {
         finalize(false);
     }
@@ -499,20 +586,44 @@ fn main() {
     // Every writable entry is assessed, including net-fsd boots without a
     // liveness cell. No caller-supplied declaration establishes a fence.
     let args: Vec<String> = std::env::args().collect();
+    let budget_period = args.iter().find_map(|arg| arg.strip_prefix("--recovery-budget-period="))
+        .map(|period| period.parse::<u64>().ok().filter(|&ticks| ticks != 0)
+            .unwrap_or_else(|| fatal("invalid recovery budget period")));
     let fence = recovery::Fence::from_args(args.iter().map(String::as_str));
-    let admission = refuse_unfenced_recovery();
+    // The private init startup record and its kernel-minted issuer are
+    // both required. Boot declarations have no path to this branch.
+    let local = args.iter().any(|arg| arg=="--resume-local");
+    let checked_local = local || args.iter().any(|arg| arg=="--checked-local");
+    if checked_local && (issuer.is_none() || budget_period.is_none() || regenerate) {
+        fatal("local recovery requires init's serving grant");
+    }
+    let (admission, release) = refuse_unfenced_recovery(if local {
+        write_guard::Resume::Local
+    } else { write_guard::Resume::Allowed });
     let mounted = storage::mount(false, true).unwrap_or_else(|e| match e {
-        Error::UnsupportedFormat => fatal(
+        Error::UnsupportedFormat => storage_entry_failed(
             "mount: UnsupportedFormat: the disk holds another filesystem format; this release \
              reads format 2 only (docs/FILESYSTEM.md); migrate the image on the host",
         ),
-        e => fatal(&format!("mount: {e:?}")),
+        e => storage_entry_failed(&format!("mount: {e:?}")),
     });
-    let mut fs = storage::take_mounted().unwrap_or_else(|| fatal("mount vanished"));
+    let mut fs = storage::take_mounted().unwrap_or_else(|| storage_entry_failed("mount vanished"));
+    // A failed identity draw cannot be charged. Leave a clean marker
+    // clean and preserve any pending resume until we can proceed.
+    let boot = absd_runtime::boot_id()
+        .unwrap_or_else(|code| {
+            if code == -38 {
+                crate::stderr_line::line("Boot identity unavailable. Check CPU or VM support for working RDRAND.".to_owned());
+            }
+            fatal(&format!("boot identity: {code}"))
+        })
+        .iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let boot_id: recovery::Boot = boot.as_bytes().try_into()
+        .unwrap_or_else(|_| fatal("boot identity is not 32 hex digits"));
     // Arming is the first mutation and touches only the preallocated
     // marker sector. Charge precedes every directory, key or log write.
     write_guard::begin(&mut fs, admission)
-        .unwrap_or_else(|error| fatal(&format!("writable entry: {error:?}")));
+        .unwrap_or_else(|error| storage_entry_failed(&format!("writable entry: {error:?}")));
     // An entry admitted by an operator's resume record: the record was
     // consumed by `begin` as the first device write; the line is printed
     // after consumption and before charge (ACCEPTANCE-v5 predicate A), and
@@ -523,31 +634,56 @@ fn main() {
     if let Some(line) = &resumed {
         println!("{line}");
     }
-    let boot = absd_runtime::boot_id()
-        .unwrap_or_else(|code| fatal(&format!("boot identity: {code}")))
-        .iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-    let boot_id: recovery::Boot = boot.as_bytes().try_into()
-        .unwrap_or_else(|_| fatal("boot identity is not 32 hex digits"));
     let (ledger, previous) = recovery::charge(&mut fs, &boot_id)
-        .unwrap_or_else(|error| fatal(&format!("recovery charge: {error:?}")));
+        .unwrap_or_else(|error| storage_entry_failed(&format!("recovery charge: {error:?}")));
+    if local {
+        println!("LOCAL RECOVERY committed generation={} previous={} guard=dirty", ledger.seq, previous.name());
+    }
     let fsd_generation = ledger.seq;
-    if previous != admission.previous { fatal("recovery changed after assessment"); }
+    // All carried resets precede this boot. The kernel's tick counter
+    // starts at zero each boot, so only this boot's uptime proves age.
+    let mut budget_check = budget_period.filter(|_| ledger.streak != 0);
+    if previous != admission.previous { storage_entry_failed("recovery changed after assessment"); }
     // `mtime` comes from the wall clock; the loop refreshes it per request.
     fs.set_clock(absd_runtime::wall_clock_seconds().ok());
     for dir in [&b"/tmp"[..], b"/home", b"/home/operator", b"/var", logfile::DIR] {
         ensure_dir(&mut fs, dir).unwrap_or_else(|e| fatal(&format!("{}: {e:?}", String::from_utf8_lossy(dir))));
+    }
+    // Only a fresh, admitted installation receives the default. Upgrades
+    // preserve the existing decision, including absence of enrollment.
+    if matches!(previous, recovery::Previous::None) {
+        if let Err(error) = absd_fsd::provision_personal_history(&mut fs) {
+            println!("Personal history unavailable: {error:?}. Check versions status.");
+        }
+    }
+    // A no-SSH image keeps local login under /accounts. An image installed
+    // with the SSH layout and then given a no-SSH release brings its
+    // enrollment across here, before anything is served
+    // (absd_fsd::accounts). An SSH image's disk is left exactly as it was.
+    #[cfg(not(feature = "ssh"))]
+    match absd_fsd::accounts::prepare(&mut fs) {
+        Ok(outcome) => println!("FSD ACCOUNTS local_login={}", outcome.word()),
+        Err(error) => fatal(&format!("accounts: {error:?}")),
     }
     // The inspector's report directory is startup work only in a boot that
     // selected the inspection; an ordinary boot does not touch the path.
     absd_fsd::maintenance::prepare(&mut fs, maintenance_channel.is_some()).unwrap_or_else(|e| {
         fatal(&format!("{}: {e:?}", String::from_utf8_lossy(absd_fsd::maintenance::DIR)))
     });
+    #[cfg(feature = "ssh")]
     let key = host_key(&mut fs, regenerate).unwrap_or_else(|e| fatal(&e));
+    #[cfg(not(feature = "ssh"))]
+    let _ = regenerate;
     fs.sync().unwrap_or_else(|e| fatal(&format!("sync: {e:?}")));
-    // sshd reads the host key, its configuration under /etc, and the
-    // commands; it writes its own log.
-    let control = vec![
+    // The worker reads its account namespace, configuration and commands.
+    // An SSH image's list is the established one (/ssh holds its host key,
+    // keys and local login); a no-SSH image has /accounts in that place and
+    // no /ssh at all.
+    let mut control = vec![
+        #[cfg(not(feature = "no-ssh"))]
         Mount::new(b"/ssh", false),
+        #[cfg(feature = "no-ssh")]
+        Mount::new(absd_fsd::accounts::DIR, false),
         Mount::new(b"/bin", false),
         Mount::new(b"/etc", false),
         Mount::new(logfile::DIR, true),
@@ -559,10 +695,23 @@ fn main() {
         Mount::new(recovery::DIR, false),
         Mount::new(recovery::FACTS, true),
     ];
+    // Only staging paths for the three explicitly selected service programs.
+    // The operator supplies the independent digest. No application data or
+    // general home mount is granted to the control client.
+    #[cfg(feature="ssh")]
+    for path in [b"/home/operator/Services/bin/notebook-a".as_slice(),
+                 b"/home/operator/Services/bin/notebook-b",
+                 b"/home/operator/Services/bin/absd_publish"] {
+        control.push(Mount::new(path, false));
+    }
+    if write_guard::enrollment_pending(&mut fs) {
+        // A single preallocated file, only on the private control channel.
+        control.push(Mount::new(write_guard::LOCAL_PATH,true));
+    }
     if logger_channel.is_some() {
-        if let Err(e)=ensure_dir(&mut fs,absd_fsd::journal::DIR){eprintln!("FSD JOURNAL PREPARE {e:?}");}
-        for path in [b"/var/log/journal/current".as_slice(),b"/var/log/journal/current.0",b"/var/log/journal/previous",b"/var/log/journal/previous.0",b"/var/log/journal-health",b"/var/log/sshd"] {
-            match fs.open(path,OpenFlags{write:true,create:true,..Default::default()}){Ok(h)=>{let _=fs.close(h);},Err(e)=>eprintln!("FSD JOURNAL PREPARE {e:?}")}
+        if let Err(e)=ensure_dir(&mut fs,absd_fsd::journal::DIR){crate::stderr_line::line(format!("FSD JOURNAL PREPARE {e:?}"));}
+        for path in [b"/var/log/journal/current".as_slice(),b"/var/log/journal/current.0",b"/var/log/journal/previous",b"/var/log/journal/previous.0",b"/var/log/journal-health",absd_fsd::journal::WORKER_LOG] {
+            match fs.open(path,OpenFlags{write:true,create:true,..Default::default()}){Ok(h)=>{let _=fs.close(h);},Err(e)=>crate::stderr_line::line(format!("FSD JOURNAL PREPARE {e:?}"))}
         }
     }
     // Lease rows are logical slots, not preallocated physical pipes. Raw
@@ -576,7 +725,8 @@ fn main() {
     // replacement by the standby pair (absd_fsd::control).
     let mut transport=lease_mode.then(||absd_fsd::control::Control::new(standby_channel));
     let logical_count=ends.len()+if lease_mode{48}else{0};
-    let mut server = Server::new(fs, logical_count - 1, control);
+    let mut server = Server::new(fs, logical_count - 1, control)
+        .with_generation(absd_fsd::generation::Generation { boot: boot_id, service: 1, number: 1 });
     server.fs.set_read_cache(READ_CACHE_BLOCKS);
     server.fs.set_read_ahead(READ_AHEAD_BLOCKS);
     // Opt-in: one console line per lease filesystem effect (absd_fsd::effects).
@@ -601,6 +751,7 @@ fn main() {
     if let Some(line) = &resumed {
         log.write(&mut server, line);
     }
+    #[cfg(feature = "ssh")]
     log.say(&mut server, &format!("FSD HOST KEY {key} path={}", String::from_utf8_lossy(SEED_PATH)));
     // Scratch of sessions an earlier boot's reset left bound: gone before
     // anything is served, so the baseline counts nothing of theirs and no
@@ -608,14 +759,6 @@ fn main() {
     refresh_civil_clock(&mut server,absd_runtime::ticks());
     let swept = server.sweep_scratch().unwrap_or_else(|e| fatal(&format!("sweep: {e:?}")));
     log.say(&mut server, &format!("FSD SWEEP scratch_removed={swept}"));
-    // The release this boot serves (docs/RELEASE.md section 3, items 2
-    // and 3): the selected tree's record must state exactly this build's
-    // identity, or nothing is served and init's pre-ready refusal ends the
-    // boot. The refusal is a console line only: nothing more is written.
-    let release = absd_fsd::release::select(&mut server.fs, &absd_release::compiled()).unwrap_or_else(|refusal| {
-        println!("RELEASE REFUSED reason={}", refusal.reason());
-        std::process::exit(3);
-    });
     server.bind_release(&release);
     log.say(&mut server, &format!("RELEASE OK release={}", String::from_utf8_lossy(&release)));
     if let Err(error) = recovery::publish_projection(&mut server.fs, &ledger) {
@@ -633,7 +776,7 @@ fn main() {
     // `previous` unless the disk changed in between.
     log.say(&mut server,
         &format!("FSD STORAGE FENCE fence={} previous={} assessed={}",
-            fence.name(), previous.name(), admission.previous.name()));
+            if checked_local { "checked-local" } else { fence.name() }, previous.name(), admission.previous.name()));
     let mut io:Vec<Io>=Vec::with_capacity(logical_count);
     io.push(Io::new(ends[0].0,ends[0].1));
     if lease_mode{for _ in 0..48{io.push(Io::new(0,0));}}
@@ -674,6 +817,20 @@ fn main() {
         // a beat missing for init's bound means the server stopped moving
         // (kernel docs/service-lifecycle-20261008/LIVENESS.md).
         absd_runtime::liveness_beat();
+        if let Some(due) = budget_check
+            && stopping.is_none()
+            && absd_runtime::ticks() >= due
+        {
+            budget_check = None;
+            match recovery::stage_budget_age(&mut server.fs, &ledger) {
+                Ok(false) => budget_check = absd_runtime::ticks().checked_add(1_000),
+                Ok(true) => match server.sync() {
+                    Ok(()) => println!("FSD RECOVERY BUDGET AGED"),
+                    Err(error) => crate::stderr_line::line(format!("FSD RECOVERY BUDGET AGE FAILED {error:?}")),
+                },
+                Err(error) => crate::stderr_line::line(format!("FSD RECOVERY BUDGET AGE FAILED {error:?}")),
+            }
+        }
         // Effect records settled outside a dispatch (lease management's
         // fence, the idle commit) are reported on the next pass.
         server.observe_effects();
@@ -682,7 +839,7 @@ fn main() {
         if server.config_expiry_pending() {
             match server.expire_config(absd_runtime::ticks()) {
                 Ok(true)=>log.say(&mut server,"CONFIGURATION trial expired; known-good selection restored"),
-                Ok(false)=>{},Err(error)=>eprintln!("CONFIGURATION rollback persistence UNKNOWN: {error:?}"),
+                Ok(false)=>{},Err(error)=>crate::stderr_line::line(format!("CONFIGURATION rollback persistence UNKNOWN: {error:?}")),
             }
         }
         // Forwarded requests past their deadline are answered now, with the
@@ -718,12 +875,12 @@ fn main() {
                 });
                 if let Some(reference)=registry.take_violation(){
                     let [row,issue]=reference.words();
-                    eprintln!("FSD LEASE CONTRACT VIOLATION row={row} issue={issue} state=fenced-before-commit");
+                    crate::stderr_line::line(format!("FSD LEASE CONTRACT VIOLATION row={row} issue={issue} state=fenced-before-commit"));
                 }
                 if let Err(code)=managed{
                     if !matches!(code,-5|-11|-16) || server.fs.poisoned(){fatal(&format!("lease authority unavailable code={code}"));}
                     if !matches!(code,-11|-16) && lease_error!=Some(code){
-                        eprintln!("FSD LEASE management retained code={code}");lease_error=Some(code);
+                        crate::stderr_line::line(format!("FSD LEASE management retained code={code}"));lease_error=Some(code);
                     }
                 }
                 for row in 0..48{
@@ -1056,6 +1213,9 @@ fn main() {
                             let mut rows=Vec::new();absd_fsd::control::encode_rows(&mut rows,&leases.as_ref().map_or(Vec::new(),|r|r.custody_rows()));
                             Some(proto::Frame::reply(0).bytes(&rows).finish_seq(seq))
                         }
+                    } else if channel==CONTROL && body.first()==Some(&proto::op::SESSION_SEAL) {
+                        let result = absd_fsd::settlement::control(&mut server, leases.as_mut(), channel, &body);
+                        Some(result.unwrap_or_else(proto::Frame::reply).finish_seq(seq))
                     } else if server.lease_request(channel,&body){
                         // By opcode, but never a helper's frame: its first
                         // byte is the low byte of an answer's status.
@@ -1066,7 +1226,7 @@ fn main() {
                                 // a later management call can set another.
                                 if let Some(reference)=registry.take_violation(){
                                     let [row,issue]=reference.words();
-                                    eprintln!("FSD LEASE CONTRACT VIOLATION row={row} issue={issue} state=fenced-before-commit");
+                                    crate::stderr_line::line(format!("FSD LEASE CONTRACT VIOLATION row={row} issue={issue} state=fenced-before-commit"));
                                 }
                                 match reserved{
                                     Reserve::Done(result)=>Some(reserve_reply(result).stamp(seq)),
@@ -1163,7 +1323,7 @@ fn main() {
             // Completing a reserve observes too.
             if let Some(reference)=registry.take_violation(){
                 let [row,issue]=reference.words();
-                eprintln!("FSD LEASE CONTRACT VIOLATION row={row} issue={issue} state=fenced-before-commit");
+                crate::stderr_line::line(format!("FSD LEASE CONTRACT VIOLATION row={row} issue={issue} state=fenced-before-commit"));
             }
         }
         // Held replies whose cycle completed: the reply is true now.
@@ -1194,7 +1354,7 @@ fn main() {
             let ready=readiness::stop_ready(done,pending,absd_runtime::ticks().saturating_sub(since))
                 .unwrap_or_else(|code|fatal(&format!("lease cleanup incomplete pending={pending} code={code}")));
             if ready {
-                if !done {eprintln!("FSD JOURNAL STOP logger grace expired; final commit follows");}
+                if !done {crate::stderr_line::line("FSD JOURNAL STOP logger grace expired; final commit follows".into());}
                 if let Some(channel)=logger_channel {server.retire_logger(channel);}
 
                         // End of file: sshd, the only holder of the control

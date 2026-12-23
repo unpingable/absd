@@ -24,7 +24,17 @@ def record(text, start, finish):
     return start + tail.split(finish, 1)[0] + finish
 
 
-def emitter(root, kernel, drift=False):
+DRIFTS = {
+    # Each changes the real producer and not the consumer; each must refuse.
+    'vendor spelling': ('unrecognized emitted NVME',),
+    'containment removed': ('NVME fact',),
+    # Old format: the model grows past its bound, or the fact is wrong; either refuses.
+    'containment after the model': ('NVME fact', 'unrecognized emitted NVME'),
+}
+CONTAINMENT = 'if let Some((word, domain)) = nvme_containment {'
+
+
+def emitter(root, kernel, drift=None):
     block = (kernel / 'src/block.rs').read_text()
     main = (kernel / 'src/main.rs').read_text()
     serial = (kernel / 'src/serial.rs').read_text()
@@ -32,11 +42,18 @@ def emitter(root, kernel, drift=False):
     ahci = record(block, 'serial::write("AHCI CONTROLLER pci=");', 'serial::write("\\n");')
     disk = record(main, 'serial_write(match block::backend() {', '" access=read-only\\n"\n            });')
     display = record(main, 'serial_write("FRAMEBUFFER CONSOLE OK width=");', 'serial_write("\\n");')
-    if drift:
-        # Change the real producer's field spelling; do not change the consumer.
+    if drift == 'vendor spelling':
         if nvme.count('" vendor="') != 1:
             raise ValueError('NVME drift control needs one vendor field')
         nvme = nvme.replace('" vendor="', '" vendor_id="')
+    elif drift:
+        start, end = nvme.find(CONTAINMENT), nvme.find('serial::write(" serial=");')
+        if nvme.count(CONTAINMENT) != 1 or not 0 < start < end:
+            raise ValueError('NVME drift control needs one containment block before the serial')
+        moved, nvme = nvme[start:end], nvme[:start] + nvme[end:]
+        if drift == 'containment after the model':
+            final = nvme.rindex('serial::write("\\n");')
+            nvme = nvme[:final] + moved + nvme[final:]
     helpers = '\n'.join(function(serial, name) for name in ('hex', 'hex_digits', 'decimal'))
     return r'''#![allow(dead_code)]
 #[path=ROOT] mod inventory;
@@ -51,9 +68,10 @@ use serial::{write as serial_write, decimal as serial_decimal, hex as serial_hex
 FIELD
 struct Pci { bus: u8, device: u8, function: u8 }
 struct Identity { pci: Pci, vendor: u16, device: u16, version: u32, volatile_write_cache: bool, port: u8 }
+thread_local! { static MODEL: std::cell::Cell<&'static [u8]> = const { std::cell::Cell::new(b"") }; }
 impl Identity {
     fn serial(&self) -> &[u8] { b"D" }
-    fn model(&self) -> &[u8] { b"Real producer statement fixture" }
+    fn model(&self) -> &[u8] { MODEL.with(|m| m.get()) }
 }
 #[derive(Clone, Copy, PartialEq)] struct Channel { shift: u8, bits: u8 }
 struct Geometry { width: u32, height: u32, pitch: u32, bytes_per_pixel: u32, red: Channel, green: Channel, blue: Channel }
@@ -70,11 +88,31 @@ fn check(source: &[u8], class: Class) {
     let fact = boot_fact(source, bytes).unwrap_or_else(|| panic!("unrecognized emitted {}: {}", String::from_utf8_lossy(source), String::from_utf8_lossy(bytes)));
     assert_eq!(fact.class, class);
 }
+// The emitted NVMe record must give back the device's model unchanged and
+// exactly the kernel's containment fact, absent included.
+fn check_nvme(model: &[u8], containment: Option<&str>) {
+    let bytes = OUT.with(|out| std::mem::take(&mut *out.borrow_mut()));
+    let bytes = bytes.strip_suffix(b"\n").expect("producer newline");
+    let fact = boot_fact(b"NVME", bytes).unwrap_or_else(|| panic!("unrecognized emitted NVME: {}", String::from_utf8_lossy(bytes)));
+    assert_eq!(fact.class, Class::Controller);
+    let expected = format!("NVME at PCI 00:04.0 1b36:0010; model \"{}\"{} (boot observation", String::from_utf8_lossy(model),
+                           containment.map(|word| format!("; DMA containment {word}")).unwrap_or_default());
+    assert!(fact.text.starts_with(&expected), "NVME fact {:?} is not {expected:?}: {}", fact.text, String::from_utf8_lossy(bytes));
+}
 fn main() {
     let identity = Identity { pci: Pci {bus: 0, device: 4, function: 0}, vendor: 0x1b36, device: 0x10, version: 0x10400, volatile_write_cache: true, port: 3 };
     let function = &identity.pci;
-    NVME
-    check(b"NVME", Class::Controller);
+    // The kernel works the containment word out before the record; the real
+    // statements print it absent (no contain boot), contained with a domain,
+    // and present without one.
+    // A model spelling the containment fields is device text, never containment.
+    for model in [b"Real producer statement fixture".as_slice(), b"Disk containment=vt-d domain=7", b"Disk containment=none"] {
+        MODEL.with(|m| m.set(model));
+        for nvme_containment in [None, Some(("vt-d", Some(3u16))), Some(("amd-vi", Some(0u16))), Some(("not-live", None)), Some(("none", None))] {
+            NVME
+            check_nvme(model, nvme_containment.map(|(word, _)| word));
+        }
+    }
     AHCI
     check(b"AHCI", Class::Controller);
     for backend in [Some(block::Backend::Nvme), Some(block::Backend::Ahci), Some(block::Backend::Ata), Some(block::Backend::Ram), Some(block::Backend::Virtio), None] {
@@ -104,7 +142,7 @@ def main():
         runtime = work / 'libabsd_runtime.rlib'
         subprocess.run(['rustc', '--edition=2024', '--crate-name', 'absd_runtime', '--crate-type=rlib',
                         str(root / 'tests/fixtures/hinv_runtime.rs'), '-o', str(runtime)], check=True)
-        for drift in (False, True):
+        for drift in (None, *DRIFTS):
             source, binary = work / 'producer.rs', work / 'producer'
             source.write_text(emitter(root, kernel, drift))
             subprocess.run(['rustc', '--edition=2024', str(source), '--extern',
@@ -112,9 +150,9 @@ def main():
             result = subprocess.run([str(binary)], capture_output=True, text=True)
             if not drift and result.returncode:
                 raise SystemExit(result.stderr)
-            if drift and (result.returncode == 0 or 'unrecognized emitted NVME' not in result.stderr):
-                raise SystemExit('producer drift control failed to reject the changed NVME record')
-    print('HINV KERNEL CONTRACT OK emitted=15 producer_drift_refused=1')
+            if drift and (result.returncode == 0 or not any(m in result.stderr for m in DRIFTS[drift])):
+                raise SystemExit(f'producer drift control {drift!r} failed to reject the changed NVME record')
+    print(f'HINV KERNEL CONTRACT OK emitted=29 producer_drift_refused={len(DRIFTS)}')
 
 
 if __name__ == '__main__':

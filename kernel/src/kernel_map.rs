@@ -207,8 +207,8 @@ pub fn smap() -> bool {
 /// writable and no-execute (`executable` false: while the bootstrap
 /// processor copies and patches it) or to read-only and executable (true:
 /// before a start-up IPI). Never both. The bootstrap processor arms it; a
-/// starting CPU has an empty TLB. The started CPU retires it as its first
-/// act in the kernel, so before it can report online or failed, and the
+/// starting CPU has an empty TLB. After setting its PAT, the started CPU
+/// retires the page before it can report online or failed, and the
 /// bootstrap processor retires it again once it has that report, each
 /// invalidating its own translation. The two writes are ordered by that
 /// report, and no other CPU touches the page.
@@ -220,7 +220,8 @@ pub fn smap() -> bool {
 /// stay read-only and executable. What follows an abandoned start is only
 /// terminal handling, on the bootstrap processor and on CPUs already
 /// started, and possibly the late arrival of that CPU in `ap_kernel_main`,
-/// which retires the page first and then stops or idles. Normal boot does not
+/// which synchronizes PAT and retires the page before stopping or idling.
+/// Normal boot does not
 /// continue, no user code is dispatched, and the page is never armed or
 /// used again. The page is reserved low memory, never an allocator frame,
 /// never writable while executable, and every byte of it was written by

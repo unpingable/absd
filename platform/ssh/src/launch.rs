@@ -4,14 +4,6 @@ use std::io;
 use crate::conn::Command;
 pub use crate::conn::RemoteSession;
 
-/// A remote start waiting at the native construction owner. The terminal
-/// is the queue-time snapshot; conn sends later resizes once installed.
-pub struct Queued {
-    pub command: Command,
-    pub terminal: Option<crate::tty::Terminal>,
-    pub session: RemoteSession,
-}
-
 pub enum Source {
     Console,
     Remote(RemoteSession),

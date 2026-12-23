@@ -230,3 +230,23 @@ fn explicit_budgets_are_never_labelled_unknown_size() {
         "{output}"
     );
 }
+
+#[test]
+fn observed_geometry_drives_pages_and_wrapping() {
+    for (size, lines, budget) in [
+        (Some((120, 43)), None, 41),
+        (Some((40, 23)), None, 20),
+        (Some((80, 2)), None, 1),
+        (Some((u32::MAX, u32::MAX)), None, 64),
+        (Some((80, 50)), Some(7), 7),
+    ] {
+        let mut keys = FakeKeys::new(&[b"q"]);
+        let mut out = Vec::new();
+        Pager::sized(&mut keys, size, lines).page(&mut "x\n".repeat(70).as_bytes(), &mut out).unwrap();
+        assert!(String::from_utf8(out).unwrap().starts_with(&format!("{}--More-- ({budget} lines", "x\n".repeat(budget))));
+    }
+    let mut keys = FakeKeys::new(&[]);
+    let mut out = Vec::new();
+    Pager::sized(&mut keys, Some((5, 50)), None).page(&mut &b"abcdefgh\n"[..], &mut out).unwrap();
+    assert_eq!(out,b"abcde\nfgh\n");
+}

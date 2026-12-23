@@ -40,8 +40,8 @@ def iso(kernel,grub):
     return bytes(data)
 
 
-SERVED=b'insmod all_video\nset timeout=0\nmenuentry "ABSD durable step" {\n  multiboot2 /boot/absd-kernel durable=0 net fsd served nvme-write=absd\n  boot\n}\n'
-IMPORT=SERVED.replace(b'durable=0 net fsd served',b'durable=4 ')
+SERVED=ob.durable_grub(ob.durable_boot_line(0,ob.operator_options(legacy=True)))
+IMPORT=ob.durable_grub(ob.durable_boot_line(4,''))
 
 
 class Binding(unittest.TestCase):
@@ -88,7 +88,10 @@ class Binding(unittest.TestCase):
         self.assertEqual([e['name'] for e in found['matches'][0]['catalog']['selected']],['external-workload'])
 
     def test_other_grub_command_or_step_refused(self):
-        for grub in (IMPORT.replace(b'durable=4',b'durable=6'),SERVED.replace(b'  boot\n',b'  set root=hd0\n  boot\n')):
+        for grub in (IMPORT.replace(b'durable=4',b'durable=6'),SERVED.replace(b'  boot\n',b'  set root=hd0\n  boot\n'),
+                     # Pre-C7 lines, an extra word and a reordered tail (one definition: ob.durable_boot_line).
+                     IMPORT.replace(b' dev-vm',b''),SERVED.replace(b' dev-vm',b''),IMPORT.replace(b'dev-vm',b'dev-vm quiet'),
+                     IMPORT.replace(b'nvme-write=absd dev-vm',b'dev-vm nvme-write=absd')):
             with self.subTest(grub=grub),self.assertRaises(ValueError):p2.inspect_iso(iso(self.kernel,grub),self.releases)
 
     def test_wrong_manifest_or_consumed_elf_refused(self):
@@ -138,7 +141,7 @@ class Binding(unittest.TestCase):
         binary.write_bytes(self.kernel)
         tree=kernel/'build/durable/iso-0';(tree/'boot/grub').mkdir(parents=True);(tree/'boot/grub/grub.cfg').write_bytes(SERVED)
         (tree/'boot/absd-kernel').write_bytes(self.kernel)
-        profile={'kernel':{'durable_tree':'build/durable/iso-0'},'expect':{'iso_files':['boot/absd-kernel','boot/grub/grub.cfg'],'grub_entry':'durable=0 net fsd served'}}
+        profile={'kernel':{'durable_tree':'build/durable/iso-0'},'expect':{'iso_files':['boot/absd-kernel','boot/grub/grub.cfg'],'grub_entry':ob.durable_boot_line(0,ob.operator_options(legacy=True))}}
         with patch.object(ba,'launch',return_value='owned process') as launch:
             process,catalog=media_profile.bound_operator_launch([str(self.qemu)],self.iso,self.disk,ba.sha(self.iso),ba.sha(self.disk),
                 kernel,self.release,profile,self.root/'launch.json')

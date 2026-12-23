@@ -21,6 +21,22 @@ test only, or unqualified.
 Terms are defined in [docs/TERMINOLOGY.md](docs/TERMINOLOGY.md).
 Internal development and coordination records referenced here are not publicly accessible. Published source and release documentation are authoritative for this distribution.
 
+## Install and boot the C9 trial
+
+This installation and first boot were witnessed only in QEMU. Physical
+hardware is unqualified.
+
+Boot the guided installer, choose **Install ABSD**, and select any eligible
+disk from the list. Check the disk's identity and back up its files before
+confirming the erase. After installation, remove the media and boot the
+disk. The installed entry uses `smp-operator=auto` to bring eligible
+processors online at each boot.
+
+For disk requirements and the local recovery prompt after a power cut, see
+[Guided installation and installed storage](docs/hardware/PORTABLE-INSTALL.md).
+For first sign-in and everyday commands, see `docs/NATIVE-INSTALLER.md`
+and `docs/LOCAL-CONSOLE.md` in the paired platform tree.
+
 ## Prerequisites
 
 `cargo`, `rustc`, a C toolchain linker (`cc`/`ld`), `grub-mkrescue`,
@@ -72,6 +88,7 @@ The fuzz boot throws thousands of random syscalls at the kernel from ring 3
 and requires it to survive and reclaim everything. Its syscall-22 rounds use
 real descriptor arrays, with deterministic rollback and resource-invariant
 checks gated by `SPAWN HANDLE FUZZ OK`.
+The timing census checker that `make check` runs (`scripts/time-census.py`) is a review aid that inventories ordinary timing calls, not a soundness proof: it is lexical, and aliasing through local values or shadowed or rebound imports is not tracked.
 `make check` passes on the current tree.
 
 The [qualification map](docs/QUALIFICATION.md) identifies portable, KVM,
@@ -148,7 +165,11 @@ make nvme-test
 make ahci-test
 ```
 
-At every boot the kernel probes NVMe first and falls back to ATA PIO; NVMe is
+Under QEMU (the development profile: an observed hypervisor and an emulated
+device) the kernel probes NVMe first and then ATA PIO. On a physical machine
+a boot with no storage word binds no disk: NVMe needs `dma-experimental
+dma-uncontained=nvme@BB:DD.F`, the legacy ATA ports need `ata-legacy`, and a
+refused NVMe does not fall back to ATA (docs/GENERIC-X86.md). NVMe is
 written only when the boot names the controller (`nvme-write=SERIAL`). A boot
 that names a SATA disk (`ahci-disk=SERIAL` read-only, `ahci-write=SERIAL`
 writable) uses that AHCI disk and nothing else
@@ -299,9 +320,9 @@ hostile `1,3,2` gap/replay handling.
 
 ## What exists now
 
-The suite boot (`make run`, test-init) is a uniprocessor x86_64 suite under QEMU. Everything the
-kernel does beyond that is opt-in by boot word or build feature, and each
-item below carries the class `docs/QUALIFICATION.md` gives it.
+The suite boot (`make run`, test-init) is a uniprocessor x86_64 suite under
+QEMU. Each item below carries the class
+[`docs/QUALIFICATION.md`](docs/QUALIFICATION.md) gives it.
 
 - **Default (QEMU):** the UP kernel suite (`make check`), ATA PIO and polled
   NVMe block backends with multi-sector transfers, the seven object kinds,
@@ -313,20 +334,26 @@ item below carries the class `docs/QUALIFICATION.md` gives it.
   check`), TCP through `absd-net`/smoltcp, the SSH server and the operator
   image, operation with the link down at boot or lost later
   (`NIC LINK DOWN AT PROBE`, `docs/NETWORK.md`).
+- **Unqualified C9 trial installed SMP:** the guided installer supplies
+  `smp-operator=auto`. An R13 smoke in a 4-vCPU QEMU guest witnessed all four
+  CPUs admitted. Qualification of installed SMP dispatch and retirement
+  remains open. See [installed CPU selection](docs/USERSPACE.md#operator-boot-and-installed-cpu-selection).
 - **Demonstrated by test only:** the served recovery budget (at most three
   automatic resets, then `machine_stop(20)`; an unknown streak stops with
   21; qualified by the
   platform's `survival-recovery.py`, outside `make check`); SMP fixtures for
   2, 4 and 6 CPUs behind the `smp-user-test`/`smp-scheduler-test` features
-  and `smp-cpus=N` (AP userspace is refused in production boots, the default
-  stays UP); the platform on NVMe; ARM64 B1-B4 (`make arm64-build`, QEMU
+  and `smp-cpus=N` (the ordinary suite remains single-CPU); the platform on NVMe; ARM64 B1-B4 (`make arm64-build`, QEMU
   `virt` and HVF, GICv2; `docs/ARM64.md`).
-- **Unqualified:** production SMP, served boots with an application
-  processor (`served` together with the kernel-only AP option is refused at
-  boot), ARM64 filesystem/served/physical boots,
+- **Unqualified:** production SMP, ARM64 filesystem/served/physical boots,
   and any boot on physical hardware: first read-only boots on one physical
   machine have been observed and are not qualification (the survey records
   are development records, not part of a source release).
+  Booting `served` with the kernel-only AP option is refused.
+- **Direction, generic x86-64 PCs:** `docs/GENERIC-X86.md` states the
+  binding policy and the evidence tiers. `survey bind-plan` prints a
+  read-only plan of what the kernel would bind to each enumerated device; it
+  binds nothing and has been run in host tests only.
 
 An isolated experimental Rust platform (the `absd-rust-std` repository) runs an ordinary `std`
 probe and the same Pulse replay without adding kernel or POSIX surfaces.

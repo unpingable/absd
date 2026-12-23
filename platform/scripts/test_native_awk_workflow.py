@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 from pathlib import Path
+import hashlib
 import json
 import sys
 import subprocess
@@ -48,6 +49,18 @@ class NativeAwkControls(unittest.TestCase):
                                     capture_output=True, timeout=10)
             self.assertEqual(result.returncode, 0)
             self.assertEqual((work / 'output').read_bytes(), b'3.5\n10\n2\n')
+
+    def test_get_creates_a_missing_export_parent(self):
+        from native_awk_workflow import Workflow
+        workflow = Workflow.__new__(Workflow)
+        with tempfile.TemporaryDirectory() as temporary:
+            local = Path(temporary) / 'export/first/awk'
+            workflow.sftp = lambda text, label: local.write_bytes(b'native awk\n')
+            observed = workflow.get('/home/operator/awk/awk', local, 'export-awk')
+            self.assertEqual(local.read_bytes(), b'native awk\n')
+            self.assertEqual(observed, hashlib.sha256(b'native awk\n').hexdigest())
+            with self.assertRaisesRegex(ValueError, 'destination exists'):
+                workflow.get('/home/operator/awk/awk', local, 'export-awk-again')
 
     def test_cleanup_without_ssh_uses_qmp(self):
         from native_awk_workflow import Workflow

@@ -19,8 +19,8 @@ def main():
   return
  work=args.work.resolve();work.mkdir(exist_ok=False,parents=True)
  init=(ROOT/'user/src/bin/init.rs').read_text();gate=(ROOT/'src/frame_admission.rs').read_text();obj=(ROOT/'src/object.rs').read_text();lib=(ROOT/'user/src/lib.rs').read_text()
- for source,dest in [('abi/src/syscall.rs','abi.rs'),('abi/src/program.rs','program.rs'),('user/src/logd_policy.rs','policy.rs')]: (work/dest).write_bytes((ROOT/source).read_bytes())
- (work/'gate.rs').write_text('use crate::{object::PipeId,program::ServedReadyProbe};\n'+'\n'.join(block(gate,m)for m in ['pub struct BootstrapAdmission','impl BootstrapAdmission','pub fn read_request(']))
+ for source,dest in [('abi/src/syscall.rs','abi.rs'),('abi/src/program.rs','program.rs'),('abi/src/restart_budget.rs','restart_budget.rs'),('user/src/logd_policy.rs','policy.rs')]: (work/dest).write_bytes((ROOT/source).read_bytes())
+ (work/'gate.rs').write_text('use crate::{object::PipeId,program::{ServedReadyProbe,TransportReplacement}};\n'+'\n'.join(block(gate,m)for m in ['pub struct BootstrapAdmission','impl BootstrapAdmission','pub fn read_request(']))
  (work/'object.rs').write_text('#[derive(Clone,Copy,Debug,Eq,PartialEq)]\n'+block(obj,'pub struct PipeId')+'\npub fn fixture(index:u16,generation:u32)->PipeId{PipeId{index,generation}}\n')
  names=['fn frame_admission_result(','fn spawn_served_reserved(','impl LogdHandles','impl Drop for LogdHandles','fn logd_spawn(','fn logd_step(','fn observe_served_ready(']
  if 'fn logd_bootstrap('in init:names+=['fn logd_bootstrap(','fn logd_problem(']
@@ -38,7 +38,7 @@ def main():
  ownership += block(local, 'pub fn startup_capture_closed()') + '\n}\n'
  code = code.replace('use std::fmt::Write;', ownership + 'use std::fmt::Write;', 1)
  (work/'main.rs').write_text(code)
- sources=['user/src/local_console.rs','user/src/format_deadline.rs','user/src/console_lines.rs','user/src/bin/init.rs','user/src/lib.rs','user/src/logd_policy.rs','user/src/worker_console.rs','src/frame_admission.rs','src/object.rs','abi/src/program.rs','abi/src/syscall.rs','tests/fixtures/logd_admission.rs.in', 'scripts/test-logd-admission.py','scripts/logd_callsite_test.py','tests/fixtures/logd_callsite.rs.in']
+ sources=['user/src/local_console.rs','user/src/format_deadline.rs','user/src/console_lines.rs','user/src/bin/init.rs','user/src/lib.rs','user/src/logd_policy.rs','user/src/worker_console.rs','src/frame_admission.rs','src/object.rs','abi/src/program.rs','abi/src/restart_budget.rs','abi/src/syscall.rs','tests/fixtures/logd_admission.rs.in', 'scripts/test-logd-admission.py','scripts/logd_callsite_test.py','tests/fixtures/logd_callsite.rs.in']
  (work/'SOURCE.json').write_text(json.dumps({'scope':__doc__,'source_revision':subprocess.check_output(['git','-C',str(ROOT),'rev-parse','HEAD'],text=True).strip(),'producer_sha256':hashlib.sha256(producer.encode()).hexdigest(),'producer_path':str(args.producer),'files':{s:hashlib.sha256((ROOT/s).read_bytes()).hexdigest()for s in sources}},indent=2)+'\n')
  subprocess.run(['rustc','+1.95.0','--edition=2024','-A','warnings','-C','debuginfo=0',str(work/'main.rs'),'-o',str(work/'proof')],check=True)
  for scenario in ['normal','fragmented','historical-stderr','initial-refusal','pressure','identity-unknown']:

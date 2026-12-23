@@ -66,6 +66,14 @@ pub const ROLE_SERVICE_REPLIES: u8 = 29;
 /// gives sshd a second control-class channel beside its own, never a spare.
 pub const ROLE_FS_STANDBY_REQUEST: u8 = 30;
 pub const ROLE_FS_STANDBY_REPLY: u8 = 31;
+/// Physical presentation permit for the local console worker.
+pub const ROLE_DISPLAY: u8 = 32;
+pub const ROLE_PHYSICAL_REQUESTS: u8 = 33;
+pub const ROLE_SSH_COMMANDS: u8 = 35;
+pub const ROLE_SSH_EVENTS: u8 = 36;
+pub const ROLE_TRANSPORT_COMMANDS: u8 = 37;
+pub const ROLE_TRANSPORT_EVENTS: u8 = 38;
+pub const ROLE_PHYSICAL_EVENTS: u8 = 34;
 
 pub const REQUEST_SPAWN: u8 = 1;
 pub const REPLY_STARTED: u8 = 1;
@@ -428,14 +436,113 @@ impl Channel {
     }
     /// The next reply, in arrival order.
     pub fn next_reply(&self) -> Result<(u8, u8, u32, i64), crate::Error> {
-        let mut reply = [0u8; REPLY_BYTES];
-        let mut length = 0;
-        while length < REPLY_BYTES {
-            match self.reply.read_once(&mut reply[length..])? {
-                0 => return Err(crate::Error::BrokenPipe),
-                count => length += count,
-            }
+        read_reply(|bytes| self.reply.read_once(bytes))
+    }
+
+    pub fn next_reply_until(&self, deadline: u64) -> Result<(u8, u8, u32, i64), crate::Error> {
+        read_reply(|bytes| {
+            self.reply
+                .read_timeout(bytes, crate::timeout_before(deadline)?)
+        })
+    }
+}
+fn read_reply(
+    mut read: impl FnMut(&mut [u8]) -> Result<usize, crate::Error>,
+) -> Result<(u8, u8, u32, i64), crate::Error> {
+    let mut reply = [0u8; REPLY_BYTES];
+    let mut length = 0;
+    while length < REPLY_BYTES {
+        match read(&mut reply[length..])? {
+            0 => return Err(crate::Error::BrokenPipe),
+            count => length += count,
         }
-        decode_reply(&reply).ok_or(crate::Error::Invalid)
+    }
+    decode_reply(&reply).ok_or(crate::Error::Invalid)
+}
+
+pub const TRANSPORT_ROLES: [(u8, u8); 3] = [
+    (ROLE_TRANSPORT_COMMANDS, 1),
+    (ROLE_TRANSPORT_EVENTS, 2),
+    (ROLE_LIVENESS, 3),
+];
+pub fn transport_selected(served: bool, present: bool, reader: bool) -> bool {
+    served && present && !reader
+}
+pub fn transport_start(
+    startup: u64,
+    commands: u64,
+    events: u64,
+    cell: u64,
+    sink: u64,
+) -> (u64, [crate::SpawnHandleCopy; 5]) {
+    use absd_abi::syscall::*;
+    (
+        absd_abi::program::SSH_TRANSPORT | SPAWN_NO_SPAWN,
+        [
+            SpawnHandleCopy::new(startup, RIGHT_READ),
+            SpawnHandleCopy::new(commands, RIGHT_READ),
+            SpawnHandleCopy::new(events, RIGHT_WRITE),
+            SpawnHandleCopy::new(cell, RIGHT_READ | RIGHT_WRITE),
+            SpawnHandleCopy::console(sink, RIGHT_WRITE),
+        ],
+    )
+}
+#[test]
+fn transport_has_only_private_pipes_and_a_beat() {
+    use absd_abi::syscall::*;
+    let (program, grants) = transport_start(11, 12, 13, 14, 15);
+    assert_eq!(program, 46 | SPAWN_NO_SPAWN);
+    assert_eq!(
+        grants.map(|g| (g.source, g.rights, g.flags)),
+        [
+            (11, RIGHT_READ, 0),
+            (12, RIGHT_READ, 0),
+            (13, RIGHT_WRITE, 0),
+            (14, RIGHT_READ | RIGHT_WRITE, 0),
+            (15, RIGHT_WRITE, SPAWN_HANDLE_COPY_CONSOLE)
+        ]
+    );
+    assert_eq!(TRANSPORT_ROLES, [(37, 1), (38, 2), (18, 3)]);
+    assert!(!transport_selected(true, false, false));
+    assert!(!transport_selected(false, true, false));
+    assert!(!transport_selected(true, true, true));
+    assert!(transport_selected(true, true, false));
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum ServedWait {
+    Transport,
+    Worker(crate::Outcome),
+}
+
+/// Only the exact stable worker can return an operator request. Init
+/// classifies wait-any while it still holds both child identities.
+pub fn served_wait(
+    pid: u64,
+    worker: u64,
+    transport: u64,
+    outcome: crate::Outcome,
+) -> Option<ServedWait> {
+    if pid != 0 && pid == transport {
+        Some(ServedWait::Transport)
+    } else if pid != 0 && pid == worker {
+        Some(ServedWait::Worker(outcome))
+    } else {
+        None
+    }
+}
+#[test]
+fn transport_wait_cannot_request_a_machine_end() {
+    use crate::Outcome::Exited;
+    for status in [0, 98, 1] {
+        assert_eq!(
+            served_wait(5, 3, 5, Exited(status)),
+            Some(ServedWait::Transport)
+        );
+        assert_eq!(
+            served_wait(3, 3, 5, Exited(status)),
+            Some(ServedWait::Worker(Exited(status)))
+        );
+        assert_eq!(served_wait(7, 3, 5, Exited(status)), None);
     }
 }

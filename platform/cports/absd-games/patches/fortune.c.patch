@@ -1,0 +1,513 @@
+--- a/fortune.c
++++ b/fortune.c
+@@ -31,14 +31,14 @@
+  */
+ 
+ #include <sys/stat.h>
+-#include <sys/endian.h>
++#include <endian.h>
++#include <err.h>
+ 
+ #include <assert.h>
+ #include <ctype.h>
+ #include <dirent.h>
+ #include <fcntl.h>
+ #include <locale.h>
+-#include <regex.h>
+ #include <stdbool.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -74,9 +74,8 @@
+ 	FILE		*inf;
+ 	const char	*name;
+ 	const char	*path;
+-	char		*datfile, *posfile;
++	char		*datfile;
+ 	bool		read_tbl;
+-	bool		was_pos_file;
+ 	STRFILE		tbl;
+ 	int		num_children;
+ 	struct fd	*child, *parent;
+@@ -116,10 +115,10 @@
+ static int	 add_file(int, const char *, const char *, FILEDESC **,
+ 		     FILEDESC **, FILEDESC *);
+ static void	 all_forts(FILEDESC *, char *);
+-static char	*copy(const char *, u_int);
++static char	*copy(const char *, unsigned int);
+ static void	 display(FILEDESC *);
+ static void	 do_free(void *);
+-static void	*do_malloc(u_int);
++static void	*do_malloc(unsigned int);
+ static int	 form_file_list(char **, int);
+ static int	 fortlen(void);
+ static void	 get_fort(void);
+@@ -129,7 +128,7 @@
+ static void	 getpath(void);
+ static void	 init_prob(void);
+ static int	 is_dir(const char *);
+-static int	 is_fortfile(const char *, char **, char **, int);
++static int	 is_fortfile(const char *, char **, int);
+ static int	 is_off_name(const char *);
+ static int	 max(int, int);
+ static FILEDESC *new_fp(void);
+@@ -144,53 +143,38 @@
+ static void	 usage(void);
+ static void	 zero_tbl(STRFILE *);
+ 
+-static char	*conv_pat(char *);
+-static int	 find_matches(void);
+-static void	 matches_in_list(FILEDESC *);
+-static int	 maxlen_in_list(FILEDESC *);
+-
+-static regex_t Re_pat;
+-
+ int
+ main(int argc, char *argv[])
+ {
+-	int	fd;
+-
+-	if (getenv("FORTUNE_SAVESTATE") != NULL)
+-		WriteToDisk = true;
+-
+ 	(void) setlocale(LC_ALL, "");
+ 
+ 	getpath();
+ 	getargs(argc, argv);
+ 
+-	if (Match)
+-		exit(find_matches() != 0);
+-
+ 	init_prob();
++	if (Short_only || Long_only) {
++		FILEDESC *fp;
++
++		for (fp = File_list; fp != NULL; fp = fp->next) {
++			get_tbl(fp);
++			if (fp->percent != 0 &&
++			    ((Short_only && fp->tbl.str_shortlen <= SLEN) ||
++			    (Long_only && fp->tbl.str_longlen > SLEN)))
++				break;
++		}
++		if (fp == NULL)
++			errx(1, "no fortune of the requested length");
++	}
++	unsigned int attempts = 0;
+ 	do {
++		if (attempts++ == 4096)
++			errx(1, "no matching fortune after repeated selections");
+ 		get_fort();
+ 	} while ((Short_only && fortlen() > SLEN) ||
+ 		 (Long_only && fortlen() <= SLEN));
+ 
+ 	display(Fortfile);
+ 
+-	if (WriteToDisk) {
+-		if ((fd = creat(Fortfile->posfile, 0666)) < 0) {
+-			perror(Fortfile->posfile);
+-			exit(1);
+-		}
+-		/*
+-		 * if we can, we exclusive lock, but since it isn't very
+-		 * important, we just punt if we don't have easy locking
+-		 * available.
+-		 */
+-		flock(fd, LOCK_EX);
+-		write(fd, (char *) &Fortfile->pos, sizeof Fortfile->pos);
+-		if (!Fortfile->was_pos_file)
+-		chmod(Fortfile->path, 0666);
+-		flock(fd, LOCK_UN);
+-	}
+ 	if (Wait) {
+ 		if (Fort_len == 0)
+ 			(void) fortlen();
+@@ -208,7 +192,8 @@
+ 	char	line[BUFSIZ];
+ 
+ 	open_fp(fp);
+-	fseeko(fp->inf, Seekpts[0], SEEK_SET);
++	if (fseeko(fp->inf, Seekpts[0], SEEK_SET) != 0)
++		err(1, "%s", fp->path);
+ 	for (Fort_len = 0; fgets(line, sizeof line, fp->inf) != NULL &&
+ 	    !STR_ENDSTRING(line, fp->tbl); Fort_len++) {
+ 		if (fp->tbl.str_flags & STR_ROTATED)
+@@ -260,17 +245,12 @@
+ static void
+ getargs(int argc, char *argv[])
+ {
+-	int	ignore_case;
+-	char	*pat;
+ 	int ch;
+ 
+-	ignore_case = FALSE;
+-	pat = NULL;
+-
+ #ifdef DEBUG
+-	while ((ch = getopt(argc, argv, "aDefilm:osw")) != -1)
++	while ((ch = getopt(argc, argv, "aDeflosw")) != -1)
+ #else
+-	while ((ch = getopt(argc, argv, "aefilm:osw")) != -1)
++	while ((ch = getopt(argc, argv, "aeflosw")) != -1)
+ #endif /* DEBUG */
+ 		switch(ch) {
+ 		case 'a':		/* any fortune */
+@@ -301,13 +281,6 @@
+ 		case 'w':		/* give time to read */
+ 			Wait = TRUE;
+ 			break;
+-		case 'm':			/* dump out the fortunes */
+-			Match = TRUE;
+-			pat = optarg;
+-			break;
+-		case 'i':			/* case-insensitive match */
+-			ignore_case++;
+-			break;
+ 		case '?':
+ 		default:
+ 			usage();
+@@ -326,17 +299,6 @@
+ 		print_file_list();
+ #endif /* DEBUG */
+ 
+-	if (pat != NULL) {
+-		int error;
+-
+-		if (ignore_case)
+-			pat = conv_pat(pat);
+-		error = regcomp(&Re_pat, pat, REG_BASIC);
+-		if (error) {
+-			fprintf(stderr, "regcomp(%s) fails\n", pat);
+-			exit(1);
+-		}
+-	}
+ }
+ 
+ /*
+@@ -534,7 +496,7 @@
+ 
+ 	if ((isdir && !add_dir(fp)) ||
+ 	    (!isdir &&
+-	     !is_fortfile(path, &fp->datfile, &fp->posfile, (parent != NULL))))
++	     !is_fortfile(path, &fp->datfile, (parent != NULL))))
+ 	{
+ 		if (parent == NULL)
+ 			fprintf(stderr,
+@@ -543,7 +505,6 @@
+ 		if (was_malloc)
+ 			free(tpath);
+ 		do_free(fp->datfile);
+-		do_free(fp->posfile);
+ 		free(fp);
+ 		do_free(offensive);
+ 		return (FALSE);
+@@ -568,8 +529,6 @@
+ 		fp->next = *head;
+ 		*head = fp;
+ 	}
+-	if (WriteToDisk)
+-		fp->was_pos_file = (access(fp->posfile, W_OK) >= 0);
+ 
+ 	return (TRUE);
+ }
+@@ -595,7 +554,6 @@
+ 	fp->child = NULL;
+ 	fp->parent = NULL;
+ 	fp->datfile = NULL;
+-	fp->posfile = NULL;
+ 
+ 	return (fp);
+ }
+@@ -639,11 +597,11 @@
+ 	char		*sp;
+ 	FILEDESC	*scene, *obscene;
+ 	int		fd;
+-	char		*datfile, *posfile;
++	char		*datfile;
+ 
+ 	if (fp->child != NULL)	/* this is a directory, not a file */
+ 		return;
+-	if (!is_fortfile(offensive, &datfile, &posfile, FALSE))
++	if (!is_fortfile(offensive, &datfile, FALSE))
+ 		return;
+ 	if ((fd = open(offensive, O_RDONLY)) < 0)
+ 		return;
+@@ -670,10 +628,7 @@
+ 	else
+ 		obscene->name = ++sp;
+ 	obscene->datfile = datfile;
+-	obscene->posfile = posfile;
+ 	obscene->read_tbl = false;
+-	if (WriteToDisk)
+-		obscene->was_pos_file = (access(obscene->posfile, W_OK) >= 0);
+ }
+ 
+ /*
+@@ -698,9 +653,9 @@
+ 	DPRINTF(1, (stderr, "adding dir \"%s\"\n", fp->path));
+ 	fp->num_children = 0;
+ 	while ((dirent = readdir(dir)) != NULL) {
+-		if (dirent->d_namlen == 0)
++		if (dirent->d_name[0] == '\0')
+ 			continue;
+-		name = copy(dirent->d_name, dirent->d_namlen);
++		name = copy(dirent->d_name, strlen(dirent->d_name));
+ 		if (add_file(NO_PROB, name, fp->path, &fp->child, &tailp, fp))
+ 			fp->num_children++;
+ 		else
+@@ -739,7 +694,7 @@
+  */
+ /* ARGSUSED */
+ static int
+-is_fortfile(const char *file, char **datp, char **posp, int check_for_offend)
++is_fortfile(const char *file, char **datp, int check_for_offend)
+ {
+ 	int	i;
+ 	const char	*sp;
+@@ -794,15 +749,6 @@
+ 		*datp = datfile;
+ 	else
+ 		free(datfile);
+-	if (posp != NULL) {
+-		if (WriteToDisk) {
+-			*posp = copy(file, (unsigned int) (strlen(file) + 4)); /* +4 for ".dat" */
+-			strcat(*posp, ".pos");
+-		}
+-		else {
+-			*posp = NULL;
+-		}
+-	}
+ 	DPRINTF(2, (stderr, "TRUE\n"));
+ 
+ 	return (TRUE);
+@@ -980,11 +926,18 @@
+ 	Fortfile = fp;
+ 	get_pos(fp);
+ 	open_dat(fp);
+-	lseek(fp->datfd,
+-	    (off_t) (sizeof fp->tbl + fp->pos * sizeof Seekpts[0]), SEEK_SET);
+-	read(fp->datfd, Seekpts, sizeof Seekpts);
+-	Seekpts[0] = be64toh(Seekpts[0]);
+-	Seekpts[1] = be64toh(Seekpts[1]);
++	uint64_t offsets[2];
++	struct stat corpus;
++	off_t slot = sizeof fp->tbl + (uint64_t)fp->pos * sizeof offsets[0];
++
++	if (lseek(fp->datfd, slot, SEEK_SET) != slot ||
++	    read(fp->datfd, offsets, sizeof offsets) != sizeof offsets ||
++	    fstat(fp->fd, &corpus) != 0 || corpus.st_size <= 0 ||
++	    be64toh(offsets[0]) >= (uint64_t)corpus.st_size ||
++	    be64toh(offsets[1]) > (uint64_t)corpus.st_size)
++		errx(1, "%s: invalid fortune offset", fp->datfile);
++	Seekpts[0] = be64toh(offsets[0]);
++	Seekpts[1] = be64toh(offsets[1]);
+ }
+ 
+ /*
+@@ -1083,22 +1036,8 @@
+ static void
+ get_pos(FILEDESC *fp)
+ {
+-	int	fd;
+-
+-	assert(fp->read_tbl);
+-	if (fp->pos == POS_UNKNOWN) {
+-		if (WriteToDisk) {
+-			if ((fd = open(fp->posfile, O_RDONLY)) < 0 ||
+-			    read(fd, &fp->pos, sizeof fp->pos) != sizeof fp->pos)
+-				fp->pos = arc4random_uniform(fp->tbl.str_numstr);
+-			else if (fp->pos >= fp->tbl.str_numstr)
+-				fp->pos %= fp->tbl.str_numstr;
+-			if (fd >= 0)
+-				close(fd);
+-		}
+-		else
+-			fp->pos = arc4random_uniform(fp->tbl.str_numstr);
+-	}
++	if (fp->pos == POS_UNKNOWN)
++		fp->pos = arc4random_uniform(fp->tbl.str_numstr);
+ 	if (++(fp->pos) >= fp->tbl.str_numstr)
+ 		fp->pos -= fp->tbl.str_numstr;
+ 	DPRINTF(1, (stderr, "pos for %s is %ld\n", fp->name, (long)fp->pos));
+@@ -1126,7 +1065,14 @@
+ 			    "fortune: %s corrupted\n", fp->path);
+ 			exit(1);
+ 		}
+-		/* fp->tbl.str_version = be32toh(fp->tbl.str_version); */
++		struct stat index;
++		uint64_t count = be32toh(fp->tbl.str_numstr);
++
++		if (be32toh(fp->tbl.str_version) != VERSION || count == 0 ||
++		    fstat(fd, &index) != 0 || index.st_size < 0 ||
++		    (uint64_t)index.st_size != sizeof fp->tbl +
++		    (count + 1) * sizeof(uint64_t))
++			errx(1, "%s: invalid fortune index", fp->datfile);
+ 		fp->tbl.str_numstr = be32toh(fp->tbl.str_numstr);
+ 		fp->tbl.str_longlen = be32toh(fp->tbl.str_longlen);
+ 		fp->tbl.str_shortlen = be32toh(fp->tbl.str_shortlen);
+@@ -1196,7 +1142,7 @@
+ 			fprintf(stderr, "%3d%%", list->percent);
+ 		fprintf(stderr, " %s", STR(list->name));
+ 		DPRINTF(1, (stderr, " (%s, %s, %s)", STR(list->path),
+-			    STR(list->datfile), STR(list->posfile)));
++			    STR(list->datfile), "-"));
+ 		fprintf(stderr, "\n");
+ 		if (list->child != NULL)
+ 			print_list(list->child, lev + 1);
+@@ -1204,148 +1150,6 @@
+ 	}
+ }
+ 
+-/*
+- * conv_pat:
+- *	Convert the pattern to an ignore-case equivalent.
+- */
+-static char *
+-conv_pat(char *orig)
+-{
+-	char		*sp;
+-	unsigned int	cnt;
+-	char		*new;
+-
+-	cnt = 1;	/* allow for '\0' */
+-	for (sp = orig; *sp != '\0'; sp++)
+-		if (isalpha((unsigned char)*sp))
+-			cnt += 4;
+-		else
+-			cnt++;
+-	if ((new = malloc(cnt)) == NULL) {
+-		fprintf(stderr, "pattern too long for ignoring case\n");
+-		exit(1);
+-	}
+-
+-	for (sp = new; *orig != '\0'; orig++) {
+-		if (islower((unsigned char)*orig)) {
+-			*sp++ = '[';
+-			*sp++ = *orig;
+-			*sp++ = toupper((unsigned char)*orig);
+-			*sp++ = ']';
+-		}
+-		else if (isupper((unsigned char)*orig)) {
+-			*sp++ = '[';
+-			*sp++ = *orig;
+-			*sp++ = tolower((unsigned char)*orig);
+-			*sp++ = ']';
+-		}
+-		else
+-			*sp++ = *orig;
+-	}
+-	*sp = '\0';
+-
+-	return (new);
+-}
+-
+-/*
+- * find_matches:
+- *	Find all the fortunes which match the pattern we've been given.
+- */
+-static int
+-find_matches(void)
+-{
+-	Fort_len = maxlen_in_list(File_list);
+-	DPRINTF(2, (stderr, "Maximum length is %d\n", Fort_len));
+-	/* extra length, "%\n" is appended */
+-	Fortbuf = do_malloc((unsigned int) Fort_len + 10);
+-
+-	Found_one = FALSE;
+-	matches_in_list(File_list);
+-
+-	return (Found_one);
+-}
+-
+-/*
+- * maxlen_in_list
+- *	Return the maximum fortune len in the file list.
+- */
+-static int
+-maxlen_in_list(FILEDESC *list)
+-{
+-	FILEDESC	*fp;
+-	int		len, maxlen;
+-
+-	maxlen = 0;
+-	for (fp = list; fp != NULL; fp = fp->next) {
+-		if (fp->child != NULL) {
+-			if ((len = maxlen_in_list(fp->child)) > maxlen)
+-				maxlen = len;
+-		}
+-		else {
+-			get_tbl(fp);
+-			if (fp->tbl.str_longlen > (unsigned int)maxlen)
+-				maxlen = fp->tbl.str_longlen;
+-		}
+-	}
+-
+-	return (maxlen);
+-}
+-
+-/*
+- * matches_in_list
+- *	Print out the matches from the files in the list.
+- */
+-static void
+-matches_in_list(FILEDESC *list)
+-{
+-	char           *sp, *p;
+-	FILEDESC	*fp;
+-	int		in_file;
+-	unsigned char	ch;
+-
+-	for (fp = list; fp != NULL; fp = fp->next) {
+-		if (fp->child != NULL) {
+-			matches_in_list(fp->child);
+-			continue;
+-		}
+-		DPRINTF(1, (stderr, "searching in %s\n", fp->path));
+-		open_fp(fp);
+-		sp = Fortbuf;
+-		in_file = FALSE;
+-		while (fgets(sp, Fort_len, fp->inf) != NULL)
+-			if (fp->tbl.str_flags & STR_COMMENTS
+-			    && sp[0] == fp->tbl.str_delim
+-			    && sp[1] == fp->tbl.str_delim)
+-				continue;
+-			else if (!STR_ENDSTRING(sp, fp->tbl))
+-				sp += strlen(sp);
+-			else {
+-				*sp = '\0';
+-				if (fp->tbl.str_flags & STR_ROTATED)
+-					for (p = Fortbuf; (ch = *p) != '\0'; ++p) {
+-						if (isascii(ch)) {
+-							if (isupper(ch))
+-								*p = 'A' + (ch - 'A' + 13) % 26;
+-							else if (islower(ch))
+-								*p = 'a' + (ch - 'a' + 13) % 26;
+-						}
+-					}
+-				if (regexec(&Re_pat, Fortbuf, 0, NULL, 0) != REG_NOMATCH) {
+-					printf("%c%c", fp->tbl.str_delim,
+-					    fp->tbl.str_delim);
+-					if (!in_file) {
+-						printf(" (%s)", fp->name);
+-						Found_one = TRUE;
+-						in_file = TRUE;
+-					}
+-					putchar('\n');
+-					(void) fwrite(Fortbuf, 1, (sp - Fortbuf), stdout);
+-				}
+-				sp = Fortbuf;
+-			}
+-	}
+-}
+-
+ static void
+ usage(void)
+ {
+@@ -1353,8 +1157,7 @@
+ #ifdef	DEBUG
+ 	(void) fprintf(stderr, "D");
+ #endif	/* DEBUG */
+-	(void) fprintf(stderr, "efilosw]");
+-	(void) fprintf(stderr, " [-m pattern]");
++	(void) fprintf(stderr, "eflosw]");
+ 	(void) fprintf(stderr, " [[N%%] file/directory/all]\n");
+ 	exit(1);
+ }

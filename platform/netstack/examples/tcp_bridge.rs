@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! ssh client --TCP(Linux)--> 127.0.0.1:LISTEN  [this process]
-//!     client engine (smoltcp `absd_net::Stack`, or the ABSD engine)
+//!     client engine: NativeStack
 //!         == in-memory Ethernet, optional seeded loss/dup/reorder/corrupt ==
 //!     server engine: the ABSD engine (`NativeStack`) listening on :22
 //! [this process] --TCP(Linux)--> 127.0.0.1:FORWARD (Linux absd-sshd)
@@ -12,7 +12,7 @@
 //! the ABSD engine, accepted and served through `absd_net::serve::Service`
 //! exactly as sshd uses it. The two Linux legs are loopback relays.
 //!
-//! Usage: tcp_bridge --listen PORT --forward PORT [--client-engine smoltcp|absd]
+//! Usage: tcp_bridge --listen PORT --forward PORT [--client-engine absd]
 //!        [--loss N] [--duplicate N] [--reorder N] [--corrupt N] (per mille) [--seed S]
 //! Prints `TCP BRIDGE READY ...` once listening, and a counter line every
 //! five seconds and at exit (`--seconds` elapsed).
@@ -70,15 +70,6 @@ impl Link for End {
     fn mac(&self) -> [u8; 6] {
         self.mac
     }
-    /// The smoltcp reference stack refuses to open without entropy (its ISN
-    /// key; patches/smoltcp-0.14-absd-isn.patch). A host link fills a fixed
-    /// pattern of its own, as absd-net's test links do.
-    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
-        for (at, byte) in bytes.iter_mut().enumerate() {
-            *byte = (at as u8).wrapping_mul(29) ^ 0xa5 ^ self.mac[5];
-        }
-        Ok(())
-    }
     fn send(&mut self, frame: &[u8]) -> Result<(), i64> {
         if !(14..=absd_net::FRAME_MAX).contains(&frame.len()) {
             return Err(-22);
@@ -123,12 +114,12 @@ impl Link for End {
 }
 
 /// One relayed SSH connection.
-struct Pair<C: Copy, S: Copy> {
+struct Pair {
     /// The client engine's local port: the server side's remote port.
     port: u16,
     outer: TcpStream,
-    client: C,
-    server: Option<S>,
+    client: absd_netstack::TcpHandle,
+    server: Option<absd_netstack::TcpHandle>,
     inner: Option<TcpStream>,
     /// Bytes waiting for the next hop, each direction.
     up_to_engine: Vec<u8>,
@@ -213,29 +204,6 @@ fn pump<E: Service>(engine: &mut E, c: E::Connection, out: &mut Vec<u8>, inbound
     (moved, finished)
 }
 
-trait Dial: Service {
-    fn dial(&mut self, peer: [u8; 4], port: u16, local: u16) -> Result<Self::Connection, NetError>;
-    fn fields(&self) -> String;
-}
-
-impl Dial for NativeStack<End> {
-    fn dial(&mut self, peer: [u8; 4], port: u16, local: u16) -> Result<Self::Connection, NetError> {
-        self.connect(peer, port, local)
-    }
-    fn fields(&self) -> String {
-        format!("{:?}", self.tcp_counters())
-    }
-}
-
-impl Dial for absd_net::Stack<End> {
-    fn dial(&mut self, peer: [u8; 4], port: u16, local: u16) -> Result<Self::Connection, NetError> {
-        self.connect(absd_net::Ipv4Address::from(peer), port, local)
-    }
-    fn fields(&self) -> String {
-        format!("{:?}", self.stats())
-    }
-}
-
 fn native(wire: &Rc<RefCell<Wire>>, side: usize, mac: [u8; 6], ip: [u8; 4]) -> NativeStack<End> {
     let limits = Limits {
         tcp_rx_buffer: 65_535,
@@ -251,9 +219,9 @@ fn native(wire: &Rc<RefCell<Wire>>, side: usize, mac: [u8; 6], ip: [u8; 4]) -> N
     .expect("native stack")
 }
 
-fn serve<C: Dial>(listen: TcpListener, forward: u16, mut client: C, mut server: NativeStack<End>, wire: Rc<RefCell<Wire>>, seconds: Option<u64>) {
+fn serve(listen: TcpListener, forward: u16, mut client: NativeStack<End>, mut server: NativeStack<End>, wire: Rc<RefCell<Wire>>, seconds: Option<u64>) {
     let listener = Service::listen(&mut server, SSH_PORT, 8).expect("listen");
-    let mut pairs: Vec<Pair<C::Connection, absd_netstack::TcpHandle>> = Vec::new();
+    let mut pairs: Vec<Pair> = Vec::new();
     let mut next_port = 49_152u16;
     let started = Instant::now();
     let mut relayed = [0u64; 2];
@@ -271,7 +239,7 @@ fn serve<C: Dial>(listen: TcpListener, forward: u16, mut client: C, mut server: 
             outer.set_nonblocking(true).unwrap();
             let _ = outer.set_nodelay(true);
             next_port = if next_port == u16::MAX { 49_152 } else { next_port + 1 };
-            match client.dial(SERVER_IP, SSH_PORT, next_port) {
+            match client.connect(SERVER_IP, SSH_PORT, next_port) {
                 Ok(c) => pairs.push(Pair {
                     port: next_port,
                     outer,
@@ -362,13 +330,13 @@ fn serve<C: Dial>(listen: TcpListener, forward: u16, mut client: C, mut server: 
     report(&wire, relayed, &server, &client);
 }
 
-fn report<C: Dial>(wire: &Rc<RefCell<Wire>>, relayed: [u64; 2], server: &NativeStack<End>, client: &C) {
+fn report(wire: &Rc<RefCell<Wire>>, relayed: [u64; 2], server: &NativeStack<End>, client: &NativeStack<End>) {
     let w = wire.borrow();
     println!(
         "TCP BRIDGE COUNTERS frames={} lost={} duplicated={} reordered={} corrupted={} to_server_engine={} \
-         from_sshd={} server={:?} server_fields=[{}] client={}",
+         from_sshd={} server={:?} client={:?}",
         w.counts[0], w.counts[1], w.counts[2], w.counts[3], w.counts[4], relayed[0], relayed[1],
-        server.tcp_counters(), server.fields(), client.fields()
+        server.tcp_counters(), client.tcp_counters()
     );
     let _ = std::io::stdout().flush();
 }
@@ -377,7 +345,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let mut listen = 0u16;
     let mut forward = 0u16;
-    let mut client_engine = String::from("smoltcp");
+    let mut client_engine = String::from("absd");
     let mut rates = [0u64; 4];
     let mut seed = 0x0156_5eedu64;
     let mut seconds = None;
@@ -408,11 +376,12 @@ fn main() {
     }));
     // Fail closed: an engine name this program does not build is an error,
     // never a silent default.
-    if !matches!(client_engine.as_str(), "smoltcp" | "absd") {
-        eprintln!("tcp_bridge: unknown --client-engine {client_engine:?} (smoltcp or absd)");
+    if client_engine != "absd" {
+        eprintln!("tcp_bridge: unknown --client-engine {client_engine:?} (expected absd)");
         std::process::exit(2);
     }
     let server = native(&wire, 0, SERVER_MAC, SERVER_IP);
+    let client = native(&wire, 1, CLIENT_MAC, CLIENT_IP);
     let socket = TcpListener::bind(("127.0.0.1", listen)).expect("bind");
     socket.set_nonblocking(true).unwrap();
     println!(
@@ -421,26 +390,5 @@ fn main() {
         rates[0], rates[1], rates[2], rates[3]
     );
     let _ = std::io::stdout().flush();
-    match client_engine.as_str() {
-        "absd" => {
-            // READY above names the engine built here.
-            let client = native(&wire, 1, CLIENT_MAC, CLIENT_IP);
-            serve(socket, forward, client, server, wire, seconds)
-        }
-        "smoltcp" => {
-            let client = absd_net::Stack::open(
-                End { wire: wire.clone(), side: 1, mac: CLIENT_MAC },
-                absd_net::Config {
-                    address: absd_net::Ipv4Address::from(CLIENT_IP),
-                    prefix_len: 24,
-                    gateway: None,
-                    rx_buffer: 64 * 1024,
-                    tx_buffer: 64 * 1024,
-                },
-            )
-            .expect("reference stack");
-            serve(socket, forward, client, server, wire, seconds)
-        }
-        _ => unreachable!("validated above"),
-    }
+    serve(socket, forward, client, server, wire, seconds)
 }

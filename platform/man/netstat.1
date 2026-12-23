@@ -6,16 +6,16 @@
 .Nd inspect selected-interface identity and raw frame counters
 .Sh SYNOPSIS
 .Nm
-.Fl i
+.Op Fl i
 .Op Fl n
 .Nm
 .Fl Fl help
 .Sh DESCRIPTION
-Only the read-only interface view is implemented.
+The default and only view shows interface counters.
 .Fl i
-is required;
+selects this view explicitly.
 .Fl n
-may accompany it as
+may appear alone or as
 .Fl in ,
 .Fl ni ,
 .Fl i Fl n
@@ -51,6 +51,14 @@ Supported configuration changes belong to
 .Xr config 8 ;
 .Nm
 has no mutation path or configuration administration authority.
+.Sh DEVICE EFFECTS
+The live interface query can affect device state.
+Intel status queries sample carrier without enabling reception.
+A link indication alone does not establish packet delivery.
+Intel controllers accumulate hardware
+missed-packet counts on read. A query may also account for completed
+transmissions or finish fault containment. When investigating startup,
+exercise the workload before querying if the order matters.
 .Sh EXIT STATUS
 .Bl -tag -width Ds
 .It 0

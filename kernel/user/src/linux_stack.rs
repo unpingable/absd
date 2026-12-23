@@ -1,7 +1,9 @@
 //! Linux System V initial-stack encoding without kernel ELF or auxv knowledge.
 
-use crate::linux_elf::Image;
-use absd_abi::layout::{USER_STACK_BASE, USER_STACK_TOP};
+use crate::linux_elf::{Image, StaticExecImage};
+use absd_abi::layout::{LOW_REGION_END, USER_STACK_TOP};
+
+pub const FIXED_STACK_TOP: u64 = LOW_REGION_END;
 
 pub const STACK_BYTES: usize = 128 * 1024;
 pub const MAX_VECTOR_STRING: usize = 1024;
@@ -38,6 +40,45 @@ pub fn encode(
     random: &[u8; 16],
     output: &mut [u8; STACK_BYTES],
 ) -> Result<InitialStack, Error> {
+    encode_at(
+        image,
+        args,
+        environment,
+        execfn,
+        random,
+        output,
+        USER_STACK_TOP,
+    )
+}
+
+pub fn encode_static_exec(
+    image: &StaticExecImage,
+    args: &[&[u8]],
+    environment: &[&[u8]],
+    execfn: &[u8],
+    random: &[u8; 16],
+    output: &mut [u8; STACK_BYTES],
+) -> Result<InitialStack, Error> {
+    encode_at(
+        image,
+        args,
+        environment,
+        execfn,
+        random,
+        output,
+        FIXED_STACK_TOP,
+    )
+}
+
+fn encode_at<const LOADS: usize>(
+    image: &Image<LOADS>,
+    args: &[&[u8]],
+    environment: &[&[u8]],
+    execfn: &[u8],
+    random: &[u8; 16],
+    output: &mut [u8; STACK_BYTES],
+    stack_top: u64,
+) -> Result<InitialStack, Error> {
     if args.len() + 1 > MAX_VECTOR_ITEMS
         || environment.len() > MAX_VECTOR_ITEMS
         || execfn.len() > MAX_VECTOR_STRING
@@ -68,30 +109,29 @@ pub fn encode(
         output: &mut [u8; STACK_BYTES],
         cursor: &mut usize,
         bytes: &[u8],
+        stack_base: u64,
     ) -> Result<u64, Error> {
         let size = bytes.len().checked_add(1).ok_or(Error::TooLarge)?;
         *cursor = cursor.checked_sub(size).ok_or(Error::TooLarge)?;
         output[*cursor..*cursor + bytes.len()].copy_from_slice(bytes);
         output[*cursor + bytes.len()] = 0;
-        Ok(USER_STACK_TOP - STACK_BYTES as u64 + *cursor as u64)
+        Ok(stack_base + *cursor as u64)
     }
 
+    let stack_base = stack_top - STACK_BYTES as u64;
     output.fill(0);
     cursor = cursor.checked_sub(16).ok_or(Error::TooLarge)?;
     output[cursor..cursor + 16].copy_from_slice(random);
-    let random_pointer = USER_STACK_TOP - 16;
-    let execfn_pointer = push(output, &mut cursor, execfn)?;
+    let random_pointer = stack_top - 16;
+    let execfn_pointer = push(output, &mut cursor, execfn, stack_base)?;
     argv[0] = execfn_pointer;
     for (index, argument) in args.iter().enumerate() {
-        argv[index + 1] = push(output, &mut cursor, argument)?;
+        argv[index + 1] = push(output, &mut cursor, argument, stack_base)?;
     }
     for (index, variable) in environment.iter().enumerate() {
-        envp[index] = push(output, &mut cursor, variable)?;
+        envp[index] = push(output, &mut cursor, variable, stack_base)?;
     }
     let start = cursor.checked_sub(vector_bytes).ok_or(Error::TooLarge)? & !15;
-    if USER_STACK_TOP - STACK_BYTES as u64 + (start as u64) < USER_STACK_BASE {
-        return Err(Error::TooLarge);
-    }
     let mut index = 0usize;
     let mut put = |value: u64| {
         output[start + index * 8..start + index * 8 + 8].copy_from_slice(&value.to_le_bytes());
@@ -127,7 +167,7 @@ pub fn encode(
     }
     debug_assert_eq!(index, vector_words);
     Ok(InitialStack {
-        stack_pointer: USER_STACK_TOP - STACK_BYTES as u64 + start as u64,
+        stack_pointer: stack_base + start as u64,
         content_offset: start,
         content_bytes: STACK_BYTES - start,
     })
@@ -139,6 +179,7 @@ mod tests {
     use crate::linux_elf::FileContent;
     use crate::linux_elf::{LOAD_BASE, MAX_LOADS};
     use absd_abi::declared_image::Region;
+    use absd_abi::layout::USER_STACK_BASE;
 
     fn image() -> Image {
         Image {

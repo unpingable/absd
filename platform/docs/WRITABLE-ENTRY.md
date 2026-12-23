@@ -1,11 +1,47 @@
 # Writable entry and the recovery ledger
 
+## Checked local recovery
+
+On the matched installed kernel, served init can receive a checked local
+retirement result for the selected writable AHCI or NVMe device
+(`local-ahci` or `local-nvme`, startup word 3). The operator must own the
+exclusive direct disk. Independent writers and media changes after
+reported completion defeat the contract. The installed NVMe path has an
+interrupted-boot guest witness. Physical-hardware qualification on the test machine
+is pending.
+
+With the local console enabled, init runs the private file server with
+read-only block access before starting services. It mounts the latest
+committed filesystem using the normal structural checks and validates
+the guard and recovery history. A dirty guard needs a ledger, a valid
+empty resume slot and a previous result of `failed`, `not_ready` or
+`ended` (including interruption before clean). Only checker exit status
+42 opens the recovery prompt. Type `recover` and press Enter within
+60 seconds to consent. Typing `stop` or letting the window expire takes
+you to read-only diagnostics. From there, `retry` opens a fresh consent
+window, and `shutdown` ends the boot without a file-server writer.
+The private serving startup requires the kernel issuer and repeats the
+assessment before writing. A failed check, missing ledger, malformed
+marker or outstanding host record still blocks checked-local entry.
+
+Writable mount flushes and rechecks the selected state. Recovery reasserts
+dirty, syncs it and charges a generation before key, directory or log writes.
+Recovery uses the committed metadata and existing ledger transaction.
+It does not reconstruct corrupted blocks, check all file contents or
+undo an in-place overwrite. Unsynced changes may be lost. Uncertain writes
+still poison the mount. If interrupted, check again on the next boot.
+Before charge the old history remains. After charge but before readiness
+the new generation is `not_ready`. The same-boot finalizer alone publishes
+clean after successful service shutdown, completed facts and sync.
+This path leaves the host authorization slot empty.
+
+## Earlier profiles and default refusal
+
 **Platform 14 does not support writable crash-resume.** An unclean image is
 refused before writes, including ordinary restarts and host reconfiguration.
 No automatic or unsafe fence-clearing mechanism is provided. A checked clean
 shutdown permits writable restart; read-only extraction is a separate path.
-“Crash = replace the machine” states the current limitation, not a qualified
-recovery procedure. A replacement-and-restore must independently satisfy its
+Replacement-and-restore for that profile must independently satisfy its
 workload's state-preservation contract before it can be called recovery.
 P14f is at best accepted with these limits, never as satisfying the original
 writable crash-recovery guarantee. Bounded operator-attested writable recovery
@@ -60,14 +96,21 @@ The explicit copy-only conversion below constructs a separate backing file;
 adding a marker in place is not a fence. The same constructors seed the
 resume slot `/var/recovery.resume` as `none` beside the guard.
 
-Read-only assessment permits `fresh` only with an absent recovery ledger and
-`clean` only with a completed predecessor. Every other combination refuses
-before a writable mount and issues no write or flush. In particular, `dirty`
-plus an absent ledger means an interrupted startup, not a first boot.
+Ordinary writable entry permits `fresh` only with an absent recovery
+ledger and `clean` only with a completed predecessor. It refuses every
+other combination before a writable mount and issues no write or flush.
+In particular, `dirty` plus an absent ledger means an interrupted
+startup. A dirty image can enter writable service only through an
+applicable checked-local or host-authorized path.
 
 After assessment the writable mount retains its existing flush-before-mount
 rule. Before any directory, host-key, log, ledger or user-data mutation, the
-server rechecks the assessment, writes the same `dirty` sector, and flushes.
+server rechecks the assessment, including the selected metadata digest
+on fresh and clean entry. The format 2 digest covers the filesystem ID,
+sequence, geometry and metadata. A different selection after the flush
+requires a new assessment even if the guard and history look the same.
+The digest does not cover file contents or prove controller retirement.
+On agreement the server writes the same `dirty` sector and flushes.
 `Fs::transition_sector_marker` checks the exact old bytes and fixed allocation;
 it writes no metadata and allocates nothing. If its write or flush fails,
 the filesystem is poisoned and no other mutation follows. A delayed dirty
@@ -75,10 +118,28 @@ effect only writes the reserved marker. Ledger creation/charge follows arming
 and precedes all other filesystem work, so failure before ledger creation
 still leaves a dirty guard.
 
-Neither `external` nor `controller` boot declarations prove command retirement.
-NVMe disable cannot identify the backing service. The current kernel emits
-no established fence, and the platform rejects unverified words from older
-kernels too. There is no boot-argument override for a dirty or missing guard.
+The kernel publishes a local fence only for a selected installed device
+that passes the driver's local retirement checks and installed-root
+binding. The `external` and `controller` boot declarations confer no
+fence. NVMe disable alone cannot identify the backing service. Writable
+entry still requires a valid on-disk guard, the applicable recovery
+checks and operator consent for dirty local recovery.
+
+### Installed disks after a reset or power loss
+
+A machine recovery reset records its process census on the console. It
+does not record retirement of disk commands. Loss of power or the file
+server need not write any new record. The last committed guard, ledger
+and matching boot facts decide the next startup. Neither a successful
+read-only inspection nor its ACPI shutdown finalizes the earlier writer.
+The inspector cannot change the guard. See [installed disk inspection](NATIVE-INSTALLER.md#inspecting-a-disk-after-an-interrupted-boot).
+
+Status 93 means the entry lacks authority for this history. After drain,
+local init can offer the read-only inspector. Status 92 means a storage
+entry check or operation failed, including a mount, guard recheck or
+ledger charge. Init keeps diagnostics available without starting the
+inspector. A failure after the writable mount starts can include a flush,
+a marker write or a partial commit. Preserve the disk and console.
 
 ## Read-only extraction after refusal
 
@@ -122,7 +183,7 @@ read-only extraction, with the lost writable guarantee disclosed.
 `maintenance-inspector.elf` (`src/bin/maintenance_inspector.rs`, library
 `fsd/src/maintenance.rs`) is the guest counterpart of the host reader above:
 init runs it once, as its private child, against the kernel's read-only
-maintenance target (kernel `docs/hardware/IGNER-CONTAINMENT.md`, "Read-only
+maintenance target (kernel the archived hardware observations, "Read-only
 maintenance target"), after the file server has started and before sshd.
 It is the software slice only, exercised by host tests; its QEMU exercise
 against a dirty image is held with the steward, and no physical disk has
@@ -208,38 +269,32 @@ absd-broker maintenance` (`dirty_image_reports_state_and_bounded_hashes_without_
 
 ## Recovery budget under the fence
 
-Owner decision, 2026-10-19 (absd-coord #63): init's three-reset served
-recovery budget is retained but inert. A served recovery reset is not a
-finalized end, so the next generation is refused before readiness (status 7,
-`RECOVERY WRITABLE REFUSED reason=storage_fence previous=failed fence=none`,
-`FSD PROTOCOL REFUSED reason=no_server status=-5`, zero writes and flushes,
-no further reset). The budget therefore never counts down past its first
-reset and never reaches its named stop. Writable recovery after an unclean
-stop is unsupported; #63 owns its future. The qualification harnesses
-(`scripts/link-matrix.py` `disabled-nic-budget`, `scripts/survival-recovery.py`
-fault loop) check the first fault and reset and then that refusal, and print
-`AUTOMATIC WRITABLE RECOVERY UNSUPPORTED (owner 2026-10-19; #63: operator act
-only)` for the countdown (the pinned helper `storage_fence_guest.py` keeps its
-historical `WRITABLE RECOVERY UNSUPPORTED (owner 2026-10-19; #63)` text). That
-line discloses a capability that cannot be exercised; it is never a pass. The
-operator act of the next section is the only writable recovery.
+The three-reset served budget governs service recovery resets. A reset
+records an unclean end and grants no authority to resume writes. Without
+checked-local entry or a valid host authorization, the ordinary successor
+refuses before readiness. The no-fence qualification loops exercise the
+first fault and reset followed by that refusal. Their historical
+`AUTOMATIC WRITABLE RECOVERY UNSUPPORTED` or
+`WRITABLE RECOVERY UNSUPPORTED` result applies to automatic writable
+restart in that setup. Under a checked local fence, a dirty successor
+can reach the maintenance prompt after a successful read-only check.
+Each interrupted boot requires its own assessment and operator consent.
 
 ## Operator-authorized resume (absd-coord #63)
 
 Path (e) of the contract, platform 15: an explicit, recorded operator
 authorization that admits one unclean image once, for exactly the committed
-state the operator saw. It changes nothing above: in the absence of a valid
-authorization record every refusal stays as it is, and the new arm replaces
-exactly the `(dirty, failed | not_ready)` refusal of the serving file server
-when, and only when, a record checks. The finalizer, enrollment and bounded
-updates never consult the record (`write_guard::Resume::Never`). The guard
+state the operator saw. This separate path admits the serving file server
+for `(dirty, failed | not_ready)` only when the host record checks. The
+finalizer, enrollment and bounded updates never consult the record
+(`write_guard::Resume::Never`). The guard
 stays `dirty` through the recovery and is cleaned only by the same-boot
 finalizer after an orderly end. Nothing is automatic. Scope S-R1: a raw
 regular image file on a local filesystem, attached as the primary IDE
 master, booted by local QEMU with its default image locking, one host and
-one user. No controller fence is claimed (the kernel keeps reporting
-`fence=none`); NBD, shared storage, physical machines, interrupted first
-starts, slot-less images and `restore --clone` are outside it.
+one user. In that scope the kernel reports `fence=none`. NBD, shared
+storage, physical machines, interrupted first starts, slot-less images
+and `restore --clone` are outside the host-authorized path.
 
 ### The record: `/var/recovery.resume` (schema v1, 512 bytes)
 
@@ -262,8 +317,8 @@ and only `recover --revoke` rewrites `none`. Rust (`fsd/src/resume.rs`) and
 Python (`scripts/storage_fence_state.py`) match the golden sectors
 `fixtures/storage-fence/resume-v1-{none,record,torn-40,torn-200}.bin`.
 
-The guest admits a dirty guard with history `failed` or `not_ready` only if
-the record's five fields equal what its own read-only mount selected: the
+For host-authorized entry, the guest requires a dirty guard with history
+`failed` or `not_ready` and five record fields that match its read-only mount: the
 filesystem identity (`Fs::fs_id`), the commit sequence (`Fs::sequence`),
 the selected superblock's image digest (`Fs::image_digest`), and the
 canonical ledger line's sequence and boot. Anything else is
@@ -274,9 +329,9 @@ write or flush poisons the mount and nothing else is written; a delayed
 effect only writes `none`. Then `recovery::charge` and the line `RECOVERY
 WRITABLE RESUMED id=<id> previous=<p> fs_seq=<n> ledger_seq=<m>` on the
 console and in `/var/log/fsd`, before `FSD RECOVERY`, `RELEASE OK` and
-`FSD READY`. After consumption the slot is `none` and the guard `dirty`, so
-a successor is admitted only by the unchanged arms (`clean` + `ended` after
-an orderly end) or by a new act.
+`FSD READY`. After consumption the slot is `none` and the guard `dirty`.
+An orderly end allows the next ordinary start. After an interruption the
+successor needs an applicable recovery path with fresh operator consent.
 
 ### The act on the host
 

@@ -234,13 +234,13 @@ impl Default for CommandGroupDelimiters<'static, 'static, 'static> {
 /// result.
 #[must_use = "iterator adaptors are lazy and do nothing unless consumed"]
 #[derive(Debug)]
-pub struct ParserIterator<I, B> {
+pub struct ParserIterator<I, B: Builder> {
     /// The underlying parser to poll for complete commands.
     /// A `None` value indicates the stream has been exhausted.
     parser: Option<Parser<I, B>>,
 }
 
-impl<I, B> ParserIterator<I, B> {
+impl<I, B: Builder> ParserIterator<I, B> {
     /// Construct a new adapter with a given parser.
     fn new(parser: Parser<I, B>) -> Self {
         ParserIterator {
@@ -290,6 +290,24 @@ impl<I, B> IntoIterator for Parser<I, B>
     fn into_iter(self) -> Self::IntoIter {
         ParserIterator::new(self)
     }
+}
+
+type SourceRange = std::ops::Range<usize>;
+
+/// Byte ranges of a parsed function and any heredoc bodies that follow its
+/// closing token on the same original input line.
+#[derive(Debug)]
+pub struct FunctionSource {
+    /// The declaration's main span.
+    pub declaration: SourceRange,
+    /// Raw body lines and closing delimiters outside the declaration span.
+    pub trailing_heredocs: Vec<SourceRange>,
+}
+
+struct FunctionTracker<P> {
+    identity: fn(&P) -> usize,
+    definitions: Vec<(usize, FunctionSource)>,
+    heredocs: Vec<SourceRange>,
 }
 
 /// A parser for the shell language. It will parse shell commands from a
@@ -355,10 +373,22 @@ impl<I, B> IntoIterator for Parser<I, B>
 /// yields the tokens `[Backslash, DLess]`, the parser will treat the source as if
 /// it were `[Literal(<<)]`. The lexer's behavior need not be consistent between different
 /// multi-char tokens, as long as it is aware of the implications.
-#[derive(Debug)]
-pub struct Parser<I, B> {
+pub struct Parser<I, B: Builder> {
     iter: TokenIterWrapper<I>,
     builder: B,
+    line_joins: Option<Vec<usize>>,
+    functions: Option<FunctionTracker<B::PipeableCommand>>,
+}
+
+impl<I, B: Builder + fmt::Debug> fmt::Debug for Parser<I, B> {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter
+            .debug_struct("Parser")
+            .field("builder", &self.builder)
+            .field("line_joins", &self.line_joins)
+            .field("tracking_functions", &self.functions.is_some())
+            .finish()
+    }
 }
 
 impl<I: Iterator<Item = Token>, B: Builder + Default> Parser<I, B> {
@@ -444,6 +474,43 @@ impl<I: Iterator<Item = Token>, B: Builder> Parser<I, B> {
         Parser {
             iter: TokenIterWrapper::Regular(TokenIter::new(iter)),
             builder: builder,
+            line_joins: None,
+            functions: None,
+        }
+    }
+
+    /// Track raw function source for an AST consumer that needs to replay
+    /// declarations. The caller identifies each returned function node.
+    pub fn track_functions(&mut self, identity: fn(&B::PipeableCommand) -> usize) {
+        self.functions = Some(FunctionTracker {
+            identity,
+            definitions: Vec::new(),
+            heredocs: Vec::new(),
+        });
+    }
+
+    /// Take the declaration spans collected by the function tracker.
+    pub fn take_function_sources(&mut self) -> Vec<(usize, FunctionSource)> {
+        self.functions
+            .as_mut()
+            .map_or_else(Vec::new, |tracker| mem::take(&mut tracker.definitions))
+    }
+
+    /// Observe the source offsets of backslash-newline pairs in command
+    /// syntax. Literal quotes, comments and here-document bodies are excluded.
+    /// This does not change the parser's token consumption or AST.
+    pub fn track_line_joins(&mut self) {
+        self.line_joins = Some(Vec::new());
+    }
+
+    /// Returns the offsets collected so far, including before a parse error.
+    pub fn line_joins(&self) -> &[usize] {
+        self.line_joins.as_ref().map_or(&[], Vec::as_slice)
+    }
+
+    fn record_line_join(&mut self, pos: SourcePos) {
+        if let Some(ref mut joins) = self.line_joins {
+            joins.push(pos.byte);
         }
     }
 
@@ -852,6 +919,7 @@ impl<I: Iterator<Item = Token>, B: Builder> Parser<I, B> {
         // ', ", or ` within the heredoc delimiter (though this may just be from them
         // parsing out a word as usual), so to maintain reasonable expectations, we'll
         // do the same here.
+        let delim_pos = self.iter.pos();
         let mut delim_tokens = Vec::new();
         loop {
             // Normally parens are never part of words, but many
@@ -867,7 +935,7 @@ impl<I: Iterator<Item = Token>, B: Builder> Parser<I, B> {
             }
         }
 
-        let mut iter = TokenIter::new(delim_tokens.into_iter());
+        let mut iter = TokenIter::with_position(delim_tokens.into_iter(), delim_pos);
         let mut quoted = false;
         let mut delim = String::new();
         loop {
@@ -875,6 +943,9 @@ impl<I: Iterator<Item = Token>, B: Builder> Parser<I, B> {
             match iter.next() {
                 Some(Backslash) => {
                     quoted = true;
+                    if iter.peek() == Some(&Newline) {
+                        self.record_line_join(start_pos);
+                    }
                     iter.next().map(|t| delim.push_str(t.as_str()));
                 },
 
@@ -888,15 +959,23 @@ impl<I: Iterator<Item = Token>, B: Builder> Parser<I, B> {
                 Some(DoubleQuote) => {
                     quoted = true;
                     let mut iter = iter.double_quoted(start_pos);
-                    while let Some(next) = iter.next() {
+                    loop {
+                        let pos = iter.pos();
+                        let next = match iter.next() {
+                            Some(next) => next,
+                            None => break,
+                        };
                         match try_map!(next) {
                             Backslash => {
                                 match iter.next() {
+                                    Some(Ok(Newline)) => {
+                                        self.record_line_join(pos);
+                                        delim.push_str(Newline.as_str());
+                                    },
                                     Some(Ok(tok@Dollar))      |
                                     Some(Ok(tok@Backtick))    |
                                     Some(Ok(tok@DoubleQuote)) |
-                                    Some(Ok(tok@Backslash))   |
-                                    Some(Ok(tok@Newline))     => delim.push_str(tok.as_str()),
+                                    Some(Ok(tok@Backslash))   => delim.push_str(tok.as_str()),
 
                                     Some(t) => {
                                         let t = try_map!(t);
@@ -1062,6 +1141,10 @@ impl<I: Iterator<Item = Token>, B: Builder> Parser<I, B> {
             heredoc.push((line, line_start_pos));
         }
 
+        let heredoc_end = self.iter.pos().byte;
+        if let Some(ref mut tracker) = self.functions {
+            tracker.heredocs.push(heredoc_start_pos.byte..heredoc_end);
+        }
         self.iter.buffer_tokens_to_yield_first(saved_tokens, saved_pos);
 
         let body = if quoted {
@@ -1075,8 +1158,13 @@ impl<I: Iterator<Item = Token>, B: Builder> Parser<I, B> {
 
             let mut tok_backup = TokenIterWrapper::Buffered(tok_iter);
             mem::swap(&mut self.iter, &mut tok_backup);
-            let mut body = try!(self.word_interpolated_raw(None, heredoc_start_pos));
+            // The body has already applied its own line-joining rules and is
+            // a buffered, transformed token stream, not command source.
+            let line_joins = self.line_joins.take();
+            let body = self.word_interpolated_raw(None, heredoc_start_pos);
+            self.line_joins = line_joins;
             let _ = mem::replace(&mut self.iter, tok_backup);
+            let mut body = try!(body);
 
             if body.len() > 1 {
                 Concat(body.into_iter().map(Simple).collect())
@@ -1233,7 +1321,11 @@ impl<I: Iterator<Item = Token>, B: Builder> Parser<I, B> {
                 Backslash => match self.iter.next() {
                     // Escaped newlines become whitespace and a delimiter.
                     // Alternatively, can't escape EOF, just ignore the slash
-                    Some(Newline) | None => break,
+                    Some(Newline) => {
+                        self.record_line_join(start_pos);
+                        break;
+                    },
+                    None => break,
                     Some(t) => Simple(SimpleWordKind::Escaped(t.to_string())),
                 },
 
@@ -1350,15 +1442,19 @@ impl<I: Iterator<Item = Token>, B: Builder> Parser<I, B> {
                 _ => {},
             }
 
+            let pos = self.iter.pos();
             match self.iter.next() {
                 // Backslashes only escape a few tokens when double-quoted-type words
                 Some(Backslash) => {
                     let special = match self.iter.peek() {
+                        Some(&Newline) => {
+                            self.record_line_join(pos);
+                            true
+                        },
                         Some(&Dollar)      |
                         Some(&Backtick)    |
                         Some(&DoubleQuote) |
-                        Some(&Backslash)   |
-                        Some(&Newline)     => true,
+                        Some(&Backslash)   => true,
                         _ => false,
                     };
 
@@ -1539,10 +1635,13 @@ impl<I: Iterator<Item = Token>, B: Builder> Parser<I, B> {
                 // Escaped newlines are considered whitespace and usually ignored,
                 // so we have to manually capture here.
                 let skip_twice = if found_backslash {
+                    let pos = self.iter.pos();
                     let mut peek = self.iter.multipeek();
                     peek.peek_next(); // Skip past the Backslash
-                    if let Some(t@&Newline) = peek.peek_next() {
-                        words.push(Simple(SimpleWordKind::Escaped(t.as_str().to_owned())));
+                    if let Some(&Newline) = peek.peek_next() {
+                        drop(peek);
+                        self.record_line_join(pos);
+                        words.push(Simple(SimpleWordKind::Escaped(Newline.as_str().to_owned())));
                         true
                     } else {
                         // Backslash is escaping something other than newline,
@@ -2219,8 +2318,31 @@ impl<I: Iterator<Item = Token>, B: Builder> Parser<I, B> {
     /// the name of the function must be followed by `()`. Whitespace is allowed between
     /// the name and `(`, and whitespace is allowed between `()`.
     pub fn function_declaration(&mut self) -> ParseResult<B::PipeableCommand, B::Error> {
+        let start = self.pos().byte;
+        let first_heredoc = self
+            .functions
+            .as_ref()
+            .map_or(0, |tracker| tracker.heredocs.len());
         let (name, post_name_comments, body) = try!(self.function_declaration_internal());
-        Ok(try!(self.builder.function_declaration(name, post_name_comments, body)))
+        let end = self.pos().byte;
+        let command = try!(self
+            .builder
+            .function_declaration(name, post_name_comments, body));
+        if let Some(ref mut tracker) = self.functions {
+            let trailing_heredocs = tracker.heredocs[first_heredoc..]
+                .iter()
+                .filter(|range| range.start >= end)
+                .cloned()
+                .collect();
+            tracker.definitions.push((
+                (tracker.identity)(&command),
+                FunctionSource {
+                    declaration: start..end,
+                    trailing_heredocs,
+                },
+            ));
+        }
+        Ok(command)
     }
 
     /// Like `Parser::function_declaration`, but does not pass the result to the builder
@@ -2305,6 +2427,8 @@ impl<I: Iterator<Item = Token>, B: Builder> Parser<I, B> {
             };
 
             if found_backslash_newline {
+                let pos = self.iter.pos();
+                self.record_line_join(pos);
                 self.iter.next();
                 self.iter.next();
             } else {

@@ -34,7 +34,7 @@ absd_build() {
     RUST_TARGET_PATH=$root/targets \
     ABSD_RESTRICTED_STD_ALL=1 \
     CARGO_TARGET_DIR=$stage/target-absd \
-    CARGO_TARGET_X86_64_UNKNOWN_ABSD_RUSTFLAGS="-C link-arg=-T$root/user-linker.ld -C link-arg=--gc-sections --cfg getrandom_backend=\"rdrand\"" \
+    CARGO_TARGET_X86_64_UNKNOWN_ABSD_RUSTFLAGS="-C link-arg=-T$root/user-linker.ld -C link-arg=--gc-sections" \
     CARGO_PROFILE_RELEASE_PANIC=abort \
     cargo +1.95.0 build -Z build-std=core,alloc,std,panic_abort \
         -Z build-std-features=optimize_for_size \

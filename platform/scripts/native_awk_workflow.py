@@ -196,6 +196,7 @@ class Workflow:
 
     def get(self, remote, local, label):
         require(not os.path.lexists(local), f'readback destination exists: {local}')
+        local.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.sftp(f'get {sftp_arg(remote)} {sftp_arg(local)}', label)
         return digest(local)
 

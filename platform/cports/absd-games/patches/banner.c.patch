@@ -1,0 +1,31 @@
+--- a/banner.c
++++ b/banner.c
+@@ -1011,7 +1011,7 @@
+ static int	debug, i, j, linen, max, nchars, pc, term, trace, x, y;
+ static int	width = DWIDTH;	/* -w option: scrunch letters to 80 columns */
+ 
+-static void usage(void) __dead2;
++static _Noreturn void usage(void);
+ 
+ int
+ main(int argc, char *argv[])
+@@ -1097,8 +1097,8 @@
+ 	/* check message to make sure it's legal */
+ 	j = 0;
+ 	for (i = 0; i < nchars; i++)
+-		if ((u_char) message[i] >= NCHARS ||
+-		    asc_ptr[(u_char) message[i]] == 0) {
++		if ((unsigned char) message[i] >= NCHARS ||
++		    asc_ptr[(unsigned char) message[i]] == 0) {
+ 			warnx("the character '%c' is not in my character set",
+ 				message[i]);
+ 			j++;
+@@ -1114,7 +1114,7 @@
+ 		if (trace)
+ 			printf("Char #%d: %c\n", i, message[i]);
+ 		for (j = 0; j < DWIDTH; j++) line[j] = ' ';
+-		pc = asc_ptr[(u_char) message[i]];
++		pc = asc_ptr[(unsigned char) message[i]];
+ 		term = 0;
+ 		max = 0;
+ 		linen = 0;

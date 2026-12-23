@@ -1,0 +1,1 @@
+malloc\([0-9]+\) failed at [0-9]+ live=[0-9]+\nkept=[0-9]+ sum=[0-9]+\n40MiB: refused\nrealloc huge: refused, original intact\n

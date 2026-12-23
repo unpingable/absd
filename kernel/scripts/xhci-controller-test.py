@@ -23,7 +23,15 @@ CASES = [
     ("empty", "observe", ["-device", "qemu-xhci,id=xhci"], None),
     ("keyboard", "base", ["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0,port=1"], None),
     ("nec", "base", ["-device", "nec-usb-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0,port=1"], None),
-    ("no-msix", "base", ["-device", "nec-usb-xhci,id=xhci,msix=off"], "unavailable"),
+    # Neither MSI-X nor MSI: INTx only, refused.
+    ("no-msix", "base", ["-device", "nec-usb-xhci,id=xhci,msi=off,msix=off"], "unavailable"),
+    # MSI only: nec-usb-xhci without MSI-X keeps its MSI capability (64-bit,
+    # 16 messages capable, no mask bits). qemu-xhci has no MSI capability.
+    ("msi", "base", ["-device", "nec-usb-xhci,id=xhci,msi=on,msix=off", "-device", "usb-kbd,bus=xhci.0,port=1"], None),
+    ("msi-masked", "masked", ["-device", "nec-usb-xhci,id=xhci,msi=on,msix=off"], "Interrupt(CompletedWithoutInterrupt)"),
+    ("msi-storm", "storm", ["-device", "nec-usb-xhci,id=xhci,msi=on,msix=off"], "Interrupt(InterruptStorm)"),
+    ("msi-late", "late", ["-device", "nec-usb-xhci,id=xhci,msi=on,msix=off"], None),
+    ("msi-rounds", "rounds", ["-device", "nec-usb-xhci,id=xhci,msi=on,msix=off"], None),
     ("masked", "masked", ["-device", "qemu-xhci,id=xhci"], "Interrupt(CompletedWithoutInterrupt)"),
     ("storm", "storm", ["-device", "qemu-xhci,id=xhci"], "Interrupt(InterruptStorm)"),
     ("late", "late", ["-device", "qemu-xhci,id=xhci"], None),
@@ -99,23 +107,57 @@ def observe_table(args, output, log_path, work):
             qmp_path.unlink()
 
 
-def check(name, error, log):
+MODE = re.compile(r"^XHCI INTERRUPT mode=(msix vectors=\d+|msi vectors=1 capable=\d+ address64=[01] per_vector_mask=[01] interrupters=1/\d+)$", re.M)
+
+
+def check(name, error, log, status=3):
+    # Provisional until the full case stream is retained on the native rerun.
+    # halt(1) is debug-exit 7. The HALT notice itself is framebuffer-only.
+    loss = name == "legacy-probe-loss"
+    expected = 7 if loss else 3
+    require(status == expected, f"QEMU exited {status}, expected {expected}")
+    require(loss == (error == "abandoned"), "wrong abandonment case")
+    require(log.count("SHUTDOWN INCOMPLETE") == int(loss), "unexpected shutdown outcome")
+    require(log.count("XHCI ABANDONED ") == int(loss), "unexpected controller abandonment")
+    require("ABSD UNCLEAN" not in log, "unclean device exit")
+    # An msi-* case is its MSI-X namesake on an MSI-only controller.
+    msi = name == "msi" or name.startswith("msi-")
+    name = "nec" if name == "msi" else name.removeprefix("msi-")
     require("ABSD BOOT OK\n" in log, "ordinary boot did not complete")
     require(not re.search(r"PANIC|KERNEL FAULT|XHCI IRQ NOT QUIET|XHCI FIRMWARE MODEL VIOLATION", log), "fault or IRQ quiescence failure")
     if name == "absent":
         require("XHCI UNAVAILABLE Absent\n" in log, "absence not reported")
         return
-    if error == "abandoned":
-        require("XHCI UNAVAILABLE OwnershipLost(" in log, "probe ownership loss not reported")
-        require("XHCI ABANDONED owner=ownership-lost " in log, "lost ownership was treated as preservation or release")
-        require(re.search(r"^XHCI FIRMWARE MODEL .* violations=0 ",log,re.M), "cleanup wrote without ownership")
-        require("XHCI RUNNING" not in log, "controller started after probe ownership loss")
+    if loss:
+        # Each record must occur once, in producer order. Trace events can
+        # intervene, so match complete serial lines within the mixed stream.
+        records = [
+            r"XHCI UNAVAILABLE OwnershipLost\(Lost \{ legsup: [0-9]+ \}\)",
+            r"XHCI ABANDONED owner=ownership-lost usbcmd=[0-9a-f]{8} pci_command=[0-9a-f]{4} bus_master=[01] statics=reserved",
+            r"XHCI FIRMWARE MODEL behaviour=Reacquire\(2\) violations=0 legsup=[0-9a-f]{8} control=[0-9a-f]{8} requests=\d+ withdrawals=\d+",
+            r"ABSD BOOT OK",
+            r"Shutting down\.",
+            r"Device stop or memory protection could not be confirmed\.",
+            r"SHUTDOWN INCOMPLETE\. Check the disk before resuming work\.",
+        ]
+        end = 0
+        for record in records:
+            matches = list(re.finditer(f"^{record}$", log, re.M))
+            require(len(matches) == 1 and matches[0].start() >= end, f"missing, repeated or misplaced {record}")
+            end = matches[0].end()
+        require(log.count("XHCI FIRMWARE MODEL ") == 1 and log.count("XHCI UNAVAILABLE ") == 1,
+                "contradictory firmware or ownership report")
+        require(not re.search(r"XHCI RUNNING|XHCI INTERRUPT mode=|XHCI PRESERVED|DEVICE END |USB stop or event drain unconfirmed", log),
+                "unexpected activity or shutdown after ownership loss")
         return
     if error == "unavailable":
-        expected = "Interrupt(MissingMsix)" if name == "no-msix" else "Refused(Handoff("
+        expected = "Interrupt(MissingMsi)" if name == "no-msix" else "Refused(Handoff("
         require("XHCI UNAVAILABLE " + expected in log, "wrong unavailability reason")
         require("XHCI RUNNING" not in log, "refused controller ran")
+        require(not MODE.search(log), "refused controller reported an interrupt mode")
         return
+    modes = MODE.findall(log)
+    require(len(modes) == 1 and modes[0].split()[0] == ("msi" if msi else "msix"), f"interrupt mode {modes!r} does not match the controller")
     require("XHCI IRQ QUIET generation=" in log, "no terminal IRQ quiet observation")
     require("XHCI DMA OFF bus_master=0 " in log, "DMA disable not read back")
     require("halted=no" not in log, "controller did not halt")
@@ -143,6 +185,12 @@ def check(name, error, log):
     if name == "storm":
         require("XHCI FAULT INJECTED interrupt-storm source=software-entry\n" in log, "no ISR-entry storm fixture")
         require(re.search(r"^XHCI IRQ DRAINED generation=1 count=65 late=[0-9]+$",log,re.M), "wrong storm budget crossing")
+        # The fence itself, read from the device before any foreground
+        # cleanup (which masks and clears IMAN.IE on its own): up only after
+        # the entry that crosses the budget, so only the ISR raised it.
+        fence = f"XHCI STORM FENCE transport={'msi' if msi else 'msix'} before=armed budget=armed after=fenced\n"
+        require(fence in log, "storm fence not raised by the ISR")
+        require(log.index(fence) < log.index("XHCI IRQ DRAINED generation=1 "), "storm fence observed only after cleanup")
     if name == "legacy-smi":
         require(re.search(r"^XHCI FIRMWARE MODEL .* violations=0 ", log, re.M), "firmware model saw a write without ownership")
     # The marker follows all driver stop/disable writes. Only reads and
@@ -153,7 +201,7 @@ def check(name, error, log):
 
 
 def self_test():
-    good = "\n".join([
+    good = "\n".join(["XHCI INTERRUPT mode=msix vectors=16",
         "apic_deliver_irq dest 0 dest_mode 0 delivery_mode 0 vector 208 trigger_mode 0", "XHCI IRQ DRAINED generation=1 count=40 late=0",
         "XHCI COMMAND RING OK round=1 noops=40 command_ring_wraps=2 event_ring_wraps=2",
         "XHCI HALTED round=1 halted=yes commands=40 transfers=0 events=40 port_events=0",
@@ -177,21 +225,34 @@ def self_test():
         raise RuntimeError("controller oracle accepted a negative fixture")
     abandoned = "\n".join(["XHCI UNAVAILABLE OwnershipLost(Lost { legsup: 65537 })",
         "XHCI ABANDONED owner=ownership-lost usbcmd=00000000 pci_command=0406 bus_master=1 statics=reserved",
-        "XHCI FIRMWARE MODEL behaviour=Reacquire(2) violations=0 legsup=00010001", "ABSD BOOT OK", ""])
-    check("legacy-probe-loss","abandoned",abandoned)
-    try:
-        check("legacy-probe-loss","abandoned",abandoned.replace("violations=0","violations=1"))
-    except RuntimeError:
-        pass
-    else:
-        raise RuntimeError("ownership-loss oracle accepted cleanup mutation")
-    def rejects(name, error, fixtures):
+        "XHCI FIRMWARE MODEL behaviour=Reacquire(2) violations=0 legsup=00010001 control=00000000 requests=1 withdrawals=0",
+        "ABSD BOOT OK", "Shutting down.", "Device stop or memory protection could not be confirmed.",
+        "SHUTDOWN INCOMPLETE. Check the disk before resuming work.", ""])
+    check("legacy-probe-loss", "abandoned", abandoned, 7)
+
+    def rejects(name, error, fixtures, status=3):
         for fixture in fixtures:
             try:
-                check(name, error, fixture)
+                check(name, error, fixture, status)
             except RuntimeError:
                 continue
             raise RuntimeError(f"{name} oracle accepted a negative fixture")
+
+    shutdown = abandoned.splitlines()[-1] + "\n"
+    rejects("legacy-probe-loss", "abandoned", [abandoned])
+    rejects("empty", None, [good], 7)
+    rejects("empty", None, [good + shutdown, good + "XHCI ABANDONED owner=ownership-lost\n"])
+    rejects("legacy-probe-loss", "abandoned", [
+        abandoned.replace("violations=0", "violations=1"),
+        abandoned.replace("Reacquire(2)", "Reacquire(1)"),
+        abandoned.replace(shutdown, ""),
+        abandoned.replace(shutdown, "SHUTDOWN INCOMPLETE\n"),
+        shutdown + abandoned.replace(shutdown, ""),
+        abandoned + shutdown, abandoned + "ABSD PANIC: fault\n",
+        abandoned + "KERNEL FAULT vector=14\n",
+        abandoned + "XHCI RUNNING round=1\n",
+        abandoned + "DEVICE END storage=drained input=quiesced network=stopped (where present)\n",
+    ], 7)
 
     def failed(reason, count):
         return good.replace("apic_deliver_irq dest 0 dest_mode 0 delivery_mode 0 vector 208 trigger_mode 0\n", "").replace("count=40", f"count={count}").replace(
@@ -204,19 +265,50 @@ def self_test():
             masked.replace(masked_error, 'Timeout("no-op")'),
             "apic_deliver_irq dest 0 dest_mode 0 delivery_mode 0 vector 208 trigger_mode 0\n" + masked])
     storm_error = "Interrupt(InterruptStorm)"
-    storm = failed(storm_error, 65) + "XHCI FAULT INJECTED interrupt-storm source=software-entry\n"
+    storm = failed(storm_error, 65).replace("XHCI IRQ DRAINED",
+        "XHCI FAULT INJECTED interrupt-storm source=software-entry\n"
+        "XHCI STORM FENCE transport=msix before=armed budget=armed after=fenced\nXHCI IRQ DRAINED")
     check("storm", storm_error, storm)
+    fence_line = "XHCI STORM FENCE transport=msix before=armed budget=armed after=fenced\n"
     rejects("storm", storm_error, [storm.replace("count=65", "count=64"),
-            storm.replace("XHCI FAULT INJECTED", "missing fixture")])
+            storm.replace("XHCI FAULT INJECTED", "missing fixture"),
+            # ISR fence write removed: the device still shows the route armed.
+            storm.replace("after=fenced", "after=armed"),
+            # Fenced before the budget was crossed, or already before entry.
+            storm.replace("budget=armed", "budget=fenced"),
+            storm.replace("before=armed", "before=fenced"),
+            storm.replace(fence_line, ""),
+            # Seen only after the foreground cleanup.
+            storm.replace(fence_line, "") + fence_line,
+            storm.replace("transport=msix before", "transport=msi before")])
     late = good.replace("count=40 late=0", "count=40 late=1") + "XHCI LATE MSI PENDING source=device\n"
     check("late", None, late)
     rejects("late", None, [late.replace("count=40 late=1", "count=40 late=0"),
             late.replace("XHCI LATE MSI PENDING", "missing pending")])
-    unavailable = "XHCI UNAVAILABLE Interrupt(MissingMsix)\nABSD BOOT OK\n"
+    unavailable = "XHCI UNAVAILABLE Interrupt(MissingMsi)\nABSD BOOT OK\n"
     check("no-msix", "unavailable", unavailable)
-    rejects("no-msix", "unavailable", [unavailable.replace("MissingMsix", "Apic"),
+    rejects("no-msix", "unavailable", [unavailable.replace("MissingMsi", "Apic"),
             unavailable + "XHCI RUNNING round=1\n"])
-    print("xhci-controller-test: oracle self-test: 6 positive and 20 negative fixtures passed")
+    rejects("no-msix", "unavailable", [unavailable.replace("MissingMsi", "MissingMsix"),
+            "XHCI INTERRUPT mode=msi vectors=1 capable=16 address64=1 per_vector_mask=0 interrupters=1/16\n" + unavailable])
+    msi_mode = "XHCI INTERRUPT mode=msi vectors=1 capable=16 address64=1 per_vector_mask=0 interrupters=1/16"
+    as_msi = lambda fixture: fixture.replace("XHCI INTERRUPT mode=msix vectors=16", msi_mode)
+    check("msi-rounds", None, as_msi(good).replace("XHCI DONE rounds=1", "XHCI DONE rounds=3")
+          + "".join(f"XHCI HALTED round={n} halted=yes commands=40\nXHCI IRQ DRAINED generation={n} count=40 late=0\n"
+                    f"XHCI COMMAND RING OK round={n} noops=40 command_ring_wraps=2 event_ring_wraps=2\n" for n in (2, 3)))
+    check("msi-masked", masked_error, as_msi(masked))
+    msi_storm = as_msi(storm).replace("STORM FENCE transport=msix", "STORM FENCE transport=msi")
+    check("msi-storm", storm_error, msi_storm)
+    check("msi-late", None, as_msi(late))
+    # The mode line must be present, single and the controller's own.
+    rejects("empty", None, [as_msi(good), good.replace("XHCI INTERRUPT mode=msix vectors=16\n", ""),
+            "XHCI INTERRUPT mode=msix vectors=16\n" + good, good.replace("vectors=16", "vectors=")])
+    rejects("msi-rounds", None, [as_msi(good)])
+    rejects("msi-masked", masked_error, [masked, as_msi(masked).replace("vectors=1 ", "vectors=16 "), as_msi(masked).replace("count=0", "count=1")])
+    rejects("msi-storm", storm_error, [storm, as_msi(storm).replace("count=65", "count=64"),
+            as_msi(storm), msi_storm.replace("after=fenced", "after=armed")])
+    rejects("msi-late", None, [late, as_msi(late).replace("count=40 late=1", "count=40 late=0")])
+    print("xhci-controller-test: oracle self-test: positive and negative fixtures passed")
 
 
 def main():
@@ -246,9 +338,8 @@ def main():
                     status = observe_table(args, output, work / f"{name}.log", work)
                 else:
                     status = subprocess.run(args, stdout=output, stderr=subprocess.STDOUT, timeout=120, cwd=ROOT, check=False).returncode
-            require(status == 3, f"QEMU exited {status}, expected 3")
-            check(name, error, (work / f"{name}.log").read_text())
-            results.append({"case": name, "result": "PASS", "seconds": round(time.monotonic() - start, 3)})
+            check(name, error, (work / f"{name}.log").read_text(), status)
+            results.append({"case": name, "result": "PASS", "status": status, "seconds": round(time.monotonic() - start, 3)})
             print(f"xhci-controller-test: {name}: PASS", flush=True)
     except (Exception, SystemExit, KeyboardInterrupt) as error:
         results.append({"case": name, "result": "FAIL", "reason": str(error)})

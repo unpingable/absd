@@ -1,0 +1,55 @@
+--- a/randomize_fd.c
++++ b/randomize_fd.c
+@@ -25,7 +25,6 @@
+  */
+ 
+ #include <sys/types.h>
+-#include <sys/param.h>
+ 
+ #include <ctype.h>
+ #include <err.h>
+@@ -93,9 +92,9 @@
+ int
+ randomize_fd(int fd, int type, int unique, double denom)
+ {
+-	u_char *buf;
+-	u_int slen;
+-	u_long i, j, numnode, selected;
++	unsigned char *buf;
++	unsigned int slen;
++	unsigned long i, j, numnode, selected;
+ 	struct rand_node *n, *prev;
+ 	int bufleft, eof, fndstr, ret;
+ 	size_t bufc, buflen;
+@@ -108,8 +107,8 @@
+ 	if (type == RANDOM_TYPE_UNSET)
+ 		type = RANDOM_TYPE_LINES;
+ 
+-	buflen = sizeof(u_char) * MAXBSIZE;
+-	buf = (u_char *)malloc(buflen);
++	buflen = BUFSIZ;
++	buf = (unsigned char *)malloc(buflen);
+ 	if (buf == NULL)
+ 		err(1, "malloc");
+ 
+@@ -150,7 +149,7 @@
+ 					}
+ 				} else {
+ 					buflen *= 2;
+-					buf = (u_char *)realloc(buf, buflen);
++					buf = (unsigned char *)realloc(buf, buflen);
+ 					if (buf == NULL)
+ 						err(1, "realloc");
+ 
+@@ -181,9 +180,9 @@
+ 				numnode++;
+ 				n = rand_node_allocate();
+ 				if (-1 != (int)i) {
+-					slen = i - (u_long)bufc;
++					slen = i - (unsigned long)bufc;
+ 					n->len = slen + 2;
+-					n->cp = (u_char *)malloc(slen + 2);
++					n->cp = (unsigned char *)malloc(slen + 2);
+ 					if (n->cp == NULL)
+ 						err(1, "malloc");
+ 

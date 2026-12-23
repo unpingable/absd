@@ -1,6 +1,5 @@
 //! Native pre-authentication admission, shared with host TCP-stack tests.
-//! Generic over `absd_net::serve::Service`, so it runs unchanged on the
-//! smoltcp `Stack` (the default) or the ABSD engine (#156 N2).
+//! Exercise native admission through the same serving contract as the worker.
 use absd_net::Ipv4Address;
 use absd_net::serve::Service;
 
@@ -64,7 +63,7 @@ pub fn accept<S: Service>(
                         .expect("refused SSH socket close");
                     continue;
                 }
-                result => eprintln!("SSH PREAUTH REPLY FAILED source={peer:?} queued={result:?}"),
+                result => say!("SSH PREAUTH REPLY FAILED source={peer:?} queued={result:?}"),
             }
         }
         stack.abort(connection).expect("refused SSH socket abort");
@@ -107,7 +106,7 @@ pub fn refuse_global<S: Service>(
                     .expect("global refusal socket close");
                 return;
             }
-            result => eprintln!("SSH GLOBAL REPLY FAILED source={peer:?} queued={result:?}"),
+            result => say!("SSH GLOBAL REPLY FAILED source={peer:?} queued={result:?}"),
         }
     }
     // Unknown peer or a transport that cannot queue the complete packet.

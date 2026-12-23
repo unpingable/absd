@@ -21,9 +21,14 @@ The URL must begin with
 .Li http:// ;
 an
 .Li https://
-URL is refused; use
-.Xr https-fetch 1
-for those.
+URL is refused.
+For an HTTPS URL, use an HTTPS client on your workstation and transfer the
+result over
+.Xr absd-sftp 8 .
+Images built with the optional
+.Ic https-fetch
+command can use it for HTTPS URLs.
+Its manual is installed with that command.
 .Pp
 Nothing
 .Nm
@@ -101,8 +106,8 @@ sha256sum notes.txt
 .Ed
 .Sh SEE ALSO
 .Xr absd-sh 1 ,
-.Xr https-fetch 1 ,
 .Xr net-status 1 ,
 .Xr sha256sum 1 ,
 .Xr net-access.conf 5 ,
+.Xr absd-sftp 8 ,
 .Xr config 8

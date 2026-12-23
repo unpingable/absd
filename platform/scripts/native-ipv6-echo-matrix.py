@@ -139,7 +139,7 @@ def write(path, value):
 
 
 # Load the exact accepted helper buffer once, without rewriting its source,
-# globals, profiles or classifier. Neither this file nor its tests runs on crow.
+# globals, profiles or classifier. Neither this file nor its tests runs on development-host.
 _helper_path = ROOT / "scripts" / HELPER
 _helper_bytes = bounded(_helper_path, MAX_LOG)
 _oracle_require((digest(_helper_bytes)["sha256"] == HELPER_HASH), lambda: ("accepted helper changed"))
@@ -345,7 +345,11 @@ def native_output(raw, status, case):
         _oracle_require((len(ends) == 1 and int(ends[0][0]) == len(output) and int(ends[0][1], 16) == value))
     else:
         _oracle_require((b"EXTERNAL OUTPUT END" not in raw and b"ABSD BOOT OK" not in raw))
-        _oracle_require((b"init: FAILED at durable worker outcome\n" in raw and b"DURABLE WORKLOAD FAILED\n" in raw))
+        failures = [line for line in raw.splitlines() if line.startswith(b"init: FAILED")]
+        _oracle_require((len(failures) == 1 and failures[0] in (
+            b"init: FAILED at durable worker outcome",
+            b"init: FAILED at durable worker outcome generation=1 phase=mode-6",
+        ) and b"DURABLE WORKLOAD FAILED\n" in raw))
         if case == "preassigned-conflict":
             _oracle_require((text == "PING6 SERVICE ERROR DAD acquisition refused Dad(Conflict)\n" and not children))
         else:

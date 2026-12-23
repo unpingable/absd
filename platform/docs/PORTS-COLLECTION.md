@@ -1,7 +1,7 @@
 # ABSD C ports collection
 
 The platform owns the collection recipes. The same commands build and verify
-all fifteen entries.
+all seventeen entries.
 
 | Entry | Recipe and sources | Delivery | Architectural coupling |
 | --- | --- | --- | --- |
@@ -9,7 +9,7 @@ all fifteen entries.
 | `minigzip` | [zlib pin](../cports/programs.tsv), [zlib Makefile fragment](../cports/build/zlib.mk). Compiles pristine upstream zlib and `test/minigzip.c`. | Standalone staged ELF from the existing C ports runtime fixture. The operator image has no collection-driven selection for this entry. | Conventional Unix C with the ABSD POSIX adapter. Stream operations use file descriptors. Named-file operations require create, write and unlink in the case directory. |
 | `lua` | [Lua pin](../cports/programs.tsv), [Lua Makefile fragment](../cports/build/lua.mk) | Standalone Lua 5.4 interpreter | Ordinary script and file I/O use the C kit and POSIX adapter. The stage includes the upstream MIT notice extracted from the pinned `src/lua.h`. |
 | `neatvi` | [Neatvi tag 17 pin](../cports/neatvi/PIN), [managed recipe](../cports/neatvi/README.md) | Optional private visual editor | Uses the existing supervised foreground-key lease and POSIX file operations. Exact staged builds carry their own runtime identity. |
-| `awk` | [One True Awk pin](../cports/awk/PIN), [recipe notes](../cports/awk/README.md), [collection recipe](../cports/awk/build.sh) | Optional private stage | Conventional Unix C with the ABSD POSIX adapter. The parser is generated on the host by Berkeley Yacc. `system` and pipes to commands are refused by the shared POSIX runtime. |
+| `awk` | [One True Awk pin](../cports/awk/PIN), [recipe notes](../cports/awk/README.md), [collection recipe](../cports/awk/build.sh) | Stock image and standalone stage | Conventional Unix C with the ABSD POSIX adapter. The parser is generated on the host by Berkeley Yacc. `system` and pipes to commands are refused by the shared POSIX runtime. |
 | `cal` | [sbase pin](../userland/PIN), [positive columns patch](../cports/sbase/cal-positive-columns.patch) | Standalone stage | Explicit month and year select a fixed calendar. Omitting a year uses guest civil time. |
 | `tsort` | [sbase pin](../userland/PIN), [shared recipe](../cports/sbase/build.sh) | Standalone stage | Reads dependency pairs from stdin or one file. Check exit status before using the output. |
 | `fold` | [sbase pin](../userland/PIN), [wrap patch](../cports/sbase/fold-forward-progress.patch) | Standalone sbase stage | Wraps stdin or named files. `-s` prefers blanks and `-b` counts bytes. An indivisible character or tab can exceed the requested width. |
@@ -20,6 +20,8 @@ all fifteen entries.
 | `basename` | [sbase pin](../userland/PIN), [empty suffix patch](../cports/sbase/basename-empty-suffix.patch) | Standalone sbase stage | Prints the final pathname component and removes an optional nonempty matching suffix. An empty pathname prints a dot, including when the suffix is empty. The stock operator image uses Rust basename. |
 | `sha512sum` | [sbase pin](../userland/PIN), [shared recipe](../cports/sbase/build.sh) | Standalone stage | Hashes binary stdin or named files. `-c` checks the named files against a recorded listing. |
 | `yes` | [sbase pin](../userland/PIN), [write-error fix](../cports/sbase/yes-stop-on-write-error.patch) | Standalone stage | Writes repeated lines. A reported output error ends the process with a failure status. |
+| `dd` | [sbase pin](../userland/PIN), [output-offset and overflow patch](../cports/sbase/dd-output-offset-overflow.patch), [shared recipe](../cports/sbase/build.sh) | Standalone stage | Copies binary streams and files with explicit block, skip, count and conversion operands. Output seeks use output blocks. Overflowing size and offset expressions are refused before destination effects. Record counts go to stderr. Only the pinned sbase operand surface is supported. |
+| `sha1sum` | [sbase pin](../userland/PIN), [check-listing patch](../cports/sbase/sha1sum-check-listing.patch), [shared recipe](../cports/sbase/build.sh) | Standalone stage | Hashes binary stdin or named files for interoperability with existing SHA-1 manifests. `-c` accepts the legacy text form of exactly 40 hexadecimal digits, two spaces, then the pathname (`<digest>  <file>`); the common `<digest> *<file>` binary-marker form is refused. Every listing must be readable and contain at least one valid record. SHA-1 is not a collision-resistant security mechanism; use the existing SHA-256 or staged SHA-512 utilities for new security decisions. |
 
 All entries target `x86_64-unknown-absd` using the platform's [C interface
 and ABI 2](C-INTERFACE.md). The target compilation uses `absd-cc`, clang
@@ -32,6 +34,10 @@ its selected entry. Host tools include Python 3.11+, GNU make, tar, patch,
 GNU binutils, LLVM 18 utilities and gcc for the Linux reference programs.
 Host reference executables stay in scratch.
 
+The [absd-games collection](../cports/absd-games/README.md) uses the same
+C kit and POSIX adapter. Its producer creates a separate archive for
+explicit installation when building an operator image.
+
 ## Build and verify
 
 Check out the desired platform commit cleanly. Prepare its revision-matched
@@ -41,9 +47,10 @@ The manual SDK and licensing distribution hold (#121) still applies.
 Prepare a read-only distfile collection using the listed upstream URLs.
 The expected layout is `$DISTFILES/<pin-name>/dl/<URL-basename>`.
 
-- For sponge, stage the sbase and Toybox archives named in `userland/PIN`.
-  The latter supports other programs verified by the existing userland
-  builder. The pdpmake adaptation is compiled from its checked-in recipe.
+- For sponge, stage the sbase, Toybox and Awk archives named in
+  `userland/PIN` and put Berkeley Yacc 2.0 20221106 on PATH. The
+  existing builder checks the entire stock userland while staging
+  sponge. It compiles the pdpmake adaptation from its checked-in recipe.
 - For minigzip and Lua, stage the archives for the `run` and `input` rows in
   `cports/programs.tsv`. Update the Lua source and test-suite rows together
   for a patch release. The standalone build derives its source directory
@@ -59,15 +66,17 @@ The expected layout is `$DISTFILES/<pin-name>/dl/<URL-basename>`.
   on `PATH`. The recipe runs the Awk host controls in each round and keeps
   the Lucent notice from the verified archive.
 - For the standalone sbase recipes, stage the sbase archive named in
-  `userland/PIN`. The shared recipe applies only the chosen entry's patch,
-  checks the upstream licence and runs that entry's Linux reference tests.
+  `userland/PIN`. The shared recipe applies only the chosen entry's patch or
+  patches, checks the upstream licence and runs that entry's Linux reference
+  tests. The checksum interoperability claim is limited to the two-space text
+  listing documented above; it is not GNU coreutils option or output parity.
 
 Create `$OUT` as a private, operator-owned directory outside the checkout
 and C kit, with the selected target paths still absent. Run from the platform
 checkout with the trusted host build tools on `PATH`.
 
 ```sh
-for entry in sponge minigzip lua awk cal tsort fold cols rev mktemp pathchk basename sha512sum yes; do
+for entry in sponge minigzip lua awk cal tsort fold cols rev mktemp pathchk basename sha512sum yes dd sha1sum; do
     python3 -B -I scripts/ports-collection.py build "$entry" \
         --target x86_64-unknown-absd --kit "$KIT" --distfiles "$DISTFILES" \
         --output "$OUT/$entry" || exit
@@ -83,6 +92,16 @@ python3 -B -I scripts/ports-collection.py build neatvi \
     --target x86_64-unknown-absd --kit "$NEATVI_KIT_BUILD/kit" --distfiles "$DISTFILES" \
     --output "$OUT/neatvi"
 ```
+
+For the observably different minigzip package variant, add `--zlib-fastest` to
+the minigzip build command. This appends upstream's `-DFASTEST` to the recorded
+zlib recipe flags and writes `build_variant = "fastest"` in `ARTIFACT.json`;
+stock remains the default and records `"stock"`. The option is refused for
+other entries. Package stock and FASTEST as `1.3.2-stock` and
+`1.3.2-fastest`, then require different compressed bytes and a valid round trip
+on the same input. Do not substitute optimization-only `-O2`/`-Os` variants.
+The [native package guide](NATIVE-PACKAGES.md) documents the generic ports and
+independent-producer archive routes.
 
 Take the SHA-256 printed by each successful build and retain it independently
 of its stage. Check it before relying on the staged bytes.

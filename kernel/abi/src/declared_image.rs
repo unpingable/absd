@@ -12,8 +12,12 @@ pub const REGION_BYTES: usize = 64;
 pub const LOAD_BYTES: usize = 32;
 pub const MAX_LOAD_BYTES: u64 = 65536;
 pub const REGION_MUTATION_VERSION: u64 = 1;
+/// V2 is for a parked V3 child. BACK and RELEASE are bounded by the declared
+/// region and the account. Protection spans may cross adjacent declarations.
+pub const REGION_MUTATION_RANGE_VERSION: u64 = 2;
 pub const REGION_MUTATION_BACK: u64 = 1;
 pub const REGION_MUTATION_RELEASE: u64 = 2;
+const REGION_MUTATION_PROTECT: u64 = 8;
 pub const REGION_MUTATION_BYTES: usize = 64;
 /// One mutation maps or unmaps at most one leaf table's worth of pages, so a
 /// single call is bounded kernel work whatever the region's size. A larger
@@ -196,6 +200,23 @@ pub struct Mutation {
 }
 
 impl Mutation {
+    pub fn protect(address: u64, pages: u64, permissions: Permissions) -> Self {
+        Self {
+            version: REGION_MUTATION_RANGE_VERSION,
+            operation: REGION_MUTATION_PROTECT + permissions.bits(),
+            region_index: 0,
+            address,
+            pages,
+        }
+    }
+
+    pub fn protection(self) -> Option<Permissions> {
+        if self.version != REGION_MUTATION_RANGE_VERSION || self.region_index != 0 {
+            return None;
+        }
+        Permissions::decode(self.operation.checked_sub(REGION_MUTATION_PROTECT)?)
+    }
+
     pub fn to_bytes(self) -> [u8; REGION_MUTATION_BYTES] {
         let mut raw = [0; REGION_MUTATION_BYTES];
         for (index, value) in [
@@ -218,25 +239,34 @@ impl Mutation {
 
     pub fn from_bytes(raw: &[u8; REGION_MUTATION_BYTES]) -> Option<Self> {
         let version = word(raw, 0);
-        let operation = word(raw, 1);
-        let pages = word(raw, 4);
-        if version != REGION_MUTATION_VERSION
-            || !matches!(operation, REGION_MUTATION_BACK | REGION_MUTATION_RELEASE)
-            || pages == 0
-            || pages > MAX_MUTATION_PAGES
+        let request = Self {
+            version,
+            operation: word(raw, 1),
+            region_index: word(raw, 2),
+            address: word(raw, 3),
+            pages: word(raw, 4),
+        };
+        if request.pages == 0
+            || request.pages > u64::MAX / 4096
             || word(raw, 5) != 0
             || word(raw, 6) != 0
             || word(raw, 7) != 0
         {
             return None;
         }
-        Some(Self {
-            version,
-            operation,
-            region_index: word(raw, 2),
-            address: word(raw, 3),
-            pages,
-        })
+        let backing = matches!(
+            request.operation,
+            REGION_MUTATION_BACK | REGION_MUTATION_RELEASE
+        );
+        match version {
+            REGION_MUTATION_VERSION if backing && request.pages <= MAX_MUTATION_PAGES => {
+                Some(request)
+            }
+            REGION_MUTATION_RANGE_VERSION if backing || request.protection().is_some() => {
+                Some(request)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -388,7 +418,7 @@ mod tests {
             pages: 16,
         };
         for (offset, value) in [
-            (0, 2u64),
+            (0, 3u64),
             (8, 3),
             (32, 0),
             (32, MAX_MUTATION_PAGES + 1),
@@ -406,6 +436,58 @@ mod tests {
             ..valid
         };
         assert_eq!(Mutation::from_bytes(&largest.to_bytes()), Some(largest));
+    }
+
+    #[test]
+    fn v2_mutation_accepts_large_ranges_and_preserves_v1() {
+        let request = Mutation {
+            version: 2,
+            operation: REGION_MUTATION_BACK,
+            region_index: 0,
+            address: 0x600000,
+            pages: 1537,
+        };
+        assert_eq!(Mutation::from_bytes(&request.to_bytes()), Some(request));
+        let old = Mutation {
+            version: 1,
+            ..request
+        };
+        assert_eq!(Mutation::from_bytes(&old.to_bytes()), None);
+        let bad = Mutation {
+            operation: 255,
+            ..request
+        };
+        assert_eq!(Mutation::from_bytes(&bad.to_bytes()), None);
+        let wrapped = Mutation {
+            pages: u64::MAX,
+            ..request
+        };
+        assert_eq!(Mutation::from_bytes(&wrapped.to_bytes()), None);
+        for permissions in [
+            Permissions::NONE,
+            Permissions::READ,
+            Permissions::READ_WRITE,
+            Permissions::READ_EXECUTE,
+        ] {
+            let protect = Mutation::protect(request.address, request.pages, permissions);
+            assert_eq!(Mutation::from_bytes(&protect.to_bytes()), Some(protect));
+            assert_eq!(protect.protection(), Some(permissions));
+            assert_eq!(
+                Mutation::from_bytes(
+                    &Mutation {
+                        version: 1,
+                        ..protect
+                    }
+                    .to_bytes()
+                ),
+                None
+            );
+        }
+        let wx = Mutation {
+            operation: REGION_MUTATION_PROTECT + 7,
+            ..request
+        };
+        assert_eq!(Mutation::from_bytes(&wx.to_bytes()), None);
     }
 
     #[test]

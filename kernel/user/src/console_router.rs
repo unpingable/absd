@@ -12,9 +12,17 @@ pub enum Action {
     Forward([u8; 2], usize),
     Kernel,
     Resume,
+    Help,
+    #[cfg(all(absd_transport, feature = "fault-qualification"))]
+    TransportFault,
 }
 impl Router {
     pub fn input(&mut self, byte: u8, now: u64) -> Action {
+        self.input_on_seat(byte, now, false)
+    }
+
+    /// With USB in raw graphical mode, UART carries only operator controls.
+    pub fn input_on_seat(&mut self, byte: u8, now: u64, graphical: bool) -> Action {
         if matches!(self.escape_since, Some(since) if now.saturating_sub(since) >= PREFIX_TIMEOUT_TICKS)
         {
             self.escape_since = None;
@@ -30,14 +38,20 @@ impl Router {
                     self.maintenance = false;
                     Action::Resume
                 }
+                b'?' => Action::Help,
                 _ if self.maintenance => Action::None,
+                #[cfg(all(absd_transport, feature = "fault-qualification"))]
+                b'X' if !graphical => Action::TransportFault,
+                3 if graphical => Action::Forward([3, 0], 1),
+                b'1' | b'2' => Action::Forward([0x1d, byte], 2),
+                _ if graphical => Action::None,
                 _ => Action::Forward([0x1d, byte], 2),
             };
         }
         if byte == 0x1d {
             self.escape_since = Some(now);
             Action::None
-        } else if self.maintenance {
+        } else if self.maintenance || (graphical && byte != 3) {
             Action::None
         } else {
             Action::Forward([byte, 0], 1)
@@ -50,6 +64,9 @@ mod tests {
     #[test]
     fn maintenance_never_delivers_input_to_a_retained_shell() {
         let mut r = Router::default();
+        assert_eq!(r.input(b'?', 0), Action::Forward([b'?', 0], 1));
+        assert_eq!(r.input(0x1d, 0), Action::None);
+        assert_eq!(r.input(b'?', 0), Action::Help);
         assert_eq!(r.input(0x1d, 0), Action::None);
         assert_eq!(r.input(b'k', 0), Action::Kernel);
         for &b in b"password\n\x03\x04" {
@@ -66,6 +83,42 @@ mod tests {
         assert_eq!(r.input(b'2', 999), Action::Forward([0x1d, b'2'], 2));
         assert_eq!(r.input(b'x', 999), Action::Forward([b'x', 0], 1));
     }
+    #[test]
+    fn graphical_uart_keeps_console_selectors_and_interrupt_only() {
+        let mut r = Router::default();
+        assert_eq!(r.input_on_seat(b'x', 0, true), Action::None);
+        assert_eq!(r.input_on_seat(0x1d, 0, true), Action::None);
+        assert_eq!(
+            r.input_on_seat(b'2', 999, true),
+            Action::Forward([0x1d, b'2'], 2)
+        );
+        assert_eq!(r.input_on_seat(0x1d, 1000, true), Action::None);
+        assert_eq!(r.input_on_seat(b'x', 1000, true), Action::None);
+        assert_eq!(r.input_on_seat(0x1d, 1000, true), Action::None);
+        assert_eq!(r.input_on_seat(3, 1000, true), Action::Forward([3, 0], 1));
+        assert_eq!(r.input_on_seat(0x1d, 1000, true), Action::None);
+        assert_eq!(r.input_on_seat(b'k', 1000, true), Action::Kernel);
+        assert_eq!(r.input_on_seat(0x1d, 1000, true), Action::None);
+        assert_eq!(r.input_on_seat(b'r', 1000, true), Action::Resume);
+    }
+    #[test]
+    fn transport_fault_escape_respects_the_build_and_seat() {
+        let mut r = Router::default();
+        assert_eq!(r.input(b'X', 0), Action::Forward([b'X', 0], 1));
+        assert_eq!(r.input(0x1d, 1), Action::None);
+        #[cfg(all(absd_transport, feature = "fault-qualification"))]
+        assert_eq!(r.input(b'X', 2), Action::TransportFault);
+        #[cfg(not(all(absd_transport, feature = "fault-qualification")))]
+        assert_eq!(r.input(b'X', 2), Action::Forward([0x1d, b'X'], 2));
+
+        assert_eq!(r.input(0x1d, 3), Action::None);
+        assert_eq!(r.input_on_seat(b'X', 4, true), Action::None);
+        assert_eq!(r.input(0x1d, 5), Action::None);
+        assert_eq!(r.input(b'k', 6), Action::Kernel);
+        assert_eq!(r.input(0x1d, 7), Action::None);
+        assert_eq!(r.input(b'X', 8), Action::None);
+    }
+
     #[test]
     fn abandoned_prefix_expires_without_forwarding_stale_bytes() {
         let mut r = Router::default();
@@ -408,8 +461,10 @@ mod relay_tests {
 }
 
 /// Terminal output init moves in one supervision pass. Bounded so a flood
-/// cannot hold off physical input (Ctrl-C) or init's other duties.
-pub const OUTPUT_PASS: usize = 4096;
+/// cannot hold off physical input (Ctrl-C) or init's other duties. One
+/// full pipe per turn lets init service the SSH relay before draining
+/// another pipeful, even when the writer refills it during rendering.
+pub const OUTPUT_PASS: usize = 1024;
 
 /// One pass of terminal output: read, render, repeat, in order, until a read
 /// returns nothing or `OUTPUT_PASS` bytes have moved. `read`'s flag is true
@@ -423,7 +478,8 @@ pub fn drain_output(
     let mut buffer = [0u8; 256];
     let mut moved = 0;
     while moved < OUTPUT_PASS {
-        let n = read(&mut buffer, moved == 0).min(buffer.len());
+        let room = buffer.len().min(OUTPUT_PASS - moved);
+        let n = read(&mut buffer[..room], moved == 0).min(room);
         if n == 0 {
             break;
         }
@@ -501,6 +557,27 @@ mod output_tests {
         }
         assert_eq!(passes, 64);
         assert_eq!(shown, pipe.source);
+    }
+
+    #[test]
+    fn a_replenished_pipe_returns_to_supervision_after_one_pipe_even_on_short_reads() {
+        let mut pipe = Pipe::new(3 * 1024);
+        let mut shown = Vec::new();
+        for turn in 1..=3 {
+            let n = drain_output(
+                |buffer, first| {
+                    pipe.refill();
+                    // The first write ends mid-chunk. Full reads after it
+                    // must not take bytes reserved for the next turn.
+                    let len = if first { 17 } else { buffer.len() };
+                    pipe.read(&mut buffer[..len], first)
+                },
+                |bytes| shown.extend_from_slice(bytes),
+            );
+            assert_eq!(n, 1024);
+            assert_eq!(shown, pipe.source[..turn * 1024]);
+        }
+        assert_eq!(pipe.waits, 0);
     }
 
     #[test]

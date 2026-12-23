@@ -17,11 +17,12 @@ ap_operator_park:
     movl $1, %eax
     cpuid
     shrl $24, %ebx
-    testl %ebx, %ebx
-    jz .Lap_bad_cpu
-    cmpl AP_CPU_COUNT(%rip), %ebx
-    jae .Lap_bad_cpu
-    cmpb %bl, {cpu_identity_id}(%r14)
+    /* ap_local proved 1 <= logical id < AP_CPU_COUNT for this anchor. The
+       hardware xAPIC ID must be the one published for that index
+       (CPU_APIC_IDS, src/cpu.rs; identity unless a MADT plan was published). */
+    movzbl {cpu_identity_id}(%r14), %eax
+    leaq CPU_APIC_IDS(%rip), %rcx
+    cmpb %bl, (%rcx,%rax)
     jne .Lap_bad_cpu
     leaq {cpu_transition_stack_top}(%r14), %rsp
     movq $boot_pml4, %rax

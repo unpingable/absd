@@ -394,6 +394,19 @@ fn sealed<E>(
     Ok(Header::parse(sector))
 }
 
+/// A bounded read for boot-source exclusion only. Unlike `header`,
+/// neither a damaged checksum nor stale capacity invalidates a GUID hit.
+pub(crate) fn inventory_entries(sector: &[u8; SECTOR_BYTES], sectors: u64) -> Option<Header> {
+    let h = Header::parse(sector);
+    (&sector[..8] == SIGNATURE
+        && (1..=MAX_ENTRIES).contains(&h.entry_count)
+        && (MIN_ENTRY_BYTES..=MAX_ENTRY_BYTES).contains(&h.entry_bytes)
+        && h.entry_bytes.is_power_of_two()
+        && h.entries_lba >= 2
+        && h.entries_lba.checked_add(h.array_sectors())? <= sectors)
+        .then_some(h)
+}
+
 /// Validates the primary header in `sector` (read from LBA 1) against a
 /// device of `device_sectors`.
 pub fn header<E>(sector: &[u8; SECTOR_BYTES], device_sectors: u64) -> Result<Header, Refusal<E>> {
@@ -505,13 +518,13 @@ impl Entry {
 /// entry_bytes` in all) and its first entry's index to `visit`, and returns
 /// the array's CRC32.
 fn runs<E>(
+    buffer: &mut [u8; RUN_BYTES],
     found: &Header,
     read: &mut impl FnMut(u64, &mut [u8]) -> Result<(), E>,
     mut visit: impl FnMut(u32, &[u8]) -> Result<(), Refusal<E>>,
 ) -> Result<u32, Refusal<E>> {
     let mut crc = Crc32::new();
     let total = u64::from(found.entry_count) * u64::from(found.entry_bytes);
-    let mut buffer = [0u8; RUN_BYTES];
     let mut done = 0u64;
     let mut lba = found.entries_lba;
     while done < total {
@@ -534,12 +547,30 @@ fn runs<E>(
 /// 5 KiB in all.
 pub const MAX_USED_ENTRIES: usize = 128;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Used {
     index: u32,
     unique: [u8; 16],
     first: u64,
     last: u64,
+}
+
+/// The survey and comparison run sequentially and share the first buffer.
+pub struct Scratch {
+    table: [Used; MAX_USED_ENTRIES],
+    pub buffers: [[u8; RUN_BYTES]; 2],
+}
+
+impl Scratch {
+    pub const EMPTY: Self = Self {
+        table: [Used {
+            index: 0,
+            unique: [0; 16],
+            first: 0,
+            last: 0,
+        }; MAX_USED_ENTRIES],
+        buffers: [[0; RUN_BYTES]; 2],
+    };
 }
 
 /// What the primary array's one pass established.
@@ -557,16 +588,18 @@ struct Survey<E> {
 /// intersecting).
 #[inline(never)]
 fn survey<E: Copy>(
+    scratch: &mut Scratch,
     found: &Header,
     target: &Guid,
     read: &mut impl FnMut(u64, &mut [u8]) -> Result<(), E>,
 ) -> Result<Survey<E>, Refusal<E>> {
-    let mut table = [Used::default(); MAX_USED_ENTRIES];
+    // Only the prefix written by this survey participates, even after a failed lookup.
+    let table = &mut scratch.table;
     let mut used = 0usize;
     let mut defect = None;
     let mut selected = None;
     let entry_bytes = found.entry_bytes as usize;
-    let crc = runs(found, read, |first, bytes| {
+    let crc = runs(&mut scratch.buffers[0], found, read, |first, bytes| {
         for (offset, chunk) in bytes.chunks_exact(entry_bytes).enumerate() {
             let index = first + offset as u32;
             let entry = Entry::parse(chunk);
@@ -628,12 +661,11 @@ fn survey<E: Copy>(
 /// and, CRC32 equal, its bytes too (`backup-entries-differ`).
 #[inline(never)]
 fn compare_backup<E>(
+    [copy, again]: &mut [[u8; RUN_BYTES]; 2],
     primary: &Header,
     backup: &Header,
     read: &mut impl FnMut(u64, &mut [u8]) -> Result<(), E>,
 ) -> Result<(), Refusal<E>> {
-    let mut copy = [0u8; RUN_BYTES];
-    let mut again = [0u8; RUN_BYTES];
     let mut crc = Crc32::new();
     let mut differ = false;
     let total = u64::from(backup.entry_count) * u64::from(backup.entry_bytes);
@@ -672,6 +704,17 @@ fn compare_backup<E>(
 pub fn locate<E: Copy>(
     device_sectors: u64,
     target: &Guid,
+    read: impl FnMut(u64, &mut [u8]) -> Result<(), E>,
+) -> Result<Partition, Refusal<E>> {
+    let mut scratch = Scratch::EMPTY;
+    locate_with_scratch(&mut scratch, device_sectors, target, read)
+}
+
+/// Like `locate`, with storage supplied by the caller on small stacks.
+pub fn locate_with_scratch<E: Copy>(
+    scratch: &mut Scratch,
+    device_sectors: u64,
+    target: &Guid,
     mut read: impl FnMut(u64, &mut [u8]) -> Result<(), E>,
 ) -> Result<Partition, Refusal<E>> {
     // LBA 0, LBA 1, and one usable sector at the least.
@@ -684,7 +727,7 @@ pub fn locate<E: Copy>(
     read(1, &mut sector).map_err(Refusal::Read)?;
     let found = header(&sector, device_sectors)?;
 
-    let surveyed = survey(&found, target, &mut read)?;
+    let surveyed = survey(scratch, &found, target, &mut read)?;
     if surveyed.crc != found.entries_crc {
         return Err(Refusal::EntriesCrc);
     }
@@ -693,7 +736,7 @@ pub fn locate<E: Copy>(
     // primary's (read again) and with the primary's CRC.
     read(found.alternate, &mut sector).map_err(Refusal::Read)?;
     let backup = backup_header(&sector, &found)?;
-    compare_backup(&found, &backup, &mut read)?;
+    compare_backup(&mut scratch.buffers, &found, &backup, &mut read)?;
     if let Some(defect) = surveyed.defect {
         return Err(defect);
     }

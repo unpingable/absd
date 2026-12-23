@@ -101,7 +101,11 @@ def param_type(p, hook):
 
 def c_hooks(header):
     out = {}
+    # Compare the C declarations with Rust, ignoring the C++ linkage block
+    # opener and the C++ spelling of the noreturn attribute.
+    header = re.sub(r'^extern "C" \{\s*$|^\[\[noreturn\]\]\s*$', "", header, flags=re.M)
     code = re.sub(r"^\s*#.*$", " ", strip_comments(header), flags=re.M)   # no preprocessor lines
+    code = code.replace('extern "C" {', " ")
     for stmt in code.split(";"):
         if "__absd_std_" not in stmt: continue
         stmt = re.sub(r"\s+", " ", stmt).strip()
@@ -203,6 +207,12 @@ def self_test(root):
         ("missing prototype", "uint64_t __absd_std_ticks(void);\n", "", "__absd_std_ticks"),
     ]
     with tempfile.TemporaryDirectory(prefix="check-c-headers.") as tmp:
+        valid = subprocess.run([sys.executable, "-I", __file__, str(root), "--header",
+                                str(root / "c" / "include" / "absd" / "runtime.h")],
+                               capture_output=True, text=True)
+        if valid.returncode != 0:
+            print(f"C HEADERS SELF-TEST FAILED: valid C++ guards were refused: {valid.stdout.strip()}")
+            sys.exit(1)
         for label, old, new, name in cases:
             if original.count(old) != 1: print(f"C HEADERS SELF-TEST BROKEN: `{old}` not unique"); sys.exit(1)
             scratch = pathlib.Path(tmp) / "runtime.h"

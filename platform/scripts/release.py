@@ -71,6 +71,7 @@ import operator_boot_binding as ob  # noqa: E402
 import operator_geometry as geometry  # noqa: E402
 import release_record as rr  # noqa: E402
 import recovery_point
+import validated_artifact as va
 import restricted_input
 import ssh_absd  # noqa: E402
 import storage_fence_host
@@ -628,13 +629,16 @@ IMPORT_ISOS = {1: "import-create.iso", 2: "import-add.iso", 3: "import-append.is
 LAPTOP_BOOT_FILES = ("laptop-boot.py", "framebuffer-check.py", "font-8x13.py")
 
 
-def build_release_importers(kernel, importer, work, out):
+def build_release_importers(kernel, importer, work, out, validated):
+    """The importer templates; each is admitted into OUT only holding its
+    validated bytes, and `validated` takes that digest for the manifest."""
     placeholder = pathlib.Path(work) / "empty-import-input"
     placeholder.write_bytes(b"ABSD import input supplied by release stage\n")
     for step, name in IMPORT_ISOS.items():
+        # Signed product staging media uses the default quiet console.
         iso = oi.kernel_iso(kernel, step, importer, options="batch-import", input_bytes=BATCH_INPUT_SELECTOR,
                             batch_input=placeholder, work=work, fsd_accounted="0")
-        shutil.copyfile(iso, out / name)
+        validated[name] = oi.copy_validated(iso, out / name, carry_record=False)
         kernel_artifacts.copy_sidecars(iso, out / name)
     for name in LAPTOP_BOOT_FILES:
         shutil.copyfile(kernel / "scripts" / name, out / name)
@@ -660,6 +664,8 @@ def attach_import_input(template, data, work):
 
 
 def prepare_release_importers(release, work, script, steps):
+    if os.environ.get("ABSD_BLOCK_ATTACH") == "laptop":
+        raise Failed("release staging uses serial capture. Use a separate rehearsal image for framebuffer capture.")
     digests = release.artifact_digests()
     images = {}
     for step in sorted(set(steps)):
@@ -669,9 +675,6 @@ def prepare_release_importers(release, work, script, steps):
                 raise Failed(f"{release.path}: manifest_mismatch missing {path.name}")
             release.verified_copy(path.name, path, digests=digests)
         images[step] = iso
-    if os.environ.get("ABSD_BLOCK_ATTACH") == "laptop":
-        for name in LAPTOP_BOOT_FILES:
-            release.verified_copy(name, work / name, digests=digests)
     script.chmod(0o755)
     return script, images
 
@@ -684,7 +687,10 @@ def batch_boot(kernel, release, image, pending, work, log, *, fresh=False, prepa
         input_path = work / "batches.bin"
         input_path.write_bytes(data)
         importer = release.verified_copy("fixture-import.elf", work / "fixture-import.elf")
-        iso = oi.kernel_iso(kernel, 6, importer, options="batch-import", input_bytes=BATCH_INPUT_SELECTOR,
+        # An explicitly selected framebuffer-only rehearsal builds private
+        # diagnostic media. Signed product templates above stay quiet.
+        options = "batch-import console-diag" if os.environ.get("ABSD_BLOCK_ATTACH") == "laptop" else "batch-import"
+        iso = oi.kernel_iso(kernel, 6, importer, options=options, input_bytes=BATCH_INPUT_SELECTOR,
                             batch_input=input_path, work=work)
         script = kernel_boot_script(kernel)
     else:
@@ -859,10 +865,14 @@ def copy_selection_boot_script(kernel, dest):
 
 
 def build_selection_iso(kernel, release, importer, work, dest, *, requires_config):
+    """A selection image, admitted at `dest` only holding its validated
+    bytes; returns their digest."""
     entries = selection_entries(release.id, requires_config)
-    iso = oi.kernel_iso(kernel, 4, importer, input_bytes=em.stream(entries), work=work, fsd_accounted="0")
-    shutil.copyfile(iso, dest)
+    iso = oi.kernel_iso(kernel, 4, importer, input_bytes=em.stream(entries),
+                        work=work, fsd_accounted="0")
+    validated = oi.copy_validated(iso, dest, carry_record=False)
     kernel_artifacts.copy_sidecars(iso, dest)
+    return validated
 
 
 def build_select_cache(kernel, release, work, *, requires_config=False, files=None):
@@ -878,10 +888,13 @@ def build_select_cache(kernel, release, work, *, requires_config=False, files=No
     staged, script = work / SELECT_ISO, work / SELECT_BOOT
     copy_selection_boot_script(kernel, script)
     importer = release.verified_copy("fixture-import.elf", work / "select-importer.elf")
-    build_selection_iso(kernel, release, importer, work, staged, requires_config=requires_config)
+    # The cache's ISO identity is the digest build_selection_iso validated;
+    # the importer's is the release manifest's (verified_copy checked it).
+    validated = build_selection_iso(kernel, release, importer, work, staged, requires_config=requires_config)
     return {"release": release, "iso": staged, "script": script, "requires_config": requires_config,
             "tree_sha256": file_set_digest(dict(files)), "boot_iso_sha256": boot_digest,
-            "importer_sha256": sha256_file(importer)}
+            "importer_sha256": release.artifact_digests()["fixture-import.elf"],
+            "expected_digests": {SELECT_ISO: validated}}
 
 
 def prepare_release_select_cache(release, work, *, requires_config, files):
@@ -914,13 +927,18 @@ def install_select_cache(target, built):
     source_debug, source_correspondence = kernel_artifacts.sidecars(built["iso"])
     debug, correspondence = kernel_artifacts.sidecars(directory / SELECT_ISO)
     expected = built.get("expected_digests", {})
+    # The ISO is published only as its validated (or manifest-recorded)
+    # bytes, and select.toml takes that digest, never a fresh hash of OUT.
+    iso_sha256 = expected.get(SELECT_ISO)
+    if iso_sha256 is None:
+        raise Failed(f"select_cache_unvalidated: no validated digest for {built['iso']}")
     for dest, source, mode in ((directory / SELECT_ISO, built["iso"], 0o644),
                                (debug, source_debug, 0o644), (correspondence, source_correspondence, 0o644),
                                (directory / SELECT_BOOT, built["script"], 0o755)):
         publish_selection_file(dest, source=source, expected=expected.get(dest.name), mode=mode)
     fields = {"release": release.id, "step": 4, "kernel_artifact_schema": kernel_artifacts.SCHEMA,
               "kernel_debug_sha256": sha256_file(debug),
-              "kernel_correspondence_sha256": sha256_file(correspondence), "iso": SELECT_ISO, "iso_sha256": sha256_file(directory / SELECT_ISO),
+              "kernel_correspondence_sha256": sha256_file(correspondence), "iso": SELECT_ISO, "iso_sha256": iso_sha256,
               "boot_script": SELECT_BOOT, "boot_script_sha256": sha256_file(directory / SELECT_BOOT),
               "selection_sha256": hashlib.sha256(rr.selected_bytes(release.id,built.get("requires_config",False))).hexdigest(),
               "importer_sha256": built["importer_sha256"], "tree_sha256": built["tree_sha256"],
@@ -1138,8 +1156,8 @@ def cmd_build(args, log=print):
     except restricted_input.Refused as error:
         raise Failed(str(error)) from None
     with tempfile.TemporaryDirectory(prefix="release-build-") as work:
-        iso = oi.kernel_iso(kernel, 0, root / "sshd.elf", options="net fsd served", server=root / "absd-fsd.elf",
-                            work=work, logger=root / "absd-logd.elf")
+        iso = oi.kernel_iso(kernel, 0, root / "sshd.elf", options=oi.HALT_ONLY_OPTIONS, server=root / "absd-fsd.elf",
+                            work=work, logger=root / "absd-logd.elf", transport=root / "ssh-transport.elf")
         try:
             restricted_input.require_publishable_path(iso)
             debug, correspondence = kernel_artifacts.sidecars(iso)
@@ -1162,28 +1180,57 @@ def cmd_build(args, log=print):
         (out / "site-defaults" / "local-login").write_bytes(dict(local)["/ssh/local-login"])
         if args.authorized_keys:
             (out / "site-defaults" / "authorized_keys").write_bytes(oi.authorized(args.authorized_keys))
-        for name in ("fixture-import.elf", "absd-fsd.elf", "absd-fsd-regenerate.elf", "sshd.elf", "absd-logd.elf"):
-            shutil.copyfile(root / name, out / name)
+        for name in ("fixture-import.elf", "absd-fsd.elf", "absd-fsd-regenerate.elf", "sshd.elf", "absd-logd.elf", "ssh-transport.elf"):
+            source, destination = root / name, out / name
+            data = source.read_bytes()
+            oi.require_base_files([(name, data)])
+            destination.write_bytes(data)
+            if data.startswith(b"\x7fELF"):
+                for suffix in (".map", ".link.json"):
+                    shutil.copyfile(source.with_suffix(suffix), destination.with_suffix(suffix))
+                oi.require_base_links([(destination, data)], source_root=root)
         (out / "release").write_text(record_text(release_id))
-        shutil.copyfile(iso, out / ISO)
+        # Every ISO is admitted into OUT only holding its validated bytes;
+        # the release manifest takes these digests, never a fresh hash.
+        validated = {ISO: oi.copy_validated(iso, out / ISO, carry_record=False)}
         kernel_artifacts.copy_sidecars(iso, out / ISO)
         release = Release(out)
         importer = out / "fixture-import.elf"
         copy_selection_boot_script(kernel, out / SELECT_BOOT)
-        build_selection_iso(kernel, release, importer, work, out / SELECT_ISO, requires_config=False)
+        validated[SELECT_ISO] = build_selection_iso(kernel, release, importer, work, out / SELECT_ISO,
+                                                    requires_config=False)
         if release.fields["fsd_protocol"] == 3:
-            build_selection_iso(kernel, release, importer, work, out / SELECT_CONFIG_ISO, requires_config=True)
-        build_release_importers(kernel, importer, work, out)
+            validated[SELECT_CONFIG_ISO] = build_selection_iso(kernel, release, importer, work,
+                                                               out / SELECT_CONFIG_ISO, requires_config=True)
+        build_release_importers(kernel, importer, work, out, validated)
     manifest_tool = here / "release_manifest.py"
     if manifest_tool.is_file():
         accounted = oi.built_fsd_accounted(kernel, out / ISO)
         if accounted is None:
             raise Failed("the boot image's FSD profile was not recorded by its build")
         subprocess.run([sys.executable, str(manifest_tool), "build", "--kernel", str(kernel), "--platform", str(root),
-                        "--kernel-make-var", f"ABSD_FSD_ACCOUNTED={accounted}", str(out)], check=True)
+                        "--kernel-make-var", f"ABSD_FSD_ACCOUNTED={accounted}",
+                        "--kernel-make-var", "SSH_TRANSPORT_ELF=ssh-transport.elf",
+                        *(f"--validated={name}={digest}" for name, digest in sorted(validated.items())),
+                        str(out)], check=True)
     else:
         log("release: no release_manifest.py yet; the manifest is not written")
-    log(f"RELEASE BUILT id={release_id} dir={out} iso={sha256_file(out / ISO)[:16]}")
+    verify_validated(Release(out) if manifest_tool.is_file() else None, out, validated)
+    log(f"RELEASE BUILT id={release_id} dir={out} iso={validated[ISO][:16]}")
+
+
+def verify_validated(release, out, validated):
+    """The publish's final readback: every validated ISO still holds its
+    validated bytes, and the manifest (when written) records exactly those
+    digests. Extra evidence; admission happened at each copy."""
+    digests = release.artifact_digests() if release is not None else {}
+    for name, digest in sorted(validated.items()):
+        if release is not None and digests.get(name) != digest:
+            raise Failed(f"{out}: manifest_mismatch {name} records {digests.get(name)}, not the validated {digest}")
+        try:
+            va.verify(out / name, digest)
+        except va.Refused as error:
+            raise Failed(str(error)) from None
 
 
 def install_image_bytes(args):
@@ -1286,8 +1333,12 @@ def install(args, release, kernel, target, log):
                     "manifest": sha256_file(release.manifest),
                     "manifest_verified": "tree,record,site-defaults,fixture-import.elf(copy),iso(copies)"},
         "identity": {k: release.fields[k] for k in IDENTITY},
-        "artifacts": {"iso": sha256_file(release.path / ISO), "fixture_import": sha256_file(release.path / "fixture-import.elf"),
-                      "absd_fsd": sha256_file(release.path / "absd-fsd.elf"), "sshd": sha256_file(release.path / "sshd.elf"),
+        # The release manifest's records, which the copies above were
+        # checked against; not fresh hashes of the release directory.
+        "artifacts": {"iso": release.artifact_digests()[ISO],
+                      "fixture_import": release.artifact_digests()["fixture-import.elf"],
+                      "absd_fsd": release.artifact_digests()["absd-fsd.elf"],
+                      "sshd": release.artifact_digests()["sshd.elf"],
                       "manifest": sha256_file(release.manifest) if release.manifest.is_file() else "none",
                       "files": hashlib.sha256(b"".join(hashlib.sha256(d).digest() for _, d in sorted(files))).hexdigest()},
         "select_cache": cache,
@@ -1325,9 +1376,7 @@ def refuse_other_geometry(target, release):
         detail = (f"it cannot stage {release.id}: needs {found[1]} blocks, has {found[2]} free" if found
                   else f"it cannot stage {release.id}: {error}")
     raise Failed(f"image_size: {target.image} is a {size} byte ({size / (1 << 20):g} MiB) disk; stage writes only to "
-                 f"the supported {geometry.DEFAULT_IMAGE_BYTES} byte (128 MiB), "
-                 f"{geometry.MEDIUM_IMAGE_BYTES} byte (512 MiB) or "
-                 f"{geometry.LARGE_IMAGE_BYTES} byte (2 GiB) operator image, and {detail}. "
+                 f"supported profiles ({geometry.PROFILE_CHOICES}), and {detail}. "
                  f"Nothing was written; the disk stays usable with the tools that made it")
 
 
@@ -1436,7 +1485,16 @@ def stage(target, release, log, set_phase):
     recovery_kind, _ = storage_fence_resume.current_transaction(storage_fence_resume.read_records(target.out))
     batched = recovery_kind == "none" and can_batch_import(None, release, files)
     capacity_plan = [(2, files)] if batched else em.import_plan(files)
-    em.check_import_capacity(target.image, capacity_plan)
+    phase("verify-capacity")
+    try:
+        em.check_import_capacity(target.image, capacity_plan)
+    except ValueError as error:
+        size = target.image.stat().st_size
+        detail = f"{error}; image_bytes={size}"
+        if size == geometry.LEGACY_IMAGE_BYTES:
+            detail += (". To grow this disk, take a halted backup and use "
+                       "scripts/release.py restore --clone --disk-profile 256m with a fresh target")
+        raise Failed(detail) from None
     with tempfile.TemporaryDirectory(prefix="release-cache-", dir=target.out) as work:
         work = pathlib.Path(work)
         phase("verify-selection-cache")
@@ -2062,7 +2120,7 @@ def declared_end(iso):
                      f"the orderly end it promises is unknown") from None
     for cpus in (1, 2, 4, 6):
         try:
-            return "poweroff" if ob.validate_operator_grub(grub, cpus)["acpi_poweroff"] else "halt"
+            return "poweroff" if ob.validate_operator_grub(grub, cpus, profile="vm-operator")["acpi_poweroff"] else "halt"
         except ob.BindingError:
             continue
     raise Failed(f"boot_image_undeclared: {iso}: its GRUB line is not a canonical operator line; "
@@ -2360,11 +2418,12 @@ def recovery_snapshot(args):
     sectors = disk_sectors(pathlib.Path(args.backup) / IMAGE)
     # Preserve the legacy read bound and separately admit the exact larger
     # profiles. Do not expand this into an arbitrary <=2 GiB whole-image read.
-    if (sectors * absd_fs.SECTOR > oi.IMAGE_BYTES
+    read_bound = geometry.LEGACY_IMAGE_BYTES
+    if (sectors * absd_fs.SECTOR > read_bound
             and not geometry.is_writable_size(sectors * absd_fs.SECTOR)):
         raise Failed(f"recovery_point_member_size: the image is {sectors * absd_fs.SECTOR} bytes; "
-                     f"recovery reads at most {oi.IMAGE_BYTES} bytes or exactly "
-                     f"{geometry.MEDIUM_IMAGE_BYTES} or {geometry.LARGE_IMAGE_BYTES} bytes")
+                     f"recovery reads at most {read_bound} bytes or an exact "
+                     f"supported profile ({geometry.PROFILE_CHOICES})")
     try:
         point = recovery_point.validate(args.backup, getattr(args, "recovery_point_sha256", None),
                                         getattr(args, "expected_release", None), image_name=IMAGE,
@@ -2438,11 +2497,88 @@ def refuse_managed_replacement(target, *, require_existing=False, operation="res
     except (Failed, config_generation.Refused, absd_fs.Refused, oi.Failed, ValueError, OSError) as error:
         raise Failed(f"{operation}_target_not_clean: {error}; retain this image and use a fresh target") from None
 
+def write_grown_region(source, output, destination):
+    """Relocate a committed filesystem to a larger region, preserving object
+    serials, block numbers and commit history.
+    """
+    old = absd_fs.geometry(source.sectors)
+    new = absd_fs.geometry(destination.sectors)
+    committed = absd_fs.select(source)
+    if committed is None or destination.sectors <= source.sectors:
+        raise absd_fs.Refused("clone resize needs a committed filesystem and a larger region")
+    for slot in (0, 1):
+        header = bytearray(source.read(slot))
+        sb = absd_fs.superblock(header, slot, old)
+        start = absd_fs.META_FIRST + slot * old["half_sectors"]
+        length = min(sb["image_len"], old["half_sectors"] * absd_fs.SECTOR)
+        raw = bytearray(source.read(start, -(-length // absd_fs.SECTOR))[:length])
+        # An interrupted commit can leave the inactive half overwritten.
+        # Only rewrite its digest if it still describes that half.
+        if (len(raw) >= absd_fs.HEADER_BYTES and length == sb["image_len"]
+                and hashlib.sha256(raw).digest() == sb["digest"]):
+            struct.pack_into("<I", raw, 40, new["data_blocks"])
+            struct.pack_into("<QQ", raw, 48, new["region_sectors"], new["half_sectors"])
+            header[72:104] = hashlib.sha256(raw).digest()
+        output.seek(destination.offset + (absd_fs.META_FIRST + slot * new["half_sectors"]) * absd_fs.SECTOR)
+        output.write(raw)
+        struct.pack_into("<QQQQ", header, 40, new["region_sectors"], new["half_sectors"],
+                         new["data_first"], new["data_blocks"])
+        header[480:] = hashlib.sha256(header[:480]).digest()
+        output.seek(destination.offset + slot * absd_fs.SECTOR)
+        output.write(header)
+
+    # Keep the old block indices and leave the newly available blocks sparse.
+    old_data = (source.first + old["data_first"]) * absd_fs.SECTOR
+    new_data = destination.offset + new["data_first"] * absd_fs.SECTOR
+    absd_image.write_sparse_range(output, source.data, old_data, new_data, old["data_blocks"] * absd_fs.BLOCK)
+    return committed
+
+
+def grow_clone(source, destination, source_size, size, source_sha256):
+    """Grow an authenticated backup snapshot into an unpublished sparse file."""
+    with source.open("rb") as handle:
+        data = handle.read(source_size + 1)
+    if len(data) != source_size or hashlib.sha256(data).hexdigest() != source_sha256:
+        raise Failed("the restored copy differs from the backup")
+    old_sectors = len(data) // absd_image.SECTOR
+    new_sectors = size // absd_image.SECTOR
+    old_regions = absd_image.parse_layout_sector(data[:absd_image.SECTOR], old_sectors)
+    layout = absd_image.layout_sector(new_sectors)
+    new_regions = absd_image.parse_layout_sector(layout, new_sectors)
+    if old_regions is None or new_sectors <= old_sectors:
+        raise Failed("clone resize needs a formatted backup and a larger disk profile")
+    with destination.open("xb") as output:
+        output.truncate(size)
+        output.write(layout)
+        for old, new in zip(old_regions, new_regions):
+            if old.kind == absd_image.KIND_FS:
+                source_fs = absd_fs.Region.of_bytes(data, old.first, old.sectors)
+                committed = write_grown_region(source_fs, output, new)
+            else:
+                absd_image.write_sparse_range(output, data, old.offset, new.offset, old.bytes)
+    destination.chmod(0o600)
+    grown = absd_fs.fs_region(destination, new_sectors)
+    readback = absd_fs.select(grown)
+    if readback != dict(committed, geometry=absd_fs.geometry(grown.sectors)):
+        raise Failed("clone resize metadata differs from the backup")
+    for record in committed["records"]:
+        if not record["dir"] and absd_fs.content(source_fs, committed, record) != absd_fs.content(grown, readback, record):
+            raise Failed("clone resize file data differs from the backup")
+    fsync_file(destination)
+
+
 def cmd_restore(args, log=print):
-    if (getattr(args, "recovery_point_sha256", None) is not None
-            or getattr(args, "expected_release", None) is not None):
+    profile = getattr(args, "disk_profile", None)
+    strict = (getattr(args, "recovery_point_sha256", None) is not None
+              or getattr(args, "expected_release", None) is not None)
+    if profile is not None and (not args.clone or strict):
+        raise Failed("--disk-profile requires --clone with an ordinary backup")
+    if strict:
         return restore_recovery_point(args, log)
     target = Target(args.target)
+    backup = pathlib.Path(args.backup).resolve()
+    if args.clone and target.out.resolve() == backup:
+        raise Failed("a clone needs an operator directory separate from its backup")
     existing = target.image.exists() or target.image.is_symlink()
     refuse_managed_replacement(target, require_existing=existing)
     if args.clone and not (args.release and args.kernel and args.key):
@@ -2452,11 +2588,12 @@ def cmd_restore(args, log=print):
     # only at an exact supported size. A plain restore copies any valid geometry
     # unchanged (absd-coord #28).
     size = (pathlib.Path(args.backup) / IMAGE).stat().st_size
+    clone_size = install_image_bytes(args) if profile is not None else size
     if args.clone and not geometry.is_writable_size(size):
-        raise Failed(f"image_size: the backup image is {size} bytes; --clone boots it writably and writes only to the "
-                     f"supported {geometry.DEFAULT_IMAGE_BYTES} byte (128 MiB), {geometry.MEDIUM_IMAGE_BYTES} byte "
-                     f"(512 MiB) or {geometry.LARGE_IMAGE_BYTES} byte "
-                     f"(2 GiB) operator image. A plain restore keeps its geometry unchanged")
+        raise Failed(f"image_size: the backup image is {size} bytes; --clone requires a supported writable "
+                     f"profile ({geometry.PROFILE_CHOICES}). A plain restore keeps the backup geometry")
+    if clone_size < size:
+        raise Failed(f"image_size: clone resize cannot shrink a {size} byte backup to {clone_size} bytes")
     if "recovery" in meta and set(meta["recovery"]) != {"pending_id"}:
         raise Failed("recovery_point_strict_required: use --recovery-point-sha256 and --expected-release "
                      "with a new operator directory")
@@ -2485,7 +2622,6 @@ def cmd_restore(args, log=print):
                          "the clone's new host key with")
         host_key_support()
         clone = (release, kernel)
-    backup = pathlib.Path(args.backup).resolve()
     iso = backup / "releases" / selected / ISO
     if not iso.is_file() and not target.release_iso(selected).is_file():
         raise Failed(f"no boot image for the selected release {selected} in the backup or the target")
@@ -2525,12 +2661,22 @@ def cmd_restore(args, log=print):
             # A clone keeps its selected release's selection image, as install
             # does; built before the disk is touched (a backup carries none).
             built = build_select_cache(clone[1], clone[0], work,requires_config=configuration_reader_required(tree)) if clone else None
-            temp = target.image.with_suffix(".img.restoring")
-            shutil.copyfile(backup / IMAGE, temp)
-            temp.chmod(0o600)
-            if sha256_file(temp) != meta["disk"]["image_sha256"]:
-                temp.unlink()
-                raise Failed("the restored copy differs from the backup")
+            if clone_size > size:
+                temp = pathlib.Path(work) / "grown.img"
+                grow_clone(backup / IMAGE, temp, size, clone_size, meta["disk"]["image_sha256"])
+                log(f"RESTORE CLONE RESIZED source_bytes={size} image_bytes={clone_size} "
+                    f"allocated_bytes={temp.stat().st_blocks * 512}")
+            else:
+                temp = target.image.with_suffix(".img.restoring")
+                shutil.copyfile(backup / IMAGE, temp)
+                temp.chmod(0o600)
+                if sha256_file(temp) != meta["disk"]["image_sha256"]:
+                    temp.unlink()
+                    raise Failed("the restored copy differs from the backup")
+            disk_receipt = {"image_sha256": meta["disk"]["image_sha256"], "fs_format": meta["disk"]["fs_format"]}
+            if clone_size > size:
+                disk_receipt.update(image_sha256=sha256_file(temp), source_image_sha256=meta["disk"]["image_sha256"],
+                                    source_image_bytes=size, image_bytes=clone_size)
             temp.replace(target.image)
             if iso.is_file():
                 target.release_iso(selected).parent.mkdir(parents=True, exist_ok=True)
@@ -2540,12 +2686,22 @@ def cmd_restore(args, log=print):
                 (target.out / TARGET).write_text((args.target_identity or meta["backup"]["target"]) + "\n")
             receipt = target.receipt(f"restore-{selected}", {
                 "restore": {"backup": str(backup), "release": selected, "time_host": now(), "clone": bool(args.clone),
-                            "image_sha256": meta["disk"]["image_sha256"], "fs_format": meta["disk"]["fs_format"]}})
+                            **disk_receipt}})
             target.ledger_append("restored", selected, f"from={backup} receipt={receipt.name}")
             log(f"RESTORE COPIED release={selected} format={meta['disk']['fs_format']} "
                 f"seq={meta['disk']['commit_sequence']}")
             if clone:
                 clone_identity(target, selected, *clone, args, log, built, meta)
+
+
+def verified_clone_worker(release, work, digests, name):
+    """Stage a clone boot member and its declared link evidence together."""
+    dest = release.verified_copy(name, pathlib.Path(work) / name, digests=digests)
+    for suffix in (".map", ".link.json"):
+        sidecar = dest.with_suffix(suffix)
+        if sidecar.name in digests:
+            release.verified_copy(sidecar.name, sidecar, digests=digests)
+    return dest
 
 
 def clone_identity(target, release_id, release, kernel, args, log, built, meta):
@@ -2560,13 +2716,23 @@ def clone_identity(target, release_id, release, kernel, args, log, built, meta):
     with tempfile.TemporaryDirectory(prefix="release-", dir=target.out) as work:
         # Historical releases keep their own boot composition. A declared
         # logger is copied and checked before this regenerate image consumes it.
+        digests = release.artifact_digests()
+
         logger = ""
-        if "absd-logd.elf" in release.artifact_digests():
-            logger = release.verified_copy("absd-logd.elf", pathlib.Path(work) / "absd-logd.elf")
+        if "absd-logd.elf" in digests:
+            logger = verified_clone_worker(release, work, digests, "absd-logd.elf")
         elif release._manifest_doc().get("build", {}).get("kernel_image", {}).get("LOGD_ELF"):
             raise Failed("manifest_mismatch unrecorded logger artifact")
-        iso = oi.kernel_iso(kernel, 0, release.path / "sshd.elf", options="net fsd served",
-                            server=release.path / "absd-fsd-regenerate.elf", work=work, logger=logger)
+        transport = ""
+        selected = release._manifest_doc().get("build", {}).get("kernel_image", {}).get("SSH_TRANSPORT_ELF", "")
+        if selected:
+            if selected != "ssh-transport.elf":
+                raise Failed("manifest_mismatch unsupported SSH transport")
+            transport = release.verified_copy(selected, pathlib.Path(work) / selected)
+        worker = verified_clone_worker(release, work, digests, "sshd.elf")
+        server = verified_clone_worker(release, work, digests, "absd-fsd-regenerate.elf")
+        iso = oi.kernel_iso(kernel, 0, worker, options=oi.HALT_ONLY_OPTIONS,
+                            server=server, work=work, logger=logger, transport=transport)
         boot = Boot(target, iso, f"clone-{release_id}", args.port)
         try:
             ready = boot.wait_ready(release_id)
@@ -2937,6 +3103,16 @@ def cmd_verify_backup(args, log=print):
     log(f"BACKUP VALID selected={selected} format={meta['disk']['fs_format']} files={len(tree)}")
 
 
+def cmd_check_boot(args):
+    """Check native media in the offline release workflow."""
+    try:
+        result = ob.check_native_media(pathlib.Path(args.media), args.profile,
+                                       pathlib.Path(args.plan), args.plan_sha256)
+    except ob.BindingError as error:
+        raise Failed(str(error)) from error
+    print(f"NATIVE GRUB OK profile={args.profile} sha256={result['config']['sha256']}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="command", required=True)
@@ -2948,6 +3124,12 @@ def main():
             p.add_argument("--kernel", required=False)
         if target:
             p.add_argument("--target", required=True)
+
+    p = sub.add_parser("check-boot", help="check native media against a pinned installer plan")
+    p.add_argument("--profile", choices=ob.NATIVE_PROFILES, required=True)
+    p.add_argument("--plan", required=True)
+    p.add_argument("--plan-sha256", required=True)
+    p.add_argument("media", help="installer ISO or extracted installed GRUB.CFG")
 
     p = sub.add_parser("build")
     p.add_argument("--kernel", required=True)
@@ -2961,7 +3143,8 @@ def main():
     p.add_argument("--replace", action="store_true")
     p.add_argument("out")
     p = sub.add_parser("install"); common(p); p.add_argument("--target-identity", required=True); p.add_argument("--replace", action="store_true")
-    p.add_argument("--disk-profile", choices=geometry.PROFILES, help="fresh disk geometry (default: 128m)")
+    p.add_argument("--disk-profile", choices=geometry.PROFILES,
+                   help=f"fresh disk geometry (default: {geometry.DEFAULT_PROFILE})")
     p = sub.add_parser("stage"); common(p)
     p = sub.add_parser("select"); common(p)
     p = sub.add_parser("rollback"); common(p)
@@ -2976,6 +3159,8 @@ def main():
     p = sub.add_parser("verify-backup"); p.add_argument("backup")
     p.add_argument("--recovery-point-sha256"); p.add_argument("--expected-release")
     p = sub.add_parser("restore"); common(p); p.add_argument("backup"); p.add_argument("--replace", action="store_true"); p.add_argument("--clone", action="store_true"); p.add_argument("--key"); p.add_argument("--port", type=int, default=2222); p.add_argument("--target-identity")
+    p.add_argument("--disk-profile", choices=geometry.PROFILES,
+                   help="same or larger geometry for --clone (default: keep the backup size)")
     p.add_argument("--recovery-point-sha256"); p.add_argument("--expected-release")
     p = sub.add_parser("migrate"); common(p)
     p = sub.add_parser("reconfigure"); common(p); p.add_argument("--etc", required=True); p.add_argument("--authorized-keys")

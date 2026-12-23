@@ -10,7 +10,26 @@
 .Op Cm interface | filesystem | network | storage | sshd
 .Op Fl Fl json
 .Op Fl Fl verbose
+.Nm
+.Cm check
+.Cm item
+.Ar boot incarnation
+.Op Cm process | frames | escrow Ar issue | device Ar issue
+.Op Fl Fl system
+.Op Fl Fl json
 .Sh DESCRIPTION
+.Ss Selected items
+For an incarnation selected from an accounting or init custody record,
+use
+.Cm item
+with its boot nonce and incarnation.
+An escrow or device item also takes its provider issue.
+The answer echoes those keys and is scoped to the caller's account unless
+.Fl Fl system
+supplies the inherited Diagnostics READ grant.
+An unavailable selection stays tied to the original key.
+Without an exact exclusion witness, the item answer is not excluded.
+.Ss Current topics
 .Nm
 asks whether the selected interface is reported unavailable, whether the
 current file-server binding reports zero free data blocks, and whether the

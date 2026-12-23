@@ -85,7 +85,32 @@ class MalformedEtcJudge(unittest.TestCase):
     """Boot.await_local and Boot.ssh_banner on fixed inputs; no QEMU."""
 
     BOOT_ID = "af8e12a0da5fb3c87e700b642d297546"
-    VIEW = "\r\n\r\nABSD local console 1 | Ctrl-] 1/2 switch, l then Enter logout, k kernel, r return\r\noperator token: "
+    VIEW = "\r\n\r\nConsole 1. Press Ctrl-] then ? for console options.\r\noperator token: "
+
+    def test_late_listener_requires_current_boot_and_live_banner(self):
+        row = "SSH LISTENING port=22 authorized_keys=1 preauth_per_source=2"
+        late = serial("", self.VIEW + "\r\n" + row + "\r\noperator token: ")
+        early = serial(row + "\n", self.VIEW)
+        with mock.patch.object(fixture, "wait_rx_setup"):
+            for text, count, banner, expected in [
+                    (early, 1, None, True),
+                    (late, 1, b"SSH-2.0-test", True),
+                    (late, 1, None, False),
+                    (early + serial("", ""), 1, b"SSH-2.0-test", False),
+                    (late + late, 2, b"SSH-2.0-test", False),
+                    (late + row + "\r\n", 2, b"SSH-2.0-test", False),
+                    (late.replace(row, "echo " + row), 1, b"SSH-2.0-test", False)]:
+                boot = self.boot(text)
+                boot.ssh_banner = mock.Mock(return_value=banner)
+                with self.subTest(text=text, count=count, banner=banner):
+                    self.assertEqual(boot.await_listening(count, timeout=0.05), expected)
+
+            boot = self.boot(late)
+            boot.ssh_banner = mock.Mock(return_value=b"SSH-2.0-test")
+            self.assertTrue(boot.await_listening(timeout=1))
+            boot.console.write_text(late + late)
+            self.assertTrue(boot.await_listening(2, timeout=1))
+            self.assertEqual(boot.ssh_banner.call_count, 2)
 
     def boot(self, text, alive=True):
         directory = tempfile.TemporaryDirectory()
@@ -113,7 +138,8 @@ class MalformedEtcJudge(unittest.TestCase):
                 ("another line", REFUSAL.replace("line 2", "line 1") + ready, None, True),
                 ("no LOCAL READY", REFUSAL, None, True),
                 ("not enrolled", REFUSAL + ready.replace("enrolled=1", "enrolled=0"),
-                 "\r\nABSD local console 1 | x\r\nLocal login not enrolled; kernel maintenance: Ctrl-] k\r\n", True),
+                 "\r\nConsole 1. Press Ctrl-] then ? for console options.\r\n"
+                 "Local sign-in has not been set up.\r\nPress Ctrl-] then k to view system information.\r\n", True),
                 ("no console view", REFUSAL + ready, "", True),
                 ("boot ended", REFUSAL + ready, None, False)):
             with self.subTest(name):
@@ -228,7 +254,7 @@ class JournalJudges(unittest.TestCase):
         self.assertTrue(ok, detail)
 
     def test_cap_judge_accepts_gojira_interleaved_streams(self):
-        # Canonical parsed record order from Gojira's seventh operator cell.
+        # Canonical parsed record order from the operator fixture.
         lines = [
             (520, "stdout", 'sshd: conn 15: exec "/bin/cat"'),
             (523, "stdout", 'sshd: conn 16: exec "/bin/cat"'),

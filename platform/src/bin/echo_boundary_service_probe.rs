@@ -2,10 +2,8 @@
 //! Opt-in native boundary fixture; production Owner and Channel are unchanged.
 #[path = "../echo_boundary.rs"]
 mod fixture;
-use absd_net::{
-    Config, NicLink,
-    echo::{self, Channel, KernelPipe, Owner, Pipe},
-};
+use absd_net::{Config, NicLink};
+use absd_netstack::echo::{self, Channel, KernelPipe, Owner, Pipe};
 use absd_runtime::{
     RIGHT_READ, RIGHT_WRITE, ResourceCensus,
     process::{SPAWN_NO_SPAWN, spawn_image_raw},

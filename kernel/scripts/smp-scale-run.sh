@@ -29,7 +29,7 @@ case "$mode" in
     positive) expected='';;
 esac
 printf '%s\n' 'set timeout=0' 'menuentry "ABSD SMP scale qualification" {' \
-    " multiboot2 /boot/absd-kernel $options" ' boot' '}' > "$out/iso/boot/grub/grub.cfg"
+    " multiboot2 /boot/absd-kernel $options dev-vm" ' boot' '}' > "$out/iso/boot/grub/grub.cfg"
 python3 -I "$boot_iso_tool" -o "$out/boot.iso" "$out/iso" > "$out/iso.log" 2>&1
 qstatus=0
 SMP_BENCH_VCPUS=$cpus SMP_TOPOLOGY=separate python3 -I scripts/smp-user-qemu.py "$out" > "$out/runner.log" 2>&1 || qstatus=$?

@@ -1,6 +1,8 @@
 //! Local framed-channel controls, not independent Linux or native evidence.
 use crate::{Hooks, Outcome, transport::NativeTransport};
-use absd_net::{FRAME_MAX, Link, Stack, ipv6, stream::Error};
+use absd_net::{FRAME_MAX, Link, ipv6, stream::Error};
+use absd_netstack::{AddressState, Secret, adapter::NativeStack as Stack};
+use ipv6::Service as _;
 use ipv6::stream::{self, Session};
 use std::{
     cell::{Cell, RefCell},
@@ -250,6 +252,7 @@ fn ipv6_pipe_error_deadline_and_clock_rewind_refuse_further_io() {
 }
 
 struct QuietLink {
+    now: Cell<u64>,
     sent: Rc<Cell<usize>>,
 }
 impl Link for QuietLink {
@@ -257,9 +260,11 @@ impl Link for QuietLink {
         [2, 0, 0, 0, 0, 1]
     }
     fn now_ms(&self) -> u64 {
-        1
+        self.now.get()
     }
-    fn pause(&self, _: u64) {}
+    fn pause(&self, ms: u64) {
+        self.now.set(self.now.get() + ms);
+    }
     fn send(&mut self, _: &[u8]) -> Result<(), i64> {
         self.sent.set(self.sent.get() + 1);
         Ok(())
@@ -278,9 +283,13 @@ impl Link for QuietLink {
 fn ipv6_real_session_refuses_wrong_ip_scope_and_port_before_any_frame() {
     for field in 0..3 {
         let sent = Rc::new(Cell::new(0));
-        let mut stack = Stack::open(
-            QuietLink { sent: sent.clone() },
+        let mut stack = Stack::open_net_with(
+            QuietLink {
+                now: Cell::new(1),
+                sent: sent.clone(),
+            },
             absd_net::Config::qemu_user(),
+            Secret::from_bytes([0x58; Secret::BYTES]),
         )
         .unwrap();
         let mut local = PEER.ip;
@@ -292,6 +301,11 @@ fn ipv6_real_session_refuses_wrong_ip_scope_and_port_before_any_frame() {
                 scope: PEER.scope,
             })
             .unwrap();
+        assert_eq!(stack.engine().ipv6_state(), Some(AddressState::Tentative));
+        stack.link().pause(1000);
+        stack.poll();
+        assert_eq!(stack.engine().ipv6_state(), Some(AddressState::Preferred));
+        assert_eq!(sent.replace(0), 1, "one address probe before the grant");
         let mut session = Session::grant(
             &mut stack,
             stream::Grant {
@@ -305,7 +319,11 @@ fn ipv6_real_session_refuses_wrong_ip_scope_and_port_before_any_frame() {
         let (pipe, record) = pipe(Box::new(move |request| {
             let mut reply = [0; stream::MAX_MESSAGE];
             let n = session.request(&mut stack, request, &mut reply);
-            assert_eq!(stack.socket_count(), 0, "wrong peer dispatched CONNECT");
+            assert_eq!(
+                stack.engine().tcp6().unwrap().live_count(),
+                0,
+                "wrong peer dispatched CONNECT"
+            );
             reply[..n].to_vec()
         }));
         let mut wrong = PEER;

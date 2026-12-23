@@ -209,7 +209,8 @@ def open_image(path):
         if st.st_nlink != 1:
             raise Refused("image_linked", f"{path} has {st.st_nlink} links; the image must be one exclusively named file")
         if not operator_geometry.is_writable_size(st.st_size):
-            raise Refused("image_size", f"{path} is {st.st_size} bytes, not a supported writable profile (128m, 512m or 2g)")
+            raise Refused("image_size", f"{path} is {st.st_size} bytes, not a supported writable profile "
+                          f"({operator_geometry.PROFILE_CHOICES})")
         kind = fs_type(fd)
         if kind in NON_LOCAL:
             raise Refused("image_not_local", f"{path} is on {NON_LOCAL[kind]} (statfs type {kind:#x}); S-R1 needs a local filesystem")

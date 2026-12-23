@@ -254,7 +254,7 @@ class Campaign:
         shutil.copyfile(kernel_elf, iso_root / "boot/absd-kernel")
         (grub_dir / "grub.cfg").write_text(
             "set timeout=0\nmenuentry \"ABSD SMP application qualification\" {\n"
-            f"  multiboot2 /boot/absd-kernel {grub_line}\n  boot\n}}\n"
+            f"  multiboot2 /boot/absd-kernel {grub_line} dev-vm\n  boot\n}}\n"
         )
         image = out / "boot.iso"
         with (out / "grub-mkrescue.log").open("wb") as log:

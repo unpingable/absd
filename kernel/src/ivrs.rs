@@ -13,7 +13,7 @@
 //! **Refused** (`Err`): the table cannot be relied on structurally, or it
 //! is outside this backend's scope. Length, checksum, revision, block and
 //! entry layout and bounds, undefined block or entry types, range pairing,
-//! overlaps other than the one tolerated shape, alias targets and chains,
+//! overlaps other than the scoped deviations below, alias targets and chains,
 //! capability offset placement, base alignment and range, segment, one
 //! unit, IVMD (well formed: unsupported; reserved bits set: malformed),
 //! agreement between the blocks of one unit, HATDis, and the reserved
@@ -117,14 +117,21 @@
 //!
 //! "Each DeviceID is described by one IVHD device entry" (§5.2.2.1), and an
 //! alias may not lie over an All, Select or Start of Range entry for the
-//! same peripherals. Every overlap is refused but one, which firmware the
-//! backend targets uses and whose meaning is not in doubt; it is accepted
+//! same peripherals. A repeated plain Select with matching settings, including at the start
+//! of a whole bus range, carries the same description. A Select inside
+//! a self-aliasing bridge range leaves that group ambiguous. Record these
+//! deviations and exclude ambiguous groups from private grants. The
+//! separate historical alias-over-tail exception is accepted
 //! **as a named deviation** ([`Field::AliasOverRangeTail`]), so a table
 //! with it always reports that deviation: a plain type 3 range `[p0, p1]` and an
 //! Alias Start of Range (43h) `[a0, a1]` such that `[a0, a1]` is exactly
 //! one whole bus, `p0 < a0 <= p1 <= a1`, equal DTE settings, at most once
 //! per block ([`tail_alias`]). The alias wins for those IDs. Its target
 //! must be named by a plain entry and not aliased.
+//!
+//! A disjoint 43h range can also describe a bridge group whose first ID
+//! is the requester for the entire range. This is a fixed point, not a
+//! second mapping. No ID in the group is an independent DMA source.
 
 pub const HEADER_BYTES: usize = 48;
 /// Plain and alias entries kept per block (ranges count once).
@@ -461,7 +468,9 @@ pub enum Field {
     GatsReserved,
     /// The superseded 10h HATS differs from the used block's EFR image.
     HatsDisagrees,
-    /// The one tolerated overlap: an alias range over a range's tail
+    RepeatedSelect,
+    BridgeSelect,
+    /// A tolerated overlap: an alias range over a range's tail
     /// (§5.2.2.1 forbids it). Detail: [`Detail::AliasRange`].
     AliasOverRangeTail,
 }
@@ -487,6 +496,8 @@ impl Field {
             Field::UidNotString => "uid-not-string",
             Field::GatsReserved => "gats-reserved",
             Field::HatsDisagrees => "hats-disagrees-with-efr",
+            Field::RepeatedSelect => "repeated-select",
+            Field::BridgeSelect => "select-in-bridge-alias",
             Field::AliasOverRangeTail => "alias-over-range-tail",
         }
     }
@@ -500,7 +511,9 @@ impl Field {
             | Field::CidFormat
             | Field::UidNotString
             | Field::HatsDisagrees => "constraint",
-            Field::AliasOverRangeTail => "tolerated-overlap",
+            Field::RepeatedSelect | Field::BridgeSelect | Field::AliasOverRangeTail => {
+                "tolerated-overlap"
+            }
             _ => "reserved",
         }
     }
@@ -906,6 +919,120 @@ impl Unit {
         findings: Findings::EMPTY,
     };
 
+    /// PCI address encoded in the IVHD DeviceID. The config-space reader
+    /// below admits only segment zero.
+    pub fn pci_function(&self) -> crate::pci_selection::Function {
+        crate::pci_selection::Function {
+            bus: (self.devid >> 8) as u8,
+            device: ((self.devid >> 3) & 0x1f) as u8,
+            function: (self.devid & 7) as u8,
+        }
+    }
+
+    /// Read the IVHD control function for discovery or an entry-gate check.
+    /// Each call obtains a new observation using conventional PCI config space.
+    pub fn pci_identity(
+        &self,
+        read: impl Fn(crate::pci_selection::Function, u8) -> u32,
+    ) -> Result<PciIdentity, &'static str> {
+        if self.segment != 0 {
+            return Err("segment");
+        }
+        let function = self.pci_function();
+        let read = |offset| read(function, offset);
+        let [cap, low_at, high_at] = self.capability_registers().ok_or("capability-offset")?;
+        let ids = read(0);
+        if ids & 0xffff == 0xffff {
+            return Err("absent");
+        }
+        let class = read(0x08) >> 8;
+        let mut at = if read(0x04) & (1 << 20) != 0 {
+            read(0x34) as u8 & 0xfc
+        } else {
+            0
+        };
+        // Bound the list walk even if firmware left a cycle.
+        for _ in 0..48 {
+            if at == 0 || at == cap {
+                break;
+            }
+            at = (read(at) >> 8) as u8 & 0xfc;
+        }
+        Ok(PciIdentity {
+            ids,
+            class,
+            cap,
+            listed: at == cap,
+            header: read(cap),
+            low: read(low_at),
+            high: read(high_at),
+        })
+    }
+
+    /// For the explicit storage profile's *initial* master census only.
+    /// AMD 48882 rev 3.09 §3.2, capability 04h bit 0 controls MMIO
+    /// decode. It is distinct from the engine enables at MMIO 18h (§2.3.1).
+    /// The IVHD control function is the consumer of our device table and
+    /// rings. Its BME is not permission for any endpoint to use them.
+    /// Require even the unlocked address to match. This grants no MMIO
+    /// access and does not replace verified_pci_function at automatic entry.
+    pub fn storage_control_function(
+        &self,
+        read: impl Fn(crate::pci_selection::Function, u8) -> u32,
+    ) -> Option<crate::pci_selection::Function> {
+        self.storage_control_identity(read)
+            .map(|_| self.pci_function())
+    }
+
+    pub fn storage_control_identity(
+        &self,
+        read: impl Fn(crate::pci_selection::Function, u8) -> u32,
+    ) -> Option<PciIdentity> {
+        let id = self.pci_identity(read).ok()?;
+        match id.check(self.base).ok()? {
+            BaseCheck::Matched => Some(id),
+            BaseCheck::Unverified if id.ids as u16 == 0x1022 && id.base() == self.base => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Only an enabled, matching IVHD base can exempt an automatic entry.
+    /// Call at each gate that grants the exemption.
+    pub fn verified_pci_function(
+        &self,
+        read: impl Fn(crate::pci_selection::Function, u8) -> u32,
+    ) -> Option<crate::pci_selection::Function> {
+        let identity = self.pci_identity(read).ok()?;
+        match identity.check(self.base).ok()? {
+            BaseCheck::Matched => Some(self.pci_function()),
+            BaseCheck::Unverified => None,
+        }
+    }
+
+    /// Finish the enable step only if a fresh config observation matches
+    /// the identity admitted before MMIO setup. The caller may use the
+    /// returned enable result to start the dependent DMA operator.
+    /// Latch loss without a second unit access if identity no longer matches.
+    pub fn enable_and_reverify<T>(
+        &self,
+        before: PciIdentity,
+        read: impl Fn(crate::pci_selection::Function, u8) -> u32,
+        enable: impl FnOnce() -> T,
+        identity_lost: &core::sync::atomic::AtomicBool,
+    ) -> Option<T> {
+        use core::sync::atomic::Ordering;
+        if identity_lost.load(Ordering::Acquire) {
+            return None;
+        }
+        let enabled = enable();
+        if self.pci_identity(read).ok() == Some(before) {
+            Some(enabled)
+        } else {
+            identity_lost.store(true, Ordering::Release);
+            None
+        }
+    }
+
     /// Host page-table levels the unit supports (HATS), when the table
     /// says (an EFR image, or a 10h feature field under EFRSup).
     pub fn host_levels(&self) -> Option<u8> {
@@ -1031,6 +1158,62 @@ pub fn capability_registers(offset: u16) -> Option<[u8; 3]> {
     }
     let base = u8::try_from(offset).ok()?;
     Some([base, base.checked_add(4)?, base.checked_add(8)?])
+}
+
+/// The live configuration dwords used by the discovery report and its
+/// cross-check. This observation carries no authority to enable the unit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PciIdentity {
+    pub ids: u32,
+    pub class: u32,
+    pub cap: u8,
+    pub listed: bool,
+    pub header: u32,
+    pub low: u32,
+    pub high: u32,
+}
+
+/// How far discovery could compare the capability's base registers (§3.2).
+pub enum BaseCheck {
+    /// Enable = 1 and the registers name the IVHD base.
+    Matched,
+    /// Enable = 0: the registers do not establish the decode address.
+    Unverified,
+}
+
+impl PciIdentity {
+    /// Compare the complete identity across programming. The only
+    /// permitted change is setting Enable. A virtual fixed window may
+    /// leave Enable clear if the capability remained entirely unchanged.
+    /// The caller must still establish decode by the live EFR check.
+    pub fn storage_decode_matches(self, before: Self, virtualized: bool) -> bool {
+        let mut enabled = before;
+        enabled.low |= 1;
+        self == enabled || (virtualized && self == before && self.low & 1 == 0)
+    }
+
+    pub fn base(&self) -> u64 {
+        (u64::from(self.high) << 32) | u64::from(self.low & 0xffff_c000)
+    }
+
+    pub fn check(&self, ivhd_base: u64) -> Result<BaseCheck, &'static str> {
+        if self.class != 0x08_0600 {
+            return Err("class");
+        }
+        if !self.listed {
+            return Err("capability-not-listed");
+        }
+        if self.header & 0xff != 0x0f || (self.header >> 16) & 7 != 3 {
+            return Err("capability-type");
+        }
+        if self.low & 1 == 0 {
+            return Ok(BaseCheck::Unverified);
+        }
+        if self.base() != ivhd_base {
+            return Err("base");
+        }
+        Ok(BaseCheck::Matched)
+    }
 }
 
 fn u16_at(bytes: &[u8], offset: usize) -> u16 {
@@ -1511,6 +1694,46 @@ fn parse_entries(
     check_overlaps(kind, out, findings)
 }
 
+/// A plain Select can repeat a bus assignment. Never extend this
+/// exception to extended settings, partial buses or alias chains.
+fn repeated_select(select: &Span, other: &Span) -> Option<(Field, Detail)> {
+    if select.kind != SpanKind::Select
+        || select.extended.is_some()
+        || other.extended.is_some()
+        || select.setting != other.setting
+        || !other.contains(select.first)
+    {
+        return None;
+    }
+    let whole = other.first & 255 == 0 && other.last & 255 == 255;
+    match other.kind {
+        SpanKind::Select | SpanKind::Range
+            if other.kind == SpanKind::Select || (whole && select.first == other.first) =>
+        {
+            Some((
+                Field::RepeatedSelect,
+                Detail::Encoding {
+                    raw: u64::from(select.first),
+                },
+            ))
+        }
+        SpanKind::AliasRange
+            if whole && other.alias == Some(other.first) && select.first != other.first =>
+        {
+            Some((
+                Field::BridgeSelect,
+                Detail::AliasRange {
+                    first: other.first,
+                    last: other.last,
+                    target: other.first,
+                    end_offset: other.offset + 8,
+                },
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// The overlap rule in the module documentation.
 fn check_overlaps(kind: u8, entries: &Entries, findings: &mut Findings) -> Result<(), Error> {
     let spans = entries.spans();
@@ -1518,6 +1741,12 @@ fn check_overlaps(kind: u8, entries: &Entries, findings: &mut Findings) -> Resul
     for (index, span) in spans.iter().enumerate() {
         for earlier in &spans[..index] {
             if !span.overlaps(earlier) {
+                continue;
+            }
+            if let Some((field, detail)) =
+                repeated_select(span, earlier).or_else(|| repeated_select(earlier, span))
+            {
+                findings.note_detail(kind, span.offset as usize, field, detail);
                 continue;
             }
             let accepted = match (span.alias.is_some(), earlier.alias.is_some()) {
@@ -1573,6 +1802,20 @@ fn check_overlaps(kind: u8, entries: &Entries, findings: &mut Findings) -> Resul
     }
     for span in spans {
         let Some(target) = span.alias else { continue };
+        // A bridge group may describe its own requester once. Do not
+        // generalize this to overlapping descriptions, chains into the
+        // group, single-ID loops or an arbitrary undeclared target.
+        if span.kind == SpanKind::AliasRange
+            && target == span.first
+            && span.first < span.last
+            && !spans.iter().any(|other| {
+                other.alias.is_none()
+                    && other.overlaps(span)
+                    && repeated_select(other, span).is_none()
+            })
+        {
+            continue;
+        }
         if !cfg!(absd_mutant_ivrs_alias_target)
             && !spans
                 .iter()

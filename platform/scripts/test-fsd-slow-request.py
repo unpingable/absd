@@ -7,6 +7,7 @@ reporter (client, opcode, commit, printed) is proven separately by
 scripts/test-fsd-serving-turn.py over the actual serving turn.
 """
 import argparse, hashlib, json, os, shutil, subprocess
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -48,7 +49,7 @@ production = (copy / SLOW).read_text()
                 for f in [ROOT / "fsd" / SLOW, Path(__file__).resolve()]},
 }, indent=2) + "\n")
 
-env = {k: v for k, v in os.environ.items() if k != "RUSTFLAGS"}
+env = {k: v for k, v in os.environ.items() if k not in ("RUSTFLAGS", "CARGO_TARGET_DIR")}
 for variant in [None] + (MUTANTS if a.mutants else []):
     name = variant[0] if variant else "production"
     text = production
@@ -57,10 +58,11 @@ for variant in [None] + (MUTANTS if a.mutants else []):
         text = production.replace(variant[1], variant[2], 1)
     (copy / SLOW).write_text(text)
     tests = [variant[3]] if variant else PRODUCTION
-    command = ["cargo", "+1.95.0", "test", "--offline", "--release",
-               "--target", "x86_64-unknown-linux-gnu", "--target-dir", str(work / "target"),
-               "--lib", "--", "--exact", "--test-threads=1"] + ["slow::tests::" + t for t in tests]
-    run = subprocess.run(command, cwd=copy, env=env, capture_output=True, text=True, timeout=1800)
+    with tempfile.TemporaryDirectory(prefix=f"target-{name}-", dir=work) as target:
+        command = ["cargo", "+1.95.0", "test", "--offline", "--release",
+                   "--target", "x86_64-unknown-linux-gnu", "--target-dir", target,
+                   "--lib", "--", "--exact", "--test-threads=1"] + ["slow::tests::" + t for t in tests]
+        run = subprocess.run(command, cwd=copy, env=env, capture_output=True, text=True, timeout=1800)
     output = run.stdout + run.stderr
     (work / (name + ".log")).write_text(output)
     if variant:

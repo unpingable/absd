@@ -9,14 +9,12 @@ BASE_WORDS = {
     "net",
     "fsd",
     "served",
-    "smp-operator=2",
-    "smp-operator=4",
-    "smp-operator=6",
+    *(f"smp-operator={n}" for n in range(2, 9)),
     "acpi-reset-qemu",
     "acpi",
     "acpi-poweroff",
     "halt-on-exit",
-    "nvme-write=absd",
+    "dev-vm",
 }
 INIT_STEP_MAX = (1 << 54) - 1
 CONFLICTING_FEATURES = {
@@ -77,12 +75,12 @@ def external_arguments():
     makefile = Path(__file__).resolve().parent.parent / "Makefile"
     text = makefile.read_text(encoding="utf-8")
     match = re.search(
-        r"'  multiboot2 /boot/absd-kernel ([^']*) \$\(EXTERNAL_BOOT_OPTIONS\)'",
+        r"'  multiboot2 /boot/absd-kernel ([^']*) \$\(EXTERNAL_BOOT_OPTIONS\)([^']*)'",
         text,
     )
     if not match:
         raise ValueError("external-grub-template")
-    return match.group(1)
+    return match.group(1), match.group(2)
 
 
 def main(path):
@@ -113,7 +111,8 @@ def main(path):
                 raise ValueError("s5:test-feature")
         elif "runtime-memory-smp" not in features or "runtime-memory-smp-test" in features:
             raise ValueError(f"{case}:production-feature")
-        boot = f"{external_arguments()} {value(block, 'EXTERNAL_BOOT_OPTIONS')}"
+        prefix, suffix = external_arguments()
+        boot = f"{prefix} {value(block, 'EXTERNAL_BOOT_OPTIONS')}{suffix}"
         if case == "s5" and boot.split(" ").count("runtime-memory-missing-ack") != 1:
             raise ValueError("s5:missing-ack")
         try:

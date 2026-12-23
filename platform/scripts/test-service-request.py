@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Operator service control (absd-coord #134), the platform's half: host
-tests of ssh/src/service_request.rs (the svc words, the frame sshd relays to
+tests of served-core/src/service_request.rs (the svc words, the frame sshd relays to
 init, the reply sshd reads back, the outcome the shell waits for) against the
 kernel's shared golden, plus mutants for each guarantee (incarnation always
 named, sshd stamps identity, late answers discarded, no answer is unknown,
@@ -14,7 +14,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / "ssh/src/service_request.rs"
+SOURCE = ROOT / "served-core/src/service_request.rs"
 GOLDEN = ROOT / "tests/fixtures/service-control-v1.hex"
 
 MUTANTS = [
@@ -72,7 +72,7 @@ def run(directory: Path, log: Path, lenient: bool = False) -> int:
     flags = ["-A", "warnings"] if lenient else ["-D", "warnings"]
     compiled = subprocess.run(
         ["rustc", "+1.95.0", "--edition", "2024", "--test", *flags, "-C", "debuginfo=0",
-         str(directory / "ssh/src/service_request.rs"), "-o", str(binary)],
+         str(directory / "served-core/src/service_request.rs"), "-o", str(binary)],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
     if compiled.returncode:
         log.write_bytes(compiled.stdout)
@@ -85,9 +85,9 @@ def run(directory: Path, log: Path, lenient: bool = False) -> int:
 
 
 def stage(directory: Path, text: str) -> None:
-    (directory / "ssh/src").mkdir(parents=True)
+    (directory / "served-core/src").mkdir(parents=True)
     (directory / "tests/fixtures").mkdir(parents=True)
-    (directory / "ssh/src/service_request.rs").write_text(text)
+    (directory / "served-core/src/service_request.rs").write_text(text)
     shutil.copyfile(GOLDEN, directory / "tests/fixtures" / GOLDEN.name)
 
 

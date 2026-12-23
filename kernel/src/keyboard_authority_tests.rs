@@ -574,3 +574,52 @@ fn removed_child_opcode_is_invalid_without_mutating_authority() {
     assert_eq!(call(&mut t, init, admin, 2, 0), ERROR_INVALID);
     assert_eq!(t.keyboard.as_ref().unwrap().seat.readiness(), before);
 }
+
+#[test]
+fn installed_input_binds_activity_and_fences_reused_tags() {
+    use crate::console_input::Source;
+    let mut a = Authority::new(1);
+    let mut reports = Reports::new();
+    let usb = Source::usb(1, 3);
+    let other = Source::usb(0, 0);
+    let key = [0, 0, 4, 0, 0, 0, 0, 0];
+    assert!(a.installed_report(other, Reports::new().observe(&[0; 8]), 1));
+    let d = a.seat.prepare_designation(1, 2).unwrap();
+    a.seat.commit_designation(1, d).unwrap();
+    assert_eq!(a.seat.prepare_claim(2, d), Err(Error::NotReady));
+    assert!(a.installed_report(usb, reports.observe(&key), 2));
+    let lease = a.seat.prepare_claim(2, d).unwrap();
+    a.seat.commit_claim(2, lease).unwrap();
+    assert!(a.seat.read(2, lease).unwrap().is_some());
+    for peer in [other, Source::Ps2] {
+        assert!(!a.installed_report(peer, Reports::new().observe(&key), 3));
+    }
+    assert!(a.seat.read(2, lease).unwrap().is_none());
+    assert!(!a.reconcile_installed(usb.usb_bit()));
+    assert!(!a.installed_report(usb, reports.observe(&[0; 8]), 4));
+    assert!(a.seat.read(2, lease).unwrap().is_some());
+    assert!(a.reconcile_installed(other.usb_bit()));
+    assert!(a.installed_report(usb, Reports::new().observe(&key), 5));
+    assert!(a.seat.read(2, lease).is_err());
+    assert!(a.seat.prepare_claim(2, d).is_err());
+}
+
+#[test]
+fn installed_ps2_is_boot_scoped_and_peer_text_respects_focus() {
+    use crate::console_input::Source;
+    use crate::usb_keyboard::Error as Usb;
+    let mut a = Authority::new(1);
+    let usb = Source::usb(0, 0);
+    let key = [0, 0, 5, 0, 0, 0, 0, 0];
+    assert!(a.installed_report(usb, Err(Usb::ReportReserved), 1));
+    assert!(!a.installed_report(usb, Err(Usb::ReportError), 2));
+    assert!(a.installed_report(Source::Ps2, Reports::new().observe(&key), 3));
+    assert!(a.installed_report(usb, Err(Usb::ReportReserved), 4));
+    let d = a.seat.prepare_designation(1, 2).unwrap();
+    a.seat.commit_designation(1, d).unwrap();
+    let lease = a.seat.prepare_claim(2, d).unwrap();
+    a.seat.commit_claim(2, lease).unwrap();
+    assert!(!a.installed_report(usb, Err(Usb::ReportReserved), 5));
+    assert!(!a.reconcile_installed(0));
+    assert!(a.seat.read(2, lease).unwrap().is_some());
+}

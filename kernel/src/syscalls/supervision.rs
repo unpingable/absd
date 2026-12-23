@@ -71,8 +71,45 @@ unsafe fn region_mutation_inner(
     let Some(request) = absd_abi::declared_image::Mutation::from_bytes(&raw) else {
         return ERROR_INVALID;
     };
+    if request.version == absd_abi::declared_image::REGION_MUTATION_RANGE_VERSION
+        && let Err(error) =
+            absd_kernel::foreign::supervised_copy_allowed(&table.entries[index], request_id)
+    {
+        return match error {
+            absd_kernel::foreign::ForeignError::Stale => ERROR_STALE,
+            _ => ERROR_INVALID,
+        };
+    }
     let frames = unsafe { vm::frames() };
     let process = &mut table.entries[index];
+    let owner = pid as u32;
+    if let Some(permissions) = request.protection() {
+        if !vm::low_base(&process.address_space) {
+            return ERROR_NOT_IMPLEMENTED;
+        }
+        let Some(end) = request.address.checked_add(request.pages * PAGE_SIZE) else {
+            return ERROR_INVALID;
+        };
+        // The parked split-root child stays BSP-owned (foreign::declared_state).
+        // Entry left its root, PGE and PCID are disabled (install_kernel_alias),
+        // and split_iretq reloads its CR3 before resumption. There is no remote
+        // owner to shoot down. Complete a local full fence after the PTE stores.
+        return match unsafe {
+            vm::protect_declared(
+                frames,
+                &mut process.address_space,
+                owner,
+                &process.region_plan,
+                request.address..end,
+                permissions,
+                || core::arch::asm!("mov {0}, cr3", "mov cr3, {0}", out(reg) _, options(nostack, preserves_flags)),
+            )
+        } {
+            Ok(()) => 0,
+            Err(vm::MapError::BadPermissions) => -13, // Linux EACCES
+            Err(_) => ERROR_NO_MEMORY,
+        };
+    }
     let region_index = match usize::try_from(request.region_index) {
         Ok(index) if index < process.region_plan.regions().len() => index,
         _ => return ERROR_INVALID,
@@ -84,7 +121,6 @@ unsafe fn region_mutation_inner(
     ) {
         return ERROR_INVALID;
     }
-    let owner = pid as u32;
     let result = match request.operation {
         absd_abi::declared_image::REGION_MUTATION_BACK => unsafe {
             region_back::back(

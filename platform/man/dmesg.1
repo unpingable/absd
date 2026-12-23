@@ -1,4 +1,4 @@
-.Dd November 20, 2026
+.Dd December 21, 2026
 .Dt DMESG 1
 .Os ABSD
 .Sh NAME
@@ -7,6 +7,8 @@
 .Sh SYNOPSIS
 .Nm
 .Op Fl w
+.Op Fl v
+.Op Fl -trace
 .Op Fl -level Ar level
 .Op Fl -source Ar source
 .Op Fl -since Ar sequence
@@ -16,7 +18,22 @@
 .Op Fl -since Ar sequence Op Fl -boot Ar id Fl -dropped-total Ar count
 .Sh DESCRIPTION
 .Nm
-prints a nondestructive snapshot of the kernel diagnostic ring. With
+prints a nondestructive snapshot of this boot's kernel events.
+These include recognized initialization and device messages, warnings,
+failures and damaged fragments.
+.Fl v
+or
+.Fl -verbose
+adds boot identity, sequence numbers and ticks.
+.Fl -trace
+selects the separate detailed history, including execution and service
+fragments, and implies verbose output.
+Both histories are bounded and independently numbered.
+Use a sequence only with the same view and boot.
+.Fl -frames
+exports the detailed history as before.
+.Pp
+With
 .Fl w
 or
 .Fl -follow
@@ -29,20 +46,22 @@ matches the exact source token.
 includes the named level and all more severe levels: emerg, alert, crit,
 err, warn, notice, info, debug. The default includes every level.
 .Pp
-Each line names capture sequence, monotonic timer ticks when available
+Each verbose line names capture sequence, monotonic timer ticks when available
 .Pq otherwise ? ,
 severity and source. Early streamed console diagnostics infer source from
 an initial token and severity from PANIC, FAILED, ERROR or WARN text;
-structured producers provide explicit metadata. Inferred records carry
+structured producers provide explicit metadata. The default view prints
+intact informational boot lines without adding a guessed source or severity.
+Verbose and filtered views label inferred records with
 inferred; fragments affected by producer contention carry damaged, with
 unknown source and a conservative informational level. Severity and source
 filters on inferred records compare those disclosed estimates. Damaged records
 remain visible through severity filters because their original level may be
 lost; an explicit source filter still applies. Capture order does not
-establish cross-CPU causality. The header names the boot identity, or
+establish cross-CPU causality. The verbose header names the boot identity, or
 unknown if the kernel cannot supply one. No wall-clock date is invented.
 .Pp
-Retention is 128 records of at most 480 message bytes. Long lines retain
+Retention per history is 128 records of at most 480 message bytes. Long lines retain
 their prefix and carry truncated. Fatal non-newline fragments carry partial.
 Overwritten sequences and producer contention drops are explicit. A snapshot
 ends at the sequence boundary observed by its first read; a busy producer

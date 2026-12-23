@@ -272,8 +272,9 @@ impl absd_net::Link for Wire {
         Ok(())
     }
 }
-fn stack() -> absd_net::Stack<Wire> {
-    absd_net::Stack::open(Wire, absd_net::Config::qemu_user()).unwrap()
+use absd_net::serve::Host as _;
+fn stack() -> absd_netstack::adapter::NativeStack<Wire> {
+    absd_netstack::adapter::NativeStack::open_net_with(Wire, absd_net::Config::qemu_user(), absd_netstack::Secret::from_test_seed(0x156)).unwrap()
 }
 struct Store {
     state: absd_fsd::config::State,
@@ -285,7 +286,7 @@ impl Store {
     fn new() -> Self {
         use base64::Engine;
         let key = base64::engine::general_purpose::STANDARD.encode(keys::public_blob(&[7; 32]));
-        let good = absd_fsd::config::Snapshot::required([
+        let good = absd_fsd::config::Snapshot::ssh([
             b"address 10.0.2.15\nnetmask 255.255.255.0\n".to_vec(),
             b"port 22\n".to_vec(),
             format!("ssh-ed25519 {key}\n").into_bytes(),
@@ -423,7 +424,7 @@ fn production_document_unknown_and_apply_preserve_existing_lease_and_endpoint() 
 }
 
 fn document_grant(
-    stack: &mut absd_net::Stack<Wire>,
+    stack: &mut absd_netstack::adapter::NativeStack<Wire>,
     port: u16,
 ) -> std::io::Result<absd_net::stream::channel::Channel> {
     absd_net::stream::channel::Channel::grant(

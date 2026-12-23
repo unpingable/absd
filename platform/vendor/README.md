@@ -22,8 +22,11 @@ Changed from the upstream archive, for ABSD:
 - `src/lib.rs`: one added line, `#![cfg_attr(target_os = "absd",
   feature(absd_fs_ext))]`.
 - `src/file/imp/absd.rs`: new file, not from upstream.
+- `src/util.rs`: ABSD-only checked seeding for temporary names. The
+  runtime must fill the whole seed before any candidate name is created.
 
-Everything else is byte-identical to the archive. The ABSD lines and `absd.rs` are first-party Apache-2.0, as recorded in `provenance.toml`.
+Everything else is byte-identical to the archive. ABSD additions are
+recorded in `provenance.toml`.
 
 ## rustc-literal-escaper
 
@@ -39,7 +42,7 @@ The texts are `LICENSES/MIT.txt` and `LICENSES/Apache-2.0.txt`.
 Changed from the `proc-macro2` copy, for ABSD: `src/lib.rs` gains
 `#![no_std]` and `mod num;` (four lines with their blank lines).
 `Cargo.toml` is written here so the crate resolves inside the staged
-standard-library workspace. Those ABSD changes are first-party Apache-2.0, as recorded in `provenance.toml`.
+standard-library workspace. The first-party changes use Apache-2.0.
 
 Build-only: `scripts/stage-library.sh` copies it into the staged library as
 `proc_macro`'s dependency.
@@ -51,7 +54,7 @@ and version of the crate it substitutes for and contains none of its source.
 Their manifests used to carry the substituted crate's licence string (`MIT OR
 Apache-2.0`, `MIT`), written with the stub and never an owner decision; the
 owner had the fields removed on 2026-10-10. `provenance.toml` lists both as
-first-party Apache-2.0.
+first-party under Apache-2.0.
 
 <!-- REUSE-IgnoreEnd -->
 
@@ -91,6 +94,16 @@ comparison no longer accepts an extra carriage return; `lexer.rs` keeps CR
 as a literal word byte rather than whitespace, including in delimiter headers.
 Terminal CR translation remains outside the parser. Other body escape
 interpretation stays in ABSD's evaluator; the grammar and AST remain conch's.
+
+The interactive shell opts into observing command-source backslash-newline
+offsets in `parse/mod.rs`. It uses the offsets to join physical lines
+before re-lexing, preserving literal single quotes, comments and the
+parser's own heredoc body handling. The parser's default AST is unchanged.
+
+The shell also opts into recording function declaration byte ranges and
+deferred heredoc bodies for isolated pipeline stages. It reparses each
+declaration before using it in a child. The parser adds this metadata without
+changing the command tree or token consumption.
 
 `shell-glob` contains glob 0.3.3 (MIT OR Apache-2.0), archive SHA256
 `0cc23270f6e1808e30a928bdc84dea0b9b4136a8bc82338574f23baf47bbd280`.

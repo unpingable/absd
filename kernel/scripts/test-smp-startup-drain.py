@@ -12,6 +12,7 @@ import re
 import shutil
 import json
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,6 +45,42 @@ def wait_body(name):
     return body.replace("unsafe { core::arch::x86_64::_rdtsc() }", "crate::clock::tsc()")
 
 
+def bkl_reacquire(work):
+    path = "src/kernel_lock.rs"
+    continuation = function(path, "wait_window")
+    reacquire = continuation.split("let progress = wait();", 1)[1].split(
+        "crate::smp_measure::tag(", 1
+    )[0]
+    bound = re.findall(r"(?m)^const DEVICE_REACQUIRE_BOUND_TSC: .*;$", (SOURCE / path).read_text())
+    checks = [function(path, name) for name in ("before_deadline", "check_deadline", "acquire")]
+    template = (ROOT / "scripts/fixtures/bkl-device-reacquire.rs").read_text()
+    refusal = function(path, "refuse_device_reacquire")
+    for instruction, effect in [
+        ('unsafe { asm!("cli", options(nomem, nostack)) };', "disable_interrupts();"),
+        ('unsafe { asm!("hlt", options(nomem, nostack)) };', "halt();"),
+    ]:
+        assert refusal.count(instruction) == 1
+        refusal = refusal.replace(instruction, effect)
+    source = (
+        template.replace("OWNER_LOCK_SOURCE", str(SOURCE / "src/owner_lock.rs"))
+        .replace("\nACQUIRE\n", "\n" + "\n".join([*bound, *checks]) + "\n")
+        .replace("\nREFUSAL\n", "\n" + refusal + "\n")
+        .replace("\nINNER\n", "\n" + function(path, "acquire_inner") + "\n")
+        .replace("    DEVICE_REACQUIRE\n", reacquire)
+        .replace("OWNER.load(", "OWNER.with(|lock| lock.load(")
+        .replace("Ordering::Relaxed), cpu", "Ordering::Relaxed)), cpu")
+        .replace("OWNER.try_acquire(cpu)", "OWNER.with(|lock| lock.try_acquire(cpu))")
+    )
+    fixture = work / "bkl-device-reacquire.rs"
+    binary = work / "bkl-device-reacquire"
+    fixture.write_text(source)
+    subprocess.run(
+        ["rustc", "--edition=2024", "--test", "-A", "dead_code", fixture, "-o", binary],
+        check=True, cwd=ROOT,
+    )
+    subprocess.run([binary], check=True, timeout=10)
+
+
 def main():
     global SOURCE
     parser = argparse.ArgumentParser(description=__doc__)
@@ -52,8 +89,15 @@ def main():
     parser.add_argument("--work", type=Path, help="retain actual source bindings and fixture outputs")
     args = parser.parse_args()
     SOURCE = args.source_root.resolve()
+    # Check the driver call sites as well as the extracted lock continuation.
+    subprocess.run([sys.executable, "-I", ROOT / "scripts/test-device-wait.py", SOURCE], check=True)
     template = (ROOT / "scripts/fixtures/smp-startup-drain.rs").read_text()
+    # Exercise entry up to the first resource effect, with the real handle table.
+    drain = function("src/sched.rs", "drain_process_resources")
+    first_effect = "crate::syscalls::fence_fsd_process(current);"
+    assert drain.count(first_effect) == 1
     replacements = {
+        "DRAIN_ENTRY": drain.split(first_effect)[0] + "None } }",
         "SINGLE_WAIT": wait_body("finish"),
         "MULTICORE_WAIT": wait_body("finish_multicore"),
         "WAKE_SLEEPERS": function("src/sched.rs", "wake_sleepers"),
@@ -89,6 +133,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="absd-startup-drain-") as temporary:
         work = args.work.resolve() if args.work else Path(temporary)
         if args.work: work.mkdir(parents=True, exist_ok=False)
+        bkl_reacquire(work)
         # Preserve production bytes while giving rustc the normal directory
         # module layout. This also works before process gained a submodule.
         binding = work / "process"
@@ -106,8 +151,8 @@ def main():
                         "-o", str(abi)], check=True, cwd=ROOT)
         subprocess.run(["rustc", "--edition=2024", "-C", "opt-level=1", "--cfg", 'feature="host-fixture"',
                         str(source), "--extern", "absd_abi=" + str(abi), "-o", str(binary)], check=True, cwd=ROOT)
-        cases = ["due", "single", "not-due", "retired", "stop-requested",
-                 "owned", "no-publish", "no-notify"]
+        cases = ["ordinary-bsp", "bound-bsp", "due", "single", "not-due", "retired", "stop-requested",
+                 "owned", "no-publish", "no-notify", "no-irq", "overflow-timeout"]
         for case in cases:
             subprocess.run([str(binary), case], check=True, timeout=15)
         wake = (ROOT / "scripts/fixtures/readable-ap-purge.rs").read_text()

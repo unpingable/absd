@@ -110,11 +110,21 @@ are the delta for confirmation before runtime implementation:
   installed QEMU 8.2 generic model has no msix property), masked vector,
   interrupt storm, late interrupt after retirement, the NEC second model,
   and post-shutdown MSI-X/configuration trace silence. Add a realistic
-  MSI+MSI-X coexistence parser fixture. The focused make target has at most
+  MSI+MSI-X coexistence parser fixture. (Later: that MSI-X-absent model
+  keeps an MSI capability and now runs on the MSI route of
+  NATIVE-USB-STAGE2.md; the refused, INTx-only negative is
+  `nec-usb-xhci,msi=off,msix=off`, and five `msi*` cases repeat the keyboard,
+  masked, storm, late and rounds cases on `nec-usb-xhci,msi=on,msix=off`.) The focused make target has at most
   thirteen boots with a 120-second outer deadline each; expected ordinary
   elapsed time below three minutes is to be measured in the guest slot.
-- DMA remains in static kernel-image pages excluded by frame-admission
-  issue #27. No frame allocation or per-workload DMA credit is introduced.
+- The initial DMA set remains in the kernel image. A confirmed enforced
+  stop permits rebuilding that set. After a device-reported stop the old
+  pages remain quarantined. A successor needs a fresh contiguous kernel
+  allocation below the identity-map ceiling for all controller, slot and
+  scratch pages. Allocation failure reports `dma-set-allocation-failed`
+  without consuming a reservation. The boot budget permits at most 32
+  successors needing fresh sets. Exhaustion reports
+  `dma-retained-budget-exhausted`. Reboot retires the retained allocations.
   Stage 2 requires its own authority/ABI admission for a named class consumer.
   Update the `pci.rs`, `xhci.rs` and gate-list contracts when runtime lands.
 
@@ -200,10 +210,15 @@ HCHalted, rechecks ownership, disables bus mastering with readback, and drains
 pending BSP interrupt handling before reporting stopped. Ordering must be tested both
 after success and after every initialization/transfer failure. If halt or
 interrupt quiescence cannot be established, report the uncertainty and keep
-all referenced static storage quarantined for the boot. A timeout, an IRQ
+all referenced DMA storage quarantined for the boot. A timeout, an IRQ
 count, or a bus-master write alone is not proof that old DMA/IRQ references
 are gone. Controller reset and ring reuse require the existing confirmed
 halt/reset conditions, with the interrupt route fenced as well.
+
+If a controller has a stop token but no registered bank, the kernel reports
+`XHCI CONTAIN STOP REFUSED reason=missing-bank pci=...` with the affected
+PCI function. It leaves the controller untouched and records an incomplete
+stop. A later successful stop on another controller cannot clear that failure.
 
 ## Replacement and state review
 
@@ -239,7 +254,13 @@ of the running generic controller's MSI-X table, unused-vector masks, IMAN,
 IMOD and PBA. Its table/PBA offsets are pinned to the QEMU 8.2 model, from
 [QEMU's device register definitions](https://github.com/qemu/qemu/blob/v8.2.2/hw/usb/hcd-xhci-pci.c).
 The storm fixture enters the actual gate/ISR with software interrupts; it
-does not claim a physical controller emitted those interrupts. The late
+does not claim a physical controller emitted those interrupts. It reads the
+route's fence from the device (MSI-X vector 0's mask bit, or for MSI
+interrupter 0's IMAN.IE) before the first entry, after 64 and after the
+65th, and prints `XHCI STORM FENCE transport=... before= budget= after=`;
+the oracle requires `armed armed fenced`, ahead of the drain record. The
+foreground stop masks and clears IMAN.IE on its own, so the fence is
+credited to the ISR only by these reads, which precede it. The late
 fixture queues a real No-op command and requires a pending LAPIC bit before
 retirement; its eventual delivery must increment the retired count.
 

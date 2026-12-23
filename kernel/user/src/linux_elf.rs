@@ -1,16 +1,21 @@
-//! Bounded ELF64 static-PIE parsing for the userspace Linux personality.
+//! Bounded ELF64 parsing for the userspace Linux personality.
 //!
-//! The file format and the mapping of loads to declared regions are
-//! `elf_image`'s, shared with other personalities. What is Linux here: a
-//! static PIE at `LOAD_BASE`, a non-executable `PT_GNU_STACK`, one
-//! `PT_DYNAMIC` with RELR relocations only, and the GNU notes.
+//! The existing static PIE admission requires a pinned build ID and RELR.
+//! A static ET_EXEC is loaded at its linked addresses in a low-base child.
+//! Both use the common declared-image ELF segment validation.
 
 use crate::elf_image::{self, ProgramHeader, slice, u32_at};
 pub use crate::elf_image::{FileContent, MAX_LOADS, MAX_PROGRAM_HEADERS};
-use absd_abi::declared_image::Region;
-use absd_abi::layout::{USER_IMAGE_MAX, USER_IMAGE_MIN};
+use absd_abi::declared_image::{MAX_REGIONS, Region};
+use absd_abi::layout::{LOW_REGION_MIN, USER_IMAGE_MAX, USER_IMAGE_MIN};
 
 pub const LOAD_BASE: u64 = USER_IMAGE_MIN;
+/// Leave space for stack, heap, anonymous memory and two guard regions.
+pub const MAX_EXEC_LOADS: usize = MAX_REGIONS - 5;
+pub type StaticExecImage = Image<MAX_EXEC_LOADS>;
+const PT_TLS: u32 = 7;
+const ELFOSABI_GNU: u8 = 3;
+
 pub const MAX_DYNAMIC_BYTES: u64 = 4096;
 pub const MAX_RELR_BYTES: u64 = 4096;
 
@@ -31,7 +36,7 @@ impl From<elf_image::Error> for Error {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Image {
+pub struct Image<const LOADS: usize = MAX_LOADS> {
     pub entry: u64,
     pub program_header: u64,
     pub program_header_entry: u64,
@@ -39,12 +44,12 @@ pub struct Image {
     pub image_end: u64,
     pub relr_address: u64,
     pub relr_bytes: u64,
-    pub regions: [Region; MAX_LOADS],
-    pub sources: [FileContent; MAX_LOADS],
+    pub regions: [Region; LOADS],
+    pub sources: [FileContent; LOADS],
     pub region_count: usize,
 }
 
-impl Image {
+impl<const LOADS: usize> Image<LOADS> {
     pub fn regions(&self) -> &[Region] {
         &self.regions[..self.region_count]
     }
@@ -261,10 +266,95 @@ pub fn parse(bytes: &[u8], expected_build_id: &[u8; 20]) -> Result<Image, Error>
     })
 }
 
+/// Parse an amd64 Linux static executable with no dynamic interpreter or
+/// relocation table. A normal libc bootstraps TLS from the mapped program
+/// headers; the supervisor does not relocate its template or initialize FS.
+pub fn parse_static_exec(bytes: &[u8]) -> Result<StaticExecImage, Error> {
+    let os_abi = match bytes.get(7).copied() {
+        Some(abi @ (0 | ELFOSABI_GNU)) => abi,
+        _ => return Err(Error::Malformed),
+    };
+    let mut tls = None;
+    let mut stack = false;
+    let layout = elf_image::layout_with_load_limit(
+        bytes,
+        elf_image::Expect {
+            elf_type: elf_image::ET_EXEC,
+            os_abi,
+        },
+        elf_image::Placement {
+            bias: 0,
+            min: LOW_REGION_MIN,
+            max: crate::linux_stack::FIXED_STACK_TOP
+                - crate::linux_stack::STACK_BYTES as u64
+                - 4096,
+        },
+        &mut |header| {
+            match header.kind {
+                elf_image::PT_INTERP | elf_image::PT_DYNAMIC => {
+                    return Err(elf_image::Error::Unsupported);
+                }
+                elf_image::PT_GNU_STACK => {
+                    if stack || header.flags != 6 || header.file_bytes != 0 {
+                        return Err(elf_image::Error::Unsupported);
+                    }
+                    stack = true;
+                }
+                PT_TLS if tls.replace(*header).is_some() => {
+                    return Err(elf_image::Error::Malformed);
+                }
+                _ => {}
+            }
+            Ok(())
+        },
+    )?;
+    if !stack {
+        return Err(Error::Unsupported);
+    }
+    if !layout.entry_is_executable() {
+        return Err(Error::Malformed);
+    }
+    if let Some(tls) = tls
+        && (!matches!(tls.flags, 4 | 6)
+            || tls.file_bytes > tls.memory_bytes
+            || tls.address < LOW_REGION_MIN
+            || tls
+                .address
+                .checked_add(tls.memory_bytes)
+                .is_none_or(|end| end > layout.image_end)
+            || tls.align > 1
+                && (!tls.align.is_power_of_two()
+                    || tls.offset % tls.align != tls.address % tls.align)
+            || tls.file_bytes != 0
+                && layout.file_offset(tls.address, tls.file_bytes)? != tls.offset)
+    {
+        return Err(Error::Malformed);
+    }
+    let program_header = layout
+        .mapped_address(
+            layout.headers_offset,
+            layout.header_count as u64 * elf_image::PROGRAM_HEADER_BYTES,
+        )
+        .ok_or(Error::Malformed)?;
+    Ok(Image {
+        entry: layout.entry()?,
+        program_header,
+        program_header_entry: elf_image::PROGRAM_HEADER_BYTES,
+        program_header_count: layout.header_count as u64,
+        image_end: layout.image_end,
+        relr_address: 0,
+        relr_bytes: 0,
+        regions: layout.regions,
+        sources: layout.sources,
+        region_count: layout.region_count,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use absd_abi::declared_image::Kind;
+    use absd_abi::layout::LOW_REGION_END;
     use std::vec;
     use std::vec::Vec;
 
@@ -313,6 +403,115 @@ mod tests {
         put64(bytes, at + 32, file_bytes);
         put64(bytes, at + 40, memory_bytes);
         put64(bytes, at + 48, align);
+    }
+
+    fn fixed() -> Vec<u8> {
+        let mut bytes = golden();
+        put16(&mut bytes, 16, elf_image::ET_EXEC);
+        bytes[7] = 3;
+        put64(&mut bytes, 24, 0x41bc79);
+        put16(&mut bytes, 56, 8);
+        for (index, &(offset, address, file_bytes, memory_bytes, align, flags)) in
+            LOADS.iter().enumerate()
+        {
+            program_header(
+                &mut bytes,
+                index,
+                1,
+                flags,
+                offset,
+                0x400000 + address,
+                file_bytes,
+                memory_bytes,
+                align,
+            );
+        }
+        // A fifth load uses the spare declared-image slots. The TLS BSS
+        // can overlap ordinary data after the copied TLS template.
+        program_header(&mut bytes, 4, 1, 6, 0, 0x600000, 0, 0x200000, 4096);
+        program_header(&mut bytes, 5, 7, 4, 0xfc250, 0x4fd250, 32, 64, 8);
+        program_header(&mut bytes, 6, elf_image::PT_GNU_STACK, 6, 0, 0, 0, 0, 16);
+        program_header(
+            &mut bytes, 7, 0x6474e552, 4, 0xfc250, 0x4fd250, 0x2db0, 0x2db0, 1,
+        );
+        bytes
+    }
+
+    #[test]
+    fn fixed_images_use_their_linked_addresses_and_declared_load_capacity() {
+        let image = parse_static_exec(&fixed()).unwrap();
+        assert_eq!(image.entry, 0x41bc79);
+        assert_eq!(image.program_header, 0x400040);
+        assert_eq!(image.program_header_count, 8);
+        assert_eq!(image.image_end, 0x800000);
+        assert_eq!((image.relr_address, image.relr_bytes), (0, 0));
+        assert_eq!(image.regions().len(), 5);
+        assert_eq!(image.regions()[4].start, 0x600000);
+        assert_eq!(image.sources()[4].bytes, 0);
+        let mut stack = vec![0; crate::linux_stack::STACK_BYTES];
+        let stack = crate::linux_stack::encode_static_exec(
+            &image,
+            &[],
+            &[],
+            b"/app",
+            &[42; 16],
+            stack.as_mut_slice().try_into().unwrap(),
+        )
+        .unwrap();
+        assert!(stack.stack_pointer < LOW_REGION_END);
+        assert!(stack.stack_pointer >= LOW_REGION_END - crate::linux_stack::STACK_BYTES as u64);
+    }
+
+    #[test]
+    fn fixed_images_refuse_invalid_tls_and_unsupported_headers() {
+        assert!(parse_static_exec(&fixed()).is_ok());
+        for (word, bad) in [(1, 0xfc258), (2, 0x900000), (4, 65), (5, 16), (6, 3)] {
+            let mut bytes = fixed();
+            put64(&mut bytes, 64 + 5 * 56 + 8 * word, bad);
+            assert!(parse_static_exec(&bytes).is_err(), "TLS word {word}");
+        }
+        for (index, kind, flags) in [
+            (5, elf_image::PT_INTERP, 4),
+            (5, elf_image::PT_DYNAMIC, 4),
+            (6, elf_image::PT_GNU_STACK, 7),
+            (7, 7, 4),
+        ] {
+            let mut bytes = fixed();
+            put32(&mut bytes, 64 + index * 56, kind);
+            put32(&mut bytes, 64 + index * 56 + 4, flags);
+            assert!(parse_static_exec(&bytes).is_err(), "header {index}");
+        }
+        let mut bytes = fixed();
+        put64(&mut bytes, 24, 0x400040);
+        assert!(
+            parse_static_exec(&bytes).is_err(),
+            "entry in non-executable load"
+        );
+        let mut bytes = fixed();
+        put64(&mut bytes, 64 + 4 * 56 + 16, LOW_REGION_END);
+        assert!(
+            parse_static_exec(&bytes).is_err(),
+            "load outside low region"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a retained Linux ET_EXEC supplied by ABSD_LINUX_EXEC_ELF"]
+    fn retained_static_exec() {
+        let file = std::env::var_os("ABSD_LINUX_EXEC_ELF").expect("Linux executable path");
+        let bytes = std::fs::read(file).expect("retained Linux executable");
+        let image = parse_static_exec(&bytes).expect("static Linux ELF admitted");
+        std::println!(
+            "entry={:#x} phdr={:#x} image_end={:#x} load_pages={}",
+            image.entry,
+            image.program_header,
+            image.image_end,
+            image
+                .regions()
+                .iter()
+                .map(|region| (region.end - region.start) / 4096)
+                .sum::<u64>(),
+        );
     }
 
     fn golden() -> Vec<u8> {

@@ -3,8 +3,6 @@
 //! method to its inherent method of the same name; each engine is held to
 //! those semantics by the same request-byte comparison in host tests.
 use super::{Endpoint, Error, Grant, Status};
-#[cfg(feature = "smoltcp")]
-use crate::{Link, Stack};
 
 pub trait Service {
     /// Reserves authority and resources only; no handshake until CONNECT.
@@ -24,45 +22,6 @@ pub trait Service {
 
 // Forwarding shims, always inlined so the reference build's call graph is
 // the one it had before the seam existed.
-#[cfg(feature = "smoltcp")]
-impl<L: Link> Service for Stack<L> {
-    #[inline(always)]
-    fn ipv6_stream_grant(&mut self, grant: Grant) -> Result<Endpoint, Error> {
-        Stack::ipv6_stream_grant(self, grant)
-    }
-    #[inline(always)]
-    fn ipv6_stream_connect(&mut self, endpoint: Endpoint) -> Result<Status, Error> {
-        Stack::ipv6_stream_connect(self, endpoint)
-    }
-    #[inline(always)]
-    fn ipv6_stream_status(&mut self, endpoint: Endpoint) -> Result<Status, Error> {
-        Stack::ipv6_stream_status(self, endpoint)
-    }
-    #[inline(always)]
-    fn ipv6_stream_write(&mut self, endpoint: Endpoint, bytes: &[u8]) -> Result<usize, Error> {
-        Stack::ipv6_stream_write(self, endpoint, bytes)
-    }
-    #[inline(always)]
-    fn ipv6_stream_read(&mut self, endpoint: Endpoint, bytes: &mut [u8]) -> Result<usize, Error> {
-        Stack::ipv6_stream_read(self, endpoint, bytes)
-    }
-    #[inline(always)]
-    fn ipv6_stream_shutdown_write(&mut self, endpoint: Endpoint) -> Result<(), Error> {
-        Stack::ipv6_stream_shutdown_write(self, endpoint)
-    }
-    #[inline(always)]
-    fn ipv6_stream_close(&mut self, endpoint: Endpoint) -> Result<(), Error> {
-        Stack::ipv6_stream_close(self, endpoint)
-    }
-    #[inline(always)]
-    fn ipv6_stream_abort(&mut self, endpoint: Endpoint) -> Result<(), Error> {
-        Stack::ipv6_stream_abort(self, endpoint)
-    }
-    #[inline(always)]
-    fn ipv6_stream_fence(&mut self) {
-        Stack::ipv6_stream_fence(self)
-    }
-}
 
 impl Endpoint {
     /// For a [`Service`] implementation only: its own engine instance, table

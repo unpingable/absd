@@ -11,8 +11,8 @@
 //!
 //! Requests name a service and the incarnation they mean (its boot-local
 //! generation, optionally its pid), so a stale request can never act on a
-//! replacement. Only logd can be stopped or started; the essential
-//! services (fsd, sshd) are refused and end only with the machine
+//! replacement. Local session zero can administer the SSH transport.
+//! The stable constructor and FSD end only with the machine
 //! (`shutdown`, `reboot`). A graceful stop closes logd's input (logd drains
 //! and exits); a forced stop kills the exact child. A graceful stop that has
 //! not ended by `GRACEFUL_TICKS` is escalated to a forced one. Every
@@ -57,9 +57,18 @@ pub const SERVICE_SSHD: u8 = 1;
 pub const SERVICE_FSD: u8 = 2;
 pub const SERVICE_LOGD: u8 = 3;
 
+/// The worker's service name in this build. This module also compiles
+/// alone for its host tests, so it states the name itself; the default
+/// build keeps the spelling existing consumers read (`absd_abi::program::
+/// WORKER_NAME` is the same selection for init and the kernel).
+#[cfg(not(feature = "no-ssh"))]
+pub const WORKER_NAME: &str = "sshd";
+#[cfg(feature = "no-ssh")]
+pub const WORKER_NAME: &str = "served";
+
 pub fn service_name(code: u8) -> Option<&'static str> {
     match code {
-        SERVICE_SSHD => Some("sshd"),
+        SERVICE_SSHD => Some(WORKER_NAME),
         SERVICE_FSD => Some("fsd"),
         SERVICE_LOGD => Some("logd"),
         _ => None,
@@ -177,6 +186,8 @@ pub enum Reason {
     RestartPending = 10,
     NoIncarnation = 11,
     NotPresent = 12,
+    LocalOnly = 13,
+    WindowFull = 14,
 }
 
 impl Reason {
@@ -194,6 +205,8 @@ impl Reason {
             10 => Self::RestartPending,
             11 => Self::NoIncarnation,
             12 => Self::NotPresent,
+            13 => Self::LocalOnly,
+            14 => Self::WindowFull,
             _ => return None,
         })
     }
@@ -211,6 +224,8 @@ impl Reason {
             Self::RestartPending => "restart_pending",
             Self::NoIncarnation => "no_incarnation",
             Self::NotPresent => "not_present",
+            Self::LocalOnly => "local_only",
+            Self::WindowFull => "restart_window_full",
         }
     }
 }
@@ -334,6 +349,14 @@ pub trait Host {
     fn now(&self) -> u64;
     fn logd(&self) -> Logd;
     fn essential_pid(&self, service: u8) -> Option<u64>;
+    fn ssh_status(&self, history: bool, out: &mut dyn Write) {
+        if !history {
+            let _ = writeln!(out, "service={WORKER_NAME} state=absent control=local");
+        }
+    }
+    fn ssh_change(&mut self, _r: &Request) -> Result<(), Reason> {
+        Err(Reason::NotPresent)
+    }
     fn crash_restarts(&self) -> u8;
     fn graceful(&mut self) -> Result<(), i64>;
     fn force(&mut self) -> Result<(), i64>;
@@ -557,7 +580,7 @@ impl fmt::Display for Event {
         )?;
         match self.kind {
             Kind::Requested => f.write_str("requested"),
-            Kind::Authorized => f.write_str("authorized via=sshd-session-channel"),
+            Kind::Authorized => write!(f, "authorized via={WORKER_NAME}-session-channel"),
             Kind::Refused(reason) => write!(f, "refused reason={}", reason.word()),
             Kind::Dispatched {
                 forced: false,
@@ -829,7 +852,7 @@ impl Controller {
         match request.service {
             SERVICE_LOGD if logd == Logd::NotPresent => return Refuse(Reason::NotPresent),
             SERVICE_LOGD => {}
-            SERVICE_SSHD | SERVICE_FSD => return Refuse(Reason::Essential),
+            SERVICE_FSD => return Refuse(Reason::Essential),
             _ => return Refuse(Reason::UnknownService),
         }
         if request.generation == 0 {
@@ -950,6 +973,31 @@ impl Controller {
         let named = (request.generation, request.pid);
         self.emit(host, key, named, Kind::Requested, None);
         let logd = host.logd();
+        if request.service == SERVICE_SSHD {
+            // Session zero is stamped exclusively by the local manager.
+            let result = if request.session != 0 {
+                Err(Reason::LocalOnly)
+            } else if request.generation == 0 {
+                Err(Reason::NoIncarnation)
+            } else {
+                host.ssh_change(request)
+            };
+            if let Err(reason) = result {
+                self.emit(host, key, named, Kind::Refused(reason), Some(reply));
+                return (Verdict::Refused, Some(reason));
+            }
+            self.emit(host, key, named, Kind::Authorized, None);
+            let kind = if request.action == Action::Start {
+                Kind::DispatchedStart
+            } else {
+                Kind::Dispatched {
+                    forced: request.action == Action::Kill,
+                    cause: Cause::Operator,
+                }
+            };
+            self.emit(host, key, named, kind, Some(reply));
+            return (Verdict::Dispatched, None);
+        }
         let decision = self.decide(request, logd);
         if !matches!(decision, Decision::Refuse(_)) {
             // Every check passed: the frame came on init's own service
@@ -1194,7 +1242,15 @@ impl Controller {
             return Verdict::Refused;
         }
         if request.action == Action::History {
-            for index in 0..HISTORY {
+            if request.service == SERVICE_SSHD {
+                host.ssh_status(true, reply);
+            }
+            let keep = if request.service == SERVICE_SSHD {
+                6
+            } else {
+                HISTORY
+            };
+            for index in HISTORY - keep..HISTORY {
                 let slot = (self.next + index) % HISTORY;
                 if let Some(event) = self.history[slot]
                     && event.service == request.service
@@ -1205,6 +1261,12 @@ impl Controller {
             return Verdict::Answered;
         }
         for service in [SERVICE_SSHD, SERVICE_FSD] {
+            if service == SERVICE_SSHD && !cfg!(feature = "no-ssh") {
+                if all || request.service == service {
+                    host.ssh_status(false, reply);
+                }
+                continue;
+            }
             if all || request.service == service {
                 let name = service_name(service).unwrap_or("unknown");
                 match host.essential_pid(service) {

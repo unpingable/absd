@@ -4,16 +4,26 @@
 #[allow(dead_code)] // ps also uses fields from the shared rows for JSON output.
 #[path = "../process_rows.rs"]
 mod process_rows;
+#[path = "../monitor/interactive.rs"]
+mod monitor;
 
-use absd_runtime::observation;
+use process_rows::{Row, Snapshot};
+use std::cmp::Reverse;
 use std::io::{self, Write};
 
-const USAGE: &str = "usage: top [-b] [-n COUNT] [-d SECONDS] [-o pid|handles | --memory]";
+const USAGE: &str = "usage: top [-b] [-n COUNT] [-d SECONDS] [-o cpu|pid|handles | --memory]";
+
+#[derive(PartialEq, Eq)]
+enum Sort {
+    Cpu,
+    Pid,
+    Handles,
+}
 
 struct Options {
     count: Option<u64>,
     delay: u64,
-    handles: bool,
+    sort: Sort,
     memory_only: bool,
 }
 
@@ -21,7 +31,7 @@ fn options(args: &[String]) -> Result<Options, String> {
     let mut result = Options {
         count: None,
         delay: 2,
-        handles: false,
+        sort: Sort::Cpu,
         memory_only: false,
     };
     let mut args = args.iter();
@@ -39,9 +49,10 @@ fn options(args: &[String]) -> Result<Options, String> {
         let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
         if flag == "-o" {
             sort_requested = true;
-            result.handles = match value.as_str() {
-                "pid" => false,
-                "handles" => true,
+            result.sort = match value.as_str() {
+                "cpu" => Sort::Cpu,
+                "pid" => Sort::Pid,
+                "handles" => Sort::Handles,
                 _ => return Err(format!("invalid sort order {value:?}")),
             };
         } else {
@@ -65,43 +76,50 @@ fn options(args: &[String]) -> Result<Options, String> {
     Ok(result)
 }
 
-fn read_processes(handles: bool) -> Result<Vec<process_rows::Row>, String> {
-    let capacity = observation::capacity()
-        .map_err(|code| format!("process capacity unavailable code={code}"))?;
-    let mut rows = Vec::new();
-    for slot in 0..capacity.processes {
-        if let Some(row) = process_rows::read_slot(slot as u64)? {
-            rows.push(row);
-        }
+/// Tenths of one logical CPU's capacity. Requires a comparable boot
+/// interval and the same incarnation, even if its slot or CPU changed.
+fn usage(snapshot: &Snapshot, previous: Option<&Snapshot>, row: &Row) -> Option<u64> {
+    let previous = previous?;
+    if snapshot.boot.is_none() || snapshot.boot != previous.boot || row.incarnation.is_none() {
+        return None;
     }
-    if handles {
-        rows.sort_unstable_by_key(|row| (std::cmp::Reverse(row.handles), row.pid));
-    } else {
-        rows.sort_unstable_by_key(|row| row.pid);
+    let elapsed = snapshot.tick.checked_sub(previous.tick)?;
+    let old = previous
+        .rows
+        .iter()
+        .find(|p| p.incarnation == row.incarnation)?;
+    let delta = row.cpu_ticks?.checked_sub(old.cpu_ticks?)?;
+    if delta > elapsed || elapsed == 0 {
+        return None;
     }
-    Ok(rows)
+    Some((u128::from(delta) * 1000 / u128::from(elapsed)) as u64)
 }
 
-fn snapshot(out: &mut impl Write, count: u64, options: &Options) -> Result<(), String> {
-    let started = absd_runtime::boot_millis() / 1000;
-    let rows = if options.memory_only {
+fn snapshot(
+    out: &mut impl Write,
+    count: u64,
+    options: &Options,
+    previous: Option<&Snapshot>,
+) -> Result<Option<Snapshot>, String> {
+    let processes = if options.memory_only {
         None
     } else {
-        Some(read_processes(options.handles)?)
+        Some(Snapshot::read(absd_runtime::diagnostics_handle())?)
     };
     let memory = absd_runtime::frame_stats();
     let mut write_snapshot = || -> io::Result<()> {
         if count > 1 {
             writeln!(out)?;
         }
-        if let Some(rows) = &rows {
+        if let Some(processes) = &processes {
             writeln!(
                 out,
-                "top: snapshot {count}, boot elapsed {started}s, {} observed process slots",
-                rows.len()
+                "top: snapshot {count}, {} observed processes",
+                processes.rows.len()
             )?;
+            writeln!(out, "{}", process_rows::load_line(processes.load_milli))?;
         } else {
-            writeln!(out, "top: snapshot {count}, boot elapsed {started}s")?;
+            writeln!(out, "top: snapshot {count}")?;
         }
         match &memory {
             Ok(frames) => writeln!(
@@ -109,28 +127,59 @@ fn snapshot(out: &mut impl Write, count: u64, options: &Options) -> Result<(), S
                 "allocator frames: {} free, {} allocated, {} bytes/frame",
                 frames.free_frames, frames.allocated_frames, frames.frame_bytes
             )?,
-            Err(code) => writeln!(out, "allocator frames: unknown (kernel refused: {code})")?,
+            Err(code) => writeln!(out, "allocator frames: n/a (kernel refused: {code})")?,
         }
-        if let Some(rows) = &rows {
-            writeln!(out, "  PID  PPID STATE     WAIT       HANDLES CPU IMAGE")?;
-            for row in rows {
-                writeln!(out, "{}", process_rows::human(row))?;
+        if let Some(processes) = &processes {
+            let mut rows: Vec<_> = processes
+                .rows
+                .iter()
+                .map(|row| (row, usage(processes, previous, row)))
+                .collect();
+            match options.sort {
+                Sort::Cpu => rows.sort_unstable_by_key(|(row, rate)| {
+                    (Reverse(*rate), Reverse(row.cpu_ticks), row.pid)
+                }),
+                Sort::Pid => rows.sort_unstable_by_key(|(row, _)| row.pid),
+                Sort::Handles => {
+                    rows.sort_unstable_by_key(|(row, _)| (Reverse(row.handles), row.pid))
+                }
+            }
+            writeln!(out, "{}  CPU%", process_rows::HEADER)?;
+            for (row, rate) in rows {
+                let cpu =
+                    rate.map_or_else(|| "n/a".into(), |n| format!("{}.{:01}", n / 10, n % 10));
+                let mut line = process_rows::human_accounted(row);
+                let end = line.find('\n').unwrap_or(line.len());
+                line.insert_str(end, &format!(" cpu_pct={cpu}"));
+                writeln!(out, "{line}")?;
+            }
+            for &row in &processes.obligations {
+                writeln!(out, "{}", process_rows::human_obligation(row))?;
             }
         }
         out.flush()
     };
     write_snapshot().map_err(|error| format!("standard output: {error}"))?;
-    memory
-        .map(|_| ())
-        .map_err(|code| format!("allocator snapshot unavailable code={code}"))
+    memory.map_err(|code| format!("allocator snapshot unavailable code={code}"))?;
+    Ok(processes)
 }
 
 fn main() {
     absd_runtime::link_anchor();
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        match monitor::execute(&args, true) {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("top: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
     if args == ["--help"] {
         println!(
-            "{USAGE}\nPrint repeated snapshots. CPU utilization and per-process memory are unavailable."
+            "{USAGE}\nInteractive by default on a terminal (q quits). Use -b for repeated snapshots. CPU% measures change between comparable samples."
         );
         return;
     }
@@ -139,11 +188,13 @@ fn main() {
         std::process::exit(2)
     });
     let mut stdout = io::stdout().lock();
+    let mut previous = None;
     for count in 1.. {
-        if let Err(error) = snapshot(&mut stdout, count, &options) {
-            eprintln!("top: {error}");
-            std::process::exit(1);
-        }
+        previous =
+            snapshot(&mut stdout, count, &options, previous.as_ref()).unwrap_or_else(|error| {
+                eprintln!("top: {error}");
+                std::process::exit(1);
+            });
         if options.count == Some(count) {
             break;
         }

@@ -1,5 +1,10 @@
 # Native TCP MTU advice and grant isolation fixture
 
+> Historical smoltcp experiment. Use platform revision
+> `b485456eecf54e082aac228af7ef05def2fc95ca` for the complete probe sources,
+> fixtures and commands below. Current [native TCP](NATIVE-NETSTACK-DIFFERENCES.md)
+> resends smaller segments on the same connection.
+
 This private, opt-in consumer exercises the existing experimental IPv4 stream
 v4 interface through actual `Client` and `Session` codecs over bounded local
 framed pipes. Its startup capability supplies the NIC. This establishes no

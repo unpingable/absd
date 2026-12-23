@@ -41,8 +41,11 @@ interval. It can detect writes below the stack that a touched-byte margin
 alone might miss. It is not an unmapped guard page and cannot prevent an
 out-of-bounds write before the check. An arbitrary jump beyond the canary,
 different probing behavior or later boot path needs separate qualification.
-Paint measures changed bytes, not an exact maximum RSP depth. Non-ACPI boots
-are not measured by this check. The boot stacks and task/AP stacks are
+Paint measures changed bytes, not an exact maximum RSP depth. Boots without ACPI reporting or portable storage discovery
+are not measured by this check. Portable installer and installed root scans
+check the paint after inventory. Their mutually exclusive, single-use disk
+array lives in static storage so the nested GPT survey and driver calls
+do not share stack space with two copies of the inventory. The boot stacks and task/AP stacks are
 different allocations.
 
 The smaller alternative was to change the ACPI parser to fill caller-provided

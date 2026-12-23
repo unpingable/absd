@@ -130,15 +130,16 @@ class ServedTarget(ssh_absd.AbsdTarget):
     if storage_fence == "none":
         storage_fence = None
 
-    def iso(self, step, worker, input_bytes=b"", options="", server="", release=False):
+    def iso(self, step, worker, input_bytes=b"", options="", server="", release=False, *, transport=None):
         if self.storage_fence and "served" in options.split():
             options += f" storage-fence={self.storage_fence}"
         input_path = self.work / f"input-{hashlib.sha256(input_bytes).hexdigest()}.bin"
         input_path.write_bytes(input_bytes)
+        selection = [] if transport is None else [f"SSH_TRANSPORT_ELF={transport}"]
         subprocess.run([*kernel_make(release=release), "--no-print-directory", "-C", str(self.kernel), "durable-iso",
                         f"DURABLE_STEP={step}", f"EXTERNAL_USER_ELF={worker}", f"EXTERNAL_INPUT={input_path}",
                         "EXTERNAL_READER_ELF=", "EXTERNAL_READER_INPUT=", f"DURABLE_OPTIONS={options}",
-                        f"FILE_SERVER_ELF={server}", f"NET_WAIT_TICKS={DEADLINE_TICKS}",
+                        f"FILE_SERVER_ELF={server}", *selection, f"NET_WAIT_TICKS={DEADLINE_TICKS}",
                         f"LOGD_ELF={self.root / 'absd-logd.elf' if server else ''}", "LOGD_FAULT=0"],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
         return self.kernel / "build" / "durable" / f"absd-durable-{step}.iso"
@@ -326,15 +327,16 @@ class ServedMatrix(sm.Matrix):
         self.mark(f"SERVED BOOT OK past_deadline_ticks={now - started - DEADLINE_TICKS}")
 
         # -- STOP RIGHT ----------------------------------------------------
-        refusal = re.compile(rb"stop refused runtime=-9 retired=-38 guessed=256/256\n")
+        refusal = b"stop refused runtime=-9 retired=-38 guessed=256/256\n"
         refused_before = len(re.findall(r"MACHINE REQUEST REFUSED pid=\d+ error=-9", t.serial()))
         rc, out, err = self.ssh("/bin/sshtest stop")
         self.check("an exec command cannot stop the machine (no machine handle: -9; retired stop: -38)",
-                   rc == 0 and refusal.fullmatch(out) is not None, f"rc={rc} {out!r} {err!r}")
-        rc, out, err = self.ssh(None, stdin=b"sshtest stop\nstatus\n")
-        shown = out.replace(PROMPT, b"")
-        self.check("a shell's child cannot stop the machine", rc == 0 and refusal.match(shown) is not None
-                   and shown.endswith(b"0\n"), f"rc={rc} {out!r} {err!r}")
+                   rc == 0 and out == refusal, f"rc={rc} {out!r} {err!r}")
+        # Interactive "status" also reports network state. Ask only for the exit code.
+        rc, out, err = self.ssh(None, stdin=b"sshtest stop\necho $?\n")
+        shown = PROMPT + refusal + PROMPT + b"0\n" + PROMPT
+        self.check("a shell's child cannot stop the machine", rc == 0 and out == shown,
+                   f"rc={rc} {out!r} {err!r}")
         serial = t.serial()
         refused = len(re.findall(r"MACHINE REQUEST REFUSED pid=\d+ error=-9", serial)) - refused_before
         self.check("the kernel logged every refused attempt, by PID", refused == 2 * (1 + 256), f"{refused}")
@@ -488,7 +490,7 @@ class ServedMatrix(sm.Matrix):
             for keys, screen in [
                 (b"shutdown +5\r", b"shutdown +5\r\n\x1b[?2004lusage: shutdown [-h|-p|-r now] | reboot (this sshd takes no other form)\r\n" + PTY_PROMPT),
                 (b"shutdown | cat\r", b"shutdown | cat\r\n\x1b[?2004labsd-sh: shutdown: cannot run in a pipeline\r\n" + PTY_PROMPT),
-                (b"status\r", b"status\r\n\x1b[?2004l2\r\n" + PTY_PROMPT),
+                (b"echo $?\r", b"echo $?\r\n\x1b[?2004l2\r\n" + PTY_PROMPT),
             ]:
                 term.type(keys)
                 steps.append(term.expect(screen, timeout=60) and term.between == b"")

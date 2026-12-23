@@ -33,6 +33,21 @@ fn reach(table: &SpaceTable, process: u8, cpu: u8) -> (bool, bool) {
 }
 
 #[test]
+fn highest_operator_cpu_must_acknowledge_before_completion() {
+    let mut table = SpaceTable::new();
+    let cpu = 7;
+    let change = request(TransitionKind::Protect, Protection::RX);
+    let sequence = table.begin(change, 1 << cpu, 0, 0).unwrap();
+    assert_eq!(table.finish(change), Some(Completion::Pending));
+    assert!(table.acknowledge(Ack {
+        root: ROOT,
+        sequence,
+        cpu
+    }));
+    assert_eq!(table.finish(change), Some(Completion::Complete));
+}
+
+#[test]
 fn two_writers_cannot_replace_each_others_transition_or_waiting_set() {
     let mut table = SpaceTable::new();
     begin(&mut table, TransitionKind::Protect, Protection::RW, 0, 0);

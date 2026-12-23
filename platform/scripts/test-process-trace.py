@@ -58,7 +58,7 @@ MUTANTS = (
      "    int64_t status = __absd_std_process_account_mode();",
      "    int64_t status = __absd_std_process_account_mode();"),
     # argv[0] is the runtime's to deliver (the path): passing the whole argv
-    # gives the shell its own path as $0's script (larry, outbox 2215).
+    # gives the shell its own path as $0's script (test host, outbox 2215).
     ("whole-argv",
      "    const char *const *arg = q->argv + 1;\n    size_t argc = q->argc - 1;",
      "    const char *const *arg = q->argv;\n    size_t argc = q->argc;"),

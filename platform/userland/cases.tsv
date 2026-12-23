@@ -117,6 +117,7 @@ cmp-eof	cmp	-	words.txt words-short.txt
 cmp-missing	cmp	-	words.txt missing.txt
 cmp-usage	cmp	-	words.txt
 ed-new	ed	ed-new.ed	
+ed-new-file	ed	ed-new-file.ed	hello.c
 ed-edit	ed	ed-edit.ed	lines.txt
 ed-global	ed	ed-global.ed	words.txt
 ed-undo	ed	ed-undo.ed	words.txt
@@ -138,8 +139,8 @@ find-prune	find	-	tree -name sub -prune -o -print
 find-not	find	-	tree ! -type d
 find-size	find	-	words.txt empty.txt -size 0
 find-files	find	-	words.txt dir
-find-exec	find	-	tree -exec cat {} ;
-find-ok	find	-	tree -ok cat {} ;
+find-exec	find	-	words.txt -exec cat {} ;
+find-ok	find	find-ok.y	words.txt -ok cat {} ;
 find-mtime	find	-	tree -mtime +1
 find-newer	find	-	tree -newer older.txt
 find-missing	find	-	missing.txt

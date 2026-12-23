@@ -1,0 +1,132 @@
+.Dd December 22, 2026
+.Dt MWM 1
+.Os ABSD
+.Sh NAME
+.Nm mwm
+.Nd run the native graphical shell, editor and task list
+.Sh SYNOPSIS
+.Cm graphical
+.Nm
+.Op Fl Fl check-recovery
+.Sh DESCRIPTION
+.Nm
+is the reference window manager for a managed local graphical session.
+Start it from the ordinary console with
+.Cm graphical mwm .
+It uses the existing graphical display and input lease and returns to the
+same console when the session ends.
+.Pp
+For a disposable session only, run
+.Cm graphical mwm --check-recovery
+and press F11 in the editor to terminate just that process.
+An editor scratch file may remain.
+Press F10 to interrupt scene composition and simulate a stalled manager.
+Release the keys and tap F9 at the recovery view to start a replacement
+scene manager. The terminal and editor processes, saved files and current
+buffers remain attached.
+If the replacement cannot start or compose its first scene, the session
+returns status 2.
+Press F12 to terminate the whole graphical session abruptly with status 70,
+including from the recovery view.
+F10, F11 and F12 are disposable-test shortcuts.
+F9 remains available whenever the recovery view appears, including an
+ordinary session.
+Unsaved session work can be lost. Check that the console returns and
+that a new session can start.
+.Pp
+The shell and task list start together. The editor opens on demand.
+.Bl -tag -width "operator"
+.It terminal
+Runs
+.Pa /bin/absd-sh
+with ordinary filesystem access and prompt editing.
+The shell displays the line as you type at its prompt.
+Press Ctrl-L to clear the display and redraw an unfinished command.
+Use Backspace to correct a character.
+Programs reading their own input control what they display.
+Commands, redirection, and file creation and reading work in this window.
+Type
+.Ic exit
+to close the shell.
+.It editor
+Press F2 to launch
+.Pa /bin/ed
+in
+.Pa /home/operator .
+Shell escapes are disabled.
+Type
+.Ic a
+to append text and end with a period on its own line.
+Use
+.Ic w note
+to write the buffer to a file named note and
+.Ic q
+at the editor command prompt to close.
+If the editor stops responding, focus it with F2 and press Ctrl-Alt-F11
+to force it to exit. Unsaved changes will be lost.
+Use Backspace to correct a character or Ctrl-U to clear the line.
+Clear and retype any line longer than 512 bytes.
+The window shows the most recent 8 KiB of transcript.
+.It operator
+Displays the boot clock and current focus and continues updating while the
+terminal runs.
+Press
+.Ic q
+while the operator has focus to end MWM and the shell.
+If the editor is open this brings it forward for saving and closing first.
+If it will not close, release q, then repeat F5 and q to discard its unsaved
+edits and end the session. The task list warns when the next q will discard edits.
+Typing in the editor or restarting the scene manager cancels that confirmation.
+.El
+.Ss Keyboard controls
+.Bl -tag -width "Ctrl+Alt+arrow"
+.It F2 / F3
+Launch, restore or focus the editor / shell respectively.
+.It F4
+Hide the focused client and show the task list.
+.It F5
+Show the task list and last exit or error.
+.It F6
+Cycle through visible clients including the operator.
+Printable input goes only to the focused application.
+.It F7
+Switch between floating windows (the default) and monocle mode.
+Monocle centers just the focused window at its original size.
+Press F6 to show the other client.
+Clients keep updating.
+Press F7 again to restore floating windows at their previous positions.
+.It F8
+Toggle the editor between two sizes within the display bounds.
+.It Ctrl+Alt+arrow
+In floating mode, move the focused window by 16 pixels.
+The window remains within the display.
+.El
+.Pp
+The terminal supports ordinary native-shell editing and prompt escape
+sequences with bounded input and output state.
+It is not a general VT100 emulator.
+Client exit leaves the other clients running.
+.Sh EXIT STATUS
+A voluntary return to the console has status 0.
+Confirmed display or input revocation has status 130.
+An operational failure has status 2.
+After returning to the console,
+.Cm why graphical
+reports the session's termination reason.
+.Sh LIMITATIONS
+Keyboard input uses US HID keys.
+Only the editor resizes.
+The launcher covers the editor and shell.
+F9 recovery replaces only the scene manager and preserves attached clients.
+Relaunch after whole-session loss starts a fresh session without the old buffers.
+QEMU operation does not establish physical display or input support.
+.Sh EXAMPLES
+.Bd -literal -offset indent
+graphical mwm
+why graphical
+.Ed
+.Sh SEE ALSO
+.Xr absd-sh 1 ,
+.Xr ed 1 ,
+.Xr local-console 7 ,
+.Xr why 1

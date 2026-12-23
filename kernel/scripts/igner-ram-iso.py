@@ -242,7 +242,7 @@ def main():
     parser.add_argument('--personalization-receipt', type=Path, required=True)
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--platform', type=platform_path, required=True)
-    parser.add_argument('--nic', default='01:00.0')
+    parser.add_argument('--nic', required=True)
     args = parser.parse_args()
     try:
         result = build(args.kernel, args.image, args.personalization_receipt, args.output_dir, args.platform, args.nic)

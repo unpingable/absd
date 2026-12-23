@@ -130,13 +130,22 @@ def check(root):
             elif lock.startswith("pins/native-app/"):
                 run(["python3", str(staged / "compat/native-markdown/prepare.py"), "--stage", str(work / "markdown")], work, env)
                 manifest = work / "markdown/absd/pulldown-cmark-0.13.4/Cargo.toml"
+            elif lock == "examples/linux-personality/Cargo.lock":
+                kernel = absd_inputs.source("KERNEL")
+                if not kernel:
+                    raise Refused("Linux personality: missing the paired ABSD_KERNEL_SOURCE")
+                destination = work / "linux-personality"
+                run(["sh", str(staged / "scripts/build-linux-personality.sh"),
+                     "--stage-only", str(kernel), str(destination)], work, env)
+                manifest = destination / "app/Cargo.toml"
             else:
                 manifest = staged / Path(lock).with_name("Cargo.toml")
                 if lock == "integration/Cargo.lock":
                     stage("ag")
                     stage("pulse-source")
-                if lock == "ssh/Cargo.lock":
-                    stage("ssh")
+                if lock in ("served-core/Cargo.lock", "served/Cargo.lock", "ssh/Cargo.lock"):
+                    # All three use ../tree. The served stage also stages SSH.
+                    stage("served")
                 if lock.startswith("tools/pulse-"):
                     stage("pulse-observe" if "frame-pressure" in lock else "pulse")
                 if lock in ("tools/nightshift-fixture/Cargo.lock", "fixtures/nightshift-pipeline/tools/request-builder/Cargo.lock"):

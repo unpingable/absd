@@ -63,6 +63,11 @@ impl<T> Slot<T> {
     pub fn is_empty(&self) -> bool {
         self.0.is_none()
     }
+    pub fn has_resource(&self, predicate: impl FnOnce(&T) -> bool) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|stage| predicate(&stage.resource))
+    }
     /// Checked mutation retains ownership on a mismatched peer token.
     pub fn get_mut(&mut self, token: u64) -> Result<&mut Stage<T>, Error> {
         self.0
@@ -138,6 +143,16 @@ impl<T> Stage<T> {
         copy(&mut self.resource)?;
         self.next = end;
         Ok(self)
+    }
+    /// Declared content uses its own per-region offset. The shared stage
+    /// still counts every copied byte against the total accepted at BEGIN.
+    pub fn load_next(
+        self,
+        bytes: usize,
+        copy: impl FnOnce(&mut T) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
+        let offset = self.next;
+        self.load(offset, bytes, copy)
     }
     /// Inspect reserve/commit readiness without taking or aborting ownership.
     pub fn is_complete(&self) -> bool {

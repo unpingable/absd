@@ -6,7 +6,7 @@
 pub struct Ipv4Config {
     pub mac: [u8; 6],
     pub address: [u8; 4],
-    /// 1..=30, as the reference `absd_net::Stack` accepts.
+    /// 1..=32, as the reference `absd_net::Stack` accepts.
     pub prefix_len: u8,
     pub gateway: Option<[u8; 4]>,
 }
@@ -60,17 +60,14 @@ impl Ipv4Config {
         if self.mac[0] & 1 != 0 || self.mac == [0; 6] {
             return Err(ConfigError::Mac);
         }
-        if !(1..=30).contains(&self.prefix_len) {
+        if !(1..=32).contains(&self.prefix_len) {
             return Err(ConfigError::Prefix);
         }
         if special(self.address) || self.network_or_broadcast(self.address) {
             return Err(ConfigError::Address);
         }
         if let Some(gateway) = self.gateway
-            && (special(gateway)
-                || gateway == self.address
-                || !self.on_link(gateway)
-                || self.network_or_broadcast(gateway))
+            && (special(gateway) || gateway == self.address || self.network_or_broadcast(gateway))
         {
             return Err(ConfigError::Gateway);
         }
@@ -87,6 +84,9 @@ impl Ipv4Config {
 
     /// The subnet's network or directed-broadcast address.
     pub fn network_or_broadcast(&self, address: [u8; 4]) -> bool {
+        if self.prefix_len >= 31 {
+            return false;
+        }
         let subnet = value(self.address) & self.mask();
         let address = value(address);
         address == subnet || address == subnet | !self.mask()
@@ -96,7 +96,9 @@ impl Ipv4Config {
     /// broadcast, or the subnet's directed broadcast.
     pub fn accepts(&self, destination: [u8; 4]) -> bool {
         let broadcast = value(self.address) & self.mask() | !self.mask();
-        destination == self.address || destination == [255; 4] || value(destination) == broadcast
+        destination == self.address
+            || destination == [255; 4]
+            || (self.prefix_len < 31 && value(destination) == broadcast)
     }
 
     /// A source address that could be a real peer's (RFC 1122 3.2.1.3):
@@ -118,7 +120,7 @@ impl Ipv4Config {
         {
             return Err(RouteError::Unroutable);
         }
-        if self.on_link(destination) {
+        if self.gateway == Some(destination) || self.on_link(destination) {
             return Ok(NextHop::OnLink(destination));
         }
         self.gateway

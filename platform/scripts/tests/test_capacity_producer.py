@@ -17,7 +17,7 @@ namespace = {'re': re}
 exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), 'exec'), namespace)
 producer_line = namespace['producer_line']
 MARKER = 'let heap_free_pages = absd_runtime::heap_free_pooled_pages();'
-PRODUCERS = {'SERVED': ('ssh/src/absd.rs', 'report_quiescent_capacity')}
+PRODUCERS = {'SERVED': ('served/src/absd.rs', 'report_quiescent_capacity')}
 
 
 def invoke(text, prefix):
@@ -40,7 +40,7 @@ class ProducerScope(unittest.TestCase):
                     self.assertEqual(served_capacity.parse(invoke(text + extra, prefix).rstrip('\n'))['heap_free_pages'], 123)
 
     def test_named_output_fields_can_move(self):
-        text = (ROOT / 'ssh/src/absd.rs').read_text()
+        text = (ROOT / 'served/src/absd.rs').read_text()
         changed = text.replace('SERVED CAPACITY boot={boot} ', 'SERVED CAPACITY ').replace(
             ' heap_free_pages={heap_free_pages}', ' heap_free_pages={heap_free_pages} boot={boot}')
         row = served_capacity.parse(invoke(changed, 'SERVED').rstrip('\n'))

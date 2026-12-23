@@ -19,6 +19,8 @@ here = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(here))
 import operator_image as oi
 import restricted_input as ri
+import operator_boot_binding as ob
+from test_p2_boot_binding import iso as iso_image
 
 
 MARKER = (b"ABSD-RESTRICTED-INPUT\0alpine-busybox-static-1.38.0-r8\0"
@@ -290,8 +292,11 @@ class RestrictedInputTest(unittest.TestCase):
             worker, fixture = root / "worker", root / "fixture.iso"
             kernel.mkdir()
             work.mkdir()
-            worker.write_bytes(b"worker")
-            fixture.write_bytes(b"unmarked L2 image")
+            # Pass 709c7c232's payload check so both cases reach L2 admission.
+            worker.write_bytes(b"\x7fELF fixture worker")
+            # A real step-0 ISO: kernel_iso checks its boot line first.
+            image = iso_image(b"\x7fELF unmarked L2 kernel", ob.durable_grub(ob.durable_boot_line(0, "")))
+            fixture.write_bytes(image)
             (kernel / "Makefile").write_text(
                 "durable-iso:\n"
                 "\t@mkdir -p build/durable\n"
@@ -300,7 +305,7 @@ class RestrictedInputTest(unittest.TestCase):
             with mock.patch.dict(os.environ, env):
                 with self.assertRaisesRegex(ri.Refused, "missing restricted-input marker"):
                     oi.kernel_iso(kernel, 0, worker, work=work)
-                fixture.write_bytes(ri.carry_marker(gzip.compress(BUSYBOX_NOTE)))
+                fixture.write_bytes(ri.carry_marker(image))
                 built = oi.kernel_iso(kernel, 0, worker, work=work)
                 ri.require_l2_path(built)
 

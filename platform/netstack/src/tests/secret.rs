@@ -5,7 +5,7 @@
 use std::vec::Vec;
 
 use super::link::*;
-use super::support::{OUR_IP, OUR_MAC, PEER_IP};
+use super::common::{OUR_IP, OUR_MAC, PEER_IP};
 use crate::adapter::{Config, NativeStack};
 use crate::tcp::{Out, Table};
 use crate::{ConfigError, Limits, Secret};

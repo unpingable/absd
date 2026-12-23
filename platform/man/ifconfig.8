@@ -60,6 +60,14 @@ for supported desired configuration changes; this command has no mutation
 path and grants no device or configuration administration authority.
 .Fl Fl help
 prints usage without acquiring observations.
+.Sh DEVICE EFFECTS
+The live interface query can affect device state.
+Intel status queries sample carrier without enabling reception.
+A link indication alone does not establish packet delivery.
+Intel controllers accumulate hardware
+missed-packet counts on read. A query may also account for completed
+transmissions or finish fault containment. When investigating startup,
+exercise the workload before querying if the order matters.
 .Sh EXIT STATUS
 .Bl -tag -width Ds
 .It 0

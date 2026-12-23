@@ -1,9 +1,7 @@
 #![feature(restricted_std)]
 //! Opt-in fixture owner; a private ICMP stack delegates one ping-once pipe.
-use absd_net::{
-    Config, NicLink,
-    echo::{self, Channel, KernelPipe, Owner},
-};
+use absd_net::{Config, NicLink};
+use absd_netstack::echo::{self, Channel, KernelPipe, Owner};
 use absd_runtime::{
     RIGHT_READ, RIGHT_WRITE,
     process::{SPAWN_NO_SPAWN, spawn_image_raw},

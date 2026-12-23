@@ -11,9 +11,13 @@ pub struct Wire {
     pub now_ms: u64,
     pub link_up: bool,
     pub disabled: bool,
+    pub disable_on_receive: bool,
     pub refuse_read: bool,
+    pub rx_missed: u64,
+    pub miss_on_send: bool,
     /// Sends fail (an I/O error) while the link still reads as up.
     pub refuse_send: bool,
+    pub refuse_ethertype: Option<u16>,
     /// Every send from side 0 is copied here (a capture tap).
     pub captured: Vec<Vec<u8>>,
     pub pauses: u64,
@@ -34,8 +38,12 @@ pub fn wire() -> Rc<RefCell<Wire>> {
         now_ms: 1,
         link_up: true,
         disabled: false,
+        disable_on_receive: false,
         refuse_read: false,
+        rx_missed: 0,
+        miss_on_send: false,
         refuse_send: false,
+        refuse_ethertype: None,
         captured: Vec::new(),
         pauses: 0,
         backend: absd_net::NicBackend::E1000,
@@ -64,11 +72,16 @@ impl absd_net::Link for End {
             return Err(-22);
         }
         let mut wire = self.wire.borrow_mut();
-        if wire.disabled || wire.refuse_send {
+        if wire.disabled || wire.refuse_send
+            || wire.refuse_ethertype == Some(u16::from_be_bytes([frame[12], frame[13]]))
+        {
             return Err(-5);
         }
         if !wire.link_up {
             return Err(absd_net::NIC_NO_CARRIER);
+        }
+        if wire.miss_on_send {
+            wire.rx_missed += 1;
         }
         if self.side == 0 {
             wire.captured.push(frame.to_vec());
@@ -83,6 +96,9 @@ impl absd_net::Link for End {
         _timeout_ms: u64,
     ) -> Result<Option<usize>, i64> {
         let mut wire = self.wire.borrow_mut();
+        if wire.disable_on_receive {
+            wire.disabled = true;
+        }
         if wire.disabled {
             return Err(-5);
         }
@@ -107,7 +123,7 @@ impl absd_net::Link for End {
         (!wire.refuse_read).then_some(absd_net::LinkReading {
             link_up: wire.link_up,
             disabled: wire.disabled,
-            rx_missed: 0,
+            rx_missed: wire.rx_missed,
         })
     }
 }

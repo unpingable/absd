@@ -10,7 +10,9 @@ use absd_abi::foreign::{ForeignReplyV2, ForeignRequestV2};
 use absd_abi::layout::{USER_IMAGE_MIN, USER_REGION_BASE, USER_STACK_TOP};
 use absd_user::linux_elf::{LOAD_BASE, MAX_LOADS};
 use absd_user::linux_stack::STACK_BYTES;
-use absd_user::{Error, MultiStart, Outcome, declared, frame_stats, wait_timeout};
+use absd_user::{
+    Error, MultiStart, Outcome, declared, frame_stats, time, timeout_before, wait_timeout,
+};
 
 absd_user::multi_entry!(main);
 
@@ -170,9 +172,10 @@ fn spawn_supervised(
     wait_timeout(Some(child), TICKS).map_err(|_| Error::Unknown(6))
 }
 
-fn next_v2(child: absd_user::Child) -> Result<ForeignRequestV2, Error> {
+fn next_v2(child: absd_user::Child, deadline: u64) -> Result<ForeignRequestV2, Error> {
     let mut request = ForeignRequestV2::new(1, 1, 1, 0, [0; 6]);
     for _ in 0..10_000 {
+        timeout_before(deadline)?;
         match absd_user::linux::read_v2(child.raw(), &mut request) {
             Ok(()) => return Ok(request),
             Err(Error::Again) => absd_user::yield_now(),
@@ -203,15 +206,17 @@ fn spawn_supervised_tp(
     )?;
     load_content(token, SUPERVISED_TP_IMAGE, image, encoded, stack)?;
     let child = declared::commit(token)?;
+    let _guard = absd_user::child_guard::ChildGuard::with_cleanup(child, 1_000);
+    let deadline = time().saturating_add(TICKS + 1);
     let mut thread_pointer = LOAD_BASE + 0x2000;
     loop {
-        let request = match next_v2(child) {
+        let request = match next_v2(child, deadline) {
             Ok(request) => request,
-            Err(Error::Timeout) => return wait_timeout(Some(child), TICKS),
+            Err(Error::Timeout) => return wait_timeout(Some(child), timeout_before(deadline)?),
             Err(_) => return Err(Error::Unknown(10)),
         };
         if request.number == 60 {
-            return wait_timeout(Some(child), TICKS);
+            return wait_timeout(Some(child), timeout_before(deadline)?);
         }
         if request.number != 70 {
             return Err(Error::Unknown(request.number as i64));
@@ -233,6 +238,7 @@ fn spawn_supervised_tp(
             _ => return Err(Error::Invalid),
         };
         let reply = ForeignReplyV2::for_request(&request, result);
+        timeout_before(deadline)?;
         absd_user::linux::reply_v2(child.raw(), &reply).map_err(|_| Error::Unknown(12))?;
         if absd_user::linux::reply_v2(child.raw(), &reply) != Err(Error::Stale) {
             return Err(Error::Unknown(13));
@@ -270,6 +276,8 @@ fn spawn_memory(
     )?;
     load_content(token, image_bytes, image, encoded, stack)?;
     let child = declared::commit(token)?;
+    let _guard = absd_user::child_guard::ChildGuard::with_cleanup(child, 1_000);
+    let deadline = time().saturating_add(TICKS + 1);
     if mode != 3 && absd_user::duplicate(child.raw(), RIGHT_SUPERVISE_REGIONS) != Err(Error::Rights)
     {
         return Err(Error::Invalid);
@@ -291,9 +299,9 @@ fn spawn_memory(
         )
     };
     loop {
-        let request = match next_v2(child) {
+        let request = match next_v2(child, deadline) {
             Ok(request) => request,
-            Err(Error::Timeout) => return wait_timeout(Some(child), TICKS),
+            Err(Error::Timeout) => return wait_timeout(Some(child), timeout_before(deadline)?),
             Err(error) => return Err(error),
         };
         if mode != 3 && request.request_id == 1 {
@@ -309,7 +317,7 @@ fn spawn_memory(
             }
         }
         if request.number == 60 {
-            return wait_timeout(Some(child), TICKS);
+            return wait_timeout(Some(child), timeout_before(deadline)?);
         }
         if mode == 3 && request.number == 12 && request.args[0] != 0 {
             let denied = mutation(&request, REGION_MUTATION_BACK, 5, current_break, 2);
@@ -317,7 +325,7 @@ fn spawn_memory(
                 return Err(Error::Invalid);
             }
             absd_user::kill(child)?;
-            return wait_timeout(Some(child), TICKS);
+            return wait_timeout(Some(child), timeout_before(deadline)?);
         }
         let result = match request.number {
             12 if request.args[0] == 0 => current_break,
@@ -407,8 +415,9 @@ fn spawn_memory(
             || request.number == 9 && request.args[0] == initial_break && request.args[2] == 0;
         if mode == 1 && backed || mode == 2 && released {
             absd_user::kill(child)?;
-            return wait_timeout(Some(child), TICKS);
+            return wait_timeout(Some(child), timeout_before(deadline)?);
         }
+        timeout_before(deadline)?;
         absd_user::linux::reply_v2(child.raw(), &ForeignReplyV2::for_request(&request, result))?;
     }
 }

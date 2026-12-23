@@ -10,15 +10,9 @@ use smoltcp::wire::{
     Ipv4Repr, TcpPacket, TcpRepr, TcpSeqNumber, UdpPacket, UdpRepr,
 };
 
+pub use super::common::*;
 use crate::{Engine, Ipv4Config, Limits};
 
-pub const OUR_MAC: [u8; 6] = [2, 0, 0, 0, 0, 2];
-pub const PEER_MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
-pub const GATEWAY_MAC: [u8; 6] = [2, 0, 0, 0, 0, 0xfe];
-pub const OUR_IP: [u8; 4] = [198, 51, 100, 2];
-pub const PEER_IP: [u8; 4] = [198, 51, 100, 1];
-pub const GATEWAY_IP: [u8; 4] = [198, 51, 100, 254];
-pub const REMOTE_IP: [u8; 4] = [203, 0, 113, 7];
 
 pub fn config() -> Ipv4Config {
     Ipv4Config {
@@ -30,14 +24,20 @@ pub fn config() -> Ipv4Config {
 }
 
 pub fn engine() -> Engine {
-    Engine::new(config(), Limits::standard(), crate::Secret::from_test_seed(0x1234_5678), 0).unwrap()
+    Engine::new(
+        config(),
+        Limits::standard(),
+        crate::Secret::from_test_seed(0x1234_5678),
+        0,
+    )
+    .unwrap()
 }
 
-fn caps() -> ChecksumCapabilities {
+pub(crate) fn caps() -> ChecksumCapabilities {
     ChecksumCapabilities::default()
 }
 
-fn ethernet(frame: &mut [u8], destination: [u8; 6], source: [u8; 6], protocol: EthernetProtocol) {
+pub(crate) fn ethernet(frame: &mut [u8], destination: [u8; 6], source: [u8; 6], protocol: EthernetProtocol) {
     EthernetRepr {
         src_addr: EthernetAddress(source),
         dst_addr: EthernetAddress(destination),
@@ -196,17 +196,6 @@ pub fn icmp_error(
     frame
 }
 
-/// Recomputes the IPv4 header checksum after a deliberate mutation (over
-/// as much of the claimed header as the frame holds).
-pub fn fix_ip(frame: &mut [u8]) {
-    let header = (usize::from(frame[14] & 0x0f) * 4)
-        .max(20)
-        .min(frame.len() - 14);
-    frame[24..26].fill(0);
-    let check = crate::wire::checksum(&frame[14..14 + header]);
-    frame[24..26].copy_from_slice(&check.to_be_bytes());
-}
-
 /// (source, destination, source port, destination port, payload).
 pub type Datagram = ([u8; 4], [u8; 4], u16, u16, Vec<u8>);
 
@@ -254,24 +243,6 @@ pub fn resolved_engine() -> Engine {
     engine
 }
 
-/// Small deterministic generator for property tests (xorshift64*).
-pub struct Rng(pub u64);
-
-impl Rng {
-    pub fn next(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.0 = x;
-        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
-    }
-
-    pub fn below(&mut self, n: usize) -> usize {
-        (self.next() % n as u64) as usize
-    }
-}
-
 /// One TCP segment as smoltcp reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Seen {
@@ -286,6 +257,7 @@ pub struct Seen {
     pub rst: bool,
     pub window: u16,
     pub mss: Option<u16>,
+    pub window_scale: Option<u8>,
     pub payload: Vec<u8>,
 }
 
@@ -316,6 +288,7 @@ pub fn smoltcp_tcp(frame: &[u8]) -> Option<Seen> {
         rst: tcp.rst(),
         window: header.window_len,
         mss: header.max_seg_size,
+        window_scale: header.window_scale,
         payload: header.payload.to_vec(),
     })
 }
@@ -341,13 +314,38 @@ pub fn tcp_frame(
     mss: Option<u16>,
     payload: &[u8],
 ) -> Vec<u8> {
+    tcp_frame_to(
+        OUR_IP,
+        source_port,
+        destination_port,
+        seq,
+        ack,
+        flags,
+        window,
+        mss,
+        payload,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn tcp_frame_to(
+    destination: [u8; 4],
+    source_port: u16,
+    destination_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    mss: Option<u16>,
+    payload: &[u8],
+) -> Vec<u8> {
     let options = if mss.is_some() { 4 } else { 0 };
     let tcp_len = 20 + options + payload.len();
     let mut frame = vec![0; 14 + 20 + tcp_len];
     ethernet(&mut frame, OUR_MAC, PEER_MAC, EthernetProtocol::Ipv4);
     Ipv4Repr {
         src_addr: Ipv4Address::from(PEER_IP),
-        dst_addr: Ipv4Address::from(OUR_IP),
+        dst_addr: Ipv4Address::from(destination),
         next_header: IpProtocol::Tcp,
         payload_len: tcp_len,
         hop_limit: 64,
@@ -375,7 +373,7 @@ pub fn tcp_frame(
     tcp.payload_mut().copy_from_slice(payload);
     tcp.fill_checksum(
         &IpAddress::Ipv4(Ipv4Address::from(PEER_IP)),
-        &IpAddress::Ipv4(Ipv4Address::from(OUR_IP)),
+        &IpAddress::Ipv4(Ipv4Address::from(destination)),
     );
     frame
 }
@@ -399,14 +397,22 @@ pub fn drain_tcp(engine: &mut Engine) -> Vec<Seen> {
         for frame in frames {
             if frame.len() >= 42 && frame[12..14] == [8, 6] {
                 let target = [frame[38], frame[39], frame[40], frame[41]];
-                let mac = if target == PEER_IP { PEER_MAC } else { GATEWAY_MAC };
+                let mac = if target == PEER_IP {
+                    PEER_MAC
+                } else {
+                    GATEWAY_MAC
+                };
                 let now = engine.now_ms();
                 engine.ingress(&arp_reply(mac, target), now);
                 continue;
             }
             if frame.len() > 34 && frame[23] == 1 && ICMP_ALLOWED.with(|a| a.get()) {
                 let ip = Ipv4Packet::new_checked(&frame[14..]).expect("ipv4");
-                assert!(Icmpv4Packet::new_checked(ip.payload()).expect("icmp").verify_checksum());
+                assert!(
+                    Icmpv4Packet::new_checked(ip.payload())
+                        .expect("icmp")
+                        .verify_checksum()
+                );
                 continue;
             }
             seen.push(smoltcp_tcp(&frame).unwrap_or_else(|| panic!("not TCP: {frame:02x?}")));

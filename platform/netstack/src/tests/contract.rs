@@ -455,3 +455,111 @@ fn wait_never_spins_on_a_failed_link() {
     assert_eq!(wire.borrow().now_ms, before + 10);
     assert_eq!(stack.stats().link_errors, 1);
 }
+
+#[test]
+fn receive_failure_retires_before_return_and_reports_once() {
+    for wait in [false, true] {
+        let w = wire();
+        let mut stack = native(&w, 24, None);
+        let grant = Grant { local_port: 7002, peer: PEER };
+        let endpoint = stack.datagram_bind(grant).unwrap();
+        w.borrow_mut().disable_on_receive = true;
+        if wait {
+            stack.wait(10);
+        } else {
+            stack.poll();
+        }
+        assert_eq!(stack.endpoint_count(), 0, "wait={wait}");
+        w.borrow_mut().disabled = false;
+        w.borrow_mut().disable_on_receive = false;
+        assert_eq!(stack.datagram_send(endpoint, PEER, b"x"), Err(d::Error::DeviceFailed));
+        assert_eq!(stack.datagram_send(endpoint, PEER, b"x"), Err(d::Error::Stale));
+        let fresh = stack.datagram_bind(grant).unwrap();
+        stack.datagram_send(fresh, PEER, b"ok").unwrap();
+    }
+}
+
+#[test]
+fn unresolved_neighbor_pressure_is_retryable_without_admission() {
+    let w = wire();
+    let mut stack = native(&w, 24, None);
+    let bind = |port| Grant { local_port: port, peer: PEER };
+    let other = stack.datagram_bind(bind(7002)).unwrap();
+    let client = stack.datagram_bind(bind(7003)).unwrap();
+    for _ in 0..crate::Limits::standard().arp_queue_per_entry {
+        stack.datagram_send(other, PEER, b"busy").unwrap();
+    }
+    let before = stack.counters().udp_sent;
+    assert_eq!(stack.datagram_send(client, PEER, b"query"), Err(d::Error::Again));
+    assert_eq!(stack.counters().udp_sent, before);
+    stack.datagram_close(other).unwrap();
+    stack.datagram_send(client, PEER, b"query").unwrap();
+    assert_eq!(stack.counters().udp_sent, before + 1);
+    assert_eq!(stack.engine().arp_queued(), 1);
+}
+
+#[test]
+fn paired_dns_requires_identical_peers_and_rolls_back_half_a_grant() {
+    use absd_net::{dns::tcp::Session as Pair, stream as s, stream::channel::Handler};
+
+    fn check<S: Service + s::Service>(stack: &mut S) {
+        let udp = Grant { local_port: 7002, peer: PEER };
+        let mut tcp = s::Grant {
+            local_port: 7002,
+            peer: PEER,
+            connect_timeout_ms: 1000,
+            lifetime_ms: 2000,
+        };
+        tcp.peer.port += 1;
+        assert!(matches!(Pair::grant(stack, udp, tcp), Err(s::Error::Denied)));
+        tcp.peer = PEER;
+        let busy = stack.stream_grant(tcp).unwrap();
+        assert!(matches!(Pair::grant(stack, udp, tcp), Err(s::Error::InUse)));
+        let retry = stack.datagram_bind(udp).unwrap();
+        stack.datagram_close(retry).unwrap();
+        stack.stream_abort(busy).unwrap();
+        let mut first = Pair::grant(stack, udp, tcp).unwrap();
+        first.revoke(stack);
+        let mut next = Pair::grant(stack, udp, tcp).unwrap();
+        first.revoke(stack);
+        assert_eq!(stack.datagram_bind(udp).err(), Some(d::Error::InUse));
+        assert_eq!(stack.stream_grant(tcp).err(), Some(s::Error::InUse));
+        next.revoke(stack);
+    }
+
+    check(&mut native(&wire(), 24, None));
+    check(&mut reference(&wire(), 24, None));
+}
+
+#[test]
+fn matched_mtu_then_payload_limit_and_expiry_on_both_engines() {
+    fn check(stack: &mut impl Driven, wire: &Rc<RefCell<Wire>>) {
+        let grant = stack.datagram_bind(Grant { local_port: 7002, peer: PEER }).unwrap();
+        stack.datagram_send(grant, PEER, &[0; 1000]).unwrap();
+        stack.drive();
+        echo_peer(wire);
+        stack.drive();
+        let sent = wire.borrow_mut().queues[1].pop_back().unwrap();
+        assert_eq!(sent.len(), 1042);
+        wire.borrow_mut().queues[0].push_back(icmp_error(
+            PEER_IP, PEER_MAC, 3, 4, [0, 0, 2, 64], &sent[14..42],
+        ));
+        stack.drive();
+        assert_eq!(stack.datagram_receive(grant, &mut [0; 8]),
+            Err(d::Error::Icmp(absd_net::icmp::Error::FragmentationNeeded { mtu: 576 })));
+        let expires = wire.borrow().now_ms + absd_net::icmp::CEILING_MS;
+        wire.borrow_mut().now_ms = expires - 1;
+        assert_eq!(stack.datagram_send(grant, PEER, &[0; 549]),
+            Err(d::Error::PathMtu { maximum: 548 }));
+        stack.drive();
+        assert!(wire.borrow().queues[1].is_empty());
+        stack.datagram_send(grant, PEER, &[0; 548]).unwrap();
+        stack.drive();
+        wire.borrow_mut().now_ms = expires;
+        stack.datagram_send(grant, PEER, &[0; 549]).unwrap();
+    }
+    let a = wire();
+    check(&mut reference(&a, 24, None), &a);
+    let b = wire();
+    check(&mut native(&b, 24, None), &b);
+}

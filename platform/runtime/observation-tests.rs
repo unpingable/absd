@@ -9,6 +9,25 @@ fn peak_golden() -> [u8; 256] {
     core::array::from_fn(|i| u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).unwrap())
 }
 unsafe fn syscall3(number: u64, handle: u64, address: u64, query: u64) -> i64 {
+    if number == 0x7fc8 {
+        return ACCOUNTING.with(|fixture| {
+            let fixture = fixture.borrow();
+            let (expected_handle, request, response) = fixture.as_ref().unwrap();
+            assert_eq!(handle, *expected_handle);
+            assert!(query >= response.len() as u64);
+            // The runtime owns this output span and encoded a complete request.
+            let actual = unsafe { std::slice::from_raw_parts(address as *const u8, 32) };
+            assert_eq!(actual, request);
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    response.as_ptr(),
+                    address as *mut u8,
+                    response.len(),
+                )
+            };
+            response.len() as i64
+        });
+    }
     assert_eq!((number, handle), (0x7fc1, 0));
     LAST_QUERY.store(query, std::sync::atomic::Ordering::Relaxed);
     let result = RESULT.load(std::sync::atomic::Ordering::Relaxed);
@@ -103,4 +122,222 @@ fn display_label_negotiation_latches_an_older_kernels_refusal() {
     assert!(negotiate(&new, || panic!("asked again after support")));
     // The older V1 construct probe value is not the label capability.
     assert!(!negotiate(&AtomicU8::new(0), || 0x535047330001));
+}
+
+type AccountingExchange = (u64, [u8; 32], Vec<u8>);
+
+thread_local! {
+    static ACCOUNTING: std::cell::RefCell<Option<AccountingExchange>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+const BOOT: [u8; 16] = [0x19; 16];
+
+fn wire<const N: usize>(words: &[(usize, u64)]) -> [u8; N] {
+    let mut out = [0; N];
+    for &(index, value) in words {
+        out[index * 8..index * 8 + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    out
+}
+
+fn accounting<const N: usize>(version: u64, incarnation: u64, rows: &[[u8; N]]) {
+    let mut request = wire(&[(0, version), (1, incarnation)]);
+    request[16..].copy_from_slice(&BOOT);
+    let mut header = wire::<N>(&[
+        (0, version),
+        (1, 6),
+        (3, rows.len() as u64),
+        (4, 1),
+        (5, 4096),
+        (13, incarnation),
+    ]);
+    header[64..80].copy_from_slice(&BOOT);
+    let mut response = header.to_vec();
+    response.extend(rows.iter().flatten());
+    ACCOUNTING.with(|fixture| *fixture.borrow_mut() = Some((0, request, response)));
+}
+
+fn key() -> observation::item::ItemKey {
+    use observation::{Incarnation, item::*};
+    ItemKey {
+        incarnation: Incarnation {
+            boot: BOOT,
+            number: 13,
+        },
+        kind: ItemKind::Process,
+    }
+}
+
+#[test]
+fn v3_item_selection_rejects_pid_keyed_and_successor_evidence() {
+    use observation::item::*;
+    let expected = key();
+    let other = ItemKey {
+        incarnation: observation::Incarnation {
+            number: 14,
+            ..expected.incarnation
+        },
+        ..expected
+    };
+    assert!(
+        !expected.accepts_evidence(None),
+        "PID-keyed evidence attached"
+    );
+    assert!(
+        !expected.accepts_evidence(Some(other)),
+        "successor evidence attached"
+    );
+    assert!(expected.accepts_evidence(Some(expected)));
+    let mut scratch = [[0; observation::ACCOUNTING_V3_BYTES]; 2];
+    let mut wrong = wire::<{ observation::ACCOUNTING_V3_BYTES }>(&[
+        (0, 3),
+        (1, 1),
+        (3, 5),
+        (4, 99),
+        (7, 4),
+        (20, 14),
+        (28, 1),
+    ]);
+    accounting(3, 13, &[wrong]);
+    assert_eq!(query(0, expected, Question::Why, &mut scratch), Err(-22));
+    wrong[160..168].copy_from_slice(&13u64.to_le_bytes());
+    accounting(3, 13, &[wrong]);
+    assert_eq!(
+        query(0, expected, Question::Alibi, &mut scratch)
+            .unwrap()
+            .finding,
+        Finding::Alibi(Exclusion::NotExcluded)
+    );
+    accounting(3, 13, &[] as &[[u8; observation::ACCOUNTING_V3_BYTES]]);
+    for question in [Question::Why, Question::Owe, Question::Alibi, Question::Who] {
+        let result = query(0, expected, question, &mut scratch).unwrap();
+        assert_eq!(
+            (result.key, result.finding),
+            (expected, Finding::Unavailable)
+        );
+    }
+}
+
+#[test]
+fn v3_escrow_issue_and_authority_are_checked_independently_of_payer() {
+    use observation::item::*;
+    let row = wire::<{ observation::ACCOUNTING_V3_BYTES }>(&[
+        (0, 3),
+        (1, 8),
+        (4, 99),
+        (5, 81),
+        (6, 104),
+        (20, 13),
+        (23, u64::MAX),
+        (24, u64::MAX),
+        (25, u64::MAX),
+        (26, u64::MAX),
+        (27, u64::MAX),
+        (28, 3),
+        (29, 2),
+        (30, 110),
+        (31, 1),
+        (33, u64::MAX),
+        (37, 4),
+        (38, 110),
+        (39, 8),
+        (41, 101),
+        (42, 3),
+        (43, 102),
+        (44, 1),
+        (45, 77),
+    ]);
+    accounting(3, 13, &[row]);
+    let mut scratch = [[0; observation::ACCOUNTING_V3_BYTES]; 2];
+    let selected = ItemKey {
+        kind: ItemKind::FsdEscrow(110),
+        ..key()
+    };
+    let other_issue = ItemKey {
+        kind: ItemKind::FsdEscrow(111),
+        ..key()
+    };
+    assert_eq!(
+        query(0, other_issue, Question::Who, &mut scratch)
+            .unwrap()
+            .finding,
+        Finding::Unavailable
+    );
+    assert_eq!(
+        query(0, selected, Question::Who, &mut scratch)
+            .unwrap()
+            .finding,
+        Finding::Who {
+            payer: ItemPayer::Provider(observation::Payer::FsdAccount {
+                root_pid: 81,
+                slot: 0,
+                issue: 104
+            }),
+            authority: Some(Authority::FsdEscrow {
+                issue: 110,
+                issuer_pid: 8,
+                issuer_issue: 101,
+                source_pid: 77,
+                source: EscrowSource::Lease {
+                    slot: 1,
+                    issue: 102
+                }
+            }),
+        }
+    );
+}
+
+#[test]
+fn monitor_reads_accounting_with_unreadable_authority() {
+    use observation::item::*;
+    let mut scratch = [[0; observation::ACCOUNTING_V3_BYTES]; 2];
+    for (kind, issue) in [(99, 13), (1, 14)] {
+        let row = wire::<{ observation::ACCOUNTING_V3_BYTES }>(&[
+            (0, 3),
+            (1, 1),
+            (4, 99),
+            (7, 4),
+            (20, 13),
+            (28, 1),
+            (37, kind),
+            (38, issue),
+        ]);
+        accounting(3, 13, &[row]);
+        let snapshot = observation::accounting_snapshot_v3_for_monitor(
+            0,
+            Some(key().incarnation),
+            &mut scratch,
+        )
+        .unwrap();
+        let record = snapshot.processes().next().unwrap();
+        assert_eq!(observation::word(record, 20), 13);
+        assert_eq!(recorded_authority(record), None);
+
+        accounting(3, 13, &[row]);
+        assert_eq!(query(0, key(), Question::Who, &mut scratch), Err(-22));
+
+        let mut foreign = row;
+        foreign[160..168].copy_from_slice(&14u64.to_le_bytes());
+        accounting(3, 13, &[foreign]);
+        assert!(matches!(
+            observation::accounting_snapshot_v3_for_monitor(
+                0,
+                Some(key().incarnation),
+                &mut scratch,
+            ),
+            Err(-22)
+        ));
+    }
+}
+
+#[test]
+fn v2_exact_consumer_keeps_its_wire_request_and_stride() {
+    let row = wire::<256>(&[(0, 2), (1, 1), (3, 5), (4, 99), (7, 4), (20, 13), (28, 1)]);
+    accounting(2, 13, &[row]);
+    let mut scratch = [[0; 256]; 2];
+    let result =
+        observation::accounting_snapshot(0, Some(key().incarnation), &mut scratch).unwrap();
+    assert_eq!(result.version, 2);
+    assert_eq!(result.rows, &[row]);
 }

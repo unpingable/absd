@@ -30,8 +30,8 @@
 //! * [`INPUT_MODE`]: one byte, 1 for the primary prompt, 2 for a continuation, 0 for
 //!   program/script input. A primary-prompt request may append NUL and sorted
 //!   newline-separated UTF-8 command names read by the shell from /bin. The
-//!   terminal uses them only for command-name completion; no draft is sent to
-//!   the shell. Other modes carry no candidates. The acknowledgement precedes
+//!   terminal uses them for command-name completion. Other modes carry no
+//!   candidates. The acknowledgement precedes
 //!   the prompt/read or command. Commands never inherit these ends; no shared reply race.
 //!   Value 3 acknowledges a just-read shell line: disarm collection while
 //!   retaining pending shell input for a possible continuation. It is not
@@ -49,6 +49,15 @@
 //!   Its mode-4 reply is INPUT_PAUSED; explicit cancellation must then arrive
 //!   before mode 0 can acknowledge recovery with INPUT_PAUSED. The shell drains
 //!   while paused. Mode 1/2 refuses rearm until the local pending input is empty.
+//!   Value 5 releases an ordinary program-input cancellation after the shell
+//!   observes an ignored INT. It has no reply. Prompt and quarantine fences
+//!   keep their existing recovery paths.
+//!
+//! * [`PROMPT_TEXT`] sets the primary prompt for terminal redraws. Acknowledged.
+//!
+//! * [`PATH_QUERY`] and [`PATH_ANSWER`] are asynchronous, correlated
+//!   editor messages, outside the request/acknowledgement exchange. The
+//!   query goes to the primary prompt reader and never into session stdin.
 //!
 //! * [`NET_RELEASE`]: one byte, the index (0 or 1) of one of the shell's
 //!   #225 network request channels (startup roles 26/27). sshd answers with
@@ -68,6 +77,7 @@ pub const MACHINE: u8 = 16;
 pub const LIST: u8 = 17;
 /// Program input (0), primary prompt (1), continuation prompt (2). Acknowledged.
 pub const INPUT_MODE: u8 = 18;
+pub const INPUT_RESUME: u8 = 5;
 pub const CLOCK: u8 = 19;
 pub const INPUT_REFUSED: u8 = 3;
 /// The server has actually paused its stdin producer. Only this reply
@@ -82,13 +92,18 @@ pub const NET_RELEASE: u8 = 22;
 /// Operator service control (absd-coord #134): one whole request frame of
 /// `service_request.rs`, relayed by sshd to init, which decides.
 pub const SERVICE: u8 = 23;
+pub const PATH_QUERY: u8 = 5;
+pub const PATH_ANSWER: u8 = 24;
+pub const PROMPT_TEXT: u8 = 25;
+pub const PASSWD: u8 = 26;
+pub const NETWORK: u8 = 27;
 /// A service request frame is exactly this long.
 pub const SERVICE_PAYLOAD: usize = 32;
 
 /// Kinds sshd sends.
-pub const EVENTS: &[u8] = &[INTERRUPT, REPLY, END, FOREGROUND_EVENT];
+pub const EVENTS: &[u8] = &[INTERRUPT, REPLY, END, FOREGROUND_EVENT, PATH_QUERY];
 /// Kinds the shell sends.
-pub const REQUESTS: &[u8] = &[MACHINE, LIST, INPUT_MODE, CLOCK, CONFIG, FOREGROUND, NET_RELEASE, SERVICE];
+pub const REQUESTS: &[u8] = &[MACHINE, LIST, INPUT_MODE, CLOCK, CONFIG, FOREGROUND, NET_RELEASE, SERVICE, PATH_ANSWER, PROMPT_TEXT, PASSWD, NETWORK];
 
 pub const MAX_PAYLOAD: usize = 8192;
 // Each includer keeps its own copy of the constants, so the file is loaded twice on purpose.
@@ -98,7 +113,9 @@ pub const MAX_PAYLOAD: usize = 8192;
 mod config_bounds;
 pub use config_bounds::MAX_APPLY_REQUEST;
 fn payload_limit(kind: u8) -> usize {
-    if matches!(kind, FOREGROUND | FOREGROUND_EVENT) {
+    if matches!(kind, PASSWD | NETWORK) {
+        0
+    } else if matches!(kind, FOREGROUND | FOREGROUND_EVENT) {
         60
     } else if kind == NET_RELEASE {
         1
@@ -149,6 +166,8 @@ pub enum Frame {
     Reply { status: u8, text: String },
     End,
     Machine(String),
+    Passwd,
+    Network,
     Clock(String),
     List,
     InputMode(u8, Vec<String>),
@@ -157,6 +176,9 @@ pub enum Frame {
     ForegroundEvent(Vec<u8>),
     NetRelease(u8),
     Service(Vec<u8>),
+    PathQuery(Vec<u8>),
+    PathAnswer(Vec<u8>),
+    PromptText(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,15 +228,24 @@ impl Decoder {
                     text: text(rest)?,
                 }))
             }
+            PATH_QUERY => Ok(Some(Frame::PathQuery(payload))),
+            PATH_ANSWER => Ok(Some(Frame::PathAnswer(payload))),
+            PROMPT_TEXT if payload.len() <= 1024 => {
+                let prompt = text(&payload)?;
+                if prompt.chars().any(char::is_control) { return Err(Malformed); }
+                Ok(Some(Frame::PromptText(prompt)))
+            }
             MACHINE => Ok(Some(Frame::Machine(text(&payload)?))),
             CLOCK => Ok(Some(Frame::Clock(text(&payload)?))),
             FOREGROUND if !payload.is_empty() => Ok(Some(Frame::Foreground(payload))),
             FOREGROUND_EVENT if !payload.is_empty() => Ok(Some(Frame::ForegroundEvent(payload))),
             CONFIG if !payload.is_empty() => Ok(Some(Frame::Configuration(payload))),
+            PASSWD if payload.is_empty() => Ok(Some(Frame::Passwd)),
+            NETWORK if payload.is_empty() => Ok(Some(Frame::Network)),
             LIST if payload.is_empty() => Ok(Some(Frame::List)),
             NET_RELEASE if payload.len() == 1 && payload[0] <= 1 => Ok(Some(Frame::NetRelease(payload[0]))),
             SERVICE if payload.len() == SERVICE_PAYLOAD => Ok(Some(Frame::Service(payload))),
-            INPUT_MODE if !payload.is_empty() && payload[0] <= 4 => {
+            INPUT_MODE if !payload.is_empty() && payload[0] <= INPUT_RESUME => {
                 let candidates = if payload.len() == 1 {
                     Vec::new()
                 } else {
@@ -376,14 +407,14 @@ mod input_mode_tests {
     }
     #[test]
     fn prompt_mode_round_trip_and_strict_payload() {
-        for prompt in [0, 1, 2, 3, 4] {
+        for prompt in [0, 1, 2, 3, 4, INPUT_RESUME] {
             let mut decoder = Decoder::new(REQUESTS);
             for byte in encode(INPUT_MODE, &[prompt]).unwrap() {
                 decoder.push(&[byte]);
             }
             assert_eq!(decoder.next(), Ok(Some(Frame::InputMode(prompt, Vec::new()))));
         }
-        for payload in [b"".as_slice(), &[5], &[1, 0]] {
+        for payload in [b"".as_slice(), &[6], &[1, 0], &[INPUT_RESUME, 0]] {
             let mut decoder = Decoder::new(REQUESTS);
             decoder.push(&encode(INPUT_MODE, payload).unwrap());
             assert_eq!(decoder.next(), Err(Malformed));

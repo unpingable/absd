@@ -1,6 +1,20 @@
 //! ABSD-native scoped diagnostic model. No I/O, probes or Linux collectors.
 use serde_json::{Value, json};
 use std::io::{self, Write};
+// The worker's name in this image selection (fsd/src/journal.rs WORKER_NAME):
+// the stock image's worker is `sshd`, a no-SSH image's is `served`.
+#[cfg(not(feature = "no-ssh"))]
+macro_rules! worker {
+    () => {
+        "sshd"
+    };
+}
+#[cfg(feature = "no-ssh")]
+macro_rules! worker {
+    () => {
+        "served"
+    };
+}
 // The runtime uses both decoders; this model needs the normalized type.
 #[allow(dead_code)]
 #[path = "../runtime/src/space_wire.rs"]
@@ -20,7 +34,7 @@ impl Question {
         match self {
             Self::Interface => "selected-interface-unavailable",
             Self::Filesystem => "reported-data-block-exhaustion",
-            Self::Sshd => "attributed-sshd-process-unavailable",
+            Self::Sshd => concat!("attributed-", worker!(), "-process-unavailable"),
         }
     }
     pub fn scope(self) -> &'static str {
@@ -45,7 +59,7 @@ impl Question {
                 "In the same boot and within the 1000-tick decision window, a new valid FSD SPACE reply reporting positive free data blocks changes DEGRADED or UNKNOWN to CLEAR; a valid reply reporting zero free data blocks changes CLEAR or UNKNOWN to DEGRADED. Missing, invalid or stale required evidence changes the conclusion to UNKNOWN."
             }
             Self::Sshd => {
-                "In the same boot and within the 1000-tick decision window, a valid started attribution plus an exact live PID row changes the process finding to CLEAR; an exact terminal PID row changes it to DEGRADED. Missing, conflicting, dropped, malformed or stale evidence, or a missing PID row, changes it to UNKNOWN and never proves sshd stopped."
+                concat!("In the same boot and within the 1000-tick decision window, a valid started attribution plus an exact live PID row changes the process finding to CLEAR; an exact terminal PID row changes it to DEGRADED. Missing, conflicting, dropped, malformed or stale evidence, or a missing PID row, changes it to UNKNOWN and never proves ", worker!(), " stopped.")
             }
         }
     }
@@ -507,7 +521,7 @@ pub fn render(
                     "method": match f.question {
                         Question::Interface => "kernel:0x7fc1/query256/v1-kind2",
                         Question::Filesystem => "FSD:SPACE/strict/bounded",
-                        Question::Sshd => "kernel:service.sshd+lifecycle+capacity+0x7fc1/process/v1",
+                        Question::Sshd => concat!("kernel:service.", worker!(), "+lifecycle+capacity+0x7fc1/process/v1"),
                     },
                     "status": f.issue.map_or("ok", |i| i.status),
                     "completeness": if f.complete { "complete" }
@@ -580,10 +594,10 @@ pub fn options(args: &[String]) -> Result<Options, &'static str> {
             "--verbose" if !verbose => verbose = true,
             "interface" | "network" if q.is_none() => q = Some(Question::Interface),
             "filesystem" | "storage" if q.is_none() => q = Some(Question::Filesystem),
-            "sshd" if q.is_none() => q = Some(Question::Sshd),
+            word if word == worker!() && q.is_none() => q = Some(Question::Sshd),
             _ => {
                 return Err(
-                    "usage: alibi [check|explain] [interface|filesystem|sshd] [--json] [--verbose]; Both alibi and why accept network/storage as topic aliases. SSH reachability and cause remain UNKNOWN.",
+                    concat!("usage: alibi [check|explain] [interface|filesystem|", worker!(), "] [--json] [--verbose]; Both alibi and why accept network/storage as topic aliases. SSH reachability and cause remain UNKNOWN."),
                 );
             }
         }

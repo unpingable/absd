@@ -1,7 +1,7 @@
 route absd-run ea55fb39e9814998e938b72674b68d5423b0b24bbdb9d579574bfa5ce20de360
 inner 9be40b5f62b8799cec1fa66a3a1082f3b995552ec1603df632854a14893520e2
 image f588ec32c45882bae99719b7c2c65b48cd10c8d2829f871f3623467ebb8f8d06
-host gojira
+host fixture-host
 job /build-root/absd-accounted-native-c-p5f-m0-01
 job.env bf51d4311ddcfb79c45c8228dcde07fbb9beec0d10aa558cca1d3c2a2681bf42
 source /build-root/absd-accounted-native-c-p5f-m0-01/kernel 6d5861e8aa080f3eb5b08741686ba482cf700374 dirty=0

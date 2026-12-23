@@ -8,11 +8,11 @@
 # the source tree (commit, whether it had changes, path), the toolchain and
 # the hashes of the kit's archives; scripts/run-c-kit.sh checks it.
 set -eu
-case ${ABSD_NATIVE_PCM_EXPERIMENT:-0} in
-    0) set -- ;;
-    1) set -- --features native-pcm-experiment ;;
-    *) echo "ABSD_NATIVE_PCM_EXPERIMENT must be 0 or 1" >&2; exit 2 ;;
+case ${ABSD_CKIT_CXX:-0} in
+    0|1) ;;
+    *) echo "ABSD_CKIT_CXX must be 0 or 1" >&2; exit 2 ;;
 esac
+set --
 case ${ABSD_C_FOREGROUND:-0} in
     0) ;;
     1)
@@ -20,6 +20,14 @@ case ${ABSD_C_FOREGROUND:-0} in
         set -- "$@" --features c-foreground
         ;;
     *) echo "ABSD_C_FOREGROUND must be 0 or 1" >&2; exit 2 ;;
+esac
+case ${ABSD_DOSBOX_GRAPHICS:-0} in
+    0) ;;
+    1)
+        : "${ABSD_CKIT_BUILD:?set a separate build directory for the DOSBox graphics kit}"
+        set -- "$@" --features dosbox-graphics
+        ;;
+    *) echo "ABSD_DOSBOX_GRAPHICS must be 0 or 1" >&2; exit 2 ;;
 esac
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 camp=$(dirname "$root")
@@ -92,8 +100,7 @@ clang_include=$("$clang" -print-resource-dir)/include
 kitflags="--target=x86_64-unknown-none-elf -ffreestanding -nostdinc -nostdlib -mcmodel=large -fno-pic -fno-pie -fno-stack-protector -mno-avx -march=x86-64 -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections -O2 -g0 -Wall -Wextra -Werror -isystem $root/c/include -isystem $pico/include -isystem $clang_include"
 objs=
 for src in crt0 malloc fd errno_map clock locale strerror_hook; do
-    extra=; [ "$src" = clock ] && extra=-mrdrnd
-    "$clang" $kitflags $extra -c "$root/c/libabs/$src.c" -o "$out/$src.o"
+    "$clang" $kitflags -c "$root/c/libabs/$src.c" -o "$out/$src.o"
     objs="$objs $out/$src.o"
 done
 # -ffreestanding must keep the compiler from folding malloc+memset into a
@@ -127,7 +134,10 @@ for archive in libc.a libm.a; do
     printf '%s\n' "ABSD C KIT kit $archive $(sha256sum "$kit/lib/$archive" | cut -d' ' -f1) (debug-stripped from pinned $(sha256sum "$pico/lib/$archive" | cut -d' ' -f1))"
 done
 cp -r "$pico/include/." "$kit/include/"
+patch --batch --forward --fuzz=0 --no-backup-if-mismatch -p1 -d "$kit/include" \
+    < "$root/c/picolibc/cxx-linkage.patch"
 cp "$root/c/include/absd/"*.h "$kit/include/absd/"
+cp "$root/c/include/poll.h" "$kit/include/"
 cp "$root/c/absd-c.ld" "$kit/absd-c.ld"
 cp "$root/c/bin/absd-cc" "$kit/bin/absd-cc"; chmod +x "$kit/bin/absd-cc"
 python3 -I "$root/scripts/check-c-headers.py" "$root"
@@ -138,9 +148,8 @@ digest() { sha256sum "$1" | cut -d' ' -f1; }
     printf 'dirty %s\n' "$dirty"
     # N13: name what made the tree dirty, so a stamp taken mid-gate explains itself.
     [ -z "$dirty_paths" ] || printf 'dirty-paths %s\n' "$dirty_paths"
-    # Only the opt-in kit carries this line; the default receipt is unchanged.
-    [ "${ABSD_NATIVE_PCM_EXPERIMENT:-0}" = 0 ] || printf 'native-pcm-experiment 1\n'
     [ "${ABSD_C_FOREGROUND:-0}" = 0 ] || printf 'c-foreground 1\n'
+    [ "${ABSD_DOSBOX_GRAPHICS:-0}" = 0 ] || printf 'dosbox-graphics 1\n'
     printf 'source %s\n' "$root"     # the one path-dependent line; nothing in lib/ carries it
     printf 'rustc %s\n' "$("$toolchain/bin/rustc" --version)"
     printf 'cargo %s\n' "$(cargo +1.95.0 --version)"
@@ -156,3 +165,20 @@ digest() { sha256sum "$1" | cut -d' ' -f1; }
 printf '%s\n' "ABSD C KIT BUILT-FROM commit=$commit dirty=$dirty${dirty_paths:+ paths=[$dirty_paths]}"
 printf '%s\n' "ABSD C KIT libabs.a $(sha256sum "$kit/lib/libabs.a" | cut -d' ' -f1)"
 printf '%s\n' "ABSD C KIT libabs_builtins.a $(sha256sum "$kit/lib/libabs_builtins.a" | cut -d' ' -f1)"
+if [ "${ABSD_CKIT_CXX:-0}" = 1 ]; then
+    # Publish the entry point only after all runtime inputs are installed.
+    # A fresh C-kit build removes any previous installed C++ profile.
+    cxx_work=$(mktemp -d "$out/cxx.XXXXXX")
+    cxx=$cxx_work/runtime
+    ABSD_CKIT="$kit" ABSD_CXX_PROFILE=exceptions ABSD_CXX_BUILD="$cxx" \
+        "$root/scripts/build-cxx-runtime.sh"
+    ABSD_CKIT="$kit" ABSD_CXX_BUILD="$cxx" "$cxx/bin/absd-c++" -std=c++17 \
+        -o "$cxx_work/kit-headers" "$root/cxx/tests/kit-headers.cpp"
+    cp "$cxx/lib/libc++.a" "$cxx/lib/libc++abi.a" "$cxx/lib/libunwind.a" "$kit/lib/"
+    cp -R "$cxx/include/c++" "$kit/include/"
+    cp -R "$cxx/licenses" "$kit/"
+    cp "$cxx/absd-cxx.ld" "$kit/"
+    cp "$cxx/BUILT-FROM" "$kit/CXX-BUILT-FROM"
+    cp "$cxx/bin/absd-c++" "$kit/bin/.absd-c++.new"
+    mv "$kit/bin/.absd-c++.new" "$kit/bin/absd-c++"
+fi

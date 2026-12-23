@@ -6,7 +6,9 @@ import textwrap
 import importlib.util
 import os
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 import time
 import tty
 import unittest
@@ -43,6 +45,37 @@ def producer(mode):
 
 
 class PromptSteps(unittest.TestCase):
+    def test_installed_banner_uses_the_served_art_and_release(self):
+        target = AbsdTarget.__new__(AbsdTarget)
+        target.root = ROOT
+        target._release_id = "matrix-test"
+        art = (ROOT / "served-core/motd.txt").read_bytes()
+        self.assertEqual(target.pty_banner(), art.replace(b"\n", b"\r\n")
+                         + b"Release: matrix-test\r\nAuthority is not ambient.\r\n\r\n")
+
+    def test_exit_probe_reads_only_numeric_status(self):
+        index = next(i for i, (keys, _) in enumerate(AbsdTarget.pty_shell_steps)
+                     if keys == b'sshtest exit 5\r')
+        self.assertEqual(AbsdTarget.pty_shell_steps[index + 1],
+                         (b'echo $?\r', b'echo $?\r\n\x1b[?2004l5\r\n' + AbsdTarget.pty_prompt))
+
+    def test_command_completion_echo(self):
+        # Keep the whole Tab/Ctrl-U batch. The next ambiguous Tab waits
+        # for the first bell so the second request must redraw the list.
+        steps = AbsdTarget.pty_shell_steps
+        start = next(i for i, (keys, _) in enumerate(steps) if keys.startswith(b'ifcX'))
+        end = next(i for i, (keys, _) in enumerate(steps) if keys == b'w\x15')
+        keys, expected = zip(*steps[start:end + 1])
+        with tempfile.TemporaryDirectory() as work:
+            binary = Path(work) / 'completion'
+            subprocess.run(['rustc', '+1.95.0', '--edition=2024',
+                            ROOT / 'scripts/fixtures/ssh_prompt_completion.rs',
+                            '-o', binary], check=True)
+            actual = subprocess.check_output([binary, *keys], timeout=5)
+        self.assertEqual(actual.split(b'\0'), [*expected, b''])
+        self.assertEqual(keys, (b'ifcX\x1b[D\t\x15', b'ifc X\x1b[D\x1b[D\t\x15',
+                                b'p X\x1b[D\x1b[D\t', b'\t', b'w\x15'))
+
     def test_native_and_served_matrices_apply_home_policy_without_changing_reference(self):
         spec = importlib.util.spec_from_file_location('served_matrix', ROOT / 'scripts/served-matrix.py')
         served = importlib.util.module_from_spec(spec)

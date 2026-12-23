@@ -2,8 +2,10 @@
 //! discard every temporary socket before the independent Linux DNS proof.
 //! Pipe closure and partial-frame expiry use real native kernel pipes;
 //! they make no claim about stopping or reaping a consumer process.
+use absd_netstack::adapter::NativeStack as Stack;
+use absd_net::ipv6::Service as _;
 use absd_net::{
-    NicLink, Stack,
+    NicLink,
     ipv6::{self as v6, session::*},
 };
 
@@ -45,7 +47,7 @@ fn response(
 
 pub fn run(stack: &mut Stack<NicLink>) -> Result<(), String> {
     let config = stack.ipv6_config().ok_or("boundary missing IPv6 config")?;
-    if stack.socket_count() != 0 {
+    if stack.ipv6_endpoint_count() != 0 {
         return Err("boundary requires no preexisting sockets".into());
     }
     let mut ip = [0; 16];
@@ -61,6 +63,7 @@ pub fn run(stack: &mut Stack<NicLink>) -> Result<(), String> {
         peer,
     };
     let tx_before = stack.stats().tx_frames;
+    let ns_before = stack.counters().nd_solicits;
     let mut session = Session::grant(stack, grant).map_err(|e| format!("boundary grant {e:?}"))?;
     let mut owned = Vec::new();
     let result = (|| {
@@ -93,10 +96,15 @@ pub fn run(stack: &mut Stack<NicLink>) -> Result<(), String> {
         oversize[..HEADER].copy_from_slice(&send);
         oversize[26..28].copy_from_slice(&((v6::MAX_DATAGRAM + 1) as u16).to_be_bytes());
         response(&mut session, stack, &oversize, v6::Error::Oversize.code())?;
-        for _ in 0..v6::QUEUE_PACKETS {
+        // No poll between submits. Only the first request may submit
+        // neighbor discovery. Revocation must discard both held datagrams.
+        if stack.stats().tx_frames != tx_before || stack.engine().nd_entries() != 0 {
+            return Err("invalid request transmitted or neighbor already known".into());
+        }
+        for _ in 0..2 {
             response(&mut session, stack, &send, 0)?;
         }
-        response(&mut session, stack, &send, v6::Error::Exhausted.code())?;
+        response(&mut session, stack, &send, v6::Error::Again.code())?;
         for index in 1..v6::MAX_ENDPOINTS {
             owned.push(
                 stack
@@ -140,8 +148,8 @@ pub fn run(stack: &mut Stack<NicLink>) -> Result<(), String> {
         response(&mut session, stack, &send, v6::Error::Stale.code())?;
         Ok(())
     })();
-    // Cleanup executes for both successful and failed predicates. No poll
-    // or wait can emit any of the deliberately queued boundary datagrams.
+    // Clean up even after a failed predicate. The capture rejects any UDP
+    // emitted by these endpoints when the peer advertisement arrives.
     session.revoke(stack);
     let mut cleanup = None;
     for endpoint in owned {
@@ -151,7 +159,9 @@ pub fn run(stack: &mut Stack<NicLink>) -> Result<(), String> {
             }
         }
     }
-    if stack.socket_count() != 0 || stack.stats().tx_frames != tx_before {
+    if stack.ipv6_endpoint_count() != 0 || stack.stats().tx_frames != tx_before + 1
+        || stack.counters().nd_solicits != ns_before + 1
+    {
         cleanup = Some("boundary socket residue or unexpected frame submission".into());
     }
     match (result, cleanup) {
@@ -160,7 +170,7 @@ pub fn run(stack: &mut Stack<NicLink>) -> Result<(), String> {
         (Ok(()), None) => {}
     }
     println!(
-        "IPV6 BOUNDARIES PASS malformed=9 denied=3 oversize=1 queue=4 endpoints=8 stale=2 sockets=0 queued-test-wire=0"
+        "IPV6 BOUNDARIES PASS malformed=9 denied=3 oversize=1 nd-held=2 retry=1 endpoints=8 stale=2 sockets=0 tx=1"
     );
     Ok(())
 }
@@ -170,7 +180,7 @@ pub fn run_pipes(stack: &mut Stack<NicLink>) -> Result<(), String> {
     let config = stack
         .ipv6_config()
         .ok_or("pipe boundary missing IPv6 config")?;
-    if stack.socket_count() != 0 {
+    if stack.ipv6_endpoint_count() != 0 {
         return Err("pipe boundary requires no preexisting sockets".into());
     }
     let mut ip = [0; 16];
@@ -226,7 +236,7 @@ pub fn run_pipes(stack: &mut Stack<NicLink>) -> Result<(), String> {
         channel.revoke(stack);
         let cleanup = fresh.map(|endpoint| stack.ipv6_close(endpoint)).transpose();
         drop((io, reply_reader, writer));
-        if stack.socket_count() != 0 || stack.stats().tx_frames != tx_before {
+        if stack.ipv6_endpoint_count() != 0 || stack.stats().tx_frames != tx_before {
             return Err(format!(
                 "pipe boundary residue or frame submission; result={result:?}"
             ));

@@ -3,9 +3,19 @@ use crate::handle::{HandleError, RIGHT_READ, RIGHT_WRITE, Rights, Transfer};
 use crate::process::{Process, ProcessTable};
 use crate::syscall::MAX_SPAWN_HANDLES;
 
-pub fn default_console_rights(table: &ProcessTable, parent: u64) -> Rights {
+/// A kernel-created fixture has no console unless it is the designated
+/// init. Userspace children still inherit only the parent's live rights.
+pub fn default_console_rights(
+    table: &ProcessTable,
+    parent: u64,
+    root: crate::init_entry::RootGrants,
+) -> Rights {
     if parent == 0 {
-        return RIGHT_READ | RIGHT_WRITE;
+        return if crate::init_entry::eligible(parent, root) {
+            RIGHT_READ | RIGHT_WRITE
+        } else {
+            0
+        };
     }
     table
         .slot_of(parent)

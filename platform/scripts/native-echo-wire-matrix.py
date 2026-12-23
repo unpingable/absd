@@ -182,7 +182,7 @@ def native_output(raw, exit_status):
             "done": done, "NIC_counters": counters, "output_bytes": len(output), "FNV32": f"{digest:08x}"}
 
 
-def inspect_frames(rows, native):
+def inspect_frames(rows, native, *, native_arp=False):
     outgoing, incoming, arp, census = [], [], [], []
     by_direction = {"tx": [], "rx": []}
     for index, timestamp, frame in rows:
@@ -200,7 +200,7 @@ def inspect_frames(rows, native):
             destination = peer.PEER_MAC if out else peer.GUEST_MAC
             if op == 1:
                 if out:
-                    _oracle_require((frame[:6] == frame[32:38] == b"\xff" * 6), lambda: ("accepted directional guest ARP"))
+                    _oracle_require((frame[:6] == bytes([255])*6 and frame[32:38] == (bytes(6) if native_arp else bytes([255])*6)), lambda: ("accepted directional guest ARP"))
                 else:
                     _oracle_require((frame[:6] in (destination, b"\xff" * 6) and frame[32:38] == bytes(6)))
             else:

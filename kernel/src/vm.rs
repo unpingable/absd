@@ -826,12 +826,12 @@ impl AnonymousProtection {
 
 const ANONYMOUS_PERMISSIONS: u64 = ENTRY_PRESENT | ENTRY_WRITABLE | ENTRY_NO_EXECUTE;
 
-/// NONE retains the anonymous marker, user bit and address of its owned
-/// frame in a non-present leaf. Shared tombstones have a distinct tag.
+/// NONE retains the user bit and address of its owned frame in a
+/// non-present leaf. Shared tombstones have a distinct tag.
 fn private_no_access(entry: u64) -> bool {
-    use absd_kernel::memory::{ENTRY_RUNTIME_ANONYMOUS, ENTRY_SHARED};
-    const TAG: u64 = ENTRY_USER | ENTRY_RUNTIME_ANONYMOUS | ENTRY_NO_EXECUTE;
-    cfg!(feature = "executable-memory-experiment")
+    use absd_kernel::memory::ENTRY_SHARED;
+    const TAG: u64 = ENTRY_USER | ENTRY_NO_EXECUTE;
+    entry & ADDRESS_MASK != 0
         && entry & (TAG | ENTRY_PRESENT | ENTRY_WRITABLE | ENTRY_FOREIGN | ENTRY_SHARED) == TAG
 }
 
@@ -1231,18 +1231,13 @@ fn occupied(entry: u64) -> bool {
     #[cfg(feature = "memory-object-experiment")]
     return entry != 0;
     #[cfg(not(feature = "memory-object-experiment"))]
-    return entry & ENTRY_PRESENT != 0;
+    return entry & ENTRY_PRESENT != 0 || private_no_access(entry);
 }
 
 /// Whether a new mapping at `address` must be refused as already mapped.
 #[inline(always)]
 unsafe fn is_occupied(space: &AddressSpace, address: u64) -> bool {
-    #[cfg(feature = "memory-object-experiment")]
-    return unsafe { leaf_table(space, address) }.is_some_and(
-        |table| unsafe { read_entry(table, ((address >> 12) & 0x1ff) as usize) } != 0,
-    );
-    #[cfg(not(feature = "memory-object-experiment"))]
-    return unsafe { is_mapped(space, address) };
+    occupied(unsafe { leaf_entry(space, address) })
 }
 
 // Unused by the example fixtures that include this file.
@@ -1658,11 +1653,84 @@ unsafe fn private_entry(space: &AddressSpace, address: u64) -> Option<u64> {
         return None;
     }
     // Rule E1: the kernel never reaches memory through a shared mapping.
-    #[cfg(feature = "memory-object-experiment")]
     if entry & absd_kernel::memory::ENTRY_SHARED != 0 {
         return None;
     }
     Some(entry)
+}
+
+/// Preflight a supervised operation on an owned page, including NONE.
+/// The caller serializes a valid hierarchy and the allocator.
+#[allow(dead_code)] // Used by Linux supervision and its host fixture.
+pub unsafe fn owns_private_page(
+    frames: &FrameAllocator,
+    space: &AddressSpace,
+    owner: u32,
+    address: u64,
+) -> bool {
+    unsafe { private_entry(space, address) }.is_some_and(|entry| {
+        frames.state(Frame(entry & ADDRESS_MASK))
+            == absd_kernel::memory::FrameState::Allocated(FrameOwner::UserPage(owner))
+    })
+}
+
+/// Protect a range of private declared pages while its child is parked.
+///
+/// # Safety
+/// The caller serializes the hierarchy and allocator, owns the child's
+/// inactive root, and completes its translation fence before permitting the
+/// child to resume. No CPU may use this root during the transaction.
+#[allow(dead_code)] // Used by Linux supervision and its host fixture.
+pub unsafe fn protect_declared(
+    frames: &FrameAllocator,
+    space: &mut AddressSpace,
+    owner: u32,
+    plan: &absd_kernel::regions::RegionPlan,
+    range: core::ops::Range<u64>,
+    permissions: absd_abi::declared_image::Permissions,
+    fence: impl FnOnce(),
+) -> Result<(), MapError> {
+    use absd_abi::declared_image::Permissions;
+    use absd_kernel::regions::Kind;
+
+    let (_, minimum, limit) = extent(space);
+    if range.start < minimum
+        || range.end > limit
+        || range.is_empty()
+        || !range.start.is_multiple_of(PAGE_SIZE)
+        || !range.end.is_multiple_of(PAGE_SIZE)
+    {
+        return Err(MapError::BadAddress);
+    }
+    let writable = permissions == Permissions::READ_WRITE;
+    let executable = permissions == Permissions::READ_EXECUTE;
+    for page in range.clone().step_by(PAGE_SIZE as usize) {
+        if !plan.regions().iter().any(|region| {
+            (region.start()..region.end()).contains(&page)
+                && (!executable || region.kind() == Kind::Image)
+                && region.permissions().allows(writable, executable)
+        }) {
+            return Err(MapError::BadPermissions);
+        }
+        if !unsafe { owns_private_page(frames, space, owner, page) } {
+            return Err(MapError::BadAddress);
+        }
+    }
+    let flags = match permissions {
+        Permissions::NONE => ENTRY_NO_EXECUTE,
+        Permissions::READ => ENTRY_PRESENT | ENTRY_NO_EXECUTE,
+        Permissions::READ_WRITE => ENTRY_PRESENT | ENTRY_WRITABLE | ENTRY_NO_EXECUTE,
+        Permissions::READ_EXECUTE => ENTRY_PRESENT,
+        _ => return Err(MapError::BadPermissions),
+    };
+    for page in range.step_by(PAGE_SIZE as usize) {
+        let table = unsafe { leaf_table(space, page) }.expect("preflighted declared page");
+        let index = ((page >> 12) & 0x1ff) as usize;
+        let entry = unsafe { read_entry(table, index) };
+        unsafe { write_entry(table, index, (entry & !ANONYMOUS_PERMISSIONS) | flags) };
+    }
+    fence();
+    Ok(())
 }
 
 /// Physical address backing an accessible private user virtual address.
@@ -1832,6 +1900,210 @@ mod tests {
             let physical = self.entry(address) & ADDRESS_MASK;
             unsafe { (physical as *const u8).read() }
         }
+    }
+
+    #[test]
+    fn declared_protection_fences_after_install_and_preserves_the_frame() {
+        use absd_abi::declared_image::Permissions as Wire;
+        use absd_kernel::regions::{Kind, Permissions, Region, RegionPlan};
+        use absd_kernel::user_memory::{UserMemoryError, check_user_range};
+
+        let mut world = World::new();
+        let base = USER_HEAP_BASE;
+        let end = base + 2 * PAGE_SIZE;
+        let mut plan = RegionPlan::EMPTY;
+        plan.insert(Region::new(base, end, end, Permissions::READ_WRITE, Kind::Heap).unwrap())
+            .unwrap();
+        world.map(base, false, true, false);
+        world.map(base + PAGE_SIZE, false, true, false);
+        world.fill(base, 0xa5);
+        let physical = world.entry(base) & ADDRESS_MASK;
+        let allocated = world.frames.allocated_frames();
+        let table = unsafe { leaf_table(&world.space, base) }.unwrap();
+        let index = ((base >> 12) & 0x1ff) as usize;
+
+        for (target, flags) in [
+            (Wire::READ, ENTRY_PRESENT | ENTRY_NO_EXECUTE),
+            (Wire::NONE, ENTRY_NO_EXECUTE),
+            (
+                Wire::READ_WRITE,
+                ENTRY_PRESENT | ENTRY_WRITABLE | ENTRY_NO_EXECUTE,
+            ),
+        ] {
+            let mut fenced = false;
+            unsafe {
+                protect_declared(
+                    &world.frames,
+                    &mut world.space,
+                    7,
+                    &plan,
+                    base..end,
+                    target,
+                    || {
+                        assert_eq!(read_entry(table, index) & ANONYMOUS_PERMISSIONS, flags);
+                        assert_eq!(read_entry(table, index + 1) & ANONYMOUS_PERMISSIONS, flags);
+                        fenced = true;
+                    },
+                )
+            }
+            .unwrap();
+            assert!(fenced);
+            assert_eq!(world.entry(base) & ADDRESS_MASK, physical);
+            assert_eq!(world.byte(base), 0xa5);
+            assert_eq!(world.frames.allocated_frames(), allocated);
+            let writable = unsafe { check_user_range(&world.space, base, 1, true) };
+            match target {
+                Wire::READ => assert_eq!(writable, Err(UserMemoryError::NotWritable)),
+                Wire::NONE => {
+                    assert!(unsafe { check_user_range(&world.space, base, 1, false) }.is_err());
+                    assert!(writable.is_err());
+                    assert_eq!(
+                        unsafe {
+                            map_user_page(&mut world.frames, &mut world.space, 7, base, true, false)
+                        },
+                        Err(MapError::AlreadyMapped),
+                    );
+                }
+                Wire::READ_WRITE => assert_eq!(writable, Ok(())),
+                _ => unreachable!(),
+            }
+        }
+        unsafe {
+            protect_declared(
+                &world.frames,
+                &mut world.space,
+                7,
+                &plan,
+                base..end,
+                Wire::NONE,
+                || {},
+            )
+            .unwrap();
+            unmap_user_page(&mut world.frames, &mut world.space, 7, base).unwrap();
+            destroy(&mut world.frames, &mut world.space, 7).unwrap()
+        };
+        assert_eq!(world.frames.allocated_frames(), 0);
+    }
+
+    #[test]
+    fn declared_protection_refuses_late_holes_and_foreign_ownership_atomically() {
+        use absd_abi::declared_image::Permissions as Wire;
+        use absd_kernel::regions::{Kind, Permissions, Region, RegionPlan};
+
+        let mut world = World::new();
+        let base = USER_HEAP_BASE;
+        let mut plan = RegionPlan::EMPTY;
+        for (start, permissions) in [
+            (base, Permissions::READ_WRITE),
+            (base + PAGE_SIZE, Permissions::READ_EXECUTE),
+        ] {
+            plan.insert(
+                Region::new(start, start + PAGE_SIZE, start, permissions, Kind::Image).unwrap(),
+            )
+            .unwrap();
+        }
+        world.map(base, false, true, false);
+        let original = world.entry(base);
+        for target in [Wire::READ, Wire::NONE] {
+            assert_eq!(
+                unsafe {
+                    protect_declared(
+                        &world.frames,
+                        &mut world.space,
+                        7,
+                        &plan,
+                        base..base + 2 * PAGE_SIZE,
+                        target,
+                        || panic!("fenced a refusal"),
+                    )
+                },
+                Err(MapError::BadAddress),
+            );
+            assert_eq!(world.entry(base), original);
+        }
+        let late = base + PAGE_SIZE;
+        world.map(late, false, false, true);
+        let text = world.entry(late);
+        let unowned = world.frames.allocate(FrameOwner::UserPage(8)).unwrap();
+        for substituted in [
+            text | ENTRY_FOREIGN,
+            text | ENTRY_SHARED,
+            (text & !ADDRESS_MASK) | unowned.0,
+        ] {
+            world.set_entry(late, substituted);
+            assert_eq!(
+                unsafe {
+                    protect_declared(
+                        &world.frames,
+                        &mut world.space,
+                        7,
+                        &plan,
+                        base..late + PAGE_SIZE,
+                        Wire::READ,
+                        || panic!("fenced a refusal"),
+                    )
+                },
+                Err(MapError::BadAddress),
+            );
+            assert_eq!(world.entry(base), original);
+            assert_eq!(world.entry(late), substituted);
+        }
+        world.set_entry(late, text);
+        world.frames.free(unowned, FrameOwner::UserPage(8)).unwrap();
+        assert_eq!(
+            unsafe {
+                protect_declared(
+                    &world.frames,
+                    &mut world.space,
+                    7,
+                    &plan,
+                    base..late,
+                    Wire::READ_EXECUTE,
+                    || panic!("fenced a refusal"),
+                )
+            },
+            Err(MapError::BadPermissions),
+        );
+        assert_eq!(
+            unsafe {
+                protect_declared(
+                    &world.frames,
+                    &mut world.space,
+                    7,
+                    &plan,
+                    base..late + PAGE_SIZE,
+                    Wire::READ_WRITE,
+                    || panic!("fenced a refusal"),
+                )
+            },
+            Err(MapError::BadPermissions),
+        );
+        assert_eq!(world.entry(base), original);
+        assert_eq!(world.entry(late), text);
+        unsafe {
+            protect_declared(
+                &world.frames,
+                &mut world.space,
+                7,
+                &plan,
+                base..late + PAGE_SIZE,
+                Wire::READ,
+                || {},
+            )
+            .unwrap();
+            assert_ne!(world.entry(late) & ENTRY_NO_EXECUTE, 0);
+            protect_declared(
+                &world.frames,
+                &mut world.space,
+                7,
+                &plan,
+                late..late + PAGE_SIZE,
+                Wire::READ_EXECUTE,
+                || {},
+            )
+            .unwrap();
+        }
+        assert_eq!(world.entry(late), text);
     }
 
     fn assert_never_writable_executable(entry: u64) {

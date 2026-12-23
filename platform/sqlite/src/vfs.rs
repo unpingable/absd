@@ -231,11 +231,11 @@ unsafe extern "C" fn x_full_pathname(
 }
 
 unsafe extern "C" fn x_randomness(_vfs: *mut ffi::sqlite3_vfs, count: c_int, out: *mut c_char) -> c_int {
-    let out = unsafe { std::slice::from_raw_parts_mut(out as *mut u8, count as usize) };
-    for chunk in out.chunks_mut(8) {
-        let mut value = 0u64;
-        while unsafe { core::arch::x86_64::_rdrand64_step(&mut value) } != 1 {}
-        chunk.copy_from_slice(&value.to_le_bytes()[..chunk.len()]);
+    // sqlite3_randomness ignores the VFS byte count when seeding its PRNG.
+    // A partial fill invalidates the seed just as a complete refusal does.
+    if count < 0 || unsafe { absd_runtime::__absd_random_fill(out.cast(), count as usize) } != 0 {
+        eprintln!("ABSD SQLite entropy refused");
+        std::process::abort();
     }
     count
 }

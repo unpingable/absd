@@ -5,6 +5,12 @@ use crate::tty::LineDiscipline;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+#[cfg_attr(not(target_os = "absd"), allow(dead_code))]
+#[path = "password.rs"]
+mod password;
+#[cfg(any(target_os = "absd", test))]
+pub(crate) use password::Publication;
+
 /// A local start refused only because a session start (or a refused one's
 /// retirement) is already in flight (#288 R2-2). It is not a failure: the
 /// backend takes this console's start ahead of every queued remote start at
@@ -25,6 +31,10 @@ pub fn start_busy(error: &std::io::Error) -> bool {
 // Unused in the Linux host build; used on ABSD or by other includers of this file.
 #[allow(dead_code)]
 pub const HISTORY: usize = 16 * 1024;
+/// One plain line after every console sign-in, so the way to change the
+/// password does not depend on the guide.
+const SIGNED_IN_HINT: &[u8] = b"To change your password, type passwd. For commands, type help.\r\n";
+
 /// The shown session's program output is read from its pipe only while the
 /// queue holds at most `QUEUE - 2 * READ` bytes (a read can double under
 /// LF -> CRLF). Otherwise the bytes wait in the pipe and the program's next
@@ -36,6 +46,10 @@ const QUEUE: usize = 8192;
 // Unused in the Linux host build; used on ABSD or by other includers of this file.
 #[allow(dead_code)]
 const READ: usize = 256;
+// On the dedicated init presenter pipe these otherwise ignored C0 bytes
+// mark lease activation and retirement. Only this manager emits them.
+const FOREGROUND_ENTER: u8 = 0x11;
+const FOREGROUND_EXIT: u8 = 0x13;
 /// Echo, prompts and notices are not gated; they may run past `QUEUE` by this
 /// much. Beyond it the newest such bytes are dropped and reported, so queued
 /// program output is never evicted.
@@ -72,15 +86,143 @@ const ESCAPE: u8 = 0x1d;
 // Unused in the Linux host build; used on ABSD or by other includers of this file.
 #[allow(dead_code)]
 const ESCAPE_TIMEOUT: Duration = Duration::from_secs(1);
+const SWITCH_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy)]
+struct Selection {
+    active: usize,
+    maintenance: bool,
+}
+
+/// The shell arms input *before* writing its prompt. Count raw stdout
+/// through that write, including any preceding bytes still in the pipe.
+/// Never infer a prompt from command output that happens to look like one.
+#[derive(Default)]
+struct LocalEcho {
+    between_lines: bool,
+    consumed: bool,
+    prompts: VecDeque<usize>,
+    drained: usize,
+    pending: VecDeque<u8>,
+}
+
+impl LocalEcho {
+    fn input(&mut self, echo: &mut Vec<u8>, submitted: &[u8], application: bool, interrupt: bool) -> usize {
+        if self.pending.is_empty() {
+            self.consumed = false;
+        }
+        if !application && submitted.iter().filter(|&&b| b == b'\n').count() > 1 {
+            self.consumed = true;
+        }
+        if interrupt {
+            *self = Self::default();
+            return 0;
+        }
+        let visible = if self.between_lines {
+            0
+        } else {
+            // One batch can finish a command and start the next one.
+            let lines = submitted.iter().filter(|&&b| b == b'\n').count();
+            if lines == 0 {
+                return 0;
+            }
+            self.between_lines = true;
+            echo.iter()
+                .enumerate()
+                .rev()
+                .filter(|&(_, &b)| b == b'\n')
+                .nth(lines - 1)
+                .map_or(echo.len(), |(i, _)| i + 1)
+        };
+        let held = &echo[visible..];
+        let keep = held.len().min(SLACK - self.pending.len());
+        self.pending.extend(&held[..keep]);
+        let lost = held.len() - keep;
+        echo.truncate(visible);
+        lost
+    }
+
+    fn arm(&mut self, ahead: Option<usize>, output: &mut Vec<u8>) {
+        if self.pending.is_empty() {
+            self.consumed = false;
+        }
+        let Some(ahead) = ahead else {
+            // No reliable boundary. Echo through this line in order, even
+            // if earlier prompts are still outstanding. Never wait for
+            // stdout to go idle before replying to the shell.
+            while self.prompts.pop_front().is_some() {
+                self.release_line(output);
+            }
+            self.drained = 0;
+            self.release_line(output);
+            return;
+        };
+        // A held display can have several prompt writes outstanding. Never
+        // block child control replies on the renderer. Bound this queue by
+        // the same budget as the echo (even an empty line costs one byte).
+        if self.prompts.len() < SLACK {
+            self.prompts.push_back(self.drained + ahead);
+        }
+        self.between_lines = true;
+        self.stdout(&[], output, crate::tty::output);
+    }
+
+    fn release_line(&mut self, output: &mut Vec<u8>) {
+        self.between_lines = !self.prompts.is_empty();
+        while let Some(byte) = self.pending.pop_front() {
+            output.push(byte);
+            if byte == b'\n' {
+                self.between_lines = true;
+                break;
+            }
+        }
+    }
+
+    fn release_consumed(&mut self, output: &mut Vec<u8>, lines: usize) {
+        if self.consumed || lines == 0 || self.pending.back() != Some(&b'\n') {
+            return;
+        }
+        for _ in 0..lines {
+            self.between_lines = true;
+            while let Some(byte) = self.pending.pop_front() {
+                output.push(byte);
+                if byte == b'\n' {
+                    break;
+                }
+            }
+        }
+        self.consumed = self.pending.back() != Some(&b'\n');
+        self.between_lines = true;
+    }
+
+    fn stdout(&mut self, mut bytes: &[u8], output: &mut Vec<u8>, translate: impl Fn(&[u8], &mut Vec<u8>)) {
+        while let Some(&end) = self.prompts.front() {
+            let n = end.saturating_sub(self.drained).min(bytes.len());
+            translate(&bytes[..n], output);
+            bytes = &bytes[n..];
+            self.drained += n;
+            if self.drained < end {
+                return;
+            }
+            self.prompts.pop_front();
+            self.release_line(output);
+        }
+        self.drained = 0;
+        translate(bytes, output);
+    }
+}
 
 // Unused in the Linux host build; used on ABSD or by other includers of this file.
 #[allow(dead_code)]
 struct Session<C> {
     child: Option<C>,
     terminal: LineDiscipline,
+    // Presentation only. Input still reaches a foreground reader immediately.
+    echo: LocalEcho,
     input: Vec<u8>,
     recovery: crate::plain_input::Recovery,
     foreground: crate::foreground::Foreground,
+    graphics_interrupted: bool,
     wake_pending: bool,
     token: Vec<u8>,
     history: VecDeque<u8>,
@@ -99,9 +241,11 @@ impl<C> Session<C> {
         Self {
             child: None,
             terminal: LineDiscipline::plain_lines(),
+            echo: LocalEcho::default(),
             input: Vec::new(),
             recovery: crate::plain_input::Recovery::default(),
             foreground: crate::foreground::Foreground::default(),
+            graphics_interrupted: false,
             wake_pending: false,
             token: Vec::with_capacity(128),
             history: VecDeque::new(),
@@ -120,6 +264,7 @@ impl<C> Session<C> {
         self.input.fill(0);
         self.input.clear();
         self.terminal = LineDiscipline::plain_lines();
+        self.echo = LocalEcho::default();
         self.recovery = crate::plain_input::Recovery::default();
         self.foreground = crate::foreground::Foreground::default();
         self.wake_pending = false;
@@ -129,18 +274,28 @@ impl<C> Session<C> {
 // Unused in the Linux host build; used on ABSD or by other includers of this file.
 #[allow(dead_code)]
 pub struct Manager<C> {
+    auth_pending: Option<usize>,
+    change: Option<password::Change>,
+    discard_password_tail: bool,
+    enrolling: bool,
+    passphrase: bool,
+    confirmation: Vec<u8>,
     sessions: [Session<C>; 2],
     active: usize,
     escape: Option<Instant>,
     logout_pending: bool,
     output: VecDeque<u8>,
     output_lost: u64,
+    presented_foreground: bool,
     /// Bytes the terminal has accepted, to observe drain progress.
     rendered: u64,
     auth_failures: u32,
     auth_after: Instant,
     enabled: bool,
     maintenance: bool,
+    cell_size: Option<(u32, u32)>,
+    seat_failed: bool,
+    pending_selection: Option<(Selection, Instant)>,
 }
 impl<C: SessionChild> Manager<C> {
     /// A local shell or undisplayed output keeps the one-tick lifecycle
@@ -158,32 +313,85 @@ impl<C: SessionChild> Manager<C> {
     }
     // Unused in the Linux host build; used on ABSD or by other includers of this file.
     #[allow(dead_code)]
+    pub fn notice(&mut self, text: &str) {
+        // Presentation only. Preserve queued output, typeahead and token
+        // entry. Never echo the token, even during a partial login.
+        self.remember(self.active, format!("\r\n{text}\r\n").as_bytes());
+        let active = &self.sessions[self.active];
+        if active.child.is_none() {
+            self.prompt();
+        } else if active.foreground.cooked() {
+            let mut echo = Vec::new();
+            active.terminal.redraw_prompt(&mut echo);
+            self.emit(&echo);
+        }
+    }
+    #[allow(dead_code)]
     pub fn new(enabled: bool) -> Self {
         let now = Instant::now();
         let mut manager = Self {
+            change: None, discard_password_tail: false,
+            auth_pending:None, enrolling:false, passphrase:false, confirmation:Vec::new(),
             sessions: [Session::new(now), Session::new(now)],
             active: 0,
             escape: None,
             logout_pending: false,
             output: VecDeque::new(),
             output_lost: 0,
+            presented_foreground: false,
             rendered: 0,
             auth_failures: 0,
             auth_after: now,
             enabled,
             maintenance: false,
+            cell_size: None,
+            seat_failed: false,
+            pending_selection: None,
         };
         manager.redraw();
         manager
     }
+    #[cfg(any(test, target_os = "absd"))]
+    pub fn announce_offline(&mut self) {
+        self.remember(0, b"Network off. Local console remains available.\r\n");
+        self.redraw();
+    }
     // Unused in the Linux host build; used on ABSD or by other includers of this file.
     #[allow(dead_code)]
-    fn emit(&mut self, bytes: &[u8]) {
-        let room = (QUEUE + SLACK).saturating_sub(self.output.len());
-        let kept = bytes.len().min(room);
-        self.output.extend(&bytes[..kept]);
-        self.output_lost = self.output_lost.saturating_add((bytes.len() - kept) as u64);
+    pub fn set_cell_size(&mut self, size: Option<(u32, u32)>) {
+        self.cell_size = size;
     }
+
+    fn emit(&mut self, bytes: &[u8]) {
+        let mut room = (QUEUE + SLACK - 1).saturating_sub(self.output.len());
+        for &byte in bytes {
+            if matches!(byte, FOREGROUND_ENTER | FOREGROUND_EXIT) {
+                continue;
+            }
+            if room == 0 {
+                self.output_lost = self.output_lost.saturating_add(1);
+            } else {
+                room -= 1;
+                self.output.push_back(byte);
+            }
+        }
+    }
+
+    fn present_foreground(&mut self, active: bool) {
+        if self.output.len() >= QUEUE + SLACK {
+            self.output.pop_back();
+        }
+        self.output.push_back(if active { FOREGROUND_ENTER } else { FOREGROUND_EXIT });
+        self.presented_foreground = active;
+    }
+
+    fn sync_foreground(&mut self) {
+        let active = !self.maintenance && self.sessions[self.active].foreground.terminal_mode();
+        if self.cell_size.is_some() && active != self.presented_foreground {
+            self.present_foreground(active);
+        }
+    }
+
     /// Whether one more program read fits below the gate.
     // Unused in the Linux host build; used on ABSD or by other includers of this file.
     #[allow(dead_code)]
@@ -192,11 +400,29 @@ impl<C: SessionChild> Manager<C> {
     }
     // Unused in the Linux host build; used on ABSD or by other includers of this file.
     #[allow(dead_code)]
+    pub fn login_mode(&mut self, enrolling: bool, passphrase:bool) {
+        self.enrolling=enrolling;
+        self.passphrase=passphrase;
+        self.redraw();
+    }
+
+    fn cancel_confirmation(&mut self) {
+        self.confirmation.fill(0);
+        self.confirmation.clear();
+    }
+
     fn prompt(&mut self) {
         if !self.enabled {
-            self.emit(b"Local login not enrolled; kernel maintenance: Ctrl-] k\r\n");
+            self.emit(b"Local sign-in has not been set up.\r\n");
+            self.emit(b"Press Ctrl-] then k to view system information.\r\n");
         } else {
-            self.emit(b"operator token: ");
+            if self.enrolling {
+                self.emit(b"Set a password (15-128 printable characters, hidden): ");
+            } else if self.passphrase {
+                self.emit(b"Password: ");
+            } else {
+                self.emit(b"operator token: ");
+            }
         }
     }
     // Unused in the Linux host build; used on ABSD or by other includers of this file.
@@ -207,6 +433,10 @@ impl<C: SessionChild> Manager<C> {
         // cannot evict the banner or scroll it away before the operator sees it.
         self.output.clear();
         self.output_lost = 0;
+        if self.cell_size.is_some() {
+            self.present_foreground(false);
+            self.sync_foreground();
+        }
         let session = &self.sessions[self.active];
         if session.lost > 0 {
             self.emit(format!("[history truncated: {} bytes]\r\n", session.lost).as_bytes());
@@ -220,7 +450,7 @@ impl<C: SessionChild> Manager<C> {
         self.emit(&saved);
         self.emit(
             format!(
-                "\r\nABSD local console {} | Ctrl-] 1/2 switch, l then Enter logout, k kernel, r return\r\n",
+                "\r\nConsole {}. Press Ctrl-] then ? for console options.\r\n",
                 self.active + 1
             )
             .as_bytes(),
@@ -237,12 +467,14 @@ impl<C: SessionChild> Manager<C> {
     #[allow(dead_code)]
     fn remember(&mut self, id: usize, bytes: &[u8]) {
         let s = &mut self.sessions[id];
-        for &b in bytes {
-            if s.history.len() == HISTORY {
-                s.history.pop_front();
-                s.lost = s.lost.saturating_add(1);
+        if !s.foreground.terminal_mode() {
+            for &b in bytes {
+                if s.history.len() == HISTORY {
+                    s.history.pop_front();
+                    s.lost = s.lost.saturating_add(1);
+                }
+                s.history.push_back(b);
             }
-            s.history.push_back(b);
         }
         if id == self.active {
             self.emit(bytes);
@@ -310,16 +542,35 @@ impl<C: SessionChild> Manager<C> {
     /// session down once its pipes reach end of file.
     // Unused in the Linux host build; used on ABSD or by other includers of this file.
     #[allow(dead_code)]
-    fn begin_ending(&mut self, id: usize, now: Instant) {
+    fn begin_ending(
+        &mut self,
+        id: usize,
+        now: Instant,
+        seat: &mut Option<&mut dyn crate::foreground::PhysicalSeat>,
+    ) -> Result<(), ()> {
         if self.sessions[id].ending.is_none() {
-            self.sessions[id].ending = Some(Ending {
+            // A surviving writer can keep the output drain open. Release
+            // init's keyboard lease before touching that writer's output.
+            if id == self.active
+                && let Some(seat) = seat.as_mut().filter(|seat| seat.active())
+            {
+                seat.retire()?;
+            }
+            let session = &mut self.sessions[id];
+            session.foreground.end(Some(&mut session.terminal), &mut Vec::new());
+            session.ending = Some(Ending {
                 eof: [false; 2],
                 rendered: self.rendered,
                 progress: now,
                 since: now,
             });
         }
+        self.sync_foreground();
         self.drain_ending(id, now);
+        if id == self.active {
+            self.finish_selection(now);
+        }
+        Ok(())
     }
     // Unused in the Linux host build; used on ABSD or by other includers of this file.
     #[allow(dead_code)]
@@ -347,7 +598,7 @@ impl<C: SessionChild> Manager<C> {
                     }
                     Ok(Some(n)) => {
                         let mut text = Vec::new();
-                        crate::tty::output(&bytes[..n], &mut text);
+                        self.sessions[id].foreground.output(&bytes[..n], &mut text);
                         self.remember(id, &text);
                         moved += n;
                     }
@@ -387,6 +638,7 @@ impl<C: SessionChild> Manager<C> {
             child.terminate();
         }
         s.foreground.end(Some(&mut s.terminal), &mut Vec::new());
+        s.graphics_interrupted = false;
         let mut cancelled_notice = Vec::new();
         let cancelled = s.terminal.session_end_notice(&mut cancelled_notice);
         s.clear_input();
@@ -394,6 +646,9 @@ impl<C: SessionChild> Manager<C> {
         s.history.clear();
         s.lost = 0;
         s.next_login = now + Duration::from_secs(1);
+        if self.seat_failed {
+            return;
+        }
         // Discard (counted) or show queued previous terminal bytes before a
         // new identity is admitted; the notice and prompt follow them.
         if id == self.active {
@@ -401,12 +656,14 @@ impl<C: SessionChild> Manager<C> {
             self.logout_pending = false;
             if let Some(discarded) = discarded {
                 self.output.clear();
+                self.sync_foreground();
                 if discarded > 0 {
                     self.emit(
                         format!("\r\n[session output discarded: {discarded} bytes]").as_bytes(),
                     );
                 }
             }
+            self.sync_foreground();
             if cancelled != 0 {
                 self.emit(b"\r\n");
                 self.emit(&cancelled_notice);
@@ -427,9 +684,10 @@ impl<C: SessionChild> Manager<C> {
     // Unused in the Linux host build; used on ABSD or by other includers of this file.
     #[allow(dead_code)]
     fn start_session<S: Spawner<Child = C>>(&mut self, id: usize, now: Instant, spawner: &mut S) {
+        let (columns, rows) = self.cell_size.unwrap_or((0, 0));
         let terminal = crate::tty::Terminal {
-            size: crate::tty::terminal_wire::Size { columns: 0, rows: 0, source: crate::tty::terminal_wire::LOCAL },
-            term: Some("dumb".into()),
+            size: crate::tty::terminal_wire::Size { columns, rows, source: crate::tty::terminal_wire::LOCAL },
+            term: Some(if self.cell_size.is_some() { "absd-xterm" } else { "dumb" }.into()),
         };
         match spawner.spawn_local(&Command::Shell, Some(&terminal)) {
             Ok(child) => {
@@ -438,7 +696,8 @@ impl<C: SessionChild> Manager<C> {
                 self.sessions[id].child = Some(child);
                 self.sessions[id].failures = 0;
                 self.auth_failures = 0;
-                self.emit(b"Authenticated operator. Session-bound foreground jobs only.\r\n");
+                self.emit(b"Signed in.\r\n");
+                self.emit(SIGNED_IN_HINT);
             }
             Err(error) if start_busy(&error) => {
                 if !self.sessions[id].start_due {
@@ -474,27 +733,111 @@ impl<C: SessionChild> Manager<C> {
     /// (`Spawner::cancel_local_start`), so remote starts are not held back.
     pub fn end_all(&mut self, now: Instant) -> bool {
         self.enabled = false;
+        self.change = None;
+        self.auth_pending = None;
+        self.pending_selection = None;
         self.escape = None;
         self.logout_pending = false;
         let due = self.sessions.iter().any(|s| s.start_due);
         for id in 0..2 {
             self.sessions[id].start_due = false;
-            self.logout(id, now);
+            if self.seat_failed {
+                self.end_session(id, now, None);
+            } else {
+                self.logout(id, now);
+            }
         }
         due
     }
+    fn fail_seat<S: Spawner<Child = C>>(&mut self, now: Instant, spawner: &mut S) {
+        // The relay may have closed before init received the request. Keep
+        // local input and presentation closed for this worker's lifetime.
+        self.seat_failed = true;
+        self.output.clear();
+        self.output_lost = 0;
+        if self.end_all(now) {
+            spawner.cancel_local_start();
+        }
+        crate::oplog::line("sshd: local graphical seat retirement unconfirmed".into());
+    }
+    fn selection(&self) -> Selection {
+        self.pending_selection.map_or(
+            Selection {
+                active: self.active,
+                maintenance: self.maintenance,
+            },
+            |(selection, _)| selection,
+        )
+    }
+
+    fn apply_selection(&mut self, selection: Selection, now: Instant) {
+        let ticks = crate::foreground::boot_ticks(now);
+        let old = &mut self.sessions[self.active];
+        old.foreground.producer.set_focus(false, ticks);
+        if old.foreground.producer.phase() == crate::keyboard::Phase::Restoring {
+            old.foreground.restore_local(&mut old.terminal, &mut Vec::new(), ticks);
+        }
+        self.active = selection.active;
+        self.maintenance = selection.maintenance;
+        self.sessions[self.active].foreground.producer.set_focus(!self.maintenance, ticks);
+        if !self.maintenance {
+            self.redraw();
+        }
+    }
+
+    fn select<S: Spawner<Child = C>>(&mut self, selection: Selection, now: Instant, spawner: &mut S) {
+        if let Some((pending, _)) = &mut self.pending_selection {
+            *pending = selection;
+            return;
+        }
+        let session = &mut self.sessions[self.active];
+        if session.foreground.graphical() {
+            if selection.maintenance || selection.active != self.active {
+                // The shell owns the display controller. Its Retire request
+                // follows joint kernel revoke, including PCM settlement.
+                self.pending_selection = Some((selection, now));
+                if !session.child.as_mut().is_some_and(SessionChild::interrupt) {
+                    self.fail_seat(now, spawner);
+                }
+            }
+        } else {
+            self.apply_selection(selection, now);
+        }
+    }
+
+    fn finish_selection(&mut self, now: Instant) -> bool {
+        if let Some((selection, _)) = self.pending_selection.take() {
+            self.apply_selection(selection, now);
+            true
+        } else {
+            false
+        }
+    }
+
     // Unused in the Linux host build; used on ABSD or by other includers of this file.
     #[allow(dead_code)]
+    #[cfg(test)]
     pub fn input<S: Spawner<Child = C>>(
         &mut self,
         data: &[u8],
         now: Instant,
-        verify: impl Fn(&[u8]) -> bool,
+        mut verify: impl FnMut(&[u8]) -> bool,
+        spawner: &mut S,
+    ) {
+        self.input_step(data,now,|bytes| Some(verify(bytes)),spawner);
+    }
+
+    #[allow(dead_code)]
+    fn input_step<S: Spawner<Child = C>>(
+        &mut self,
+        data: &[u8],
+        now: Instant,
+        mut verify: impl FnMut(&[u8]) -> Option<bool>,
         spawner: &mut S,
     ) {
         let input_ticks = crate::foreground::boot_ticks(now);
         let mut offset = 0;
-        while offset < data.len() {
+        while offset < data.len() && !self.seat_failed {
             if matches!(self.escape, Some(since) if now.saturating_duration_since(since) >= ESCAPE_TIMEOUT) {
                 self.escape = None;
             }
@@ -545,40 +888,24 @@ impl<C: SessionChild> Manager<C> {
                         // A partially typed token never crosses a switch.
                         self.sessions[self.active].token.fill(0);
                         self.sessions[self.active].token.clear();
-                        let old = self.active;
-                        let ticks = crate::foreground::boot_ticks(now);
-                        self.sessions[old].foreground.producer.set_focus(false, ticks);
-                        if self.sessions[old].foreground.producer.phase() == crate::keyboard::Phase::Restoring {
-                            let s = &mut self.sessions[old];
-                            s.foreground.restore_local(&mut s.terminal, &mut Vec::new(), ticks);
-                        }
-                        self.active = (byte - b'1') as usize;
-                        self.sessions[self.active].foreground.producer.set_focus(!self.maintenance, ticks);
-                        self.output.clear();
-                        self.redraw();
+                        self.select(
+                            Selection { active: (byte - b'1') as usize, ..self.selection() },
+                            now,
+                            spawner,
+                        );
                         continue;
                     }
-                    b'l' => {
+                    b'l' if self.pending_selection.is_none() => {
                         self.logout_pending = true;
                         self.emit(b"\r\nEnter confirms logout; any other key cancels.\r\n");
                         continue;
                     }
-                    b'k' => {
-                        self.maintenance = true;
-                        let ticks = crate::foreground::boot_ticks(now);
-                        for s in &mut self.sessions {
-                            s.foreground.producer.set_focus(false, ticks);
-                            if s.foreground.producer.phase() == crate::keyboard::Phase::Restoring {
-                                s.foreground.restore_local(&mut s.terminal, &mut Vec::new(), ticks);
-                            }
-                        }
-                        continue;
-                    }
-                    b'r' => {
-                        self.maintenance = false;
-                        self.sessions[self.active].foreground.producer.set_focus(true, crate::foreground::boot_ticks(now));
-                        self.output.clear();
-                        self.redraw();
+                    b'k' | b'r' => {
+                        self.select(
+                            Selection { maintenance: byte == b'k', ..self.selection() },
+                            now,
+                            spawner,
+                        );
                         continue;
                     }
                     3 => {},
@@ -586,11 +913,15 @@ impl<C: SessionChild> Manager<C> {
                 }
             }
             if byte == ESCAPE && literal_prefix == 0 {
+                if self.enrolling {
+                    self.cancel_confirmation();
+                    self.sessions[current].clear_input();
+                }
                 self.escape = Some(now);
                 continue;
             }
             let id = self.active;
-            if self.maintenance { continue; }
+            if self.maintenance || self.pending_selection.is_some() { continue; }
             if self.sessions[id].ending.is_some() {
                 // The shell has exited; its output is still being shown.
                 // Ctrl-C abandons that (counted); other input has no reader.
@@ -620,21 +951,34 @@ impl<C: SessionChild> Manager<C> {
                         if self.sessions[id].token.is_empty() {
                             continue;
                         }
-                        let accepted = verify(&self.sessions[id].token);
+                        if self.enrolling && self.confirmation.is_empty() {
+                            let token=&mut self.sessions[id].token;
+                            if crate::local_auth::valid_password(token) {
+                                self.confirmation.extend_from_slice(token);
+                                token.fill(0);
+                                token.clear();
+                                self.emit(b"\r\nRepeat password: ");
+                            } else {
+                                token.fill(0);
+                                token.clear();
+                                self.emit(b"\r\nInvalid password. ");
+                                self.prompt();
+                            }
+                            continue;
+                        }
+                        let matches = !self.enrolling || self.confirmation==self.sessions[id].token;
+                        self.cancel_confirmation();
+                        let decision = if matches { verify(&self.sessions[id].token) } else { Some(false) };
                         self.sessions[id].token.fill(0);
                         self.sessions[id].token.clear();
-                        self.emit(b"\r\n");
-                        if accepted {
-                            self.start_session(id, now, spawner);
-                        } else {
-                            self.auth_failures = self.auth_failures.saturating_add(1);
-                            let delay = (1u64 << self.auth_failures.min(5)).min(30);
-                            self.auth_after = now + Duration::from_secs(delay);
-                            self.emit(
-                                format!("Authentication failed; retry in {delay}s.\r\n").as_bytes(),
-                            );
-                            self.prompt();
-                        }
+                        let Some(accepted) = decision else {
+                            self.auth_pending = Some(id);
+                            self.emit(absd_served_core::local_console::CHECKING_PASSWORD);
+                            return;
+                        };
+                        let enrolling = self.enrolling;
+                        self.auth_result(id,now,matches,accepted,spawner);
+                        if enrolling { return; }
                     }
                     8 | 127 => {
                         let token = &mut self.sessions[id].token;
@@ -645,10 +989,12 @@ impl<C: SessionChild> Manager<C> {
                         }
                     }
                     3 | 21 => {
+                        self.cancel_confirmation();
                         self.sessions[id].token.fill(0);
                         self.sessions[id].token.clear();
                     }
-                    b if b.is_ascii_graphic() && self.sessions[id].token.len() < 128 => {
+                    b if (b.is_ascii_graphic() || (b==b' ' && (self.enrolling || self.passphrase)))
+                        && self.sessions[id].token.len() < 129 => {
                         self.sessions[id].token.push(b)
                     }
                     _ => {}
@@ -660,8 +1006,7 @@ impl<C: SessionChild> Manager<C> {
             while offset < data.len() && data[offset] != ESCAPE {
                 offset += 1;
             }
-            let (mut line, mut echo) = (Vec::new(), Vec::new());
-            let was_refused = self.sessions[id].terminal.input_refused();
+            let mut echo = Vec::new();
             let mut restored = Vec::new();
             let input = if literal_prefix == 0 {
                 &data[start..offset]
@@ -672,71 +1017,114 @@ impl<C: SessionChild> Manager<C> {
                 &restored
             };
             let s = &mut self.sessions[id];
+            let interrupt_graphics = s.foreground.graphical() && input.contains(&3);
             let keys = s.child.as_mut().is_some_and(|child| s.foreground.input(child, &mut s.terminal, input, &mut echo, input_ticks));
             if keys {
+                s.graphics_interrupted |= interrupt_graphics;
                 if s.terminal.input_refused() { s.recovery.pause(); }
                 self.remember(id, &echo); continue;
             }
-            let events = self.sessions[id].terminal.input(input, &mut line, &mut echo);
-            let newly_refused = !was_refused && self.sessions[id].terminal.input_refused();
-            self.remember(id, &echo);
-            let s = &mut self.sessions[id];
-            let notify_interrupt = if newly_refused {
-                s.recovery.pause();
-                s.input.fill(0);
-                s.input.clear();
-                // This pre-acknowledgement wake contains no rejected source.
-                // Every mode-0/4 pause reply clears/fences it before replying.
-                assert!(line.is_empty() || line == b"\n");
-                s.wake_pending = !line.is_empty();
-                if id == self.active { self.escape = None; self.logout_pending = false; }
-                s.recovery.input(&data[start..])
-            } else {
-                if events.interrupt {
-                    s.foreground.restore_local(&mut s.terminal, &mut echo, input_ticks);
-                    s.input.fill(0);
-                    s.input.clear();
-                    s.wake_pending = false;
-                }
-                events.interrupt
-            };
-            if s.input.len() + line.len() <= QUEUE {
-                s.input.extend_from_slice(&line);
-            } else {
-                self.emit(b"\r\n[input queue full; line dropped]\r\n");
-            }
-            let s = &mut self.sessions[id];
-            if notify_interrupt
-                && let Some(child) = s.child.as_mut() {
-                    child.interrupt();
-                }
-            if newly_refused {
-                // The remaining batch belongs to the new discard state,
-                // including selectors and a cancellation after this line.
-                return;
-            }
-            if events.eof {
-                // First drain accepted pending bytes; poll closes stdin afterwards.
-            }
+            if self.cooked_input(id, input, &data[start..], input_ticks) { return; }
         }
     }
+
+    // A completion answer may arrive after a console switch. The held keys
+    // already passed selector decoding and belong to their original session.
+    fn cooked_input(&mut self, id: usize, input: &[u8], discard_tail: &[u8], input_ticks: u64) -> bool {
+        let (mut line, mut echo) = (Vec::new(), Vec::new());
+        let s = &mut self.sessions[id];
+        let was_refused = s.terminal.input_refused();
+        let application = s.terminal.application_input();
+        let events = s.terminal.input_with_completion(input, &mut line, &mut echo,
+            |query| s.child.as_mut().is_some_and(|child| child.path_query(query)));
+        let newly_refused = !was_refused && s.terminal.input_refused();
+        let lost = s
+            .echo
+            .input(&mut echo, &line, application, events.interrupt || newly_refused);
+        self.output_lost = self.output_lost.saturating_add(lost as u64);
+        self.remember(id, &echo);
+        let s = &mut self.sessions[id];
+        let notify_interrupt = if newly_refused {
+            s.recovery.pause();
+            s.input.fill(0);
+            s.input.clear();
+            // This pre-acknowledgement wake contains no rejected source.
+            // Every mode-0/4 pause reply clears/fences it before replying.
+            assert!(line.is_empty() || line == b"\n");
+            s.wake_pending = !line.is_empty();
+            if id == self.active { self.escape = None; self.logout_pending = false; }
+            // The remaining batch belongs to the new discard state,
+            // including selectors and a cancellation after this line.
+            s.recovery.input(discard_tail)
+        } else {
+            if events.interrupt {
+                s.foreground.restore_local(&mut s.terminal, &mut echo, input_ticks);
+                s.input.fill(0);
+                s.input.clear();
+                s.wake_pending = false;
+            }
+            events.interrupt
+        };
+        // At end of input, accepted bytes drain first; poll closes stdin.
+        if s.input.len() + line.len() <= QUEUE {
+            s.input.extend_from_slice(&line);
+        } else {
+            self.remember(id, b"\r\n[input queue full; line dropped]\r\n");
+        }
+        let s = &mut self.sessions[id];
+        if notify_interrupt
+            && let Some(child) = s.child.as_mut() {
+                child.interrupt();
+            }
+        newly_refused
+    }
+
     /// The live input consumer supplies its current upstream queue observation.
     /// A recovered session cannot reopen while rejected upstream bytes remain.
     // Unused in the Linux host build; used on ABSD or by other includers of this file.
     #[allow(dead_code)]
     pub fn poll<S: Spawner<Child = C>>(&mut self, now: Instant, spawner: &mut S, upstream_empty: bool) {
+        self.poll_with_seat(now, spawner, upstream_empty, None);
+    }
+
+    fn poll_with_seat<S: Spawner<Child = C>>(
+        &mut self,
+        now: Instant,
+        spawner: &mut S,
+        upstream_empty: bool,
+        mut seat: Option<&mut dyn crate::foreground::PhysicalSeat>,
+    ) {
+        if self.pending_selection.is_some_and(|(_, since)| {
+            now.saturating_duration_since(since) >= SWITCH_TIMEOUT
+        }) {
+            self.fail_seat(now, spawner);
+            return;
+        }
+        let mut redraw = false;
+        let mut interrupted_redraw = false;
+        let mut selection_ready = false;
         for id in 0..2 {
+            if self.changing() && id == self.active {
+                continue;
+            }
+            let prompt_fits = self.output_room();
+            let start_pending = self.sessions.iter().any(|s| s.start_due);
             let mut foreground_echo = Vec::new();
             let session = &mut self.sessions[id];
             if session.child.is_none() {
                 continue;
             }
             if session.ending.is_some() {
+                self.sync_foreground();
                 self.drain_ending(id, now);
                 continue;
             }
             let child = session.child.as_mut().unwrap();
             if session.foreground.producer.tick(crate::foreground::boot_ticks(now)) {
+                if id == self.active && self.pending_selection.is_some() {
+                    self.fail_seat(now, spawner);
+                    return;
+                }
                 self.logout(id, now); continue;
             }
             child.pump_control();
@@ -746,7 +1134,13 @@ impl<C: SessionChild> Manager<C> {
                 // its exit may not be due under try_wait's cadence yet: take
                 // the final, undeferred look before choosing to end by force.
                 if matches!(child.final_wait(), Ok(Some(_))) {
-                    self.begin_ending(id, now);
+                    if self.begin_ending(id, now, &mut seat).is_err() {
+                        self.fail_seat(now, spawner);
+                        return;
+                    }
+                } else if id == self.active && self.pending_selection.is_some() {
+                    self.fail_seat(now, spawner);
+                    return;
                 } else {
                     self.logout(id, now);
                 }
@@ -755,8 +1149,25 @@ impl<C: SessionChild> Manager<C> {
             if let Ok(Some(ControlRequest::Foreground(bytes))) = &request {
                 let ticks = crate::foreground::boot_ticks(now);
                 let was_refused=session.terminal.input_refused();
-                let result = session.foreground.request(bytes, child, Some(&mut session.terminal), session.input.is_empty() && upstream_empty, &mut foreground_echo, ticks);
-                if result.is_err() { self.logout(id, now); continue; }
+                let graphical = session.foreground.graphical();
+                let physical = if id == self.active {
+                    seat.as_mut().map(|seat| &mut **seat as &mut dyn crate::foreground::PhysicalSeat)
+                } else { None };
+                let result = session.foreground.request_with_seat(bytes, child, Some(&mut session.terminal),
+                    session.input.is_empty() && upstream_empty, &mut foreground_echo, ticks, physical);
+                if result.is_err() {
+                    if id == self.active && self.pending_selection.is_some() {
+                        self.fail_seat(now, spawner);
+                        return;
+                    }
+                    self.logout(id, now);
+                    continue;
+                }
+                if graphical && !session.foreground.graphical() {
+                    selection_ready |= id == self.active && self.pending_selection.is_some();
+                    redraw = true;
+                    interrupted_redraw |= std::mem::take(&mut session.graphics_interrupted);
+                }
                 if !was_refused && session.terminal.input_refused() { session.recovery.pause(); child.interrupt(); }
                 request = Ok(None);
             }
@@ -764,23 +1175,52 @@ impl<C: SessionChild> Manager<C> {
                 session.foreground.release(Some(&mut session.terminal), &mut foreground_echo);
                 request = Ok(None);
             }
-            if matches!(request, Ok(Some(ControlRequest::InputMode(1 | 2, _)))) && !session.foreground.cooked() {
-                self.logout(id, now); continue;
+            if matches!(request, Ok(Some(ControlRequest::InputMode(1 | 2, _))))
+                && !session.foreground.cooked()
+            {
+                self.logout(id, now);
+                continue;
             }
             if let Ok(Some(request)) = request {
                 let mut reply_status = 0;
                 let reply = match request {
                     ControlRequest::Foreground(_) | ControlRequest::ForegroundReleased => unreachable!(),
+                    ControlRequest::Network => Ok(spawner.network_status()),
+                    ControlRequest::Passwd => {
+                        if !self.enabled || !self.passphrase || self.enrolling {
+                            Err("passwd: no local password available.\n".into())
+                        } else if id != self.active || self.maintenance || self.pending_selection.is_some()
+                            || start_pending || self.auth_pending.is_some() || self.escape.is_some() || self.logout_pending
+                            || !session.foreground.cooked() || session.recovery.paused()
+                            || !session.input.is_empty() || !upstream_empty || self.discard_password_tail
+                            || !prompt_fits || !matches!(child.terminal_fifo_empty(), Ok(true))
+                        {
+                            Err("passwd: run at the active local prompt and wait for each question.\n".into())
+                        } else if now < self.auth_after {
+                            Err("passwd: wait before trying again.\n".into())
+                        } else {
+                            self.change = Some(password::Change::new());
+                            self.emit(b"Current password (hidden, Ctrl-C cancels): ");
+                            continue;
+                        }
+                    }
                     ControlRequest::Configuration(bytes)=>spawner.configuration_request(crate::config_owner::Origin{session:(id+1) as u64,generation:0,local:true},&bytes),
+                    ControlRequest::InputMode(crate::control::INPUT_RESUME, _) => {
+                        if !session.recovery.paused() && session.foreground.cooked() {
+                            session
+                                .terminal
+                                .resume_ignored_interrupt(&mut foreground_echo);
+                        }
+                        self.remember(id, &foreground_echo);
+                        continue;
+                    }
                     ControlRequest::InputMode(mode, candidates) => {
                         if mode == 4 {
                             session.recovery.pause();
                             session.input.fill(0);
                             session.input.clear();
                             session.wake_pending = false;
-                            let count = session.terminal.take_cancellation_count();
-                            session.terminal = LineDiscipline::plain_lines();
-                            session.terminal.restore_cancellation_count(count);
+                            session.terminal.reset_plain_lines();
                             if id == self.active { self.escape = None; self.logout_pending = false; }
                         } else if mode == 0 {
                             if session.recovery.paused() {
@@ -793,13 +1233,31 @@ impl<C: SessionChild> Manager<C> {
                             let was_paused = session.recovery.paused();
                             // Unpaused means the phase is already Open, where rearm() changes nothing.
                             if was_paused && upstream_empty && session.input.is_empty() && session.recovery.rearm() {
-                                let count = session.terminal.take_cancellation_count();
-                                session.terminal = LineDiscipline::plain_lines();
-                                session.terminal.restore_cancellation_count(count);
+                                session.terminal.reset_plain_lines();
                             }
                         }
                         session.terminal.set_prompt_mode(if mode == 4 { 0 } else { mode });
+                        if mode == 4 || session.recovery.paused() {
+                            session.echo = LocalEcho::default();
+                        } else if matches!(mode, 1 | 2) {
+                            // The shell reads one line without read-ahead. If an
+                            // application consumed the queued lines, don't replay
+                            // them as commands at the next shell prompt.
+                            if session.input.is_empty()
+                                && session.echo.prompts.is_empty()
+                                && let Some(end) =
+                                    session.echo.pending.iter().rposition(|&b| b == b'\n')
+                                && matches!(child.terminal_fifo_empty(), Ok(true))
+                            {
+                                foreground_echo.extend(session.echo.pending.drain(..=end));
+                            }
+                            let ahead = child
+                                .queued_stdout()
+                                .map(|queued| queued + session.terminal.prompt_bytes().len());
+                            session.echo.arm(ahead, &mut foreground_echo);
+                        }
                         session.terminal.set_command_candidates(&candidates);
+                        session.terminal.enable_path_completion();
                         session.terminal.cancellation_notice(&mut foreground_echo);
                         reply_status = if (mode == 4 && session.recovery.paused()) || (mode == 0 && session.recovery.ready_to_rearm()) {
                             crate::control::INPUT_PAUSED
@@ -807,6 +1265,18 @@ impl<C: SessionChild> Manager<C> {
                             crate::control::INPUT_REFUSED
                         } else { 0 };
                         Ok(crate::plain_input::CAPABILITY.into())
+                    }
+                    ControlRequest::PromptText(text) => {
+                        session.terminal.set_prompt_text(text);
+                        Ok(String::new())
+                    }
+                    ControlRequest::PathAnswer(answer) => {
+                        let held = session.terminal.complete_reply(answer, &mut foreground_echo);
+                        self.remember(id, &foreground_echo);
+                        if !held.is_empty() {
+                            self.cooked_input(id, &held, &held, crate::foreground::boot_ticks(now));
+                        }
+                        continue;
                     }
                     ControlRequest::List => Ok(child.describe()),
                     ControlRequest::Clock(words) => {
@@ -838,14 +1308,24 @@ impl<C: SessionChild> Manager<C> {
                     Err(text) => child.control_reply(1, &text),
                 }
             }
+            self.sync_foreground();
             self.remember(id, &foreground_echo);
             let s = &mut self.sessions[id];
             let child = s.child.as_mut().unwrap();
+            let mut consumed_echo = Vec::new();
+            let mut consumed_lines = None;
             if s.foreground.cooked() && !s.input.is_empty() && (!s.recovery.paused() || s.wake_pending) {
                 match child.write_stdin(&s.input) {
                     Ok(Some(n)) if n > 0 => {
+                        let queued = child.queued_stdout();
+                        if s.echo.prompts.is_empty() && queued.is_some() {
+                            let lines = s.input[..n].iter().filter(|&&b| b == b'\n').count();
+                            consumed_lines = Some((lines, queued != Some(0)));
+                        }
                         s.input.drain(..n);
-                        if s.input.is_empty() { s.wake_pending = false; }
+                        if s.input.is_empty() {
+                            s.wake_pending = false;
+                        }
                     }
                     Ok(_) => {}
                     Err(_) => {
@@ -877,7 +1357,12 @@ impl<C: SessionChild> Manager<C> {
                     };
                     if let Ok(Some(n)) = count {
                         let mut text = Vec::new();
-                        crate::tty::output(&bytes[..n], &mut text);
+                        let s = &mut self.sessions[id];
+                        if stderr {
+                            s.foreground.output(&bytes[..n], &mut text);
+                        } else {
+                            s.echo.stdout(&bytes[..n], &mut text, |bytes, text| s.foreground.output(bytes, text));
+                        }
                         self.remember(id, &text);
                         moved += n;
                     }
@@ -886,38 +1371,153 @@ impl<C: SessionChild> Manager<C> {
                     break;
                 }
             }
+            let s = &mut self.sessions[id];
+            if let Some((lines, delayed)) = consumed_lines
+                && (!delayed || s.echo.pending.back() == Some(&b'\n'))
+                && s.echo.prompts.is_empty()
+                && matches!(s.child.as_mut().unwrap().queued_stdout(), Some(0))
+            {
+                s.echo.release_consumed(&mut consumed_echo, lines);
+            }
+            self.remember(id, &consumed_echo);
             match self.sessions[id].child.as_mut().unwrap().try_wait() {
                 Ok(None) => {}
-                Ok(Some(_)) => self.begin_ending(id, now),
+                Ok(Some(_)) => {
+                    if self.begin_ending(id, now, &mut seat).is_err() {
+                        self.fail_seat(now, spawner);
+                        return;
+                    }
+                }
+                Err(_) if id == self.active && self.pending_selection.is_some() => {
+                    self.fail_seat(now, spawner);
+                    return;
+                }
                 Err(_) => self.logout(id, now),
             }
         }
+        if selection_ready && self.finish_selection(now) {
+            redraw = false;
+        }
+        if self.pending_selection.is_some() {
+            return;
+        }
+        if let Some(seat) = seat.as_mut().filter(|seat| seat.active()) {
+            let session = &mut self.sessions[self.active];
+            if session.foreground.graphical() {
+                if let Some(child) = session.child.as_mut() {
+                    for _ in 0..8 {
+                        match seat.edge() {
+                            Ok(Some(edge)) if session.foreground.raw_edge(child, edge).is_ok() => {}
+                            Ok(None) => break,
+                            _ => {
+                                if !child.interrupt() { child.terminate(); }
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else if seat.retire().is_err() {
+                self.logout(self.active, now);
+            }
+        }
+        if redraw {
+            self.redraw();
+            if interrupted_redraw {
+                // Presentation-only. A later history replay must not repeat
+                // this witness, and mode 0 cannot synthesize a shell prompt.
+                self.emit(b"LOCAL GRAPHICAL INTERRUPT RESTORED\r\n");
+            }
+        }
     }
+    #[allow(dead_code)]
+    fn auth_result<S: Spawner<Child = C>>(&mut self, id:usize, now:Instant, matches:bool, accepted:bool, spawner:&mut S) {
+        self.emit(b"\r\n");
+        if self.enrolling {
+            if accepted {
+                self.enrolling=false;
+                self.passphrase=true;
+                self.emit(b"Password saved. Sign in to continue.\r\n");
+            } else if matches {
+                self.enabled=false;
+                self.emit(concat!(
+                    "Could not verify that the password was saved.\r\n",
+                    "Restart the machine. Follow any disk recovery prompts.\r\n",
+                    "Sign in with the password you chose, or set a password if setup returns.\r\n",
+                ).as_bytes());
+            } else {
+                self.emit(b"Passwords did not match.\r\n");
+            }
+            self.prompt();
+            return;
+        }
+        if accepted {
+            self.start_session(id, now, spawner);
+        } else {
+            let delay = self.failed_attempt(now);
+            self.emit(
+                format!("Authentication failed; retry in {delay}s.\r\n").as_bytes(),
+            );
+            self.prompt();
+        }
+    }
+
+    fn failed_attempt(&mut self, now: Instant) -> u64 {
+        self.auth_failures = self.auth_failures.saturating_add(1);
+        let delay = (1u64 << self.auth_failures.min(5)).min(30);
+        self.auth_after = now + Duration::from_secs(delay);
+        delay
+    }
+
+    #[allow(dead_code)]
+    pub fn checking_login(&self) -> bool {
+        self.auth_pending.is_some() || self.change.as_ref().is_some_and(password::Change::deriving)
+    }
+
     /// One server-loop pass over the console: typed bytes in, sessions
     /// polled, output shown.
     #[cfg(any(target_os = "absd", test))]
     pub fn pass<S: Spawner<Child = C>>(
         &mut self,
         now: Instant,
-        verify: impl Fn(&[u8]) -> bool,
+        mut verify: impl FnMut(Option<&[u8]>) -> Option<bool>,
         spawner: &mut S,
         console: &mut impl Console,
     ) {
+        if self.seat_failed {
+            return;
+        }
         let mut bytes = [0; 128];
         // The bounded read waits a tick or two when the queue is empty, and this
         // runs in every pass of the server loop: with nothing typed it delayed
         // every session, pipe and network request by that much (#263). Read only
         // when there are bytes, an ended stream, or a queue that cannot be seen.
-        if crate::pipe_read::worth_reading(console.info())
-            && let Ok(n) = console.read(&mut bytes)
-        {
-            self.input(&bytes[..n], now, verify, spawner);
+        let read = crate::pipe_read::worth_reading(console.info())
+            .then(||console.read(&mut bytes).ok()).flatten();
+        if self.discard_password_tail {
+            bytes.fill(0);
+            self.discard_password_tail = !console.info().is_ok_and(|info| info[0] == 0);
+        } else if let Some(id) = self.auth_pending {
+            // Ignore typeahead while the original seat is authenticating.
+            // In particular it cannot select a different session.
+            if let Some(accepted) = verify(None) {
+                self.auth_pending = None;
+                if id == self.active && self.enabled && !self.maintenance {
+                    self.auth_result(id,now,true,accepted,spawner);
+                }
+            }
+        } else if let Some(n) = read {
+            self.input_step(&bytes[..n], now, |value|verify(Some(value)), spawner);
+            if self.seat_failed {
+                return;
+            }
         }
+        self.sync_foreground();
         self.retry_due(now, spawner);
         // Acquire the actual raw-input queue after the bounded read. Failure to
         // inspect it cannot authorize reopening a recovered input producer.
         let upstream_empty = console.info().is_ok_and(|info| info[0] == 0);
-        self.poll(now, spawner, upstream_empty);
+        self.poll_with_seat(now, spawner, upstream_empty, console.physical_seat());
+        self.sync_foreground();
         self.output(|bytes| console.write(bytes));
     }
 }
@@ -926,6 +1526,7 @@ impl<C: SessionChild> Manager<C> {
 /// a one-tick read of that queue, and a one-tick write to the terminal.
 #[cfg(any(target_os = "absd", test))]
 pub trait Console {
+    fn physical_seat(&mut self) -> Option<&mut dyn crate::foreground::PhysicalSeat> { None }
     fn info(&mut self) -> Result<[u64; 4], i64>;
     fn read(&mut self, bytes: &mut [u8]) -> Result<usize, i64>;
     fn write(&mut self, bytes: &[u8]) -> usize;

@@ -20,9 +20,10 @@ pub fn parse_args(tool: Tool, args: &[String]) -> Result<Action, &'static str> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match (tool, words.as_slice()) {
         (Tool::Ifconfig, [] | ["-a"]) => Ok(Action::Inspect),
-        (Tool::Netstat, ["-i"] | ["-in"] | ["-ni"] | ["-i", "-n"] | ["-n", "-i"]) => {
+        (Tool::Netstat, [] | ["-n"] | ["-i"] | ["-in"] | ["-ni"] | ["-i", "-n"] | ["-n", "-i"]) => {
             Ok(Action::Inspect)
         }
+        (Tool::Netstat, _) => Err("unsupported option. Only interface counters are available"),
         _ => Err(
             "unsupported form; these commands inspect only; use config(8) for supported changes",
         ),

@@ -46,3 +46,33 @@ The kernel is linked at identity addresses, and under a low-base root those addr
 - `make low-region-host-test`: `examples/low_region_vm.rs` runs the production `src/vm.rs` over a host arena with a stand-in kernel hierarchy, maps the whole kernel image range including the IDT page into a low-base root, writes forged bytes through the kernel's copy path, and checks that kernel tables and frames are byte-identical, that everything reachable through user entries is process-owned, and that teardown returns every frame. The mutant `absd_mutant_low_root_shares_kernel` (the #155 arrangement) must fail it. `scripts/test-low-region-fixture.py` pins the guest child's bytes to its assembly source.
 - `make low-region-test`: boots the fixture `user/src/bin/low_region.rs`. A supervised low-base child, with writable regions over `[1 MiB, 20 MiB)` (the kernel's image, IDT, GDT, TSS, per-CPU area and boot page tables at their identity addresses), overwrites all of it from ring 3, spins across timer interrupts, verifies its bytes, makes a supervised call whose buffer and reply destination are low addresses, and exits 0; twice, with exact frame return. The declarations that must be refused (version 1 with low addresses, unsupervised, mixed, outside the region, the alias) are refused first.
 - Not covered: physical hardware, SMP, a machine check, an NMI in the entry or return instructions themselves (one injected NMI run is recorded in the lane notes, not a gate), the `udev-experiment` interrupt stub (the two features do not compile together), AArch64 (refused at compile time), and any timing or cost measurement of the added entry instructions.
+
+## Accounted Linux supervision
+
+A managed foreground personality in a live inherited FSD account can stage
+a low-base supervised image through the ordinary construction syscalls.
+On x86-64, a kernel with both `low-region` and `frame-admission-v0` returns
+`SPAWN_CONSTRUCT_DECLARED_V1` from the declared-construction probe. The
+profile still requires the BSP for the foreign child.
+
+- Invoke `SPAWN_CONSTRUCT` with `SPAWN_CONSTRUCT_DECLARED | SPAWN_NO_FSD |
+  SPAWN_NO_SPAWN` and a two-word record containing the addresses of the
+  version 2 BEGIN and its region vector. The optional display label applies
+  to the process record. Construction inherits the parent's account issue
+  and bound ancestry. The child has its declared stack and no native startup
+  handle vector, FSD channel, or direct Session grant.
+- Use `SPAWN_LOAD` with this token and a declared region LOAD record.
+  Content is sequential within each region. The common stage checks the
+  complete aggregate length. ATTACH and COMMIT_R have no role for this kind.
+- Use `SPAWN_COMMIT` to publish, or `SPAWN_ABORT` to discard. COMMIT rechecks
+  the caller, exact child, and the live inherited account. A same-token LOAD
+  or COMMIT failure retires the unpublished construction. An abandoned stage
+  is retired with the constructor. Subtree end covers the published child.
+
+Before LOAD, the kernel reserves the declared charge for the process's
+mapped and initially empty regions, shared page-table levels, and kernel
+stack. The supplied budget is a ceiling. The accounted path reserves the
+exact validated charge and spends no bootstrap frame-admission capability.
+The historical `SPAWN_DECLARED_BEGIN` wire retains its legacy creation
+check and bootstrap reservation policy. An accounted caller gets no legacy
+creation right from either path.

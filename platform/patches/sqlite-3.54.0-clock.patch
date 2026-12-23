@@ -1,6 +1,48 @@
 --- a/sqlite3.c
 +++ b/sqlite3.c
-@@ -47837,6 +47837,6 @@
+@@ -47735,35 +47735,9 @@
+   UNUSED_PARAMETER(NotUsed);
+-  assert((size_t)nBuf>=(sizeof(time_t)+sizeof(int)));
+-
+-  /* We have to initialize zBuf to prevent valgrind from reporting
+-  ** errors.  The reports issued by valgrind are incorrect - we would
+-  ** prefer that the randomness be increased by making use of the
+-  ** uninitialized space in zBuf - but valgrind errors tend to worry
+-  ** some users.  Rather than argue, it seems easier just to initialize
+-  ** the whole array and silence valgrind, even if that means less randomness
+-  ** in the random seed.
+-  **
+-  ** When testing, initializing zBuf[] to zero is all we do.  That means
+-  ** that we always use the same random number sequence.  This makes the
+-  ** tests repeatable.
+-  */
+-  memset(zBuf, 0, nBuf);
++  /* sqlite3_randomness ignores the VFS byte count when seeding its PRNG. */
++  extern int getentropy(void *, size_t);
++  if( nBuf<0 || getentropy(zBuf, (size_t)nBuf)!=0 ){
++    fputs("ABSD SQLite entropy refused\n", stderr);
++    abort();
++  }
+   randomnessPid = osGetpid(0);
+-#if !defined(SQLITE_TEST) && !defined(SQLITE_OMIT_RANDOMNESS)
+-  {
+-    int fd, got;
+-    fd = robust_open("/dev/urandom", O_RDONLY, 0);
+-    if( fd<0 ){
+-      time_t t;
+-      time(&t);
+-      memcpy(zBuf, &t, sizeof(t));
+-      memcpy(&zBuf[sizeof(t)], &randomnessPid, sizeof(randomnessPid));
+-      assert( sizeof(t)+sizeof(randomnessPid)<=(size_t)nBuf );
+-      nBuf = sizeof(t) + sizeof(randomnessPid);
+-    }else{
+-      do{ got = osRead(fd, zBuf, nBuf); }while( got<0 && errno==EINTR );
+-      robust_close(0, fd, __LINE__);
+-    }
+-  }
+-#endif
+   return nBuf;
+@@ -47837,6 +47811,6 @@
    *piNow = unixEpoch + 1000*(sqlite3_int64)sNow.tv_sec + sNow.tv_nsec/1000000;
  #else
 -  struct timeval sNow;

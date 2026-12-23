@@ -122,7 +122,7 @@ read-only extraction, with the lost writable guarantee disclosed.
 `maintenance-inspector.elf` (`src/bin/maintenance_inspector.rs`, library
 `fsd/src/maintenance.rs`) is the guest counterpart of the host reader above:
 init runs it once, as its private child, against the kernel's read-only
-maintenance target (kernel `docs/hardware/IGNER-CONTAINMENT.md`, "Read-only
+maintenance target (kernel the archived hardware observations, "Read-only
 maintenance target"), after the file server has started and before sshd.
 It is the software slice only, exercised by host tests; its QEMU exercise
 against a dirty image is held with the steward, and no physical disk has

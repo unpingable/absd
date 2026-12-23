@@ -1,31 +1,12 @@
 //! Bounded USB2 boot-keyboard selection and report translation.
 //! Pure rules used by the native controller and exercised on the host.
 
-use crate::xhci_ring::{COMPLETION_SUCCESS, Event, SPEED_FULL, SPEED_HIGH, SPEED_LOW};
+use crate::xhci_ring::{
+    COMPLETION_SHORT_PACKET, COMPLETION_SUCCESS, Event, SPEED_FULL, SPEED_HIGH, SPEED_LOW,
+};
 
 pub const CONFIG_BYTES: usize = 1024;
 pub const REPORT_BYTES: usize = 8;
-
-/// Observations required before a successor may overwrite retired DMA pages.
-/// These are observations supplied by the driver, not a hardware fence proof.
-#[derive(Clone, Copy, Debug)]
-pub struct Reclaim {
-    pub halted: bool,
-    pub bus_master: bool,
-    pub reset_complete: bool,
-    pub irq_pending: bool,
-    pub quiet_unchanged: bool,
-}
-
-impl Reclaim {
-    pub fn permitted(self) -> bool {
-        self.halted
-            && !self.bus_master
-            && self.reset_complete
-            && !self.irq_pending
-            && self.quiet_unchanged
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -73,6 +54,9 @@ pub fn completion(event: Event, trb: u64, slot: u8, endpoint: u8) -> Result<(), 
     if actual != trb || actual_slot != slot || actual_endpoint != endpoint {
         return Err(Error::CompletionIdentity);
     }
+    if residual > REPORT_BYTES as u32 {
+        return Err(Error::CompletionResidual(residual));
+    }
     if code != COMPLETION_SUCCESS {
         return Err(Error::CompletionCode(code));
     }
@@ -92,6 +76,10 @@ pub struct Endpoint {
 
 impl Endpoint {
     pub fn parse(bytes: &[u8], speed: u8) -> Result<Self, Error> {
+        Self::parse_with_minimum(bytes, speed, REPORT_BYTES as u16)
+    }
+
+    fn parse_with_minimum(bytes: &[u8], speed: u8, minimum: u16) -> Result<Self, Error> {
         if bytes.len() < 7 || usize::from(bytes[0]) != bytes.len() || bytes[1] != 5 {
             return Err(Error::DescriptorLength);
         }
@@ -106,7 +94,7 @@ impl Endpoint {
             SPEED_HIGH => 1024,
             _ => return Err(Error::Speed),
         };
-        if !(8..=max).contains(&packet) {
+        if !(minimum..=max).contains(&packet) {
             return Err(Error::Endpoint);
         }
         let interval = match (speed, bytes[6]) {
@@ -129,13 +117,17 @@ impl Endpoint {
 
     /// First five DWORDs of a zeroed xHCI interrupt-IN endpoint context.
     pub fn context(self, ring: u64) -> [u32; 5] {
+        self.context_for(ring, REPORT_BYTES as u16)
+    }
+
+    pub fn context_for(self, ring: u64, bytes: u16) -> [u32; 5] {
         assert!(ring.is_multiple_of(16));
         [
             u32::from(self.interval) << 16,
             (u32::from(self.packet) << 16) | (7 << 3) | (3 << 1),
             ring as u32 | 1,
             (ring >> 32) as u32,
-            (u32::from(self.packet) << 16) | REPORT_BYTES as u32,
+            (u32::from(self.packet) << 16) | u32::from(bytes),
         ]
     }
 }
@@ -149,10 +141,56 @@ pub const fn setup(kind: u8, request: u8, value: u16, interface: u16, length: u1
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Keyboard {
+pub struct BootHid {
     pub configuration: u8,
     pub interface: u8,
     pub endpoint: Endpoint,
+}
+
+pub type Keyboard = BootHid;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Input {
+    Keyboard,
+    BootMouse,
+    QemuTablet,
+}
+
+impl Input {
+    pub fn pointer_option(value: &[u8]) -> Option<Self> {
+        match value {
+            b"mouse" => Some(Self::BootMouse),
+            b"tablet" => Some(Self::QemuTablet),
+            _ => None,
+        }
+    }
+
+    pub fn accepts_device(self, descriptor: crate::xhci_ring::DeviceDescriptor) -> bool {
+        self != Self::QemuTablet || (descriptor.vendor, descriptor.product) == (0x0627, 1)
+    }
+
+    fn interface(self) -> [u8; 3] {
+        match self {
+            Self::Keyboard => [3, 1, 1],
+            Self::BootMouse => [3, 1, 2],
+            Self::QemuTablet => [3, 0, 0],
+        }
+    }
+
+    fn min_packet(self) -> u16 {
+        match self {
+            Self::Keyboard => REPORT_BYTES as u16,
+            Self::BootMouse => 3,
+            Self::QemuTablet => 6,
+        }
+    }
+
+    pub fn transfer_bytes(self, endpoint: Endpoint) -> u16 {
+        match self {
+            Self::BootMouse => endpoint.packet.min(4),
+            _ => self.min_packet(),
+        }
+    }
 }
 
 struct Interface {
@@ -197,6 +235,170 @@ pub fn supported_configuration(bytes: &[u8], speed: u8) -> Option<Keyboard> {
 
 /// Validate the complete configuration, including tails after a match.
 pub fn select(bytes: &[u8], speed: u8) -> Result<Option<Keyboard>, Error> {
+    select_input(bytes, speed, Input::Keyboard)
+}
+
+/// Select one complete boot mouse interface with an interrupt-IN endpoint.
+pub fn mouse_configuration(bytes: &[u8], speed: u8) -> Option<BootHid> {
+    select_input(bytes, speed, Input::BootMouse).ok().flatten()
+}
+
+/// Match the interrupt-IN TD before examining DMA or accepting its length.
+/// A Stop Endpoint event is terminal only while the consumer is fenced.
+pub fn mouse_completion(
+    event: Event,
+    expected: u64,
+    slot: u8,
+    endpoint: u8,
+    requested: u8,
+    retiring: bool,
+) -> Result<Option<usize>, Error> {
+    let Event::Transfer {
+        trb,
+        code,
+        residual,
+        slot: actual_slot,
+        endpoint: actual_endpoint,
+        event_data: false,
+    } = event
+    else {
+        return Err(Error::CompletionIdentity);
+    };
+    if trb != expected
+        || actual_endpoint != endpoint
+        || (actual_slot != slot && !cfg!(absd_mutant_xhci_mouse_ignore_slot))
+    {
+        return Err(Error::CompletionIdentity);
+    }
+    match code {
+        26..=28 if retiring => return Ok(None),
+        COMPLETION_SUCCESS if residual == 0 => {}
+        COMPLETION_SHORT_PACKET if residual > 0 && residual <= u32::from(requested) => {}
+        COMPLETION_SUCCESS | COMPLETION_SHORT_PACKET => {
+            return Err(Error::CompletionResidual(residual));
+        }
+        _ => return Err(Error::CompletionCode(code)),
+    }
+    let length = usize::from(requested) - residual as usize;
+    Ok(
+        (length >= 3 && (!retiring || cfg!(absd_mutant_xhci_mouse_deliver_retiring)))
+            .then_some(length),
+    )
+}
+
+/// Device-reported errors that halt the endpoint (xHCI 1.2 4.8.3, 4.10.2):
+/// Babble Detected, USB Transaction Error and Stall Error.
+/// Only the known halt codes and a short report on the outstanding
+/// keyboard TD permit the existing fenced controller restart.
+pub fn keyboard_restart(code: u8) -> bool {
+    COMPLETION_HALTING.contains(&code) || code == COMPLETION_SHORT_PACKET
+}
+
+const COMPLETION_HALTING: [u8; 3] = [3, 4, 6];
+
+/// The pump's classification of one Transfer Event already routed to the
+/// mouse's live slot and interrupt DCI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MouseOutcome {
+    /// The outstanding TD retired, with the report length to deliver.
+    Completed(Option<usize>),
+    /// The device halted the endpoint on the exact outstanding TD. Only
+    /// this is confined to the mouse slot, whose retirement resets the
+    /// halted endpoint instead of stopping it.
+    Halted(u8),
+    /// No outstanding TD, a wrong TD, event data, a malformed residual or
+    /// any other code. The caller quarantines the positively routed slot;
+    /// an unrouted or stale-generation event remains controller-wide.
+    Controller(Error),
+}
+
+pub fn mouse_outcome(
+    event: Event,
+    outstanding: Option<u64>,
+    slot: u8,
+    endpoint: u8,
+    requested: u8,
+    retiring: bool,
+) -> MouseOutcome {
+    let Some(expected) = outstanding else {
+        return MouseOutcome::Controller(Error::CompletionIdentity);
+    };
+    match mouse_completion(event, expected, slot, endpoint, requested, retiring) {
+        Ok(length) => MouseOutcome::Completed(length),
+        Err(Error::CompletionCode(code)) if COMPLETION_HALTING.contains(&code) => {
+            MouseOutcome::Halted(code)
+        }
+        Err(error) => MouseOutcome::Controller(error),
+    }
+}
+
+pub fn select_input(bytes: &[u8], speed: u8, input: Input) -> Result<Option<Keyboard>, Error> {
+    select_interface(bytes, speed, input.interface(), input.min_packet(), None)
+}
+
+/// Try the default HID report protocol only after a valid configuration
+/// has yielded no boot keyboard. Multiple eligible interfaces are ambiguous.
+pub fn report_candidate(bytes: &[u8], speed: u8) -> Option<(Keyboard, u16)> {
+    let candidate =
+        select_interface(bytes, speed, [3, 0, 0], Input::Keyboard.min_packet(), None).ok()??;
+    report_length(bytes, candidate)
+}
+
+/// Isolate unsupported sibling interfaces while still validating the complete
+/// configuration and uniqueness of endpoints in the active settings.
+pub fn candidate(bytes: &[u8], speed: u8, number: u8) -> Option<(Keyboard, u16, bool)> {
+    let k = select_interface(
+        bytes,
+        speed,
+        [3, 0, 0],
+        Input::Keyboard.min_packet(),
+        Some(number),
+    )
+    .ok()??;
+    let (_, len) = report_length(bytes, k)?;
+    let mut tail = bytes;
+    while !tail.is_empty() {
+        let (d, next) = tail.split_at(usize::from(tail[0]));
+        if d[1] == 4 && d[2] == number && d[3] == 0 {
+            return Some((k, len, d[6..8] == [1, 1]));
+        }
+        tail = next;
+    }
+    None
+}
+
+fn report_length(bytes: &[u8], candidate: Keyboard) -> Option<(Keyboard, u16)> {
+    // select_interface already validated descriptor lengths, settings and
+    // the uniqueness of the report descriptor on this interface.
+    let mut selected = false;
+    let mut tail = bytes;
+    while !tail.is_empty() {
+        let (d, next) = tail.split_at(usize::from(tail[0]));
+        if d[1] == 4 {
+            selected = d[2] == candidate.interface && d[3] == 0;
+        }
+        if selected && d[1] == 0x21 {
+            let report = d[6..]
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .take(usize::from(d[5]))
+                .find(|e| e[0] == 0x22)?;
+            let length = u16::from_le_bytes([report[1], report[2]]);
+            return (length <= CONFIG_BYTES as u16).then_some((candidate, length));
+        }
+        tail = next;
+    }
+    None
+}
+
+fn select_interface(
+    bytes: &[u8],
+    speed: u8,
+    class: [u8; 3],
+    minimum: u16,
+    number_filter: Option<u8>,
+) -> Result<Option<Keyboard>, Error> {
     if bytes.len() < 9 || bytes.len() > CONFIG_BYTES || bytes[0] != 9 || bytes[1] != 2 {
         return Err(Error::Configuration);
     }
@@ -205,6 +407,8 @@ pub fn select(bytes: &[u8], speed: u8) -> Result<Option<Keyboard>, Error> {
         return Err(Error::Configuration);
     }
     let mut at = 9;
+    let mut active = false;
+    let mut addresses = 0u32;
     let mut current: Option<Interface> = None;
     let mut selected = None;
     // At most (1024 - 9) / 9 interface descriptors fit. Storing their
@@ -251,9 +455,13 @@ pub fn select(bytes: &[u8], speed: u8) -> Result<Option<Keyboard>, Error> {
                 if alternate == 0 {
                     default_interfaces[usize::from(number / 64)] |= 1 << (number % 64);
                 }
+                active = alternate == 0;
                 current = Some(Interface {
                     number,
-                    keyboard: alternate == 0 && descriptor[5..8] == [3, 1, 1],
+                    keyboard: active
+                        && number_filter.map_or(descriptor[5..8] == class, |n| {
+                            n == number && descriptor[5] == 3
+                        }),
                     expected_endpoints: descriptor[4],
                     endpoints: 0,
                     addresses: 0,
@@ -274,13 +482,20 @@ pub fn select(bytes: &[u8], speed: u8) -> Result<Option<Keyboard>, Error> {
                 if interface.addresses & bit != 0 {
                     return Err(Error::Endpoint);
                 }
+                if active && number_filter.is_some() {
+                    if addresses & bit != 0 {
+                        return Err(Error::Endpoint);
+                    }
+                    addresses |= bit;
+                }
                 interface.addresses |= bit;
                 interface.endpoints = interface.endpoints.checked_add(1).ok_or(Error::Endpoint)?;
                 if interface.keyboard && address & 0x80 != 0 {
                     if interface.input.is_some() {
                         return Err(Error::Endpoint);
                     }
-                    interface.input = Some(Endpoint::parse(descriptor, speed)?);
+                    interface.input =
+                        Some(Endpoint::parse_with_minimum(descriptor, speed, minimum)?);
                 }
             }
             0x21 if current.as_ref().is_some_and(|i| i.keyboard) => {
@@ -324,9 +539,11 @@ pub fn select(bytes: &[u8], speed: u8) -> Result<Option<Keyboard>, Error> {
     Ok(selected)
 }
 
+pub const MAX_TEXT_BYTES: usize = 6 * 5;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Presses {
-    bytes: [u8; 6],
+    bytes: [u8; MAX_TEXT_BYTES],
     len: usize,
 }
 
@@ -394,6 +611,8 @@ pub struct Reports {
     held: [u8; 6],
     physical: Option<PhysicalState>,
     caps: bool,
+    application_cursor: bool,
+    application_keypad: bool,
     pub invalid: u64,
     pub unmapped: u64,
 }
@@ -404,9 +623,18 @@ impl Reports {
             held: [0; 6],
             physical: None,
             caps: false,
+            application_cursor: false,
+            application_keypad: false,
             invalid: 0,
             unmapped: 0,
         }
+    }
+
+    /// The console renderer controls the physical text encoding. The
+    /// independently leased HID event route remains in usage space.
+    pub fn set_terminal_modes(&mut self, cursor: bool, keypad: bool) {
+        self.application_cursor = cursor;
+        self.application_keypad = keypad;
     }
 
     /// Mark a gap in observations without fabricating key releases or
@@ -490,7 +718,7 @@ impl Reports {
             self.caps = !self.caps;
         }
         let mut text = Presses {
-            bytes: [0; 6],
+            bytes: [0; MAX_TEXT_BYTES],
             len: 0,
         };
         for &key in &keys[..count] {
@@ -500,6 +728,12 @@ impl Reports {
             if let Some(byte) = ascii(key, report[0], self.caps) {
                 text.bytes[text.len] = byte;
                 text.len += 1;
+            } else if report[0] == 0
+                && let Some(sequence) =
+                    terminal_key(key, self.application_cursor, self.application_keypad)
+            {
+                text.bytes[text.len..text.len + sequence.len()].copy_from_slice(sequence);
+                text.len += sequence.len();
             } else {
                 self.unmapped = self.unmapped.saturating_add(1);
             }
@@ -530,6 +764,48 @@ impl Reports {
     }
 }
 
+fn terminal_key(key: u8, cursor: bool, keypad: bool) -> Option<&'static [u8]> {
+    const CURSOR: [&[u8]; 4] = [b"\x1b[C", b"\x1b[D", b"\x1b[B", b"\x1b[A"];
+    const APPLICATION: [&[u8]; 4] = [b"\x1bOC", b"\x1bOD", b"\x1bOB", b"\x1bOA"];
+    const FUNCTION: [&[u8]; 12] = [
+        b"\x1bOP",
+        b"\x1bOQ",
+        b"\x1bOR",
+        b"\x1bOS",
+        b"\x1b[15~",
+        b"\x1b[17~",
+        b"\x1b[18~",
+        b"\x1b[19~",
+        b"\x1b[20~",
+        b"\x1b[21~",
+        b"\x1b[23~",
+        b"\x1b[24~",
+    ];
+    const KEYPAD: [&[u8]; 15] = [
+        b"\x1bOo", b"\x1bOj", b"\x1bOm", b"\x1bOk", b"\x1bOM", b"\x1bOq", b"\x1bOr", b"\x1bOs",
+        b"\x1bOt", b"\x1bOu", b"\x1bOv", b"\x1bOw", b"\x1bOx", b"\x1bOy", b"\x1bOp",
+    ];
+    const NUMERIC: [&[u8]; 15] = [
+        b"/", b"*", b"-", b"+", b"\r", b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9", b"0",
+    ];
+    Some(match key {
+        0x3a..=0x45 => FUNCTION[usize::from(key - 0x3a)],
+        0x49 => b"\x1b[2~",
+        0x4a if cursor => b"\x1bOH",
+        0x4a => b"\x1b[H",
+        0x4b => b"\x1b[5~",
+        0x4c => b"\x1b[3~",
+        0x4d if cursor => b"\x1bOF",
+        0x4d => b"\x1b[F",
+        0x4e => b"\x1b[6~",
+        0x4f..=0x52 => (if cursor { APPLICATION } else { CURSOR })[usize::from(key - 0x4f)],
+        0x54..=0x62 => (if keypad { KEYPAD } else { NUMERIC })[usize::from(key - 0x54)],
+        0x63 if keypad => b"\x1bOn",
+        0x63 => b".",
+        _ => return None,
+    })
+}
+
 fn ascii(key: u8, modifiers: u8, caps: bool) -> Option<u8> {
     if modifiers & 0xcc != 0 {
         return None;
@@ -553,7 +829,7 @@ fn ascii(key: u8, modifiers: u8, caps: bool) -> Option<u8> {
     Some(match key {
         40 => b'\n',
         41 => 0x1b,
-        42 => 0x7f,
+        0x2a | 0x4c => 0x7f, // Backspace and Delete in the append-only text stream
         43 => b'\t',
         44 => b' ',
         45 => {
@@ -660,6 +936,19 @@ mod tests {
     }
 
     #[test]
+    fn no_boot_report_candidate_is_bounded_and_unambiguous() {
+        assert!(report_candidate(&CONFIG, SPEED_FULL).is_none());
+        let mut c = CONFIG;
+        c[16] = 0;
+        c[15] = 0;
+        assert_eq!(select(&c, SPEED_FULL), Ok(None));
+        assert_eq!(report_candidate(&c, SPEED_FULL).unwrap().1, 63);
+        c[26] = 5;
+        assert!(report_candidate(&c, SPEED_FULL).is_none());
+        c[18] = 0;
+        assert!(report_candidate(&c, SPEED_FULL).is_none());
+    }
+    #[test]
     fn selects_boot_interface_and_builds_speed_specific_interval() {
         let selected = select(&CONFIG, SPEED_FULL).unwrap().unwrap();
         assert_eq!(selected.configuration, 1);
@@ -714,42 +1003,6 @@ mod tests {
                 selected,
                 Some((1, select(&CONFIG, SPEED_FULL).unwrap().unwrap()))
             );
-        }
-    }
-
-    #[test]
-    fn reclamation_requires_every_retirement_observation() {
-        let clean = Reclaim {
-            halted: true,
-            bus_master: false,
-            reset_complete: true,
-            irq_pending: false,
-            quiet_unchanged: true,
-        };
-        assert!(clean.permitted());
-        for refused in [
-            Reclaim {
-                halted: false,
-                ..clean
-            },
-            Reclaim {
-                bus_master: true,
-                ..clean
-            },
-            Reclaim {
-                reset_complete: false,
-                ..clean
-            },
-            Reclaim {
-                irq_pending: true,
-                ..clean
-            },
-            Reclaim {
-                quiet_unchanged: false,
-                ..clean
-            },
-        ] {
-            assert!(!refused.permitted());
         }
     }
 
@@ -822,6 +1075,7 @@ mod tests {
     #[test]
     fn stall_babble_and_short_reports_fail_the_actual_completion_rule() {
         for code in 0..=255 {
+            assert_eq!(keyboard_restart(code), matches!(code, 3 | 4 | 6 | 13));
             let event = Event::Transfer {
                 trb: 0x4000,
                 code,
@@ -1270,6 +1524,23 @@ mod tests {
     }
 
     #[test]
+    fn terminal_keys_change_encoding_at_the_renderer_mode_cut() {
+        let mut keys = Reports::new();
+        assert_eq!(
+            keys.translate(&report(0, &[0x52])).unwrap().bytes(),
+            b"\x1b[A"
+        );
+        keys.translate(&report(0, &[])).unwrap();
+        keys.set_terminal_modes(true, true);
+        assert_eq!(
+            keys.translate(&report(0, &[0x52, 0x3a, 0x45, 0x4a, 0x4e, 0x59]))
+                .unwrap()
+                .bytes(),
+            b"\x1bOA\x1bOP\x1b[24~\x1bOH\x1b[6~\x1bOq"
+        );
+    }
+
+    #[test]
     fn accepted_boot_usage_range_includes_arrows_and_unmapped_keys() {
         let mut reports = Reports::new();
         for usage in 4..=0xa4 {
@@ -1304,5 +1575,394 @@ mod tests {
         let fresh = reports.observe(&report(0, &[4])).unwrap();
         assert_eq!(fresh.before, None);
         assert_eq!(fresh.text.bytes(), b"a");
+    }
+}
+
+#[cfg(test)]
+mod mouse_tests {
+    use super::*;
+
+    fn event(code: u8, residual: u32, slot: u8, endpoint: u8) -> Event {
+        Event::Transfer {
+            trb: 0x1010,
+            code,
+            residual,
+            slot,
+            endpoint,
+            event_data: false,
+        }
+    }
+
+    #[test]
+    fn mouse_short_packet_must_name_the_owning_slot_endpoint_and_td() {
+        let short = event(COMPLETION_SHORT_PACKET, 1, 2, 3);
+        assert_eq!(mouse_completion(short, 0x1010, 2, 3, 4, false), Ok(Some(3)));
+        assert_eq!(
+            mouse_completion(short, 0x1020, 2, 3, 4, false),
+            Err(Error::CompletionIdentity)
+        );
+        assert_eq!(
+            mouse_completion(short, 0x1010, 1, 3, 4, false),
+            Err(Error::CompletionIdentity)
+        );
+        assert_eq!(
+            mouse_completion(short, 0x1010, 2, 5, 4, false),
+            Err(Error::CompletionIdentity)
+        );
+        assert_eq!(
+            mouse_completion(
+                event(COMPLETION_SHORT_PACKET, 2, 2, 3),
+                0x1010,
+                2,
+                3,
+                4,
+                false
+            ),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn retiring_mouse_consumes_matching_terminal_td_without_delivering() {
+        let success = event(COMPLETION_SUCCESS, 0, 2, 3);
+        assert_eq!(
+            mouse_completion(success, 0x1010, 2, 3, 4, false),
+            Ok(Some(4))
+        );
+        assert_eq!(mouse_completion(success, 0x1010, 2, 3, 4, true), Ok(None));
+        assert_eq!(
+            mouse_completion(event(26, 0, 2, 3), 0x1010, 2, 3, 4, true),
+            Ok(None)
+        );
+        assert_eq!(
+            mouse_completion(event(26, 0, 2, 3), 0x1010, 2, 3, 4, false),
+            Err(Error::CompletionCode(26))
+        );
+    }
+
+    #[test]
+    fn only_a_halting_device_error_on_the_outstanding_td_is_slot_local() {
+        let td = Some(0x1010);
+        for retiring in [false, true] {
+            for code in [3, 4, 6] {
+                assert_eq!(
+                    mouse_outcome(event(code, 0, 2, 3), td, 2, 3, 4, retiring),
+                    MouseOutcome::Halted(code)
+                );
+            }
+        }
+        assert_eq!(
+            mouse_outcome(event(COMPLETION_SHORT_PACKET, 1, 2, 3), td, 2, 3, 4, false),
+            MouseOutcome::Completed(Some(3))
+        );
+        assert_eq!(
+            mouse_outcome(event(26, 0, 2, 3), td, 2, 3, 4, true),
+            MouseOutcome::Completed(None)
+        );
+    }
+
+    #[test]
+    fn malformed_duplicate_or_unmatched_mouse_events_stay_controller_wide() {
+        let td = Some(0x1010);
+        let stall = event(6, 0, 2, 3);
+        for retiring in [false, true] {
+            // A duplicate or late event: no TD is outstanding.
+            assert_eq!(
+                mouse_outcome(stall, None, 2, 3, 4, retiring),
+                MouseOutcome::Controller(Error::CompletionIdentity)
+            );
+            // A halting code that names another TD.
+            assert_eq!(
+                mouse_outcome(stall, Some(0x1020), 2, 3, 4, retiring),
+                MouseOutcome::Controller(Error::CompletionIdentity)
+            );
+            let Event::Transfer {
+                trb,
+                code,
+                residual,
+                slot,
+                endpoint,
+                ..
+            } = stall
+            else {
+                unreachable!()
+            };
+            let data = Event::Transfer {
+                trb,
+                code,
+                residual,
+                slot,
+                endpoint,
+                event_data: true,
+            };
+            assert_eq!(
+                mouse_outcome(data, td, 2, 3, 4, retiring),
+                MouseOutcome::Controller(Error::CompletionIdentity)
+            );
+            assert_eq!(
+                mouse_outcome(event(COMPLETION_SUCCESS, 9, 2, 3), td, 2, 3, 4, retiring),
+                MouseOutcome::Controller(Error::CompletionResidual(9))
+            );
+            // Host-side or undiagnosed codes: TRB Error, Data Buffer Error.
+            for code in [2, 5] {
+                assert_eq!(
+                    mouse_outcome(event(code, 0, 2, 3), td, 2, 3, 4, retiring),
+                    MouseOutcome::Controller(Error::CompletionCode(code))
+                );
+            }
+        }
+        // Stopped without our Stop Endpoint.
+        assert_eq!(
+            mouse_outcome(event(26, 0, 2, 3), td, 2, 3, 4, false),
+            MouseOutcome::Controller(Error::CompletionCode(26))
+        );
+    }
+}
+
+/// Accept only a complete unnumbered keyboard application with exactly the
+/// eight input bytes understood by Reports. LED output fields may be mixed
+/// in, but a second application, ID, long item, push/pop or extra input
+/// refuses this interface instead of guessing offsets for console commands.
+pub fn standard_keyboard_report(mut bytes: &[u8]) -> bool {
+    let (mut page, mut size, mut count, mut min, mut max) = (0, 0, 0, 0, 0);
+    let (mut usage, mut lo, mut hi) = (None, None, None);
+    let mut phase = 0;
+    while let Some((&header, rest)) = bytes.split_first() {
+        let n = match header & 3 {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            _ => return false,
+        };
+        if rest.len() < n {
+            return false;
+        }
+        let v = match n {
+            0 => 0,
+            1 => u16::from(rest[0]),
+            _ => u16::from_le_bytes([rest[0], rest[1]]),
+        };
+        bytes = &rest[n..];
+        match header & 0xfc {
+            0x04 if n != 0 => page = v,
+            0x14 if n != 0 => min = v,
+            0x24 if n != 0 => max = v,
+            0x74 if n != 0 => size = v,
+            0x94 if n != 0 => count = v,
+            0x08 if n != 0 && usage.is_none() => usage = Some((page, v)),
+            0x18 if n != 0 && lo.is_none() => lo = Some((page, v)),
+            0x28 if n != 0 && hi.is_none() => hi = Some((page, v)),
+            0xa0 if n == 1
+                && phase == 0
+                && usage == Some((1, 6))
+                && v == 1
+                && lo.is_none()
+                && hi.is_none() =>
+            {
+                phase = 1
+            }
+            0x80 if n != 0 && usage.is_none() => match (phase, v, size, count, min, max, lo, hi) {
+                (1, 2, 1, 8, 0, 1, Some((7, 224)), Some((7, 231))) => phase = 2,
+                (2, 1 | 3, 8, 1, _, _, None, None) => phase = 3,
+                (3, 0, 8, 6, 0, 4..=255, Some((7, 0)), Some((7, end))) if end == max => phase = 4,
+                _ => return false,
+            },
+            0x90 if n != 0 && phase != 0 => {}
+            0xc0 => {
+                return n == 0
+                    && phase == 4
+                    && bytes.is_empty()
+                    && usage.is_none()
+                    && lo.is_none()
+                    && hi.is_none();
+            }
+            _ => return false,
+        }
+        if header & 0x0c == 0 {
+            (usage, lo, hi) = (None, None, None);
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+    #[test]
+    fn report_protocol_requires_the_exact_keyboard_input_layout() {
+        let mut bytes = [
+            5, 1, 9, 6, 0xa1, 1, 5, 7, 0x19, 224, 0x29, 231, 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 8,
+            0x81, 2, 0x95, 1, 0x75, 8, 0x81, 1, 0x95, 5, 0x75, 1, 5, 8, 0x19, 1, 0x29, 5, 0x91, 2,
+            0x95, 1, 0x75, 3, 0x91, 1, 0x95, 6, 0x75, 8, 0x15, 0, 0x25, 101, 5, 7, 0x19, 0, 0x29,
+            101, 0x81, 0, 0xc0,
+        ];
+        assert!(standard_keyboard_report(&bytes));
+        for end in 0..bytes.len() {
+            assert!(!standard_keyboard_report(&bytes[..end]));
+        }
+        for i in [3, 7, 9, 11, 19, 21, 23, 25, 27, 47, 49, 55, 57, 59, 61] {
+            bytes[i] ^= 1;
+            assert!(!standard_keyboard_report(&bytes));
+            bytes[i] ^= 1;
+        }
+        bytes[28] = 0x85;
+        assert!(!standard_keyboard_report(&bytes));
+    }
+}
+
+#[path = "usb_hid.rs"]
+mod report;
+pub use report::{Layout, input_length};
+
+#[cfg(test)]
+mod installer_tests {
+    use super::*;
+
+    const BOOTKB: [u8; 63] = [
+        5, 1, 9, 6, 0xa1, 1, 5, 7, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 8,
+        0x81, 2, 0x95, 1, 0x75, 8, 0x81, 1, 0x95, 5, 0x75, 1, 5, 8, 0x19, 1, 0x29, 5, 0x91, 2,
+        0x95, 1, 0x75, 3, 0x91, 1, 0x95, 6, 0x75, 8, 0x15, 0, 0x25, 0x65, 5, 7, 0x19, 0, 0x29,
+        0x65, 0x81, 0, 0xc0,
+    ];
+
+    #[test]
+    fn installer_numbered_bitmap_preserves_more_than_six_keys() {
+        let mut descriptor = [
+            5, 1, 9, 6, 0xa1, 1, 0x85, 7, 5, 7, 0x19, 4, 0x29, 123, 0x15, 0, 0x25, 1, 0x75, 1,
+            0x95, 120, 0x81, 2, 0xc0,
+        ];
+        let mut layout = Layout::parse(&descriptor).unwrap();
+        let mut packet = [0; 16];
+        packet[0] = 7;
+        packet[1] = 255;
+        assert_eq!(layout.decode(&packet).unwrap().text(), b"abcdefgh");
+        packet[0] = 2;
+        assert!(layout.decode(&packet).is_none());
+        packet[0] = 7;
+        assert!(layout.decode(&packet[..15]).is_none());
+        assert!(layout.decode(&packet).unwrap().text().is_empty());
+        for n in 0..descriptor.len() {
+            assert!(Layout::parse(&descriptor[..n]).is_none());
+        }
+        for i in [3, 9, 19, 23] {
+            descriptor[i] ^= 1;
+            assert!(Layout::parse(&descriptor).is_none());
+            descriptor[i] ^= 1;
+        }
+    }
+
+    #[test]
+    fn installer_walks_two_keyboards_and_a_mouse() {
+        let mut config = std::vec![9, 2, 84, 0, 3, 1, 0, 128, 50];
+        for i in 0..3 {
+            config.extend([
+                9,
+                4,
+                i,
+                0,
+                1,
+                3,
+                1,
+                if i == 0 { 2 } else { 1 },
+                0,
+                9,
+                33,
+                17,
+                1,
+                0,
+                1,
+                34,
+                63,
+                0,
+                7,
+                5,
+                129 + i,
+                3,
+                8,
+                0,
+                10,
+            ]);
+        }
+        for i in 0..3 {
+            let (kb, len, boot) = candidate(&config, SPEED_FULL, i).unwrap();
+            assert_eq!((kb.endpoint.dci(), len, boot), (3 + 2 * i, 63, i != 0));
+        }
+        config[54] = 129;
+        assert!(candidate(&config, SPEED_FULL, 1).is_none());
+    }
+
+    #[test]
+    fn installer_short_in_requires_a_matching_td_and_valid_residue() {
+        let event = |residual| Event::Transfer {
+            trb: 0x1000,
+            slot: 2,
+            endpoint: 5,
+            code: 13,
+            residual,
+            event_data: false,
+        };
+        assert_eq!(input_length(event(47), 0x1000, 2, 5, 64), Ok(17));
+        for args in [
+            (0x1010, 2, 5, 47),
+            (0x1000, 1, 5, 47),
+            (0x1000, 2, 3, 47),
+            (0x1000, 2, 5, 65),
+        ] {
+            assert!(input_length(event(args.3), args.0, args.1, args.2, 64).is_err());
+        }
+    }
+    #[test]
+    fn console_ignores_pointer_vendor_and_junk_and_delivers_del_and_leds() {
+        let mut descriptor = [
+            5, 1, 9, 6, 0xa1, 1, 5, 7, 0x19, 0, 0x29, 101, 0x15, 0, 0x25, 101, 0x75, 8, 0x95, 6,
+            0x81, 0, 5, 8, 0x19, 1, 0x29, 5, 0x75, 1, 0x95, 5, 0x91, 2, 0xc0,
+        ];
+        for usage in [2, 4, 5, 0xff] {
+            descriptor[3] = usage;
+            assert!(Layout::parse(&descriptor).is_none());
+        }
+        descriptor[3] = 6;
+        let mut layout = Layout::parse(&descriptor).unwrap();
+        let report = layout.decode(&[57, 4, 42, 0, 0, 0]).unwrap();
+        assert_eq!(report.text(), b"A\x7f");
+        assert_eq!(report.leds.unwrap().1[0], 2);
+        assert!(
+            layout
+                .decode(&[57, 4, 42, 0, 0, 0])
+                .unwrap()
+                .text()
+                .is_empty()
+        );
+        layout.use_boot();
+        assert_eq!(
+            layout.decode(&[0, 0, 42, 0, 0, 0, 0, 0]).unwrap().text(),
+            &[127]
+        );
+    }
+
+    #[test]
+    fn resolve_short_usages_at_the_main_item() {
+        let mut kb = BOOTKB;
+        kb[..4].rotate_left(2);
+        kb[6..12].rotate_left(2);
+        kb[54..60].rotate_left(2);
+        let mut layout = Layout::parse(&kb).unwrap();
+        assert_eq!(
+            layout.decode(&[0, 0, 4, 0, 0, 0, 0, 0]).unwrap().text(),
+            b"a"
+        );
+        // The final page also overrides an earlier, unrelated page.
+        let mut changed = std::vec![5, 9];
+        changed.extend_from_slice(&kb);
+        assert!(Layout::parse(&changed).is_some());
+        changed[4..6].copy_from_slice(&[5, 9]);
+        assert!(Layout::parse(&changed).is_none());
+        // Extended usages supply their own page.
+        let mut extended = std::vec![0x0b, 6, 0, 1, 0, 5, 9];
+        extended.extend_from_slice(&kb[4..]);
+        assert!(Layout::parse(&extended).is_some());
+        extended[3] = 9;
+        extended[6] = 1;
+        assert!(Layout::parse(&extended).is_none());
     }
 }

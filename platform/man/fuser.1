@@ -1,0 +1,27 @@
+.Dd December 21, 2026
+.Dt FUSER 1
+.Os ABSD
+.Sh NAME
+.Nm fuser
+.Nd report open users of a local file
+.Sh SYNOPSIS
+.Nm
+.Ar path ...
+.Sh DESCRIPTION
+For each regular file visible in your local file server view,
+.Nm
+writes the process IDs associated with open file leases to standard output.
+File names, counts of opens without PID attribution and diagnostics go to
+standard error.
+A lease identifies the process granted the channel.
+It does not prove that process is still running or actively using the file.
+Each name is sampled independently.
+Replacing a file hides opens of the old object from this name.
+Routed mounts, directories, working directories and loaded images without
+an open file are outside this view.
+.Sh EXIT STATUS
+Exit 0 means at least one open, 1 means none and 2 means a lookup failed
+or no name was supplied.
+.Sh SEE ALSO
+.Xr ps 1 ,
+.Xr stat 1

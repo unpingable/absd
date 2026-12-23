@@ -12,7 +12,7 @@
 //! published).
 use crate::arch::{ENTRY_ARGUMENTS, ExecutionContext, ExecutionState};
 
-/// The console handle (every process).
+/// The console handle, or zero when no console was granted.
 pub const CONSOLE: usize = 0;
 /// The handed-over handle: init's block device, a child's one transfer.
 pub const HANDLE: usize = 1;
@@ -138,6 +138,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn kernel_fixtures_receive_no_implicit_console() {
+        use crate::handle::{RIGHT_READ, RIGHT_WRITE};
+        use crate::spawn_startup::default_console_rights;
+        let table = crate::process::ProcessTable::new();
+        assert_eq!(default_console_rights(&table, 0, RootGrants::Withheld), 0);
+        assert_eq!(
+            default_console_rights(&table, 0, RootGrants::Granted),
+            RIGHT_READ | RIGHT_WRITE
+        );
+        assert_eq!(default_console_rights(&table, 42, RootGrants::Withheld), 0);
     }
 
     #[test]

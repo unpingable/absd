@@ -27,7 +27,7 @@ one() {
     printf '%s\n' "$name" > "$out/phase"
     cp "$kernel" "$case_dir/iso/boot/absd-kernel"
     printf '%s\n' 'set timeout=0' 'menuentry "ABSD SMP controls" {' \
-        "  multiboot2 /boot/absd-kernel $options" '  boot' '}' > "$case_dir/iso/boot/grub/grub.cfg"
+        "  multiboot2 /boot/absd-kernel $options dev-vm" '  boot' '}' > "$case_dir/iso/boot/grub/grub.cfg"
     python3 -I "$boot_iso_tool" -o "$case_dir/boot.iso" "$case_dir/iso" > "$case_dir/iso.log" 2>&1
     status=0
     python3 -I scripts/smp-user-qemu.py "$case_dir" > "$case_dir/runner.log" 2>&1 || status=$?

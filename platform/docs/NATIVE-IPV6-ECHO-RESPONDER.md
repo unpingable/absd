@@ -1,4 +1,35 @@
-# One explicitly activated inbound IPv6 Echo reply
+# Native single-reply IPv6 diagnostic
+
+`scripts/build-native-ipv6-echo-responder.sh` builds a private
+`NativeStack` owner. The diagnostic's `Guard` filters frames before the
+engine and checks the response before the NIC. No child, reusable endpoint
+or socket is exported. One private gate identifies this invocation.
+
+* Acquisition has three seconds for duplicate address detection. Only a
+  preferred address permits activation. A possible reflection of the
+  owner's DAD solicitation or an advertisement claiming its address ends
+  the run conservatively. A foreign DAD solicitation goes to the engine.
+* Activation allows at most eight seconds, one request from the fixture's
+  IPv6 peer on this link, and one matching reply. ND remains available,
+  including at most four multicast defenses spaced at least one second
+  apart. The gate admits at most 128 received frames over its lifetime.
+* The peer must first establish a neighbor entry. The reply must reverse
+  the request's MAC and IPv6 addresses and preserve the identifier,
+  sequence and payload. Neither ND nor the address authenticates a sender.
+  The gate spends its attempt before submission. An uncertain send cannot
+  be repeated. Only a successful send followed by a valid check yields an
+  observation, and that observation can be taken once.
+* Missing carrier, clock reversal, deadline expiry, a changed receive miss
+  count or an I/O error retires the gate. Restart the diagnostic for a new
+  attempt. A completed send cannot be recalled.
+
+Use the [boundary fixture](NATIVE-IPV6-ECHO-BOUNDARY.md) for negative and
+positive inputs. This opt-in test does not change normal network workers.
+
+## Historical smoltcp responder
+
+Replay the earlier implementation and scripts at platform `b6d9740e5`.
+The endpoint and private Port rules below describe that historical owner.
 
 `ipv6::echo_responder::Owner` is an opt-in sole-NIC-owner capability for the
 existing direct static profile: candidate `fd00:ab5d::15/64`, exact unicast

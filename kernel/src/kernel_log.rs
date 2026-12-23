@@ -106,7 +106,7 @@ pub fn service_request(bytes: &[u8; 296], reserved: u64) -> Result<ServiceRecord
     message.len += len as usize;
     Ok(ServiceRecord {
         source: match service {
-            1 => b"service.sshd",
+            1 => absd_abi::program::WORKER_JOURNAL_SOURCE,
             2 => b"service.fsd",
             3 => b"service.logd",
             4 => b"service.svcmgr",
@@ -187,22 +187,89 @@ impl Read {
         b
     }
 }
+// Only explicitly structured kernel messages or recognized diagnostic
+// families enter the operational history. Routine execution detail and
+// init's service fragments stay available to the original trace readers.
+fn operational(r: &Record) -> bool {
+    if r.source().starts_with(b"service.") {
+        return false;
+    }
+    if r.flags & (LOSS | EMERGENCY) != 0 || r.severity <= 4 {
+        return true;
+    }
+    if r.flags & INFERRED == 0 {
+        return r.severity <= 6;
+    }
+    let msg = r.text();
+    if [
+        b" FAULT".as_slice(),
+        b" REFUSED",
+        b" DISABLED",
+        b" TIMEOUT",
+        b" REMOVED",
+    ]
+    .iter()
+    .any(|word| text_contains(msg, word))
+    {
+        return true;
+    }
+    [
+        b"ABSD KERNEL".as_slice(),
+        b"CPU ",
+        b"FRAMEBUFFER CONSOLE",
+        b"usable memory",
+        b"STORAGE ",
+        b"AHCI ",
+        b"NVME ",
+        b"NIC ",
+        b"RTL8125 ",
+        b"E1000 ",
+        b"I219 ",
+        b"USB ",
+        b"XHCI ",
+        b"PS2 ",
+        b"ACPI ",
+        b"BLOCK DEVICE",
+        b"DMA CONTAINED",
+        b"FAULT",
+        b"MAINTENANCE ",
+        b"Safe mode:",
+        b"USER INIT STARTED",
+        b"PROCESS RECORDS READY",
+    ]
+    .iter()
+    .any(|prefix| msg.starts_with(prefix))
+}
+
 struct Ring {
+    events: Option<&'static Log>,
     records: [Record; CAPACITY],
     end: u64,
     partial: Record,
     discarding: bool,
 }
 impl Ring {
-    const fn new() -> Self {
+    const fn new(events: Option<&'static Log>) -> Self {
         Self {
+            events,
             records: [Record::EMPTY; CAPACITY],
             end: 1,
             partial: Record::EMPTY,
             discarding: false,
         }
     }
-    fn insert(&mut self, mut r: Record) {
+    fn insert(&mut self, r: Record) {
+        // One directional, non-blocking. A reader of the event history
+        // never takes the trace lock. Each view has its own sequence.
+        if let Some(events) = self.events
+            && operational(&r)
+            && events.with(|ring| ring.store(r)).is_none()
+        {
+            events.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        self.store(r);
+    }
+    fn store(&mut self, mut r: Record) {
         // Exhaustion is unreachable in practice; stop rather than wrap identity.
         if self.end == u64::MAX {
             return;
@@ -273,11 +340,14 @@ impl Default for Log {
 }
 impl Log {
     pub const fn new() -> Self {
+        Self::with_events(None)
+    }
+    const fn with_events(events: Option<&'static Log>) -> Self {
         Self {
             busy: AtomicBool::new(false),
             dropped: AtomicU64::new(0),
             damaged: AtomicBool::new(false),
-            ring: UnsafeCell::new(Ring::new()),
+            ring: UnsafeCell::new(Ring::new(events)),
         }
     }
     fn with<T>(&self, f: impl FnOnce(&mut Ring) -> T) -> Option<T> {
@@ -417,7 +487,49 @@ impl Log {
     }
 }
 /// Retained from the first Rust console output; assembly/firmware predates it.
-pub static LOG: Log = Log::new();
+static EVENTS: Log = Log::new();
+pub static LOG: Log = Log::with_events(Some(&EVENTS));
+
+pub fn read_events(cursor: u64) -> Result<Read, i64> {
+    let mut r = EVENTS.read(cursor)?;
+    // A dropped producer never reached classification; disclose it in both views.
+    r.producer_dropped = r
+        .producer_dropped
+        .saturating_add(LOG.dropped.load(Ordering::Relaxed));
+    Ok(r)
+}
+
+#[test]
+fn trace_churn_preserves_operational_history_and_distinct_loss() {
+    static HISTORY: Log = Log::new();
+    let trace = Log::with_events(Some(&HISTORY));
+    let line = |bytes: &[u8]| {
+        for &b in bytes {
+            trace.byte(b, None);
+        }
+    };
+    line(b"ABSD KERNEL BOOT\n");
+    for _ in 0..CAPACITY {
+        line(b"SPAWN OK pid=4\nSMP OPERATOR TRAP cpu=2\nUSER EXIT pid=4\n");
+        trace.emit(b"service.sshd", 3, None, b"NIC ERROR", 0);
+    }
+    line(b"NIC DISABLED reason=ring\n");
+    assert!(trace.read(1).unwrap().lost > 0);
+    assert_eq!(
+        HISTORY.read(1).unwrap().record.unwrap().text(),
+        b"ABSD KERNEL BOOT"
+    );
+    assert_eq!(
+        HISTORY.read(2).unwrap().record.unwrap().text(),
+        b"NIC DISABLED reason=ring"
+    );
+    HISTORY.test_while_locked(|| line(b"NIC REMOVED\n"));
+    assert_eq!(HISTORY.read(3).unwrap().producer_dropped, 1);
+    for _ in 0..CAPACITY {
+        line(b"NIC LINK UP\n");
+    }
+    assert_eq!(HISTORY.read(1).unwrap().lost, 2);
+}
 static CLOCK_READY: AtomicBool = AtomicBool::new(false);
 pub fn clock_ready() {
     CLOCK_READY.store(true, Ordering::Release);

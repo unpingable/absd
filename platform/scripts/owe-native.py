@@ -95,7 +95,7 @@ class OweMatrix(om.OperatorMatrix):
         fault_out = self.work / "operator-logd-fault"
         shutil.copytree(self.out, fault_out)
         cpus = om.oi.operator_cpus.profile()
-        options = om.oi.OPERATOR_OPTIONS + (f" smp-operator={cpus}" if cpus > 1 else "")
+        options = om.oi.ob.operator_options(cpus, poweroff=True)
         iso = om.oi.kernel_iso(
             self.kernel, 0, om.oi.ROOT / "sshd.elf", options=options,
             server=om.oi.ROOT / "absd-fsd.elf", work=self.work,

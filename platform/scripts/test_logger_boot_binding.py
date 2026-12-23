@@ -6,6 +6,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -18,6 +19,12 @@ def load(name, filename):
     sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
+
+
+sys.path.insert(0, str(ROOT / 'scripts'))
+import operator_boot_binding as ob
+import optional_packages
+from test_p2_boot_binding import iso as iso_image
 
 
 class LoggerBootBinding(unittest.TestCase):
@@ -34,9 +41,26 @@ class LoggerBootBinding(unittest.TestCase):
         # whether the caller uses run() or drains Popen's output pipe.
         (self.kernel / 'Makefile').write_text(
             "durable-iso:\n"
-            "\t@printf '%s\\n' 'LOGD_ELF=$(LOGD_ELF)' 'LOGD_FAULT=$(LOGD_FAULT)' > make-vars\n"
+            "\t@printf '%s\\n' 'LOGD_ELF=$(LOGD_ELF)' 'LOGD_FAULT=$(LOGD_FAULT)' 'SSH_TRANSPORT_ELF=$(SSH_TRANSPORT_ELF)' 'ABSD_LOCAL_CONSOLE=$(ABSD_LOCAL_CONSOLE)' 'EXTERNAL_READER_ELF=$(EXTERNAL_READER_ELF)' > make-vars\n"
             "\t@mkdir -p build/durable\n"
-            "\t@printf '%s\\n' 'fixture ISO: parameters only' > build/durable/absd-durable-$(DURABLE_STEP).iso\n")
+            "\tcp '$(CURDIR)/fixture-$(DURABLE_STEP).iso' build/durable/absd-durable-$(DURABLE_STEP).iso\n")
+        # operator_image.kernel_iso checks the built boot line, so the served
+        # release builder needs a real ISO for its step and options.
+        # The release policy reads every payload it embeds.
+        for payload in ('sshd.elf', 'ssh-transport.elf', 'absd-fsd.elf', 'fixture-import.elf'):
+            (self.root / payload).write_bytes(b'\x7fELF fixture ' + payload.encode())
+        # ea4ce6970 checks link provenance and freezes served ELF bytes.
+        # Only the synthetic payloads lack link records. Keep the real
+        # snapshot, payload checks, make invocation and ISO validation.
+        def fixture_link(root, binary, data, **kwargs):
+            self.assertEqual(binary.parent, self.root)
+            self.assertEqual(data, b'\x7fELF fixture ' + binary.name.encode())
+
+        self.enterContext(patch.object(optional_packages, 'base_link', side_effect=fixture_link))
+        (self.kernel / 'fixture-0.iso').write_bytes(iso_image(
+            b'\x7fELF fixture kernel', ob.durable_grub(ob.durable_boot_line(0, 'net fsd served'))))
+        (self.kernel / 'fixture-4.iso').write_bytes(iso_image(
+            b'\x7fELF fixture kernel', ob.durable_grub(ob.durable_boot_line(4, ''))))
 
     def variables(self):
         return dict(line.split('=', 1) for line in (self.kernel / 'make-vars').read_text().splitlines())
@@ -52,6 +76,25 @@ class LoggerBootBinding(unittest.TestCase):
         target.iso(0, self.root / 'sshd.elf', options='net fsd served', server=self.root / 'absd-fsd.elf')
         self.assertEqual(self.variables().get('LOGD_ELF'), str(self.root / 'absd-logd.elf'))
         self.assertEqual(self.variables().get('LOGD_FAULT'), '0')
+        self.assertEqual(self.variables().get("SSH_TRANSPORT_ELF"), str(self.root / "ssh-transport.elf"))
+
+    def test_optional_transport_is_independent_of_console_and_reader(self):
+        import operator_image as image
+        for console in (False, True):
+            for transport in ('', self.root / 'ssh-transport.elf'):
+                image.kernel_iso(self.kernel, 0, self.root / 'sshd.elf', 'net fsd served',
+                                 self.root / 'absd-fsd.elf', work=self.work, transport=transport,
+                                 local_console=console)
+                flags = self.variables()
+                if transport:
+                    selected = Path(flags['SSH_TRANSPORT_ELF'])
+                    self.assertNotEqual(selected, transport)
+                    self.assertEqual(selected.name, transport.name)
+                    self.assertEqual(selected.read_bytes(), transport.read_bytes())
+                else:
+                    self.assertEqual(flags['SSH_TRANSPORT_ELF'], '')
+                self.assertEqual(flags['EXTERNAL_READER_ELF'], '')
+                self.assertEqual(flags['ABSD_LOCAL_CONSOLE'], str(int(console)))
 
     def test_actual_ssh_builder_binds_logger(self):
         module = load('logger_binding_ssh', 'ssh_absd.py')

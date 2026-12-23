@@ -35,6 +35,9 @@ use std::sync::Mutex;
 #[path=POLICY]
 mod logd_policy;
 #[allow(dead_code)]
+#[path=BUDGET]
+mod restart_budget;
+#[allow(dead_code)]
 #[path=LINES]
 mod console_lines;
 WRITE_BOUND
@@ -42,7 +45,7 @@ LOCAL_ADAPTER
 BUFFER
 #[derive(Clone,Copy)]struct Console;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]enum Error { Timeout }
-impl Console {fn write_once(self,bytes:&[u8])->Result<usize,()> {assert!(bytes.len()<=MAX_WRITE);DISPLAY.lock().unwrap_or_else(|e|e.into_inner()).extend_from_slice(bytes);Ok(bytes.len())}}
+impl Console {fn write_diagnostic(self,bytes:&[u8])->Result<usize,()> {assert!(bytes.len()<=MAX_WRITE);DISPLAY.lock().unwrap_or_else(|e|e.into_inner()).extend_from_slice(bytes);Ok(bytes.len())}}
 struct Pipe;
 impl Pipe {
  fn from_raw(_:u64)->Self {Self}
@@ -75,7 +78,7 @@ fn setup() {
  console_lines::reset();
  local_console::set_owned(false);
  INPUT.lock().unwrap_or_else(|e|e.into_inner()).clear();DISPLAY.lock().unwrap_or_else(|e|e.into_inner()).clear();RECORDS.lock().unwrap_or_else(|e|e.into_inner()).clear();OUTCOMES.lock().unwrap_or_else(|e|e.into_inner()).clear();
- let mut p=logd_policy::Policy::new();p.unproductive=20;assert!(p.begin(0));p.spawned();assert!(!p.reporting());
+ let mut p=logd_policy::Policy::new();p.unproductive=20;assert!(p.begin(0));p.spawned(p.due);assert!(!p.reporting());
  unsafe {LOGD_POLICY=p;LOGD_COLLECT_PROBE=logd_policy::Collected::new();}
 }
 #[test]fn genuine_nontransient_outcomes_are_recorded_even_during_retry_throttling() {
@@ -83,7 +86,7 @@ fn setup() {
  for status in [-1,-1006,3,104,-1] {
    logd_ended(Console,9,status);
    if unsafe {(*core::ptr::addr_of!(LOGD_POLICY)).state}!=logd_policy::State::Exhausted {
-     unsafe {let p=&mut *core::ptr::addr_of_mut!(LOGD_POLICY);assert!(p.begin(p.due));p.spawned();}
+     unsafe {let p=&mut *core::ptr::addr_of_mut!(LOGD_POLICY);assert!(p.begin(p.due));p.spawned(p.due);}
    }
  }
  assert_eq!(*OUTCOMES.lock().unwrap_or_else(|e|e.into_inner()),vec![-1,-1006,3,104,-1]);
@@ -99,9 +102,9 @@ fn setup() {
 #[test]fn transient_outcome_still_may_be_summarized() {
  setup();logd_ended(Console,9,75);assert!(OUTCOMES.lock().unwrap_or_else(|e|e.into_inner()).is_empty());
 }
-'''.replace('POLICY',json.dumps(str(ROOT/'user/src/logd_policy.rs')),1).replace('LINES',json.dumps(str(ROOT/'user/src/console_lines.rs')),1).replace('WRITE_BOUND',write_bound,1).replace('BUFFER',buffer,1).replace('LOCAL_ADAPTER',adapter,1).replace('SELECTED',selected,1)
+'''.replace('BUDGET',json.dumps(str(ROOT/'abi/src/restart_budget.rs')),1).replace('POLICY',json.dumps(str(ROOT/'user/src/logd_policy.rs')),1).replace('LINES',json.dumps(str(ROOT/'user/src/console_lines.rs')),1).replace('WRITE_BOUND',write_bound,1).replace('BUFFER',buffer,1).replace('LOCAL_ADAPTER',adapter,1).replace('SELECTED',selected,1)
     (work/'actual-init-consumers.rs').write_text(harness)
-    (work/'SOURCE.json').write_text(json.dumps({'scope':'actual init consumers and fixed LineBuffer; only pipe/console append transport substituted; no syscall claim','source_revision':subprocess.check_output(['git','-C',str(ROOT),'rev-parse','HEAD'],text=True).strip(),'source_sha256':{str(ROOT/name):hashlib.sha256((ROOT/name).read_bytes()).hexdigest()for name in ['user/src/bin/init.rs','user/src/lib.rs','user/src/logd_policy.rs','user/src/local_console.rs','user/src/console_lines.rs','scripts/test-logd-output.py']},'harness_sha256':hashlib.sha256(harness.encode()).hexdigest()},indent=2)+'\n')
+    (work/'SOURCE.json').write_text(json.dumps({'scope':'actual init consumers and fixed LineBuffer; only pipe/console append transport substituted; no syscall claim','source_revision':subprocess.check_output(['git','-C',str(ROOT),'rev-parse','HEAD'],text=True).strip(),'source_sha256':{str(ROOT/name):hashlib.sha256((ROOT/name).read_bytes()).hexdigest()for name in ['user/src/bin/init.rs','user/src/lib.rs','user/src/logd_policy.rs','abi/src/restart_budget.rs','user/src/local_console.rs','user/src/console_lines.rs','scripts/test-logd-output.py']},'harness_sha256':hashlib.sha256(harness.encode()).hexdigest()},indent=2)+'\n')
     subprocess.run(['rustc','+1.98.0','--edition','2024','--test',str(work/'actual-init-consumers.rs'),'-o',str(work/'proof')],check=True)
     subprocess.run([str(work/'proof'),'--test-threads=1','--nocapture'],check=True)
 

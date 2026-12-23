@@ -54,17 +54,16 @@ pub(crate) fn after_publication(current: usize, child: u64) {
     assert_eq!(parent_claim.cpu, kernel_lock::BSP);
     EXPECTED_SLOT.store(child_slot, Ordering::Relaxed);
     EXPECTED_PID.store(child, Ordering::Release);
-    ap::start_fixture();
+    let deadline = ap::start_fixture();
     // AP has no PIT source; the BSP's TSC bound does not depend on an IRQ.
     // IRQ0/4/14 remain lock-free while this continuation is open.
-    let start = unsafe { core::arch::x86_64::_rdtsc() };
     kernel_lock::release(kernel_lock::BSP);
     unsafe { asm!("sti", options(nomem, nostack)) };
     let token = loop {
         if let Some(token) = ap::poll_claimed() {
             if token.slot != child_slot || token.pid != child {
                 unsafe { asm!("cli", options(nomem, nostack)) };
-                kernel_lock::acquire(kernel_lock::BSP);
+                kernel_lock::acquire_until(kernel_lock::BSP, deadline);
                 panic!("AP claimed a different child");
             }
             let active = if mode == 3 {
@@ -78,16 +77,14 @@ pub(crate) fn after_publication(current: usize, child: u64) {
                 break token;
             }
         }
-        if unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start) >= ap::FIXTURE_STOP_TSC_BOUND
-        {
+        if !kernel_lock::before_deadline(deadline) {
             unsafe { asm!("cli", options(nomem, nostack)) };
-            kernel_lock::acquire(kernel_lock::BSP);
             panic!("AP fixture did not claim resources");
         }
         core::hint::spin_loop();
     };
     unsafe { asm!("cli", options(nomem, nostack)) };
-    kernel_lock::acquire(kernel_lock::BSP);
+    kernel_lock::acquire_until(kernel_lock::BSP, deadline);
     let table = unsafe { sched::table() };
     assert_eq!(table.entries[current].pid, parent_pid);
     assert_eq!(table.entries[current].cpu_owner, Some(parent_claim));

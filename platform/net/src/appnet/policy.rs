@@ -4,6 +4,7 @@
 //! ```text
 //! absd-net-access/1
 //! resolver 10.0.2.3                   (or IP:PORT; 53 when absent)
+//! resolver dhcp                       instead: the resolver of the DHCP lease in force
 //! allow example.org 80 443            any context
 //! allow mirror.lan 80 in 10.1.0.0/16  answers must lie in the range (and may be private there)
 //! allow 192.168.1.10 8080 for local   a literal; only for local-console contexts
@@ -21,7 +22,8 @@
 //! private-answers no                  yes: private/special answers allowed for every name
 //! ```
 //!
-//! Exact names and IPv4 literals only: no suffix or port range. The one
+//! local-lan yes allows local numeric RFC1918 destinations without exact rules.
+//! Otherwise exact names and IPv4 literals only, no suffix or port range. The one
 //! wildcard is the word `any` in place of a name: every syntactically valid
 //! name, never a literal address, and never with `in`, so its answers pass
 //! the public-answers filter like any other name's. A rule that names a host
@@ -72,11 +74,23 @@ pub fn interactive_default(resolver: Option<[u8; 4]>) -> String {
     alloc::format!("{POLICY_HEADER}\n{resolver}allow any 80 443 for remote\nallow any 80 443 for local\nbytes 67108864\n")
 }
 
+/// The interactive default of a machine whose address comes from DHCP. It
+/// names no address: `resolver dhcp` is resolved against the lease in force
+/// each time a command starts ([`Policy::bind_lease`]), so this stored text
+/// never has to change when a lease is acquired, renewed or lost, and an
+/// ordinary `config apply` of it cannot fall out of step with the network.
+pub fn interactive_default_dhcp() -> String {
+    alloc::format!("{POLICY_HEADER}\nresolver {LEASE_RESOLVER}\nallow any 80 443 for remote\nallow any 80 443 for local\nbytes 67108864\n")
+}
+
+/// The word in place of a resolver address that means the lease's.
+pub const LEASE_RESOLVER: &str = "dhcp";
+
 /// Whether `bytes` is exactly the interactive default, with any resolver
 /// line or none.
 pub fn is_interactive_default(bytes: &[u8]) -> bool {
     let Ok(text) = core::str::from_utf8(bytes) else { return false };
-    if text == interactive_default(None) {
+    if text == interactive_default(None) || text == interactive_default_dhcp() {
         return true;
     }
     let mut lines = text.split('\n');
@@ -189,6 +203,8 @@ pub(super) struct Rule {
 pub struct Policy {
     installed: bool,
     resolver: Option<Address>,
+    /// `resolver dhcp`: `resolver` is filled from the lease by `bind_lease`.
+    resolver_from_lease: bool,
     rules: Vec<Rule>,
     pub connections: usize,
     pub opens: u32,
@@ -201,6 +217,7 @@ pub struct Policy {
     pub principal_lookups: u32,
     pub lookup_rate: u32,
     pub private_answers: bool,
+    local_lan: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,6 +232,7 @@ impl Policy {
         Self {
             installed: false,
             resolver: None,
+            resolver_from_lease: false,
             rules: Vec::new(),
             connections: 2,
             opens: 16,
@@ -227,6 +245,7 @@ impl Policy {
             principal_lookups: 128,
             lookup_rate: 30,
             private_answers: false,
+            local_lan: false,
         }
     }
 
@@ -236,6 +255,25 @@ impl Policy {
 
     pub fn resolver(&self) -> Option<Address> {
         self.resolver
+    }
+
+    /// The policy says `resolver dhcp`.
+    pub fn resolver_from_lease(&self) -> bool {
+        self.resolver_from_lease
+    }
+
+    /// This policy for the network as it is now. A policy that says
+    /// `resolver dhcp` gets the resolver of the lease in force (`lease`), or
+    /// none while there is no lease or the lease names none (lookups are
+    /// then refused `NoResolver`). Any other policy is returned unchanged.
+    /// The caller passes the engine's binding at the moment of use and
+    /// keeps the result only for the command it starts; grants made under an
+    /// earlier binding are retired by the binding's generation.
+    pub fn bind_lease(mut self, lease: Option<[u8; 4]>) -> Self {
+        if self.resolver_from_lease {
+            self.resolver = lease.filter(|ip| !never(*ip)).map(|ip| Address { ip, port: 53 });
+        }
+        self
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self, PolicyError> {
@@ -278,6 +316,7 @@ impl Policy {
             }
             match words[0] {
                 "allow" => policy.rules.push(Self::rule(&words[1..], &policy.rules, number, error)?),
+                "resolver" if words[1] == LEASE_RESOLVER => policy.resolver_from_lease = true,
                 "resolver" => {
                     let (ip, port) = match words[1].split_once(':') {
                         Some((ip, port)) => (ip, number(port, 1, 65535)? as u16),
@@ -296,6 +335,7 @@ impl Policy {
                 "principal-bytes" => policy.principal_bytes = number(words[1], 1, MAX_PRINCIPAL_BYTES)?,
                 "principal-lookups" => policy.principal_lookups = number(words[1], 1, MAX_PRINCIPAL_LOOKUPS as u64)? as u32,
                 "lookup-rate" => policy.lookup_rate = number(words[1], 1, MAX_LOOKUP_RATE as u64)? as u32,
+                "local-lan" if words[1] == "yes" => policy.local_lan = true,
                 "private-answers" => {
                     policy.private_answers = match words[1] {
                         "yes" => true,
@@ -404,10 +444,29 @@ impl Policy {
         self.check_port(Target::Name(name.into()), port, context).is_ok()
     }
 
+    /// Same numeric destination decision as a broker open, without issuing a grant.
+    pub fn allows_literal(&self, ip: [u8; 4], port: u16, context: Context) -> bool {
+        !never(ip) && port != 0 && self.check_port(Target::Address(ip), port, context).is_ok()
+    }
+
+    pub(super) fn local_echo(&self, ip: [u8; 4], context: Context) -> bool {
+        self.installed && self.local_lan && context == Context::Local
+            && matches!(ip, [10, ..] | [172, 16..=31, ..] | [192, 168, ..])
+            && !self.rules.iter().any(|r| r.target == Target::Address(ip))
+    }
+
     /// Whether a connection to `port` of this target is allowed.
     pub(super) fn check_port(&self, target: Target, port: u16, context: Context) -> Result<(), Refusal> {
         if !self.installed {
             return Err(Refusal::NoPolicy);
+        }
+        // An explicit address rule reserves that address even when it
+        // belongs to another context. Never widen its port or context list.
+        if self.local_lan && context == Context::Local && port != 0
+            && matches!(target, Target::Address([10, ..] | [172, 16..=31, ..] | [192, 168, ..]))
+            && !self.rules.iter().any(|r| r.target == target)
+        {
+            return Ok(());
         }
         let rule = self.rule_for(&target, context).ok_or(Refusal::HostDenied)?;
         rule.ports.contains(&port).then_some(()).ok_or(Refusal::PortDenied)

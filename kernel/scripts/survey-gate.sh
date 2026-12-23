@@ -43,13 +43,13 @@ sh scripts/check-iso-boot-kernel.sh "$iso" absd-kernel "$built" "$work/kernel" \
     || die "ISO kernel is not the bound boot copy of $built"
 grep -aq 'BLOCK WRITES DISABLED: read-only build' "$work/kernel" || die "kernel lacks the read-only banner"
 grep -qx 'set default=0' "$work/grub.cfg" || die "default entry is not the first"
-test "$(grep -m1 '^ *multiboot2 ' "$work/grub.cfg")" = '  multiboot2 /boot/absd-kernel survey halt-on-exit' \
-    || die "first entry is not 'survey halt-on-exit'"
+test "$(grep -m1 '^ *multiboot2 ' "$work/grub.cfg")" = '  multiboot2 /boot/absd-kernel survey console-diag halt-on-exit' \
+    || die "first entry is not 'survey console-diag halt-on-exit'"
 ! grep -q 'nvme-write' "$work/grub.cfg" || die "grub.cfg names nvme-write"
 ! grep -Eq '^ *multiboot2 .* (net|net-probe)( |$)' "$work/grub.cfg" || die "an entry names the NIC"
 entries=$(grep -c '^ *multiboot2 ' "$work/grub.cfg")
 test "$entries" -eq "$(grep -c '^ *multiboot2 .* halt-on-exit$' "$work/grub.cfg")" || die "an entry lacks halt-on-exit"
-say "ISO kernel is the read-only build; default entry is 'survey halt-on-exit'; $entries entries, none names the NIC or nvme-write"
+say "ISO kernel is the read-only build; default entry is 'survey console-diag halt-on-exit'; $entries entries, none names the NIC or nvme-write"
 
 traces="-trace serial_write -trace memory_region_ops_write -trace pci_cfg_write -trace pci_nvme_* -trace ide_bus_exec_cmd"
 attach() { # name firmware -> QEMU device arguments over fresh witness images
@@ -102,15 +102,79 @@ if [ -f "$ovmf" ]; then survey_boot efi "$iso" efi; else say "no OVMF at $ovmf; 
 # 3. An edited command line asking for the NIC and a writable NVMe disk:
 # the survey diverges before either option is read.
 cp "$work/kernel" "$work/iso/boot/absd-kernel"
-line='survey net nvme-write=absd halt-on-exit'
+line='survey net nvme-write=absd console-diag halt-on-exit'
 printf '%s\n' 'insmod all_video' 'set timeout=0' "menuentry \"edited\" {" "  multiboot2 /boot/absd-kernel $line" '  boot' '}' \
     > "$work/iso/boot/grub/grub.cfg"
 build_iso "$work/edited.iso" "$work/iso"
 survey_boot edited "$work/edited.iso" bios
 
+# 3b. The binding plan (docs/GENERIC-X86.md): `bind-plan` beside `survey`
+# prints the plan in place of the summary. It must be as read-only as the
+# survey under the same traces, show every plan line on the final screen,
+# and start no driver. A kernel without the plan ignores the word and
+# prints the old summary, which the header check below catches.
+plan_boot() { # name iso firmware
+    name=$1 image=$2 firmware=$3
+    devices=$(attach "$name" "$firmware")
+    before=$(digests "$name")
+    extra=""; [ "$firmware" = efi ] && extra="--firmware $ovmf"
+    log="$work/$name.log"
+    python3 -I scripts/framebuffer-check.py --iso "$image" --serial "$log" --screen "$work/$name.ppm" \
+        --until 'SAFE TO POWER OFF' --halt-code 0 --timeout 240 \
+        --qemu "$qemu $devices $traces -D $work/$name.trace" $extra > "$work/$name.screen" \
+        || die "$name: screen does not match serial"
+    has_re 'ABSD KERNEL BOOT$' "$log"
+    for marker in 'IDT BREAKPOINT OK' 'CPU ACCEPTED lm nx pae msr tsc fxsr sse2' 'TIMER OK ticks=5' 'HEAP OK' \
+        'ABSD BIND PLAN v1: read-only; nothing bound, claimed, reset or written' \
+        'PLAN IOMMU table=none backend=n/a contained=0' \
+        'BIND PLAN COMPLETE' 'ABSD BOOT OK' 'SAFE TO POWER OFF'; do
+        has "$marker" "$log"
+    done
+    has_re '^PLAN PLATFORM firmware=[a-z]* hypervisor=[a-z]* acpi=read cpus=[0-9][0-9]*$' "$log"
+    # The plan line carries `dev-vm`. QEMU sets the CPUID hypervisor bit
+    # under TCG and KVM alike; with the word that puts the emulated NVMe and
+    # e1000 in the virtual development profile: bound, isolation assumed
+    # (never contained), and install is a candidate there only behind the
+    # operator-authorization line. Without the bit the same devices are
+    # uncontained and nothing is offered.
+    if grep -q '^PLAN PLATFORM .* hypervisor=yes ' "$log"; then
+        has_re '^PLAN [0-9a-f:.]* 1b36:0010 nvme  drv=nvme tier=emu dma=y cont=assumed bm=' "$log"
+        has 'PLAN   policy=dev-vm(isolation-assumed) today=default' "$log"
+        has_re '^PLAN [0-9a-f:.]* 8086:100e net   drv=e1000 tier=emu dma=y cont=assumed bm=' "$log"
+        has_re '^PLAN INSTALL candidate storage=[0-9a-f:.]* profile=dev-vm isolation=assumed$' "$log"
+        has 'PLAN INSTALL still requires operator authorization of the exact target disk' "$log"
+    else
+        has_re '^PLAN [0-9a-f:.]* 1b36:0010 nvme  drv=nvme tier=emu dma=y cont=none bm=' "$log"
+        has 'PLAN   policy=experimental-uncontained today=refuses' "$log"
+        has 'PLAN INSTALL not-offered reason=no-contained-storage' "$log"
+    fi
+    has_re '^PLAN ISOLATION ' "$log"
+    ! grep -q 'cont=amd-vi\|cont=would:\|contained is necessary' "$log" || die "$name: a QEMU device was reported contained"
+    has_re '^RECORD PLAN [0-9a-f:.]* 1b36:0010 class=010802 ' "$log"
+    # The plan states what an ordinary boot with the same words would do to
+    # each as-found master (review S4).
+    has_re '^PLAN FW-BUS-MASTER as-found=[0-9]* bridges=[0-9]* boot: stop=[0-9]* unresolved=[0-9]* left=[0-9]*$' "$log"
+    ! grep -q '^ABSD PHYSICAL SURVEY v1' "$log" || die "$name: the survey summary was printed beside the plan"
+    ! grep -q '^PLAN TRUNCATED' "$log" || die "$name: the plan was truncated"
+    ! grep -Eq '^(NVME |NIC |NETWORK LINK|BLOCK |block:|SPAWN|USER |DMA ARM|AMDVI )' "$log" || die "$name: a device driver or userspace ran"
+    # Covers `ABSD PANIC`, `KERNEL FAULT vector=` and the survey guard's panic.
+    ! grep -q 'PANIC\|KERNEL FAULT\|FAILED\|survey guard' "$log" || die "$name: failure text"
+    python3 -I scripts/survey-check.py trace "$work/$name.trace" > "$work/$name.writes" || die "$name: trace"
+    python3 -I scripts/survey-check.py visible "$log" 'ABSD BIND PLAN v1' > "$work/$name.visible" || die "$name: plan"
+    after=$(digests "$name") || die "$name: digest"
+    test "$before" = "$after" || die "$name: a disk image changed"
+    say "$name: $(cat "$work/$name.screen" | cut -d' ' -f1-3); $(cat "$work/$name.visible"); $(cat "$work/$name.writes"); images unchanged"
+}
+line='survey bind-plan dev-vm console-diag halt-on-exit'
+printf '%s\n' 'insmod all_video' 'set timeout=0' "menuentry \"bind plan\" {" "  multiboot2 /boot/absd-kernel $line" '  boot' '}' \
+    > "$work/iso/boot/grub/grub.cfg"
+build_iso "$work/plan.iso" "$work/iso"
+plan_boot plan "$work/plan.iso" bios
+if [ -f "$ovmf" ]; then plan_boot plan-efi "$work/plan.iso" efi; else say "no OVMF at $ovmf; EFI plan boot not run"; fi
+
 # 4. Positive control: the ordinary boot with `net` starts the NVMe
 # controller and the NIC after the same marker, and the check sees it.
-line='kernel-fault-test net'
+line='kernel-fault-test net console-diag dev-vm'
 printf '%s\n' 'set timeout=0' "menuentry \"control\" {" "  multiboot2 /boot/absd-kernel $line" '  boot' '}' \
     > "$work/iso/boot/grub/grub.cfg"
 build_iso "$work/control.iso" "$work/iso"
@@ -124,7 +188,7 @@ has_re '^NVME CONTROLLER .* serial=absd ' "$work/control.log"
 has_re '^NIC CONTROLLER ' "$work/control.log"
 python3 -I scripts/survey-check.py trace "$work/control.trace" --expect-forbidden > "$work/control.writes" \
     || die "control: the trace did not see device initialization"
-say "control (kernel-fault-test net): $(cat "$work/control.writes")"
+say "control (kernel-fault-test net console-diag dev-vm): $(cat "$work/control.writes")"
 
 # 5. The laptop-shaped machine (q35, OVMF, USB stick, NVMe, an e1000e the
 # kernel has no driver for, no serial port), read from the screen alone.

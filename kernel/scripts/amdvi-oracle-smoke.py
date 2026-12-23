@@ -4,8 +4,9 @@
 Boots `amdvi-oracle=1`, waits for READY, and drives the mailbox over qtest:
 SYNC, REVOKE_PAGE of the first granted page, the same REVOKE_PAGE again
 (must be REFUSED), RESTART before any device revoke (refused not-revoked),
-REVOKE_DEVICE (BME clear), RESTART (set 2, disjoint, BME set), REVOKE_DEVICE,
-RESTART (refused CONTAINED_BUT_UNUSABLE, BME clear), SYNC, FINISH. It checks that each command gets
+REVOKE_DEVICE (BME left set: the edu has no confirmed stop), RESTART (set 2,
+disjoint, BME set), REVOKE_DEVICE, RESTART (refused CONTAINED_BUT_UNUSABLE, BME
+left set), SYNC, FINISH. It checks that each command gets
 its response line and ack in order, that a non-target DTE and the revoked
 target's DTE read back as V=1 TV=0 IR=IW=0, and that after BYE QEMU is
 still running and the mailbox readable (the smoke stops QEMU). With
@@ -45,7 +46,7 @@ unit=ok) reporting at least one IO page fault from 0x0038. Page revocation
 of the command list and FIS area is refused (engine-cached-page); the bounce
 page's is acknowledged and a read into it lands nothing.
 SMOKE_MODE=two-device-ahci-fail: a unit error with the edu and the AHCI both
-armed (both BMEs clear, AHCI_READ and both restarts refused unit-failed).
+armed (both BMEs left set, AHCI_READ and both restarts refused unit-failed).
 QEMU_PROBE=<binary> records `<binary> --version` in qemu-version.txt (for a
 QEMU argument that is a wrapper whose stdout does not reach the smoke).
 Usage:
@@ -182,7 +183,7 @@ if sys.argv[1:] == ["--self-test"]:
 iso, out, qemu, *extra = sys.argv[1:]
 os.makedirs(out, exist_ok=True)
 
-# QEMU may be a wrapper whose stdout does not reach us (bobcephala's
+# QEMU may be a wrapper whose stdout does not reach us (guest-host's
 # vm-admit): QEMU_PROBE names the binary asked for its version. Without it
 # the QEMU argument itself is asked, which must then be a bare executable.
 # The version is recorded in qemu-version.txt; a failed or unrecognised
@@ -220,7 +221,7 @@ sock = os.path.join(out, "qtest.sock")
 for path in (log, sock):
     if os.path.exists(path):
         os.remove(path)
-# The QEMU argument may carry a wrapper (e.g. bobcephala's
+# The QEMU argument may carry a wrapper (e.g. guest-host's
 # `vm-admit run ... -- /usr/bin/qemu-system-x86_64`).
 cmd = [*shlex.split(qemu), "-M", "q35", "-accel", "tcg", "-smp", "1", "-m", "1024M", "-nic", "none",
        "-display", "none", "-monitor", "none", "-no-reboot", "-serial", f"file:{log}",
@@ -555,14 +556,14 @@ try:
         command(next_seq(), 2, 0, r"^AMDVI-ORACLE REVOKED seq={seq} scope=device devid=0x0028 cw-store=0x[0-9a-f]+ cw-data=0x[0-9a-f]+$")
         blocked(0x28)
         command_reg = cfg_read32(edu_slot, 4) & 0xFFFF
-        _require((command_reg & 0x4 == 0), ("edu BME set after its revoke"))
+        _require((command_reg & 0x4), ("edu BME cleared without a confirmed stop"))
         nvme_positive(200, bounce2)
         write_bytes(edu1[1][0], bytes([0x99]) * 64)
         cfg_write32(edu_slot, 4, command_reg | 0x6)
         edu_dma(bar, 0x40000, edu1[1][0], True)
         cfg_write32(edu_slot, 4, command_reg)
         _require((read_bytes(edu1[1][0], 64) == bytes([0x99]) * 64), ("revoked edu reached its old grant"))
-        print("smoke: edu revoked (forced BME, write blocked); NVMe still reads", flush=True)
+        print("smoke: edu revoked (BME as left, write blocked); NVMe still reads", flush=True)
         s = next_seq()
         command(s, 5, 0, r"^AMDVI-ORACLE RESTARTED seq={seq} set=2 devid=0x0028 domain=0x0001 cw-store=0x[0-9a-f]+ cw-data=0x[0-9a-f]+$")
         edu2 = grant_lines(0x28, f"seq={s} set=2 ")
@@ -708,8 +709,8 @@ try:
         _require((cfg_read32(ahci_slot, 4) & 0x4 == 0), ("AHCI BME set after its revoke"))
         blocked(ahci_id)
         _require((re.search(r"^AHCI PORT WITHDRAWN reason=revoke$", serial(), re.M)), ("no R1 withdrawal"))
-        _require((re.search(r"^AHCI PORT CLEANUP stop=confirmed dma=off$", serial(), re.M)), ("no confirmed R4 stop"))
-        _require((re.search(r"^AMDVI REVOKE devid=00:07.0 R1=closed R2=bme-clear R3=completed R4=reset-requested-stop-confirmed R5=no-mechanism$", serial(), re.M)), ("AHCI revocation steps"))
+        _require((re.search(r"^AHCI PORT CLEANUP stop=confirmed bme-readback=clear$", serial(), re.M)), ("no confirmed R4 stop"))
+        _require((re.search(r"^AMDVI REVOKE devid=00:07.0 R1=closed R2=dropped R3=completed R4=reset-requested-stop-confirmed bme=clear R5=no-mechanism$", serial(), re.M)), ("AHCI revocation steps"))
         _require((cfg_read32(edu_slot, 4) & 0x4), ("edu BME lost on the AHCI's revoke"))
         edu_positive(edu1, 0x20)
         command(next_seq(), 7, 0, r"^AMDVI-ORACLE REFUSED seq={seq} reason=revoked$", slots=((0x28, 8), (0x30, 0)))
@@ -757,11 +758,11 @@ try:
         raise SystemExit("smoke: SMOKE_MODE=setup-unit-error expects setup refused, but ABSD granted")
     if grants and mode == "fail-revoke":
         # A unit error pending, no SYNC: the next map change must act on it
-        # (BME clear before the ack), and RESTART refuses.
+        # (the unit failed before the ack; BME left as it is), and RESTART refuses.
         _require((cfg_read32(5, 4) & 0x4), ("target not armed at READY"))
         inject_unit_error()
         command(1, 1, grants[1], r"^AMDVI-ORACLE REVOKED seq={seq} scope=page iova=0x[0-9a-f]+ cw-store=0x[0-9a-f]+ cw-data=0x[0-9a-f]+$")
-        _require((cfg_read32(5, 4) & 0x4 == 0), ("target BME still set after a pending unit error"))
+        _require((cfg_read32(5, 4) & 0x4), ("target BME cleared after a pending unit error"))
         _require((re.search(rf"^AMDVI UNIT FAILED reason={reason} ", serial(), re.M)), ("scripts/amdvi-oracle-smoke.py: re.search(f'^AMDVI UNIT FAILED reason={reason} ', serial(), re.M)"))
         command(2, 5, 0, r"^AMDVI-ORACLE REFUSED seq={seq} reason=unit-failed$")
         command(3, 3, 0, synced % ("0", "complete", "failed"))
@@ -772,7 +773,7 @@ try:
         command(1, 2, 0, r"^AMDVI-ORACLE REVOKED seq={seq} scope=device devid=0x0028 cw-store=0x[0-9a-f]+ cw-data=0x[0-9a-f]+$")
         inject_unit_error()
         command(2, 5, 0, r"^AMDVI-ORACLE REFUSED seq={seq} reason=unit-failed$")
-        _require((cfg_read32(5, 4) & 0x4 == 0), ("target BME set after refused restart"))
+        _require((cfg_read32(5, 4) & 0x4), ("target BME cleared without a confirmed stop"))
         _require((not re.search(r"^AMDVI-ORACLE GRANT seq=2 ", serial(), re.M)), ("scripts/amdvi-oracle-smoke.py: not re.search('^AMDVI-ORACLE GRANT seq=2 ', serial(), re.M)"))
         command(3, 3, 0, synced % ("0", "complete", "failed"))
         command(4, 4, 0, r"^AMDVI-ORACLE BYE seq={seq}$")
@@ -858,7 +859,8 @@ try:
         two_device_ahci()
     elif grants and mode == "two-device-ahci-fail":
         # #123: a unit error with the edu and the AHCI both armed: both BMEs
-        # clear at the SYNC's ack and through a 2 s hold, AHCI reads and both
+        # left as they are (a lost unit settles nothing, so no stop is
+        # authorized; the blocked DTEs deny the DMA) at the SYNC's ack and through a 2 s hold, AHCI reads and both
         # restarts refused unit-failed, no grant grows.
         _require((cfg_read32(5, 4) & 0x4 and cfg_read32(7, 4) & 0x4), ("both devices armed at READY"))
         _require((re.search(AHCI_LINE, serial(), re.M)), ("AHCI line"))
@@ -866,38 +868,38 @@ try:
         command(1, 3, 0, synced % ("0", "complete", "failed"))
         for hold in (0, 2):
             time.sleep(hold)
-            _require((cfg_read32(5, 4) & 0x4 == 0 and cfg_read32(7, 4) & 0x4 == 0), (f"a BME still set {hold}s after unit failure"))
+            _require((cfg_read32(5, 4) & 0x4 and cfg_read32(7, 4) & 0x4), (f"a BME cleared {hold}s after unit failure"))
         for devid in ("00:05.0", "00:07.0"):
-            _require((re.search(rf"^AMDVI UNIT FAILED reason={reason} devid={devid} bme=clear step=R2 claims=none$", serial(), re.M)), (devid))
+            _require((re.search(rf"^AMDVI UNIT FAILED reason={reason} devid={devid} bme=(?:on|clear) step=R2 claims=none$", serial(), re.M)), (devid))
         command(2, 7, 0, r"^AMDVI-ORACLE REFUSED seq={seq} reason=unit-failed$", slots=((0x28, 1), (0x30, 0)))
         command(3, 5, 0, r"^AMDVI-ORACLE REFUSED seq={seq} reason=unit-failed$")
         command(4, 5, 0x38, r"^AMDVI-ORACLE REFUSED seq={seq} reason=unit-failed$")
         _require((not re.search(r"^AMDVI-ORACLE GRANT seq=", serial(), re.M)), ("a grant grew after unit failure"))
         _require((not re.search(r"^AMDVI-ORACLE AHCIREAD ", serial(), re.M)), ("an AHCI read was served"))
-        _require((cfg_read32(5, 4) & 0x4 == 0 and cfg_read32(7, 4) & 0x4 == 0), ("a BME set by a refused restart"))
+        _require((cfg_read32(5, 4) & 0x4 and cfg_read32(7, 4) & 0x4), ("a BME cleared by a refused restart"))
         command(5, 3, 0, synced % ("0", "complete", "failed"))
         command(6, 4, 0, r"^AMDVI-ORACLE BYE seq={seq}$")
-        print("smoke: two-device-ahci unit failure: both BMEs clear (ack and 2 s), AHCI read and both restarts refused unit-failed, no grant grew", flush=True)
+        print("smoke: two-device-ahci unit failure: both BMEs as left (ack and 2 s), AHCI read and both restarts refused unit-failed, no grant grew", flush=True)
     elif grants and mode == "two-device-fail":
         # A unit error with both devices armed (oracle v4 draft §5.10):
-        # both BMEs clear at the SYNC's ack and through a 2 s hold, NVMe
+        # both BMEs left as they are (no stop authorized) at the SYNC's ack and through a 2 s hold, NVMe
         # reads refused, both restarts refused, no grant grows.
         _require((cfg_read32(5, 4) & 0x4 and cfg_read32(7, 4) & 0x4), ("both devices armed at READY"))
         inject_unit_error()
         command(1, 3, 0, synced % ("0", "complete", "failed"))
         for hold in (0, 2):
             time.sleep(hold)
-            _require((cfg_read32(5, 4) & 0x4 == 0 and cfg_read32(7, 4) & 0x4 == 0), (f"a BME still set {hold}s after unit failure"))
+            _require((cfg_read32(5, 4) & 0x4 and cfg_read32(7, 4) & 0x4), (f"a BME cleared {hold}s after unit failure"))
         for devid in ("00:05.0", "00:07.0"):
-            _require((re.search(rf"^AMDVI UNIT FAILED reason={reason} devid={devid} bme=clear step=R2 claims=none$", serial(), re.M)), (devid))
+            _require((re.search(rf"^AMDVI UNIT FAILED reason={reason} devid={devid} bme=(?:on|clear) step=R2 claims=none$", serial(), re.M)), (devid))
         command(2, 6, 0, r"^AMDVI-ORACLE REFUSED seq={seq} reason=unit-failed$", slots=((0x28, 8), (0x30, 0)))
         command(3, 5, 0, r"^AMDVI-ORACLE REFUSED seq={seq} reason=unit-failed$")
         command(4, 5, 0x38, r"^AMDVI-ORACLE REFUSED seq={seq} reason=unit-failed$")
         _require((not re.search(r"^AMDVI-ORACLE GRANT seq=", serial(), re.M)), ("a grant grew after unit failure"))
-        _require((cfg_read32(5, 4) & 0x4 == 0 and cfg_read32(7, 4) & 0x4 == 0), ("a BME set by a refused restart"))
+        _require((cfg_read32(5, 4) & 0x4 and cfg_read32(7, 4) & 0x4), ("a BME cleared by a refused restart"))
         command(5, 3, 0, synced % ("0", "complete", "failed"))
         command(6, 4, 0, r"^AMDVI-ORACLE BYE seq={seq}$")
-        print("smoke: two-device unit failure: both BMEs clear (ack and 2 s), NVMe read and both restarts refused unit-failed, no grant grew", flush=True)
+        print("smoke: two-device unit failure: both BMEs as left (ack and 2 s), NVMe read and both restarts refused unit-failed, no grant grew", flush=True)
     elif grants and mode == "fail":
         # A unit error while the target is armed: a code 5 record written
         # into the event log and the tail advanced (emulated injection).
@@ -905,7 +907,7 @@ try:
         inject_unit_error()
         command(1, 3, 0, synced % ("0", "complete", "failed"))
         _require((re.search(rf"^AMDVI-ORACLE FAULT seq=1 code={code:#x} ", serial(), re.M)), ("scripts/amdvi-oracle-smoke.py: re.search(f'^AMDVI-ORACLE FAULT seq=1 code={code:#x} ', serial(), re.M)"))
-        _require((cfg_read32(5, 4) & 0x4 == 0), ("target BME still set after unit failure"))
+        _require((cfg_read32(5, 4) & 0x4), ("target BME cleared after unit failure"))
         command(2, 5, 0, r"^AMDVI-ORACLE REFUSED seq={seq} reason=unit-failed$")
         command(3, 3, 0, synced % ("0", "complete", "failed"))
         command(4, 4, 0, r"^AMDVI-ORACLE BYE seq={seq}$")
@@ -916,7 +918,7 @@ try:
         control = readq(MMIO + 0x18)
         _require((qtest(f"writeq {MMIO + 0x18:#x} {control & ~(1 << 12):#x}") == "OK"), ("scripts/amdvi-oracle-smoke.py: qtest(f'writeq {MMIO + 24:#x} {control & ~(1 << 12):#x}') == 'OK'"))
         command(1, 1, grants[1], r"^AMDVI-ORACLE REFUSED seq={seq} reason=no-completion$", 600)
-        _require((cfg_read32(5, 4) & 0x4 == 0), ("target BME still set after timeout"))
+        _require((cfg_read32(5, 4) & 0x4), ("target BME cleared after timeout"))
         _require((re.search(r"^AMDVI UNIT FAILED reason=invalidation-timeout ", serial(), re.M)), ("scripts/amdvi-oracle-smoke.py: re.search('^AMDVI UNIT FAILED reason=invalidation-timeout ', serial(), re.M)"))
         command(2, 3, 0, synced % ("0", "complete", "failed"))
         command(3, 5, 0, r"^AMDVI-ORACLE REFUSED seq={seq} reason=unit-failed$")
@@ -950,14 +952,14 @@ try:
         command(4, 5, 0, r"^AMDVI-ORACLE REFUSED seq={seq} reason=not-revoked$")
         command(5, 2, 0, r"^AMDVI-ORACLE REVOKED seq={seq} scope=device devid=0x0028 cw-store=0x[0-9a-f]+ cw-data=0x[0-9a-f]+$")
         blocked(0x0028)
-        _require((cfg_read32(5, 4) & 0x4 == 0), ("target BME set after REVOKE_DEVICE"))
+        _require((cfg_read32(5, 4) & 0x4), ("target BME cleared without a confirmed stop"))
         command(6, 5, 0, r"^AMDVI-ORACLE RESTARTED seq={seq} set=2 domain=0x0001 cw-store=0x[0-9a-f]+ cw-data=0x[0-9a-f]+$")
         set2 = re.findall(r"^AMDVI-ORACLE GRANT seq=6 set=2 iova=(0x[0-9a-f]+) pa=\1 perm=(r|w|rw)$", serial(), re.M)
         _require((len(set2) == 3 and not set(int(i, 16) for i, _ in set2) & set(grants)), (set2))
         _require((cfg_read32(5, 4) & 0x4), ("target BME clear after RESTART"))
         command(7, 2, 0, r"^AMDVI-ORACLE REVOKED seq={seq} scope=device devid=0x0028 cw-store=0x[0-9a-f]+ cw-data=0x[0-9a-f]+$")
         command(8, 5, 0, r"^AMDVI-ORACLE REFUSED seq={seq} reason=CONTAINED_BUT_UNUSABLE$")
-        _require((cfg_read32(5, 4) & 0x4 == 0), ("target BME set after exhaustion"))
+        _require((cfg_read32(5, 4) & 0x4), ("target BME cleared after exhaustion"))
         command(9, 3, 0, r"^AMDVI-ORACLE SYNCED seq={seq} faults=\d+ overflow=0 record=complete unit=ok$")
         command(10, 4, 0, r"^AMDVI-ORACLE BYE seq={seq}$")
     else:

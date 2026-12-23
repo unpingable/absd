@@ -7,6 +7,11 @@ use absd_kernel::syscall::{ERROR_FAULT, ERROR_INVALID};
 use absd_kernel::user_memory::{check_user_range, copy_to_user};
 use absd_kernel::{authority_trace, observation as wire};
 
+#[cfg(target_arch = "x86_64")]
+pub(super) fn device_query(query: u64) -> bool {
+    query == wire::QUERY_NIC || (512..768).contains(&query)
+}
+
 pub(super) unsafe fn read(current: usize, handle: u64, address: u64, query: u64) -> i64 {
     let authority = authority_trace::decompose_query(query);
     let process = &unsafe { table() }.entries[current];
@@ -65,9 +70,7 @@ pub(super) unsafe fn read(current: usize, handle: u64, address: u64, query: u64)
     // A read grant does not pin its holder to the BSP. Device access still
     // belongs there; do not send an ordinary AP caller to the fatal backstop.
     #[cfg(target_arch = "x86_64")]
-    if (query == wire::QUERY_NIC || (512..768).contains(&query))
-        && crate::cpu::id() != crate::kernel_lock::BSP
-    {
+    if device_query(query) && crate::cpu::id() != crate::kernel_lock::BSP {
         return absd_kernel::syscall::ERROR_NOT_IMPLEMENTED;
     }
     let space = unsafe { table() }.entries[current].address_space;

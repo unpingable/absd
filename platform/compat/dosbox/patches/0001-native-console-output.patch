@@ -1,0 +1,54 @@
+--- a/src/dos/dev_con.h
++++ b/src/dos/dev_con.h
+@@ -20,6 +20,9 @@
+ 
+ #include "dos_inc.h"
+ #include "../ints/int10.h"
++#ifdef ABSD_DOS0_FIXTURE
++#include "dos0_observe.h"
++#endif
+ #include <string.h>
+ 
+ #define NUMBER_ANSI_DATA 10
+@@ -115,6 +118,9 @@
+ 
+ 
+ bool device_CON::Write(Bit8u * data,Bit16u * size) {
++#ifdef ABSD_DOS0_FIXTURE
++	if (!ABSD_DOS0_Write(dos.psp(),data,*size)) E_Exit("DOS0 native output write failed");
++#endif
+ 	Bit16u count=0;
+ 	Bitu i;
+ 	Bit8u col,row;
+--- a/src/dos/dos_execute.cpp
++++ b/src/dos/dos_execute.cpp
+@@ -27,6 +27,9 @@
+ #include "callback.h"
+ #include "debug.h"
+ #include "cpu.h"
++#ifdef ABSD_DOS0_FIXTURE
++#include "dos0_observe.h"
++#endif
+ 
+ const char * RunningProgram="DOSBOX";
+ 
+@@ -105,6 +108,9 @@
+ }
+ 
+ void DOS_Terminate(Bit16u pspseg,bool tsr,Bit8u exitcode) {
++#ifdef ABSD_DOS0_FIXTURE
++	ABSD_DOS0_End(pspseg,exitcode,tsr);
++#endif
+ 
+ 	dos.return_code=exitcode;
+ 	dos.return_mode=(tsr)?(Bit8u)RETURN_TSR:(Bit8u)RETURN_EXIT;
+@@ -499,6 +508,9 @@
+ 		DOS_MCB pspmcb(dos.psp()-1);
+ 		pspmcb.SetFileName(stripname);
+ 		DOS_UpdatePSPName();
++#ifdef ABSD_DOS0_FIXTURE
++	ABSD_DOS0_Started(pspseg);
++#endif
+ 		return true;
+ 	}
+ 	return false;

@@ -158,6 +158,11 @@ pub fn install_table(info: *const u8, total_size: usize, frames: &mut FrameAlloc
     exclusions[..3].copy_from_slice(&fixed_boot_owned(info, total_size));
     exclusions[3] = PAGE_TEST_WINDOW;
     let mut count = 4;
+    // Firmware reset-read windows, whatever the image size covers.
+    for window in absd_kernel::firmware_window::RESET_READ {
+        exclusions[count] = window;
+        count += 1;
+    }
     let mut overflow = false;
     modules(info, total_size, &mut |start, end| {
         if count == MAX_EXCLUSIONS {
@@ -375,6 +380,9 @@ pub fn disclose_inputs(info: *const u8, total_size: usize, installed: &Installed
     reserved("low", low.0, low.1);
     reserved("kernel", image.0, image.1);
     reserved("multiboot", boot.0, boot.1);
+    for window in absd_kernel::firmware_window::RESET_READ {
+        reserved("firmware-reset-read", window.0, window.1);
+    }
     modules(info, total_size, &mut |start, end| {
         reserved("module", start, end)
     });

@@ -25,8 +25,8 @@ def verified_utils(destination):
 
 def generate(work):
     utils = verified_utils(work/'utils')
-    if not (ROOT/'ssh/tree/sunset/Cargo.toml').is_file():
-        subprocess.run(['sh', str(ROOT/'scripts/stage-ssh.sh')], check=True,
+    if not (ROOT/'tree/sunset/Cargo.toml').is_file():
+        subprocess.run(['sh', str(ROOT/'scripts/stage-served.sh')], check=True,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     stage = work/'source'
     ssh = stage/'ssh'
@@ -39,9 +39,9 @@ def generate(work):
             target.symlink_to(os.readlink(original))
         else:
             shutil.copyfile(original, target)
-    for target, original in [(ssh/'tree', ROOT/'ssh/tree'),
+    for target, original in [(ssh/'tree', ROOT/'ssh/tree'), (stage/'tree', ROOT/'tree'),
                               *[(stage/name, ROOT/name) for name in
-                                ['sh', 'runtime', 'fs', 'fsd', 'broker', 'release', 'net', 'vendor', 'operator']],
+                                ['src', 'scripts', 'sh', 'runtime', 'fs', 'fsd', 'broker', 'release', 'net', 'vendor', 'operator', 'served-core']],
                              (stage/'target/absd-utils-source', work/'utils')]:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.symlink_to(original, target_is_directory=True)
@@ -62,6 +62,8 @@ def generate(work):
     output = work/'trace'
     output.mkdir()
     target = Path(os.environ.get('ABSD_INTERRUPT_TRACE_TARGET', ROOT/'target/ssh-interrupt-trace-host'))
+    # 51ef7ac3e builds the SSH worker from main.rs. The library now
+    # loads frontend/conn.rs (44cf2e91d), outside the instrumented copy.
     argv = ['cargo', '+1.95.0', 'test', '--manifest-path', str(ssh/'Cargo.toml'),
             '--offline', '--locked', '--release', '--target', 'x86_64-unknown-linux-gnu',
             '--target-dir', str(target), '-j1', '--bin', 'sshd',

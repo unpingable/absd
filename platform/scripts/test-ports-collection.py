@@ -47,7 +47,7 @@ class CollectionTest(unittest.TestCase):
         archive.parent.mkdir(parents=True)
         archive.write_bytes(b"wrong bytes")
         for name in ("sponge", "cal", "tsort", "fold", "cols", "rev", "mktemp", "pathchk",
-                     "basename", "sha512sum", "yes"):
+                     "basename", "sha512sum", "yes", "dd", "sha1sum"):
             with self.subTest(name=name):
                 self.refused(self.build(name=name), "sbase-0.1.tar.gz: SHA-256 mismatch")
                 self.assertFalse(self.out.exists())
@@ -199,6 +199,8 @@ class CollectionTest(unittest.TestCase):
             "entry": entry, "target": "x86_64-unknown-absd",
             "schema_version": 1, "files": manifest,
         }
+        if entry == "minigzip":
+            record["build_variant"] = "stock"
         data = json.dumps(record).encode()
         (self.out / "ARTIFACT.json").write_bytes(data)
         return hashlib.sha256(data).hexdigest()
@@ -241,6 +243,32 @@ class CollectionTest(unittest.TestCase):
             self.cli("verify", self.out, hashlib.sha256(b"{}").hexdigest()),
             "expected a regular file",
         )
+
+    def test_zlib_fastest_is_minigzip_only_and_supplies_the_recipe_flag(self):
+        result = self.cli(
+            "build", "sponge", "--target", "x86_64-unknown-absd", "--distfiles", self.work,
+            "--kit", self.work / "kit", "--output", self.out, "--zlib-fastest",
+        )
+        self.refused(result, "--zlib-fastest is only valid for minigzip")
+        spec = importlib.util.spec_from_file_location("ports_collection_variant", CLI)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        from types import SimpleNamespace
+        env = {}
+        module.apply_zlib_variant(SimpleNamespace(entry="minigzip", zlib_fastest=True), env)
+        self.assertEqual(env["ZLIB_EXTRA_FLAGS"], "-DFASTEST")
+        env = {}
+        module.apply_zlib_variant(SimpleNamespace(entry="minigzip", zlib_fastest=False), env)
+        self.assertNotIn("ZLIB_EXTRA_FLAGS", env)
+
+    def test_verify_rejects_an_unrecorded_minigzip_variant(self):
+        identity = self.fixture_stage("minigzip", "zlib.LICENSE")
+        path = self.out / "ARTIFACT.json"
+        record = json.loads(path.read_text())
+        record["build_variant"] = "unknown"
+        data = json.dumps(record).encode()
+        path.write_bytes(data)
+        self.refused(self.cli("verify", self.out, hashlib.sha256(data).hexdigest()), "invalid minigzip build variant")
 
 
 if __name__ == "__main__":

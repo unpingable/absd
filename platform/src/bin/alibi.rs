@@ -2,9 +2,12 @@
 //! Scoped, read-only ABSD accusations. Linux Alibi remains independent.
 #[path = "../alibi_collect.rs"]
 mod acquire;
+#[cfg(target_os = "absd")]
+#[path = "../item_command.rs"]
+mod item_command;
 #[path = "../alibi.rs"]
 mod model;
-#[path = "../alibi_sshd_collect.rs"]
+#[path = "../alibi_worker_collect.rs"]
 mod sshd_acquire;
 use std::io::Write;
 fn diagnostic(text: &str) {
@@ -12,7 +15,29 @@ fn diagnostic(text: &str) {
 }
 fn main() {
     absd_runtime::link_anchor();
-    let args: Vec<_> = std::env::args().skip(1).collect();
+    let mut argv = std::env::args();
+    let _invoked_as = argv.next().unwrap_or_default();
+    let args: Vec<_> = argv.collect();
+    #[cfg(target_os = "absd")]
+    {
+        let item_args = if args.first().is_some_and(|arg| arg == "check") {
+            &args[1..]
+        } else {
+            &args[..]
+        };
+        if item_args.first().is_some_and(|arg| arg == "item") {
+            use absd_runtime::observation::item::Question;
+            let question = if std::path::Path::new(&_invoked_as)
+                .file_name()
+                .is_some_and(|name| name == "why")
+            {
+                Question::Why
+            } else {
+                Question::Alibi
+            };
+            item_command::run(question, item_args);
+        }
+    }
     let options = match model::options(&args) {
         Ok(o) => o,
         Err(e) => {

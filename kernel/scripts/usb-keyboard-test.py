@@ -26,6 +26,7 @@ CONSOLE_BLOCKED = rb"^SHELL CONSOLE BLOCKED$"
 SHELL_DIAGNOSTIC = re.compile(
     rb"USB KEYBOARD (?:PROGRESS tick=\d+ events=\d+ acknowledged=\d+|"
     rb"ENQUEUED bytes=\d+ total=\d+ dropped=\d+|"
+    rb"IRQ (?:running|quiet|final) generation=\d+ delivered=\d+ late=\d+|"
     rb"IDLE ticks=\d+ outstanding=1 acknowledged=\d+)\n|"
     rb"XHCI EVENT UNCREDITED final-rescan streak=\d+ generation=\d+\n")
 TRACES = ["apic_deliver_irq", "usb_xhci_xfer_start", "usb_xhci_xfer_success",
@@ -34,10 +35,28 @@ TRACES = ["apic_deliver_irq", "usb_xhci_xfer_start", "usb_xhci_xfer_success",
 TRACE_RECORD = re.compile(rb"(?:" + b"|".join(name.encode() for name in TRACES + ["pci_cfg_read", "pci_cfg_write"]) + rb") [^\n]*\n")
 CASES = ["keyboard", "nec", "held", "modifiers", "idle", "mixed", "absent",
          "unsupported", "no-msix", "masked", "unplug", "replug", "flood",
-         "bootstick", "large-descriptor", "console-test", "combo-probe", "combo-ap",
+         "bootstick", "large-descriptor", "bad-neighbor", "bad-descriptor", "console-test", "combo-probe", "combo-ap",
          "combo-controller", "combo-user", "combo-test", "combo-recovery",
-         "sustained", "sustained-nec"]
+         "sustained", "sustained-nec", "msi", "sustained-msi"]
 ACCEL = os.environ.get("USB_KEYBOARD_ACCEL", "tcg")
+# USB_KEYBOARD_ROUTE=msi runs every selected case (and the recovery cases,
+# which reuse Guest) on an MSI-only controller: nec-usb-xhci with msi=on,msix=off
+# keeps its MSI capability (64-bit, 16 messages capable, no mask bits) and has
+# no MSI-X one. qemu-xhci cannot model this: it never has an MSI capability.
+# The `msi` and `sustained-msi` cases are that controller under any setting.
+ROUTE = os.environ.get("USB_KEYBOARD_ROUTE", "msix")
+MSI_CASES = {"msi", "sustained-msi"}
+MODE = re.compile(rb"^XHCI INTERRUPT mode=(msix vectors=\d+|msi vectors=1 capable=\d+ address64=[01] per_vector_mask=[01] interrupters=1/\d+)$", re.M)
+
+
+def route_of(name):
+    return "msi" if ROUTE == "msi" or name in MSI_CASES else "msix"
+
+
+def check_route(data, route):
+    """The guest states the selected transport exactly once, and it is the one this controller model offers."""
+    modes = MODE.findall(console_bytes(data))
+    require(len(modes) == 1 and modes[0].split()[0] == route.encode(), f"interrupt mode {modes!r}, expected {route}")
 VARIANT = os.environ.get("USB_KEYBOARD_VARIANT", "")
 # Doom run25 failed after 86 runtime reports. The sustained cases deliver
 # this many key reports (press and release each count) on one generation.
@@ -151,7 +170,7 @@ def check(data, keyboard=True, masked=False, accel="tcg"):
     if masked:
         require(not VECTOR.search(data), "masked vector delivered")
         require(b"Interrupt(CompletedWithoutInterrupt)" in serial, "wrong masked-route refusal")
-    stop = [b"USB KEYBOARD STATE Halting\n", b"USB KEYBOARD HALTED DMA_OFF bus_master=0\n",
+    stop = [b"USB KEYBOARD STATE Halting\n", b"USB KEYBOARD HALTED stop=device-reported bme-readback=clear\n",
             b"USB KEYBOARD STATE Draining\n", b"USB KEYBOARD STATE Clean\n", b"USB KEYBOARD QUIET "]
     fenced = b"USB KEYBOARD STATE Fenced\n"
     if fenced in serial or any(marker in serial for marker in stop):
@@ -198,18 +217,22 @@ class Guest:
         if devices is not None:
             args += devices
         elif name not in {"absent", "combo-probe", "combo-ap"}:
-            device = "nec-usb-xhci" if name in {"nec", "no-msix", "sustained-nec"} else "qemu-xhci"
-            extra = ",msix=off" if name == "no-msix" else ",p2=12,p3=4" if name == "flood" else ",p2=8,p3=4" if name == "bootstick" else ""
+            msi = route_of(name) == "msi" and name not in {"nec", "sustained-nec"}
+            device = "nec-usb-xhci" if msi or name in {"nec", "no-msix", "sustained-nec"} else "qemu-xhci"
+            # Neither capability: INTx only, which the driver refuses.
+            extra = ",msi=off,msix=off" if name == "no-msix" else ",msi=on,msix=off" if msi else ""
+            extra += ",p2=12,p3=4" if name == "flood" else ",p2=8,p3=4" if name == "bootstick" else ""
             args += ["-device", device + ",id=xhci" + extra]
             if name == "unsupported":
                 args += ["-device", "usb-mouse,id=mouse,bus=xhci.0,port=1"]
             elif keyboard:
-                port = 6 if name == "bootstick" else 2 if name == "large-descriptor" else 1
+                port = 6 if name == "bootstick" else 2 if name in {"large-descriptor", "bad-neighbor", "bad-descriptor"} else 1
                 args += ["-device", f"usb-kbd,id=kbd,bus=xhci.0,port={port}"]
-            if name == "large-descriptor":
+            if name in {"large-descriptor", "bad-neighbor", "bad-descriptor"}:
                 fixture = runpy.run_path(str(ROOT / "scripts/usb-large-descriptor.py"))
                 path = Path(self.scratch.name) / "usb"
-                self.fixture = fixture["LargeDescriptor"](path, work / "large-descriptor-device.json")
+                self.fixture = fixture["LargeDescriptor"](path, work / (name + "-device.json"),
+                    descriptor_fault="transaction-device" if name == "bad-neighbor" else "bad-device" if name == "bad-descriptor" else None)
                 args += ["-S", "-chardev", f"socket,id=usbfixture,path={path}",
                          "-device", "usb-redir,id=large,bus=xhci.0,port=1,chardev=usbfixture"]
             if name == "bootstick":
@@ -291,9 +314,9 @@ class Guest:
         require(context[4] == (8 << 16) | 8, "endpoint service/TRB lengths wrong")
         (work / (self.name + "-endpoint.json")).write_text(json.dumps({"guest_fields": [x.decode() for x in match.groups()], "context": context}, indent=2) + "\n")
 
-    def finish(self):
+    def finish(self, expected=3):
         status = self.process.wait(timeout=max(1, self.deadline - time.monotonic()))
-        require(status == 3, f"QEMU exit {status}, expected 3")
+        require(status == expected, f"QEMU exit {status}, expected {expected}")
         return self.data()
 
     def close(self):
@@ -341,11 +364,17 @@ def run_case(name, qemu, work):
             g.wait(rb"^USB CONSOLE RACE OK$")
         else:
             g.wait(rb"^> ", prompt=True)
-            if name in {"keyboard", "nec", "bootstick", "large-descriptor"}:
+            if name in {"keyboard", "nec", "msi", "bootstick", "large-descriptor", "bad-neighbor", "bad-descriptor"}:
                 g.type("hello-b\n")
                 g.wait(rb"shell: hello-b exited 0", shell=True)
                 if name == "bootstick":
                     require(b"USB KEYBOARD UNSUPPORTED port=9\n" in g.console(), "lower-port USB2 storage not examined/refused")
+                if name == "bad-neighbor":
+                    require(any(r.get("status") == 4 for r in g.fixture.records), "no transaction-error device response")
+                    require(g.fixture.error is None, f"descriptor fixture failed: {g.fixture.error}")
+                if name == "bad-descriptor":
+                    require(any(r.get("descriptor") == 1 and r.get("returned") == 18 for r in g.fixture.records), "no malformed device descriptor response")
+                    require(g.fixture.error is None, f"descriptor fixture failed: {g.fixture.error}")
                 if name == "large-descriptor":
                     serial = g.console()
                     require(serial.index(b"USB KEYBOARD UNSUPPORTED port=5\n") < serial.index(b"USB KEYBOARD ENDPOINT slot=1 port=6 "), "large lower-port device hid the keyboard")
@@ -394,7 +423,7 @@ def run_case(name, qemu, work):
                     time.sleep(.1)
                     require(b"USB KEYBOARD ENQUEUED" not in console_bytes(g.data()[before:]), "terminal driver rebound implicitly")
                 g.write_serial("quit\n")
-            elif name in {"sustained", "sustained-nec"}:
+            elif name in {"sustained", "sustained-nec", "sustained-msi"}:
                 # Modifier-only reports reach the report path without
                 # filling the shell line. Each tap waits for its progress.
                 g.deadline = time.monotonic() + 120 + SUSTAINED * 0.25
@@ -431,12 +460,15 @@ def run_case(name, qemu, work):
         check(data, keyboard=keyboard, masked=name == "masked", accel=g.accel)
         extra = check_sustained(data, SUSTAINED) if name.startswith("sustained") else {}
         serial = console_bytes(data)
+        if keyboard or name in {"unsupported", "masked"}:
+            check_route(data, "msix" if name in {"nec", "sustained-nec"} else route_of(name))
         if not keyboard:
             require(b"USB KEYBOARD READY" not in serial, "refused device became keyboard")
         if name == "absent":
             require(b"USB KEYBOARD REFUSED Absent\n" in serial, "wrong absent-controller refusal")
         if name == "no-msix":
-            require(b"USB KEYBOARD REFUSED Interrupt(MissingMsix)\n" in serial, "wrong missing-route refusal")
+            require(b"USB KEYBOARD REFUSED Interrupt(MissingMsi)\n" in serial, "wrong missing-route refusal")
+            require(not MODE.search(serial), "refused controller reported an interrupt mode")
         if name == "unsupported":
             require(b"USB KEYBOARD UNSUPPORTED port=" in serial and b"INITIALIZATION FAILED" not in serial,
                     "unsupported class was not cleanly examined/refused")
@@ -558,7 +590,7 @@ def self_test():
             b"apic_deliver_irq dest 0 dest_mode 0 delivery_mode 0 vector 208 trigger_mode 0\n"
             b"USB KEYBOARD PROGRESS tick=1 events=1 acknowledged=20\n"
             b"USB KEYBOARD STATE Fenced\nUSB KEYBOARD STATE Halting\n"
-            b"USB KEYBOARD HALTED DMA_OFF bus_master=0\nUSB KEYBOARD STATE Draining\n"
+            b"USB KEYBOARD HALTED stop=device-reported bme-readback=clear\nUSB KEYBOARD STATE Draining\n"
             b"USB KEYBOARD STATE Clean\nUSB KEYBOARD QUIET late=0 max_events=1 reports=1\n"
             b"SHELL SESSION OK\nABSD BOOT OK\n")
     check(good)
@@ -600,7 +632,7 @@ def self_test():
     bad = [good.replace(b"dest 0 dest_mode", b"dest 1 dest_mode"),
            good.replace(b"epid 3", b"epid 1"), good.replace(b"len 8", b"len 7"),
            good.replace(b"events=1 acknowledged", b"events=9 acknowledged"),
-           good.replace(b"USB KEYBOARD HALTED DMA_OFF bus_master=0\n", b""),
+           good.replace(b"USB KEYBOARD HALTED stop=device-reported bme-readback=clear\n", b""),
            good + b"apic_deliver_irq dest 0 dest_mode 0 delivery_mode 0 vector 208 trigger_mode 0\n",
            good + b"usb_xhci_doorbell_write off 0x0004, val 0x00000003\n",
            b"apic_deliver_irq dest 1 dest_mode 0 delivery_mode 0 vector 208 trigger_mode 0\n" + good,
@@ -615,19 +647,32 @@ def self_test():
         except RuntimeError:
             continue
         raise RuntimeError("keyboard oracle accepted a deterministic negative control")
-    for marker in [b"USB KEYBOARD HALTED DMA_OFF bus_master=0\n", b"USB KEYBOARD STATE Draining\n"]:
+    for marker in [b"USB KEYBOARD HALTED stop=device-reported bme-readback=clear\n", b"USB KEYBOARD STATE Draining\n"]:
         try:
             check(initial_stop.replace(marker, b""), keyboard=False)
         except RuntimeError:
             continue
         raise RuntimeError("keyboard oracle accepted an incomplete initial stop")
-    print(f"usb-keyboard-test: oracle passed 6 positive and {len(bad) + 9} negative controls")
+    msix_mode = b"XHCI INTERRUPT mode=msix vectors=16\n"
+    msi_mode = b"XHCI INTERRUPT mode=msi vectors=1 capable=16 address64=1 per_vector_mask=0 interrupters=1/16\n"
+    check_route(msix_mode + good, "msix")
+    check_route(msi_mode + good, "msi")
+    for data, route in [(good, "msi"), (msix_mode + good, "msi"), (msi_mode + good, "msix"),
+                        (msi_mode + msi_mode + good, "msi"), (msi_mode.replace(b"vectors=1 ", b"vectors=2 ") + good, "msi"),
+                        (b"> " + msi_mode + good, "msi")]:
+        try:
+            check_route(data, route)
+        except RuntimeError:
+            continue
+        raise RuntimeError("route oracle accepted a missing, wrong, repeated or malformed mode line")
+    print(f"usb-keyboard-test: oracle passed 8 positive and {len(bad) + 15} negative controls")
 
 
 def main():
     if sys.argv[1:] == ["--self-test"]:
         self_test(); return
     require(ACCEL in {"tcg", "kvm"}, "unsupported acceleration")
+    require(ROUTE in {"msix", "msi"}, "unsupported interrupt route")
     qemu = shlex.split(sys.argv[1] if len(sys.argv) > 1 else "qemu-system-x86_64")
     parent = ROOT / "build/usb-keyboard"; parent.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="run-", dir=parent))
@@ -639,7 +684,7 @@ def main():
         for name in selected:
             start = time.monotonic()
             extra = run_case(name, qemu, work) or {}
-            results.append({"case": name, "result": "PASS", "accel": ACCEL,
+            results.append({"case": name, "result": "PASS", "accel": ACCEL, "route": ROUTE,
                             "seconds": round(time.monotonic() - start, 3), **extra})
             print(f"usb-keyboard-test: {name}: PASS {extra or ''}".rstrip(), flush=True)
     except BaseException as error:

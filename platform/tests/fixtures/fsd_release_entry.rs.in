@@ -1,0 +1,160 @@
+#![cfg(test)]
+
+#[path = "@COMMON@"]
+mod common;
+
+use absd_fs::{Error, Fs};
+use absd_fsd::{
+    CONTROL, Server,
+    proto::{self, Frame, Mount, op},
+    recovery, write_guard,
+};
+use common::Disk;
+use std::{
+    cell::{Cell, RefCell},
+    panic::{self, AssertUnwindSafe},
+};
+
+fn sim_enter() {}
+fn sim_exit() {}
+
+thread_local! {
+    static DISK: RefCell<Option<Disk>> = const { RefCell::new(None) };
+    static MOUNTED: RefCell<Option<Fs<Disk>>> = const { RefCell::new(None) };
+    static WRONG_RELEASE: Cell<bool> = const { Cell::new(false) };
+    static WRITABLE_MOUNTS: Cell<u32> = const { Cell::new(0) };
+}
+
+mod absd_release {
+    pub fn compiled() -> ::absd_release::Record {
+        let mut record = ::absd_release::compiled();
+        if super::WRONG_RELEASE.get() {
+            record.release = b"wrong-release".to_vec();
+        }
+        record
+    }
+}
+
+mod absd_runtime {
+    pub fn close(handle: u64) -> Result<(), i64> {
+        assert_eq!(handle, 1);
+        Ok(())
+    }
+    pub fn boot_id() -> Result<[u8; 16], i64> {
+        Ok([0x22; 16])
+    }
+}
+
+mod stderr_line {
+    pub fn line(message: String) {
+        eprintln!("{message}");
+    }
+}
+
+mod storage {
+    use super::*;
+    pub fn mount(format: bool, writable: bool) -> Result<(), Error> {
+        assert!(!format);
+        if writable {
+            WRITABLE_MOUNTS.set(WRITABLE_MOUNTS.get() + 1);
+        }
+        let disk = DISK.with_borrow(|disk| disk.as_ref().unwrap().clone());
+        MOUNTED.set(Some(Fs::mount(disk, writable)?));
+        Ok(())
+    }
+    pub fn mount_read_only_authority() -> Result<((), u64), Error> {
+        Ok((mount(false, false)?, 1))
+    }
+    pub fn take_mounted() -> Option<Fs<Disk>> {
+        MOUNTED.take()
+    }
+}
+
+#[derive(Debug)]
+struct Exit(i32);
+
+fn refuse(status: i32) -> ! {
+    panic::resume_unwind(Box::new(Exit(status)))
+}
+
+fn fatal(message: &str) -> ! {
+    panic!("{message}")
+}
+
+@GUARD@
+
+fn boot(disk: &Disk, wrong_release: bool) -> Result<Server<Disk>, i32> {
+    DISK.set(Some(disk.clone()));
+    WRONG_RELEASE.set(wrong_release);
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+@ENTRY@
+        let () = mounted;
+        assert_eq!(previous, admission.previous);
+        assert_eq!(ledger.seq, 2);
+        let mut server = Server::new(fs, 1, vec![Mount::new(absd_fsd::log::DIR, true)]);
+@BIND@
+        server
+    }));
+    result.map_err(|error| match error.downcast::<Exit>() {
+        Ok(exit) => exit.0,
+        Err(error) => panic::resume_unwind(error),
+    })
+}
+
+fn clean_installation() -> Disk {
+    let disk = common::image();
+    let mut fs = Fs::mount(disk.clone(), true).unwrap();
+    let record = ::absd_release::compiled();
+    let tree = [b"/releases/".as_slice(), &record.release].concat();
+    for dir in [b"/absd".as_slice(), b"/releases", &tree] {
+        fs.mkdir(dir).unwrap();
+    }
+    fs.replace_file(absd_fsd::release::SELECTED, &record.release).unwrap();
+    let path = absd_fsd::release::tree_path(&record.release, b"/release");
+    fs.replace_file(&path, &::absd_release::encode(&record)).unwrap();
+    fs.replace_file(write_guard::PATH, &write_guard::State::Fresh.bytes()).unwrap();
+    fs.sync().unwrap();
+
+    let first_boot = [b'1'; 32];
+    let admitted = write_guard::assess(&mut fs, write_guard::Resume::Never).unwrap();
+    write_guard::begin(&mut fs, admitted).unwrap();
+    recovery::charge(&mut fs, &first_boot).unwrap();
+    recovery::stopped(&mut fs, &first_boot).unwrap();
+    write_guard::finish(&mut fs, &first_boot, true).unwrap();
+    disk
+}
+
+fn persisted(disk: &Disk) -> (write_guard::State, recovery::History) {
+    let mut fs = Fs::mount(disk.clone(), false).unwrap();
+    (write_guard::state(&mut fs).unwrap(), recovery::history(&mut fs).unwrap())
+}
+
+#[test]
+fn mismatched_release_preserves_clean_image_for_matching_boot() {
+    let disk = clean_installation();
+    let (guard, history) = persisted(&disk);
+    assert_eq!(guard, write_guard::State::Clean);
+    assert_eq!(history.previous, recovery::Previous::Ended);
+    assert_eq!(history.ledger.unwrap().seq, 1);
+
+    let effects = || (common::device_writes(), common::device_flushes());
+    let before = effects();
+    assert_eq!(boot(&disk, true).err(), Some(3));
+    assert_eq!((guard, history), persisted(&disk), "mismatched release changed the guard or ledger");
+    assert_eq!(effects(), before, "refused boot wrote or flushed the device");
+    assert_eq!(WRITABLE_MOUNTS.get(), 0);
+
+    let Ok(mut server) = boot(&disk, false) else {
+        panic!("the original release did not reach writable service");
+    };
+    assert_eq!(WRITABLE_MOUNTS.get(), 1);
+    let request = Frame::request(op::MKDIR).bytes(b"/var/log/writable").finish();
+    let reply = server.dispatch(CONTROL, &request[proto::HEADER..request.len() - proto::TRAILER], &|_| None, 0);
+    assert_eq!(proto::Reader(&reply[proto::HEADER..]).i64(), Some(0));
+    server.fs.sync().unwrap();
+    let reader = Fs::mount(disk.clone(), false).unwrap();
+    assert_eq!(reader.stat(b"/var/log/writable").unwrap().kind, absd_fs::Kind::Dir);
+    let (guard, history) = persisted(&disk);
+    assert_eq!(guard, write_guard::State::Dirty);
+    assert_eq!(history.ledger.unwrap().seq, 2);
+}

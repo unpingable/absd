@@ -52,6 +52,9 @@ mod observation {#[path="@DISPLAY_LABEL@"]pub mod display_label;}
 const RIGHT_READ:u64=1;
 const RIGHT_WRITE:u64=2;
 fn diagnostics_handle()->u64{DIAGNOSTICS.load(Ordering::SeqCst)}
+fn wait_readable(_: &[u64], _: u64) -> Result<u64, i64> {
+    panic!("this fixture does not exercise timed foreground reads")
+}
 fn ticks()->u64{0}
 fn sleep_ticks(_:u64){}
 unsafe fn syscall3(number:u64,a:u64,b:u64,c:u64)->i64 {
@@ -101,6 +104,7 @@ mod fsd {
  pub fn planned_child_cwd_kind(_:&[u8])->Option<Result<super::Kind,i64>>{legacy().then(super::cwd_stat)}
  pub fn child_failed(_:&Plan){}pub fn child_started(_:&Plan,_:u64){}
  pub fn child_reaped(_:u64){}pub fn cancel_next_child(){}
+ pub fn pipe_info(_:u64)->Result<[u64;4],i64>{panic!("spawn construction does not poll raw keys")}
  pub fn next_child_policy()->Option<()>{None}pub fn restore_next_child(_:Option<()>){}
 }
 #[path="@CHILD_ENDPOINTS@"]pub mod child_endpoints;
@@ -111,6 +115,9 @@ fn close(handle:u64)->Result<(),i64>{let result=unsafe{syscall3(9,handle,0,0)};i
 #[path="@FOREGROUND@"]mod foreground;
 #[path="@TERMINAL@"]mod terminal;
 #[path="@NETCHAN@"]mod netchan;
+mod graphics {
+ pub fn take_next_display()->Option<(u64,u32)>{None}
+}
 fn read_within(_:u64,_:&mut[u8],_:u64)->Result<usize,i64>{Err(-110)}
 fn write_within(_:u64,_:&[u8],_:u64)->Result<usize,i64>{Err(-110)}
 #[path="@STAGED_IMAGE@"]mod staged_image;
@@ -210,6 +217,10 @@ fn run_spawn(accounted:bool,path:&[u8],args:&[&[u8]],env:&[&[u8]])->(i64,[u64;5]
 #[test]fn root_nofs_selection_uses_real_construct_with_exact_origin_flags(){
  process::root_account_next_child(process::RootOrigin::Local);let(result,_,events)=run(false);assert_eq!(result,0,"{events:?}");assert!(events.contains(&59));assert!(!events.contains(&48));
  assert_eq!(CONSTRUCT_FLAGS.load(Ordering::SeqCst),process::SPAWN_PARENT_BOUND_V1|(1<<35)|(1<<37));
+ process::root_account_next_child(process::RootOrigin::Remote);
+ let(result,_,events)=run(false);
+ assert_eq!(result,0,"{events:?}");assert!(events.contains(&59));assert!(!events.contains(&48));
+ assert_eq!(CONSTRUCT_FLAGS.load(Ordering::SeqCst),process::SPAWN_PARENT_BOUND_V1|(1<<36)|(1<<37));
  let(result,_,events)=run(false);assert_eq!(result,0);assert!(events.contains(&48));
 }
 #[test]fn fsd_startup_failure_retains_published_child_before_any_end_or_reap(){
@@ -225,6 +236,14 @@ fn run_spawn(accounted:bool,path:&[u8],args:&[&[u8]],env:&[&[u8]])->(i64,[u64;5]
 #[test]fn shell_account_policy_keeps_descendant_spawn_without_changing_legacy_default(){
  ACCOUNTED.store(true,Ordering::SeqCst);process::select_descendant_spawn_policy(false).unwrap();let(result,_,events)=run(true);assert_eq!(result,0,"{events:?}");assert_eq!(CONSTRUCT_FLAGS.load(Ordering::SeqCst)&process::SPAWN_NO_SPAWN,0);
  ACCOUNTED.store(false,Ordering::SeqCst);process::select_descendant_spawn_policy(false).unwrap();let(result,_,events)=run(false);process::deny_spawn_to_children(false);assert_eq!(result,0,"{events:?}");assert_ne!(LEGACY_FLAGS.load(Ordering::SeqCst)&process::SPAWN_NO_SPAWN,0);
+}
+
+#[test]fn one_shot_spawn_retention_narrows_back_after_success_and_refusal(){
+ ACCOUNTED.store(false,Ordering::SeqCst);process::select_descendant_spawn_policy(false).unwrap();
+ process::retain_spawn_next_child();let(result,_,events)=run(false);assert_eq!(result,0,"{events:?}");assert_eq!(LEGACY_FLAGS.load(Ordering::SeqCst)&process::SPAWN_NO_SPAWN,0);
+ let(result,_,events)=run(false);assert_eq!(result,0,"{events:?}");assert_ne!(LEGACY_FLAGS.load(Ordering::SeqCst)&process::SPAWN_NO_SPAWN,0);
+ process::retain_spawn_next_child();FAIL_OP.store(48,Ordering::SeqCst);let(result,_,_)=run(false);FAIL_OP.store(0,Ordering::SeqCst);assert_eq!(result,-12);
+ let(result,_,events)=run(false);process::deny_spawn_to_children(false);assert_eq!(result,0,"{events:?}");assert_ne!(LEGACY_FLAGS.load(Ordering::SeqCst)&process::SPAWN_NO_SPAWN,0);
 }
 
 #[test]fn actual_session_pair_materializes_after_created_and_enters_ordinary_attach(){
@@ -250,18 +269,17 @@ fn run_spawn(accounted:bool,path:&[u8],args:&[&[u8]],env:&[&[u8]])->(i64,[u64;5]
  process::root_account_next_child(process::RootOrigin::Remote);process::cancel_root_next_child();let(result,_,events)=run(false);assert_eq!(result,0,"{events:?}");assert!(events.contains(&48));assert!(!events.contains(&59));assert_eq!(LEGACY_FLAGS.load(Ordering::SeqCst)&((1<<34)|(1<<35)|(1<<36)),0);
 }
 
-// sshd's request kinds, as ssh/src/conn.rs declares them, for its actual
-// launch decision (ssh/src/launch.rs, absd-coord #288).
+// The served session request kinds and launch decision (absd-coord #288).
 #[allow(dead_code)]
 mod conn {
-    pub enum Command { Shell, Exec(String), Sftp }
+    pub use crate::session::Command;
     #[path="@SSHD_SESSION_CONTEXT@"] mod session_context;
     pub use session_context::RemoteSession;
 
     pub fn ordinary_launch(command: &Command, profile: crate::launch::Profile) -> crate::launch::Launch {
-        use crate::{capacity::Class, launch::{self, Source}};
+        use crate::launch::{self, Source};
         let owner = std::rc::Rc::new(session_context::ConnectionIncarnation::new());
-        let session = RemoteSession::new(Some(&owner), Some(Class::Ordinary), command);
+        let session = RemoteSession::new(Some(&owner), Some(session_context::Class::Ordinary), command);
         launch::launch_policy(&Source::Remote(session), command, profile).unwrap()
     }
 }
@@ -272,6 +290,21 @@ fn actual_sshd_root_spawn_policy(command:&conn::Command,accounted:bool,shell:boo
  let profile=launch::Profile{accounted,shell,..Default::default()};
  let spawn=conn::ordinary_launch(command,profile).spawn;
  @SSHD_ROOT_SPAWN_POLICY@
+}
+@PACKAGE_SPAWN_POLICY@
+#[test]
+fn package_children_have_no_spawn_right_in_either_profile() {
+    for accounted in [false, true] {
+        ACCOUNTED.store(accounted, Ordering::SeqCst);
+        set_package_spawn_policy().unwrap();
+        let (result, _, events) = run(accounted);
+        let flags = if accounted { &CONSTRUCT_FLAGS } else { &LEGACY_FLAGS }.load(Ordering::SeqCst);
+        process::deny_spawn_to_children(false);
+        assert_eq!(result, 0, "{events:?}");
+        assert_ne!(flags & process::SPAWN_NO_SPAWN, 0, "accounted={accounted}");
+        // An account member may not request a new binding; children inherit it.
+        assert_eq!(flags & process::SPAWN_PARENT_BOUND_V1, 0, "accounted={accounted}");
+    }
 }
 #[test]fn direct_accounted_exec_preserves_spawn_ceiling_for_make_and_compiler_children(){
  let make=conn::Command::Exec("make".into());

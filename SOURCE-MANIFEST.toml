@@ -7,64 +7,134 @@
 # filtered_tree is the unchanged subset before those edits.
 
 [release]
-id = "absd-preview-4"
-date = "2026-12-09"
-status = "First-party source for Developer Preview 4; see not_run for what was not run on this tree"
-assembler = "4f7011c90daa30343b8c49b7f71803b1e1d950c9"
+id = "absd-preview-5"
+date = "2026-12-23"
+status = "Developer preview source snapshot for the x86-64 installer"
+assembler = "4f60a9067893e244c7c7754d894d2d8694256235"
 # Qualification that was NOT run on this release. An empty list would mean
 # everything the README names was run; nothing listed here is a pass.
-not_run = ["Newcomer rehearsal of the exact binary kit.", "Guest-native compilation with a publicly distributable toolchain.", "Independent build from the assembled source and distribution inputs."]
+not_run = ["Full bit-for-bit reconstruction of the distributed system from the source snapshot.", "Physical installation or upgrade qualification."]
 
 [toolchain]
 host = "Ubuntu 24.04 x86_64 operator target"
 rust_kernel = "1.98.0 (kernel toolchain pin)"
 rust_platform = "1.95.0 with rust-src (verify exact compiler and library digests before construction)"
-qemu = "8.2.2 TCG operator profile"
+qemu = "8.2.2 KVM operator profile"
 
 [[component]]
 name = "kernel"
 role = "kernel, architecture support, boot, kernel tests"
 source = "absd-kernel (private development repository)"
-commit = "54a0a9efa0c1f8d7711d3307a255adc17bb4619a"
-commit_date = "2026-12-09T01:20:47-05:00"
-source_tree = "ad527b05cea10a4d5406c9db0eec756633f6eb2b"
+commit = "3a5c0b0ab95d5195f50544a5d31a9710ace9962a"
+commit_date = "2026-12-23T03:11:16-05:00"
+source_tree = "ae613f5312d9647c730ed927593a1f5767194291"
 path = "kernel"
-tree = "dac92a6be10071f43f4e5320e0aa327036c723c9"
+tree = "feefb0c7d5a6cf014808ba27ee7b3204c49bceae"
 dest = "kernel"
-files = 975
-excluded_files = 714
-exclude = ["docs/*/*", "docs/BUILD-REPRODUCIBILITY.md", "docs/FRAME-ADMISSION-V0-IMPLEMENTATION.md", "docs/FRAME-ADMISSION-V0-INTERFACE.md", "docs/NATIVE-USB-STAGE2.md", "docs/NATIVE-USB-STAGE3.md", "docs/STORAGE-STALE-WRITE-FENCE.md", "AGENTS.md", "scripts/igner-preflash.py", "scripts/test-igner-preflash.py"]
-filtered_tree = "7011d4883681702221dbda5830729c2fef74eeb9"
+files = 1139
+excluded_files = 720
+exclude = ["docs/SYSTEM-MATURITY-ROADMAP.md", "docs/USERLAND-COMPONENT-ROADMAP.md", "docs/NATIVE-LINUX-L1-PLAN.md", "docs/NATIVE-PCM-EXPERIMENT.md", "docs/*/*", "docs/BUILD-REPRODUCIBILITY.md", "docs/FRAME-ADMISSION-V0-IMPLEMENTATION.md", "docs/FRAME-ADMISSION-V0-INTERFACE.md", "docs/NATIVE-USB-STAGE2.md", "docs/NATIVE-USB-STAGE3.md", "docs/STORAGE-STALE-WRITE-FENCE.md", "AGENTS.md"]
+filtered_tree = "66512610204484f506d2f5abc69924bd20ebe4fc"
 [[component.source_edit]]
-path = "docs/NATIVE-PCM-EXPERIMENT.md"
-input_sha256 = "d418b32535f55ef7f7964a291fe645e53deec06dad4f29c63ab26664b3600b9a"
-output_sha256 = "770d5d22ad301e10df01782e3a1f526655becd75424d25dfc8cf2c6632e13e24"
-reason = "The Preview 2 source review specified public inputs and archived labels."
+path = "Makefile"
+input_sha256 = "664fab8c5811b25e67cca232c08581450135be4d570fb80e4a9f5d43096f23c5"
+output_sha256 = "692d57f1514c25f928e922b568e63fe8ea30ab26033a5ebfd7420acf97c5440c"
+reason = "Describe the host role without disclosing local machine names or private coordination. Describe the development observation independently of the machine label."
 [[component.source_edit]]
-path = "docs/RTL8125.md"
-input_sha256 = "7944ba5343dafa96b8dd89a8f625c1652f15c65b97236b9603499f0658110dcb"
-output_sha256 = "36494d4d5734ee6c31a494bde9d5510a79da890c0797258a8b6feda5c06f42d7"
-reason = "The Preview 2 source review specified public inputs and archived labels."
+path = "docs/BROKER.md"
+input_sha256 = "b6604a4dfe18f89794b6f836a3b3ddc9cc8aa33bce8e9d1f6b6af6e5c0dbec53"
+output_sha256 = "05c0a770144f1cf9c80398cbf2b1c77b54a336c6dad7c9edccd4301db9baf5c0"
+reason = "Keep the observed device, result and limitations while omitting local host names and links to private records."
 [[component.source_edit]]
-path = "docs/SELFHOST-BUILDER-LATEST.md"
-input_sha256 = "a8d4e62d4f59c4a6146a9df41948b1a8cc042043bf5771490f028aae40c21087"
-output_sha256 = "fa2325894863e510e64cd54d0f604f214c797850d01e19bba1a3ff59e0778226"
-reason = "The Preview 2 source review specified public inputs and archived labels."
+path = "docs/GENERIC-X86.md"
+input_sha256 = "7d45e33315c09ba41e8a8a870aecbba6bf02a006d6a4f100d302f4748c92ecbb"
+output_sha256 = "31e5f51029179c9646463c2744ec8306c7bc85ccc794b8b6d9d0e090d1e9e613"
+reason = "Describe the host role without disclosing local machine names or private coordination. State the technical contract without internal review correspondence."
+[[component.source_edit]]
+path = "docs/HOSTILE-USERSPACE.md"
+input_sha256 = "d5251f3f7390b3d3dfe5ed4a12910a9ae510dbc60151070bca2f8c8504071180"
+output_sha256 = "8b7b4cbe3f3155726117156d8352c828af66a4dd70e8bfd4960fd1705eccc7ac"
+reason = "Remove the private storage path from the historical evidence reference, retaining its manifest hash."
+[[component.source_edit]]
+path = "docs/INIT-HEADROOM-CHECK.md"
+input_sha256 = "9e933da4bd775d88aedfc27d59e04ce3149f9aa140ff39c43f96332accaab060"
+output_sha256 = "eeb9a8fa47ecb6352bdd4c7de39db4fc0948fee715e212dce9e407cd7427edd3"
+reason = "Document the explicit evidence root and portable fallback. Keep the observed device, result and limitations while omitting local host names and links to private records."
+[[component.source_edit]]
+path = "docs/INIT-TEST-SEPARATION.md"
+input_sha256 = "535e75dad3fc7d6107ff688511e5a55247b22b911be630c8b49f57962d636b18"
+output_sha256 = "b487fdb12ac9c1ae3cd45aafcc82400a9f9de25033529d4f41856eacd2d14ffc"
+reason = "Keep the observed device, result and limitations while omitting local host names and links to private records."
+[[component.source_edit]]
+path = "docs/LINUX-L2.md"
+input_sha256 = "1bb9d3fe642784b51ae4fd20c7e04bad62ec3bbac525ea263c988e214978d2b9"
+output_sha256 = "14cebaa18f14e9dff4a687f3d6bd900999ff529b1a7fd23b0273f1babc69e46d"
+reason = "Keep the observed device, result and limitations while omitting local host names and links to private records."
+[[component.source_edit]]
+path = "docs/MEMORY-OBJECTS.md"
+input_sha256 = "f12b863da0b8d6825c42a75ee8dcc5ed7316a174e5a2400c6ad26bc5157a4d93"
+output_sha256 = "b0519efb84986db6a800d303fbd02bd7cd10b8008aeb65d68d918d617a7fc5f6"
+reason = "Keep the observed device, result and limitations while omitting local host names and links to private records."
+[[component.source_edit]]
+path = "docs/MWM-SESSION.md"
+input_sha256 = "883e31013d1805e79db5ac5169b1d79ddaecc144b21b86f5fdada784a4378e74"
+output_sha256 = "df605aa44b52e56f5bd9d0db0320ae7a07d0e85181ab8a0006020366bebb570e"
+reason = "Keep the observed device, result and limitations while omitting local host names and links to private records."
 [[component.source_edit]]
 path = "docs/NETWORK.md"
-input_sha256 = "3deb4f2dea51f77d935376ae9a4205bccaadc19baa4fbd5935758fc66dc59fed"
-output_sha256 = "8ec1bf40eb0fabd788ba735f943072de6c3685bfebae361682a19da48c824253"
-reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels."
+input_sha256 = "8acbcb726f21456792a4434cb2968a19dde24c3515d5c506b1f5c25145c47f16"
+output_sha256 = "4d103e2f2f3d6fdf7679cb212c6f2bf2e79a721a45f83adae9aef363cd15a76e"
+reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels. Keep the observed device, result and limitations while omitting local host names and links to private records."
+[[component.source_edit]]
+path = "docs/OPERATOR-OBSERVATIONS.md"
+input_sha256 = "96ab7389fe785c4231985c0c33f299f3e2e16036456b7e9f20236f0a0ada9ebb"
+output_sha256 = "efe912b76d95edba2450db05f5e298f71f6585c7245d59a802d1efd3ed5e6992"
+reason = "Keep the observed device, result and limitations while omitting local host names and links to private records."
 [[component.source_edit]]
 path = "docs/OWNERSHIP-BOUNDARIES.md"
 input_sha256 = "4dbd924110f389a77d36fe0d27b71fed87d3f318d98a387bb4e2f6bb48bcaaaa"
 output_sha256 = "54314d00a1cfc03b0d3bab50085babd6a7f13c3f88820534a72d201d57ddef74"
 reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels."
 [[component.source_edit]]
-path = "docs/USABILITY-ROADMAP.md"
-input_sha256 = "c209079645241d6ab9326be83498f9e2523efbef528e1fb1d895cf54387b7e7d"
-output_sha256 = "4304b7a56eb17627cea80f3b0c90304454e6998b706b6c9cec30cce8c2904677"
-reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels."
+path = "docs/PCI-RESOURCES.md"
+input_sha256 = "4cf85aa37c2068448f23ae3cb5cd2715e59163802c5f4491a8961425509c1b99"
+output_sha256 = "a725a77a3f76f5b35c99c9c7aed5e43b9f4e4bb044b0f7a2f903f01ca7134f3d"
+reason = "State the technical contract without internal review correspondence."
+[[component.source_edit]]
+path = "docs/PHYSICAL-BOOT-PACKAGE.md"
+input_sha256 = "c38c60f720263cfe961e4f6eb3008955b03a728a78f432feb98771fc86b84824"
+output_sha256 = "20b685100c674630647e92f5a12f5a4996e40beb3463e41783450e45b8627ad9"
+reason = "Keep the observed device, result and limitations while omitting local host names and links to private records."
+[[component.source_edit]]
+path = "docs/PHYSICAL-BOOT.md"
+input_sha256 = "0075efe5395586505cd1f348e92b58a32f0596d8a934e1be1bc8bf5c46a57256"
+output_sha256 = "ac86d7809d945cd80752d74147595fdf246ca43fcce8deeaaec1e38e74133b44"
+reason = "Keep the observed device, result and limitations while omitting local host names and links to private records."
+[[component.source_edit]]
+path = "docs/POWER-BUTTON.md"
+input_sha256 = "07ea3317adc40c6f8203038e7763640dcca786bbfd2d331840dc49283026aee6"
+output_sha256 = "99b4816ec378e7a0eb98286cbdd3b03bd9deec3a50b4cacb5af40f82c2f4a131"
+reason = "Keep the observed device, result and limitations while omitting local host names and links to private records."
+[[component.source_edit]]
+path = "docs/PROCESS-STARTUP.md"
+input_sha256 = "4cec3c3fdc638703ae7d5ec8f0114e0bbbb4e17303f3b87eb03a8fd0d652b672"
+output_sha256 = "aeb43bce4829ab0b0fa183f791326f828f4abba8bb7934182b009fbc1527fc56"
+reason = "Keep the observed device, result and limitations while omitting local host names and links to private records."
+[[component.source_edit]]
+path = "docs/REGION-MEASUREMENT.md"
+input_sha256 = "3065760649bda241d7abebcfc4abb21b6bb031af585707cb56becdcfb09f4213"
+output_sha256 = "325eee06049e35e22aebfe26163bb24208acafb589227078444edc4227aeaac7"
+reason = "Describe the host role without disclosing local machine names or private coordination."
+[[component.source_edit]]
+path = "docs/RTL8125.md"
+input_sha256 = "b948b7bc3d833a81a3123cffeaab4548fcab594a9b7fa5496c7a0a9b5810d2f7"
+output_sha256 = "c33255bc7ea6fa3eadff19ddb384504b372ddf62d1dc4a3eec729ed1046a3d20"
+reason = "Keep the observed device, result and limitations while omitting local host names and links to private records."
+[[component.source_edit]]
+path = "docs/SELFHOST-BUILDER-LATEST.md"
+input_sha256 = "fa2325894863e510e64cd54d0f604f214c797850d01e19bba1a3ff59e0778226"
+output_sha256 = "841417d71b1f0029bec5b0c33c53c114c24a7a8d42cfad9920f07ff1baaff63e"
+reason = "State the technical contract without internal review correspondence."
 [[component.source_edit]]
 path = "docs/USB-PPC-LATE-TRIP.md"
 input_sha256 = "8efdd40942a7a1f8da73ad7b79f678aff0f8c8ad06311adba985675fc7025d7c"
@@ -72,130 +142,200 @@ output_sha256 = "7d287da4353881b1eecefbb387bbc2ae30d698f96d96375e8bf4dff83c9ef37
 reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels."
 [[component.source_edit]]
 path = "docs/USERSPACE.md"
-input_sha256 = "e1ad9d5faff0ddcebaed5c1ba7655f2e6d8e367cb5493ef450542b2d096e3764"
-output_sha256 = "acd1d94d0b9e92b63fa79e088e95a36837838d96d8e215bf3735141fc57607ce"
+input_sha256 = "f0560d8f297ebd6d9ff9395493583edd30a12daa8a8353a9c9a9dcb563c5767a"
+output_sha256 = "b54ce17829173645ffdc6e07482494b13d99a049331c2aca1509ef7f7d431755"
 reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels."
 [[component.source_edit]]
-path = "scripts/smp-app-matrix.py"
-input_sha256 = "108b264b09f776de615096c3cda83e53a0d358bf60b3dbdf99f34a52e2779fea"
-output_sha256 = "1a64244dd895f857212c56aec88ed165145d69b00e89b6c214d528fb8d1edb72"
-reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels."
+path = "docs/XHCI-CONTAIN.md"
+input_sha256 = "9f217eb387f1493643c89a3f61153d184cf8a827f15be8d8870541d9a7147c02"
+output_sha256 = "eda7732c3938cf36ebd4e81cab183036a37a3d7eb32be24b49cdef43da9b6645"
+reason = "State the technical contract without internal review correspondence."
 [[component.source_edit]]
-path = "docs/PRODUCTION-REFUSAL-CHECK.md"
-input_sha256 = "98ec52047898b66cfa6dd52a61809d70c420b48212f552c7ff4a72c7125fe7b0"
-output_sha256 = "fbb0224a403c512b55f30d6f62d89490fb3b94c16f3cf98a27ba3f62ebc0fe29"
-reason = "Name the retained evidence by an archived label, not by its development-machine path."
+path = "scripts/acpi-reset-observer.py"
+input_sha256 = "7671e1b82f7d5a8f425045a933588cdab16f8c0b26e59455399208aa8b46e9a4"
+output_sha256 = "5dce39c79ecf44ade7a84712e10934573c04c0c8bd24cb2e042ad115317d9e38"
+reason = "Host-specific qualification is unavailable in a source snapshot. Keep offline and dry-run checks."
+[[component.source_edit]]
+path = "scripts/amdvi-enforce-test.sh"
+input_sha256 = "5fc8dd2e418cf7dab159dfd6acfde7ab78e52dc483dc61753d15fc6212693ba1"
+output_sha256 = "3560a4d8aa674077b67369f086923ed3555c519a1bb5f88b8dd08c4b35953a6c"
+reason = "Describe the host role without disclosing local machine names or private coordination."
+[[component.source_edit]]
+path = "scripts/amdvi-operator-smoke.py"
+input_sha256 = "10bb1f2a0e97d84b8728a873bc03668098eae5cae16d6e87303c663102f33aa0"
+output_sha256 = "b90ae87ca5c6b55940d4b92e75181a6474bfa4b126711a268f28327a57252b31"
+reason = "Describe the development observation independently of the machine label."
+[[component.source_edit]]
+path = "scripts/amdvi-oracle-smoke.py"
+input_sha256 = "674b165471513a4c64b51562d2f53283abaf997a0c543113a66dadb59a68a6b1"
+output_sha256 = "f4dbe4e5f61e820e0ce96c3d8351128f70d02cff2b80489838a610cce130770c"
+reason = "Describe the host role without disclosing local machine names or private coordination."
 [[component.source_edit]]
 path = "scripts/boot-mutant-verdict.py"
 input_sha256 = "8345bef1d0143a094d8f9d92d5de7deeb76a174ee80469cc5b78282e4862286c"
-output_sha256 = "f74a8609aa309dabc1e01114a22387960800bb2432c7afa9b828d24d4959509d"
-reason = "Name the retained evidence by an archived label, not by its development-machine path."
-[[component.source_edit]]
-path = "scripts/test-fsd-issuer-bootstrap.py"
-input_sha256 = "20ba524a0e312e94d79cd53912565b0b00f37e5351f4c0fa6c4dfda6f614d2a4"
-output_sha256 = "7f0a387372b48e71be2f5886d36707fbd5a88ec7f7cb5b338dc5f27547e9a61f"
-reason = "Find the pinned 1.95.0 compiler under the invoking user's rustup home, not under one developer's home directory."
-[[component.source_edit]]
-path = "docs/ADDRESS-SPACE-REGIONS.md"
-input_sha256 = "5ac6b90194946878d464eb97da8afce7225ae5016b85d90b20a371f14e312d26"
-output_sha256 = "a6226460fa4d4a9d16841b8da21623586b35dede6693538d5cc44b1e7ad90c20"
-reason = "Identify the retained size comparison by its filename without exposing its development workspace."
-[[component.source_edit]]
-path = "docs/INIT-HEADROOM-CHECK.md"
-input_sha256 = "45fb6949c14d73fc1d870a7f6fe7302f640385d003ae1b0c1ead97b87bafccb6"
-output_sha256 = "ba97dd259ce77b4336b39ae0a25ed445f0ad22f590232cf26bd417c14bc21977"
-reason = "Document the explicit evidence root and portable fallback."
+output_sha256 = "3b15d4eda9bc37923cc2cc58385425f73e2c4920b69fde48fa1638d370494edd"
+reason = "Name the retained evidence by an archived label, not by its development-machine path. Describe the development observation independently of the machine label."
 [[component.source_edit]]
 path = "scripts/check-init-headroom-identity.py"
-input_sha256 = "9f1ac6061d94c77fa662bda32f36d45e062ad29a1f654cb4d91c6306617e6c3d"
-output_sha256 = "0f25d310531d5805dff50131209ce66378592e76fea9ab284a364610b2cd2c02"
+input_sha256 = "0cbdebdecd6b32f284712a0699b910d88cbad0f15167aaa0fa8763133bb88f0d"
+output_sha256 = "2cf4dc327c5f085c5481cd1b138c5b5efdcd0899aff7b055d05cb02714965f59"
 reason = "Use an evidence directory relative to the invoking checkout. Keep --evidence-root for archived receipts."
 [[component.source_edit]]
+path = "scripts/igner-preflash.py"
+input_sha256 = "270d9e3b7bdeea1fa626de1bc0e669749d295743c9b5bb232b1516a5b9fcfc80"
+output_sha256 = "f410131caa286eaa211122390790ed839bbef6ef37e6be0815daeff01cf3b88e"
+reason = "The launcher takes the guest and gateway from its caller. Refer to host admission by role."
+[[component.source_edit]]
+path = "scripts/iommu-mutants.py"
+input_sha256 = "6ba17330dfca70b2e55268c016c60163017d7ca7f94960d20413fe1442500c76"
+output_sha256 = "b5f54e76384317128010df900c7e1bff3844e5cca67cb3a96322d48fc8db4fa0"
+reason = "Describe the development observation independently of the machine label."
+[[component.source_edit]]
+path = "scripts/judge202.py"
+input_sha256 = "081e6dfb7132f1a5822bbf407cce007dd556bd98e23b88f6d9d573b4d2e71b0f"
+output_sha256 = "b7aca9e14d76f17a1a2a630ea8593cc55d4ca1865172f2af6aa93ebaba392376"
+reason = "Describe the development observation independently of the machine label."
+[[component.source_edit]]
+path = "scripts/mwm-irq-probe/probe.rs"
+input_sha256 = "cd32f81858ef597e8a12a50d01eb5b8d5497d64d87b09d51debbfad7185c1b49"
+output_sha256 = "71e21f1a53e400fc4dff58030f41ba7bb3fa756eb43fcc8b5312d4a8aec53673"
+reason = "Describe the development observation independently of the machine label."
+[[component.source_edit]]
+path = "scripts/mwm-irq-probe/timing-report.py"
+input_sha256 = "876d8492ed53e82b58e298190796f3c5366d26d0aaa95bf3caed87a16de4a8c3"
+output_sha256 = "f784ad09d999bd5b8b72577d0273ba9701cb331dfb69902deb9f89a9bb43fb35"
+reason = "Describe the development observation independently of the machine label."
+[[component.source_edit]]
+path = "scripts/smp-app-matrix.py"
+input_sha256 = "769146483a84fd36ceab4bb652b8855ed86bb4cd57cfc1143dcd345a4ab06193"
+output_sha256 = "7dbc1103c0144eaeabccdd3375825cb21a279eeef6ac7f45089fad868317f0eb"
+reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels."
+[[component.source_edit]]
+path = "scripts/test-boot-mutant-verdict.py"
+input_sha256 = "de96045be63d4c7aec8bb6d1d6250990c9120d278622e9bb6b5d9bccffe205cc"
+output_sha256 = "487d097e0aa7a6b6315fc223f585223b8a448e444b494ad72e29483967a547b4"
+reason = "Describe the development observation independently of the machine label."
+[[component.source_edit]]
+path = "scripts/test-fsd-issuer-bootstrap.py"
+input_sha256 = "9fa20466c4ba00c0484f27ab0997e17fa2d19173e064f2656e0b03b18eb6184b"
+output_sha256 = "ed73aaad77ec9ee2f36adbe3e319dd651ed7e1ed88a9ec90008830c20d77abb5"
+reason = "Find the pinned 1.95.0 compiler under the invoking user's rustup home, not under one developer's home directory."
+[[component.source_edit]]
 path = "scripts/test-init-headroom-identity.py"
-input_sha256 = "2c85687e300f51e264a3e39a87f73907ec1b0c686442a3b9a3daffb024d95630"
-output_sha256 = "9a286faae151845199c223d8e772d3f0c1f002542532608ebd645f7ab5c64fa9"
+input_sha256 = "87722df8e1b46369bc61aa2f18d4d134372aedf04333071b910c8d60fdc64e1d"
+output_sha256 = "a580ba6419b8dfa7b9eec05d5aec8df81917e3eac910b9b4b8341de443203b51"
 reason = "Describe the evidence directory independently of its original host location."
+[[component.source_edit]]
+path = "scripts/test-vtd-observe.py"
+input_sha256 = "ee2d35498191341852fa314faef168c38bd5e578d16a8c1502e022c1ac2597fb"
+output_sha256 = "89461af54413e9886e6b252bf4b398c42c0ab20d0e9078f94d6a500d99bf3c82"
+reason = "Describe the development observation independently of the machine label."
+[[component.source_edit]]
+path = "scripts/test_boot_kernel.py"
+input_sha256 = "4b7b5fbf6ee7b4c6055fceee8736e24d599c7b4131385046016d61b30b89a593"
+output_sha256 = "da2520f290a31bd96e058233c344f697c4833716029f646a999c13476defe2a5"
+reason = "Shared golden vector regenerated from the supplied assembly with a remapped DWARF build path. The stripped boot ELF is identical."
 [[component.source_edit]]
 path = "scripts/test_restricted_input.py"
 input_sha256 = "9cee35c95348693d49941ea51b4b9dfd9e3133c946e801888eaaac67ea7d4b56"
 output_sha256 = "d22f83ecc76f4c6b01415ab50ad27628dff20c620785d35ca3722bfbce5f077a"
 reason = "Find the extracted sibling Platform by default and preserve the explicit Platform override."
 [[component.source_edit]]
-path = "docs/HOSTILE-USERSPACE.md"
-input_sha256 = "d5251f3f7390b3d3dfe5ed4a12910a9ae510dbc60151070bca2f8c8504071180"
-output_sha256 = "8b7b4cbe3f3155726117156d8352c828af66a4dd70e8bfd4960fd1705eccc7ac"
-reason = "Remove the private storage path from the historical evidence reference, retaining its manifest hash."
+path = "src/amdvi/tests.rs"
+input_sha256 = "e5e947b2340b195c8455a46ef03e966d5eca9b3b21ae9e79a9cfcfd984bcc656"
+output_sha256 = "ee4ddea077a35717a36ef6ad15b343ec6d4a6946d046211deb3db3c6dee5cd90"
+reason = "Describe the host role without disclosing local machine names or private coordination."
+[[component.source_edit]]
+path = "src/bind_admit/tests.rs"
+input_sha256 = "957083e632c4770514022fe66d28532dcb7d2f2cf50da7dec41a7b75f6a55483"
+output_sha256 = "d3ccc6ebc451fe78592802331aeadd535742337dc41fd9e490dc659e5f698d02"
+reason = "Describe the development observation independently of the machine label."
+[[component.source_edit]]
+path = "src/rtl8125.rs"
+input_sha256 = "0c52b6e732aefe6d2285132dab8b5e080350e18f6178d90c0100a298aec73b4e"
+output_sha256 = "eb705dbabd67bd40e92ff777dbf8aa2755eba280d38951dbe5682887ee7a6a71"
+reason = "Describe the development observation independently of the machine label."
+[[component.source_edit]]
+path = "src/rtl8125_device.rs"
+input_sha256 = "38ce8f3b807e0c8fcc26cd7ffddce6577d8738bcbd3b76b69094a1ad02e1da6f"
+output_sha256 = "69bbed6771b34c23c93dda6cacf135457032d6de056e209b3af6f4938bbca37b"
+reason = "Describe the development observation independently of the machine label."
+[[component.source_edit]]
+path = "src/rtl8125_pci.rs"
+input_sha256 = "35a8b3b9a30659adcae7f6ed1016d867f32de78d1aa15c6a2979c7e894ed2956"
+output_sha256 = "a8b35dd67f974dc581031404d6dadd64da07a7af10dbf895b55e0324db2bb4ed"
+reason = "Describe the development observation independently of the machine label."
+[[component.source_edit]]
+path = "src/rtl8125_ring.rs"
+input_sha256 = "52999e6db59cfc0ff3aac8abd76c6c51128390a162a5d2161f58a33d61d8f730"
+output_sha256 = "186e43cd734aa731b57cfdf208b9f8c66416f65bd7ed4bd03927a79126cfd35b"
+reason = "Describe the development observation independently of the machine label."
+[[component.source_edit]]
+path = "src/sched.rs"
+input_sha256 = "f4ee49686c5894e368fe166ba07354eb8cfb9ad916189b9fcaa833f88451f62e"
+output_sha256 = "198922e36dd754a63b7f85e3b6291236451b7e025b1556f74fd5d518e3ef9d8b"
+reason = "Describe the development observation independently of the machine label."
+[[component.source_edit]]
+path = "src/serial_tx.rs"
+input_sha256 = "1c53dbc98c6d312d400335327776f5a5e0c96145aa564fca265ee27606c582d4"
+output_sha256 = "2c8a645fe97586a75d1726c73188587b9dfb39469388695035250c58da07671b"
+reason = "Describe the development observation independently of the machine label."
+[[component.source_edit]]
+path = "src/syscalls/udev.rs"
+input_sha256 = "b13b31770c8c94a50c89053162e343ef5601a68dda14c87550dd3c5dbba4aa34"
+output_sha256 = "527e2e48442bb61b2cbe3cd14e3eeaad91e9a81a6e30532d89f3c96ba144fac4"
+reason = "Describe the development observation independently of the machine label."
+[[component.source_edit]]
+path = "src/udev_policy.rs"
+input_sha256 = "159cbea1b4d0cac2048e62b6fd1d6ba50c1f146c204ddb461ed0a893a6eebb13"
+output_sha256 = "cd247db6c489f56ca6241c323a4d781d31f24b81eec46f29596bf01ff57c18e9"
+reason = "Describe a measurement by its role. Describe the development observation independently of the machine label."
+[[component.source_edit]]
+path = "tests/boot-artifacts-v1/README.md"
+input_sha256 = "5827c346c2fbd249454aadcd33c26ac952d9671fc09c9f28cb90c760e8b6ccad"
+output_sha256 = "227ab1d814c26e28775f8d6780ca73136fe6cd7afd61388d7d4a578c3b561fce"
+reason = "Document portable regeneration of the shared vector."
+[[component.source_edit]]
+path = "tests/boot-artifacts-v1/kernel.debug"
+input_sha256 = "f4eb42bb4fcc676bd6440c821f5567123209af4b6fd6f6ff47950d4b7a6634a6"
+output_sha256 = "fa7d48b0cf013f59fb465e79002d9adfee2257731bea13c9187e6b3e23771945"
+reason = "Shared golden vector regenerated from the supplied assembly with a remapped DWARF build path. The stripped boot ELF is identical."
+[[component.source_edit]]
+path = "tests/boot-artifacts-v1/kernel.json"
+input_sha256 = "725f05c72b14421a61f6a49880b13dc1312799e9e016c937dae8e096a1d162d0"
+output_sha256 = "884a47a069eca4a0556e767137564cd3a5db0ad9877f3250ce828454c4f4fb61"
+reason = "Shared golden vector regenerated from the supplied assembly with a remapped DWARF build path. The stripped boot ELF is identical."
+[[component.source_edit]]
+path = "docs/PROVENANCE.md"
+input_sha256 = "bcd9fe0257305477f456efc855f70ed23674ca7703177e55bed59303a66fb395"
+output_sha256 = "08962724958ac05322a73c96050c6b0c7957d7bb18afcf8d625ab6a455328994"
+reason = "State the recorded first-party licence and distinguish historical component checks from release evidence."
 
 [[component]]
 name = "platform"
 role = "native userspace, servers, shell, SSH, Rust standard-library port, image tooling, platform tests"
 source = "absd-rust-std (private development repository)"
-commit = "c8df1ee5cb27ada86cf8aab36eeeef3a80d4ea94"
-commit_date = "2026-12-09T00:04:45-05:00"
-source_tree = "939a4f55761e363f375450553252d258a23d358f"
+commit = "77b091e2cbb20f5e897b179a0362e5a41a949e3d"
+commit_date = "2026-12-23T01:29:23-05:00"
+source_tree = "f558e5292821f9f86a26313f6d2a13fbf6b5f407"
 path = "platform"
-tree = "0bac6a3667b300ce3902840ede729d3a648c0569"
+tree = "bb1cac345ac80947b362f9f178f479f0057d73a2"
 dest = "platform"
-files = 2672
-excluded_files = 393
+files = 3045
+excluded_files = 404
 exclude = ["docs/*/*", "cports/demand/*.log", "AGENTS.md", "fixtures/ag-native/reference/i-fresh-ag/ag/secrets/issuer.pk8", "docs/BUILD-REPRODUCIBILITY-20261017.md", "docs/C-PORTABILITY-ASSUMPTIONS.md", "docs/NATIVE-DHCP.md", "docs/NATIVE-ICMP-ECHO-PROOF.md", "docs/NATIVE-ICMP-ECHO.md", "docs/NATIVE-ICMP.md", "docs/NATIVE-IPV6-DAD-PROOF.md", "docs/NATIVE-IPV6-ECHO-PROOF.md", "docs/NATIVE-IPV6-MTU1280-PROOF.md", "docs/NATIVE-IPV6-ROUTED-TCP.md", "docs/NATIVE-QUIC-EXPERIMENT.md", "docs/NATIVE-SNTP-PROOF.md", "docs/NATIVE-SNTP.md", "docs/NATIVE-TCP.md", "docs/NATIVE-TLS-EXPERIMENT.md", "docs/NATIVE-UDP.md", "patches/ag-*.patch", "patches/nq-absd.patch", "patches/nightshiftd-absd.patch", "patches/pulse-*.patch", "ag/*", "nq/*", "provenance/upstream-notices/*", "integration/*", "durable/*", "tools/*", "fixtures/nightshift-pipeline/tools/*", "tcc/patches/*.patch", "tcc/build/*"]
 keep = ["integration/user-linker.ld", "docs/agent-exec-20261012/cases.tsv", "docs/c-ecosystem-20261010/qual/frame-retention/frame-retention.py", "docs/native-shell-return/check_worker_output.py", "docs/net-status/VECTORS.tsv", "docs/observations-health/vectors.json", "docs/preview/QUICKSTART.md", "docs/agent-exec-20261012/inputs/in.txt"]
-filtered_tree = "37c15e5a9101cc24d6d7e9b87cd9997a3c14f0e9"
+filtered_tree = "cad4fef25c1429e4040e16bdc35ddaa056e1411a"
 [[component.source_edit]]
-path = "scripts/inputs.sh"
-input_sha256 = "d180fc826b2ef020f322c1e29cd878149da9d749820493091840ece113e43b44"
-output_sha256 = "c338c2d0ca12063365d535b34a7205804dd926cd0ab888d58cd1bb0cd673da66"
-reason = "Stage only the pinned curated Utils tree from the adjacent Preview 4 package manifest. Preserve the full input rule for external sources."
+path = "README.md"
+input_sha256 = "74216b2f3ba57d99848a7c4c481ec3ea12d5b26b256b508a7b89ac95febe7d69"
+output_sha256 = "64210822b29fae927bcc5d16ff34c6a4ba86690f2e5ddd1c115310ecacb4ddcb"
+reason = "Use the extracted source layout."
 [[component.source_edit]]
-path = "scripts/fetch-crates.sh"
-input_sha256 = "5be2933631112a95e838a68c945b7cffa5d84a0c0841eb621561236fe36470e7"
-output_sha256 = "7f708185e99afd02b5df30c8969266d2d6aadb6ab5929361b6ae1f7cf74c18c3"
-reason = "Clean Preview source downloads fetch pinned smoltcp before staging and supply the staged Utils dependency in both workspaces."
-[[component.source_edit]]
-path = "scripts/test_picolibc_provenance.py"
-input_sha256 = "eef27af18ba15921217bf2c150b5443d47794bf04e4ef5526f6b17d2c826d174"
-output_sha256 = "42cea12e01dd1e76ca993471d87dce241923efb8c0636c357697f8b12c196c5f"
-reason = "The Preview 2 source review specified public inputs and archived labels."
-[[component.source_edit]]
-path = "docs/OPERATOR-RUNBOOK.md"
-input_sha256 = "b6941e85c57061e03eba9c028503ebd8c5f18c85b6600f97d48c144bb3d05ab5"
-output_sha256 = "def4dd9ca2e34e4f2484e278a23d6411502a6866e9c6e80d893e9082acd04d5d"
-reason = "Replace private development-host or evidence locations with portable wording and retained evidence identities."
-[[component.source_edit]]
-path = "docs/HOST-SDK.md"
-input_sha256 = "86d1ead52fb8cf509aa3c1e7c8ebf55d6f82d314ccdae8d67911cf1b780bdda4"
-output_sha256 = "fe33cc33ad68751f8ec10b5fd034b663531d53fe50b31b1e6cfb605d8d1b3fc8"
-reason = "Replace private development-host or evidence locations with portable wording and retained evidence identities."
-[[component.source_edit]]
-path = "docs/NATIVE-ICMP-ECHO-BOUNDARY.md"
-input_sha256 = "1d53142f36353d3746252e4fafc05bff4718cef3ff2b2bf1d1db1522193dde68"
-output_sha256 = "97dbb196fa74093ce780883f74e34bc74c1d332a9c6515c4d0ef5e1a943b6f48"
-reason = "Replace private development-host or evidence locations with portable wording and retained evidence identities."
-[[component.source_edit]]
-path = "docs/NATIVE-ICMP-ECHO-WIRE.md"
-input_sha256 = "9183256a5b99611a1a4d891ce2868a0ca22e680e58e85d591818898d77e1f70e"
-output_sha256 = "2a7b95ee8337a9007ab8c112d803ddaa6b971ab1602259b5f2d5338ea9555338"
-reason = "Replace private development-host or evidence locations with portable wording and retained evidence identities."
-[[component.source_edit]]
-path = "docs/NATIVE-TCP-LAST-REFUSAL-PROOF.md"
-input_sha256 = "5c2aed3d81c73bff0c50f0b0cf0a5cf052f78808e40f9145b01acf5f7b31e39a"
-output_sha256 = "da9b1eb08c9d69262a9a4e6f64c224325fda0dd330cae7215579f60d52ad2d01"
-reason = "Replace private development-host or evidence locations with portable wording and retained evidence identities."
-[[component.source_edit]]
-path = "docs/NATIVE-TCP-SERVER-BOUNDARY.md"
-input_sha256 = "63837fd67e0094ade5dfc76772cbaf8df57e0e9923fc074ef7502fc1881821da"
-output_sha256 = "3fbcdec165731420d31e1635e175259b306342b5a4d7db5ad0f69e1ec0ca8d2d"
-reason = "Replace private development-host or evidence locations with portable wording and retained evidence identities."
-[[component.source_edit]]
-path = "docs/NATIVE-TCP-SERVER-PROOF.md"
-input_sha256 = "b970b0017180d827d2ffe323f5e6f813a33b72a951f6077e8a13a111886d8db4"
-output_sha256 = "752d9d35ba179f7a2f15e0ee6117d6ce4c806198526fb50c7af642d4cfb8cbd8"
-reason = "Replace private development-host or evidence locations with portable wording and retained evidence identities."
-[[component.source_edit]]
-path = "c/vectors/startup/README.md"
-input_sha256 = "38b631239108ecd0b40dab90da616cab46861f387f26b6fab2364188f5540c6e"
-output_sha256 = "b40cb65ddddc9ce118dbc66ad6bdcbcd7621d86baa993cdf387641ec25077664"
-reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels."
+path = "compat/dosbox/build-dosbox.sh"
+input_sha256 = "23176ec8c83e36e0b78a62dbc4ab6d24d1fd8dc40c50a0cfaa16627c9004157b"
+output_sha256 = "3c981d9816d7123033e5a8e18e64d930dcc8b572967505e7950b35cf4d87b5af"
+reason = "Require the operator to supply the installed C library prefix."
 [[component.source_edit]]
 path = "cports/programs.tsv"
 input_sha256 = "9f03ef17f5e5a9a34b1532950cdbda337d6b158e737f698ca8fdf71fcaa5c626"
@@ -207,10 +347,55 @@ input_sha256 = "e2613d2e4eeec2e538f5ed9471979c1cba2f1eff71a49caf9eb1578ca2924642
 output_sha256 = "767fb4f183f4f7a5cd499e84b58467af91eda2453fa39a66afe595ebf0cc1465"
 reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels."
 [[component.source_edit]]
-path = "docs/NATIVE-DATAGRAM-LINK-FEEDBACK.md"
-input_sha256 = "2aed1ec3c676672b805ab066ac7a25d6a070c4062d9f80920c2d8172b77eb99b"
-output_sha256 = "a902cd1fb2b433c8de76e2d1a0985d5a9cc862d3235325b8fd257331b9e765b1"
-reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels."
+path = "docs/DOS-EMULATOR.md"
+input_sha256 = "e0458f2d63d4c4791fcccc71e2fb4093f29f3a36449723ec8c2443d3c4f54275"
+output_sha256 = "25c4855bd266906c8314b11e41435f9a20822fc204527a494f744312a9237a92"
+reason = "Describe the host role without disclosing local machine names or private coordination. Keep the observed device, result and limitations while omitting local host names and links to private records."
+[[component.source_edit]]
+path = "docs/HOST-SDK.md"
+input_sha256 = "86d1ead52fb8cf509aa3c1e7c8ebf55d6f82d314ccdae8d67911cf1b780bdda4"
+output_sha256 = "fe33cc33ad68751f8ec10b5fd034b663531d53fe50b31b1e6cfb605d8d1b3fc8"
+reason = "Replace private development-host or evidence locations with portable wording and retained evidence identities."
+[[component.source_edit]]
+path = "docs/LOCAL-CONSOLE.md"
+input_sha256 = "5301b036112e4a61b0297add7561c732ae831b56583fc371c2d9d828b559ae6c"
+output_sha256 = "f771ce2604f05fdb6a7f5298194c49c24c5b73e8fee7b87432135edc32211fc5"
+reason = "Keep the observed device, result and limitations while omitting local host names and links to private records."
+[[component.source_edit]]
+path = "docs/NATIVE-ICMP-ECHO-BOUNDARY.md"
+input_sha256 = "f8dfc8d7093a0e414f2d56ecbb659447289aeca6b66689eb5ca10cfc67ff9899"
+output_sha256 = "34036d12b851f6f61da4654d655b82261d6a8dd8ae2d5cbd74b7ad2078c12c40"
+reason = "Replace private development-host or evidence locations with portable wording and retained evidence identities."
+[[component.source_edit]]
+path = "docs/NATIVE-ICMP-ECHO-WIRE.md"
+input_sha256 = "fed370226f81d1ba4d5fb307a468b7c5ef8ecb7ceca3fe7f29c84dc230531892"
+output_sha256 = "b782f6552477b12d38623646e3ec23879e4be12e6bb99ba9b5299eb61700e72a"
+reason = "Replace private development-host or evidence locations with portable wording and retained evidence identities."
+[[component.source_edit]]
+path = "docs/NATIVE-INSTALLER.md"
+input_sha256 = "8fe67de9c00ae342880a71a88988eea4b60022477d639841f07efe7740deda6f"
+output_sha256 = "519367fb2491a7f2d9b887af00159da167fcc1b990fe7d9d2ccc44383c44460f"
+reason = "Describe the host role without disclosing local machine names or private coordination. Keep the observed device, result and limitations while omitting local host names and links to private records."
+[[component.source_edit]]
+path = "docs/NATIVE-TCP-SERVER-BOUNDARY.md"
+input_sha256 = "63837fd67e0094ade5dfc76772cbaf8df57e0e9923fc074ef7502fc1881821da"
+output_sha256 = "3fbcdec165731420d31e1635e175259b306342b5a4d7db5ad0f69e1ec0ca8d2d"
+reason = "Replace private development-host or evidence locations with portable wording and retained evidence identities."
+[[component.source_edit]]
+path = "docs/OPERATOR-RUNBOOK.md"
+input_sha256 = "a56717dac1241cd338549ea704fe49dd113c174f4c2edf0f6bab44b64b5bbcfc"
+output_sha256 = "32192ad4e64e7bb5520e255ab7345e32ae9276cd2a68e2f92d44d5c2d6742e03"
+reason = "Replace private development-host or evidence locations with portable wording and retained evidence identities."
+[[component.source_edit]]
+path = "docs/RELEASE.md"
+input_sha256 = "38f2bdcfcc661f51b21b4bf5d53bc7e27888d3240c4330a7325cbbff132912e0"
+output_sha256 = "084d2599d78bcca0d63946c2bc0f286aa9cdefc6fb3eb044f4815a3cc936dd3d"
+reason = "Keep the observed device, result and limitations while omitting local host names and links to private records."
+[[component.source_edit]]
+path = "docs/WRITABLE-ENTRY.md"
+input_sha256 = "e372051b3e42612279da229771dd49e97e50a63888b53ff25440d9c09c569a15"
+output_sha256 = "f01cec02c539603f065678e0514c1030cf6830a4fc227eb6e9573f0b028898e6"
+reason = "Keep the observed device, result and limitations while omitting local host names and links to private records."
 [[component.source_edit]]
 path = "fixtures/native-dhcp/captured-client.json"
 input_sha256 = "3f274ab041cd912e84007cfbcab5e461f942551599f1114289095aced4368d46"
@@ -227,10 +412,15 @@ input_sha256 = "f1bdd42ab221d4d7d52062314f2e374dbc67fd5aed779f111c9b9b49db36bd81
 output_sha256 = "1c397f921feacfaee3b712cf07bd6675960aa436b8224271620f399c57bd3c24"
 reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels."
 [[component.source_edit]]
-path = "provenance.toml"
-input_sha256 = "3b9eb4cdfae4b9f05e505be6711a207a6aa1028d5811fee390f69250dd7f5e76"
-output_sha256 = "a1ac0a6c801c2df3bfee9e99b0cbb3d83fc377f9027d3b7a91bb2cafd15992ab"
-reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels."
+path = "net/src/appnet/broker.rs"
+input_sha256 = "6f38cbdd3b867d6b53e82624f6797c62b8f8f71a2d6d965da70597c9cb964aec"
+output_sha256 = "00b5c6d708cc9d824d42de4d8c91ed8e9ddcea8d32f536dbcc87236d4961e831"
+reason = "Describe the development observation independently of the machine label."
+[[component.source_edit]]
+path = "net/src/appnet/tests.rs"
+input_sha256 = "3da10db9fefc985fb4071a691b69da7ccaf23e7322c7d5dcb9d9bd6bc981cef0"
+output_sha256 = "d8c6f04a4b3bce19044aa25d7c0a72e132728264385c505e49ad256fc6a1aeab"
+reason = "Describe the development observation independently of the machine label."
 [[component.source_edit]]
 path = "provenance/paired/kernel-image.toml"
 input_sha256 = "1274a08352b436f0a38418b74af556dbc572093f83d6da68864ef63fdeb8664c"
@@ -239,33 +429,163 @@ reason = "Carried from the published Preview 2 curation by original-line hash. T
 [[component.source_edit]]
 path = "scripts/app-a-vm-runner.py"
 input_sha256 = "6148556c5a396fec94e8b72d9bc705d501864e79e68d7705f41183dc005a3cca"
-output_sha256 = "ec487f41f48ffaa1fd5cf23f6debb444c24279417f4977e6cd73fec5cca34b9c"
-reason = "Require caller inputs for the private SSH target and identity path and use the public relocation placeholder for remote staging."
+output_sha256 = "d47a2a77b856be756e6131a568acfe80714120cf8a26eba05e4742252fd11b7e"
+reason = "Require caller inputs for the private SSH target and identity path and use the public relocation placeholder for remote staging. Describe the development observation independently of the machine label."
+[[component.source_edit]]
+path = "scripts/appnet-wire.py"
+input_sha256 = "a0c972bc70674654584e9655880777e762c04f319bcd4a5eed0be9bdd493fb3b"
+output_sha256 = "6620722750c84ebbb12ca734df305703aa7ac16901824bc41c525e832046e27c"
+reason = "Describe the development observation independently of the machine label."
 [[component.source_edit]]
 path = "scripts/check-storage-fence-frozen.py"
-input_sha256 = "fe0ffc8640906a3f1f4e93e330d49dde7f97497048d1d13ffa48bed819f8c682"
-output_sha256 = "bc98acfaf42282e0c66311a6ff9e107a0b10fcb9bb0b9e22b6509f5e6115d40b"
+input_sha256 = "78d63230f08976220586610fac4d3a88d6ec7a9a48f7eecadf534e7c55beb73b"
+output_sha256 = "f357f3c3a64f83a34932bf6005826883dd45857b8c3db2e224ab742ffe260d22"
 reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels. Further review records named by archived label, not by development-machine path. Refer to the retained review and delta by archived label."
+[[component.source_edit]]
+path = "scripts/fetch-crates.sh"
+input_sha256 = "59894eba678199c623a31b2d4a5ee8a9155d7cc5e9b20856119fb83df19b249d"
+output_sha256 = "4bed43bef3ad5c140dc036dc8ff4c33d79c9a968a0edec6d97e8e3709378d168"
+reason = "Clean Preview source downloads supply the staged Utils dependency in both workspaces."
 [[component.source_edit]]
 path = "scripts/fixtures/release-fenced-history.json"
 input_sha256 = "cd9083432490672b91f349a7ba8fb3181b975f6b63a5293c4715c1bc2816f196"
 output_sha256 = "f284388441cd419fb92d2921f54670c3860c56244174ddbc1c53b65f274b3784"
 reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels."
 [[component.source_edit]]
+path = "scripts/inputs.sh"
+input_sha256 = "044b24bc2e8d82155697fe4bb9db82396aa76463e764743f31d552154164e91b"
+output_sha256 = "01c1b49427bb2928756be088ed34b5543e6136a4450bf3a02e8b46889d5a13d0"
+reason = "Stage only the pinned curated Utils tree from the adjacent Preview 5 package manifest. Preserve the full input rule for external sources."
+[[component.source_edit]]
 path = "scripts/media.py"
-input_sha256 = "53e4c74057dbdf754750225014c932705cc07603ff1d1ab7564d35f4d2798b02"
-output_sha256 = "a458c77450167178140fc62cac212e3a3a22b2db9e313bfa82272126133b788b"
+input_sha256 = "05c67c9e59ae7f420f28867bbc0fbc92e296237011d98f0ee0746bcde16fc81c"
+output_sha256 = "5d20cd9ccca20fec0e52a01a25473b80a3c1c73b127cc298c904f961d23ef691"
 reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels."
+[[component.source_edit]]
+path = "scripts/native-installer-e2e.py"
+input_sha256 = "f3813d6add78bbe40e98e911185afa90d64e974cd643fdda59232e66f5720e58"
+output_sha256 = "4bd043803a979d8517a00ea633950b742225cdc23a7fc1acd97ad2cd1299c4b2"
+reason = "Describe the host role without disclosing local machine names or private coordination. Describe the development observation independently of the machine label."
+[[component.source_edit]]
+path = "scripts/native-ipv6-echo-matrix.py"
+input_sha256 = "9479017294398d97fc8c4fc796ba7613a715884393cd69615c5f6ae3d0dce049"
+output_sha256 = "c7d7c47b768ab37c6959c5370da4c57c06510005b17bb5cd7833052b887f9c03"
+reason = "Describe the host role without disclosing local machine names or private coordination."
+[[component.source_edit]]
+path = "scripts/native-ipv6-mtu1280-matrix.py"
+input_sha256 = "2e4ce024785d324f0f0e5e3c5fdb1c820bbb41d2f6b69550440f01d3252d51e2"
+output_sha256 = "38e0faa076133d08df0f34652621e2757b922ecde91699a136d204bf3df1315a"
+reason = "Describe the host role without disclosing local machine names or private coordination."
+[[component.source_edit]]
+path = "scripts/native-ipv6-route-matrix.py"
+input_sha256 = "3e38781a9585f2bd83cd65618bc5fe304c6d46f48fb5f937dbcc5bc1c94709b7"
+output_sha256 = "eef68fb2ce58b8b3bdaf85e9a1876c0543d9cf3dc3c68f3229ce3929b0259bd4"
+reason = "Describe the host role without disclosing local machine names or private coordination."
+[[component.source_edit]]
+path = "scripts/native-ipv6-routed-tcp-matrix.py"
+input_sha256 = "29e51c7865d7d65e3a22b0440200d92e173fcc77c0b84a90ac60540f73c641f5"
+output_sha256 = "c0ac4f0cc345eb9070aff6912af34826e230472ce1cda8ba1052b1de079643bf"
+reason = "Describe the host role without disclosing local machine names or private coordination."
+[[component.source_edit]]
+path = "scripts/native-netstack-dns-matrix.py"
+input_sha256 = "fb7830369cf2b7f4d8035a932cb609a8ace8dd88ef149c15fb48ca2d415f9fc6"
+output_sha256 = "8e1932ab0dbab820ec1967c97055ab8c4a07d64b0efd9d837dd655751f0851a5"
+reason = "Describe the host role without disclosing local machine names or private coordination. Host-specific qualification is unavailable in a source snapshot. Keep offline and dry-run checks."
+[[component.source_edit]]
+path = "scripts/native-netstack-tcp-matrix.py"
+input_sha256 = "d2c91aea3d02052efec2f080830ca0adbd0920a986cef6c15ca789cb2751cb0b"
+output_sha256 = "1c2bbf66a95887eaa670ad1b707ab485ebdffee74a91792db937a535596d3c26"
+reason = "Describe the host role without disclosing local machine names or private coordination. Host-specific qualification is unavailable in a source snapshot. Keep offline and dry-run checks."
+[[component.source_edit]]
+path = "scripts/native-sntp-matrix-tests.py"
+input_sha256 = "d558e5b41fdb6957899708d80ba835f8f3f7db62424f56e8bf54b46a51ec9cdb"
+output_sha256 = "5dc23a14b93bde8b660a1dafe48e4540a6e19e8d74f4fe8bc4182b3ac23f83d1"
+reason = "Describe the host role without disclosing local machine names or private coordination."
+[[component.source_edit]]
+path = "scripts/negcap.py"
+input_sha256 = "a592589246623f0552b56b00d9ed39a422831c1de82a32f3153bece9dfa91cf2"
+output_sha256 = "b25bd5bb6f97772253349fac27ab08140b80255da404f519c2e0dc7feadacf24"
+reason = "Host-specific qualification is unavailable in a source snapshot. Keep offline and dry-run checks."
+[[component.source_edit]]
+path = "scripts/netstack-engine-matrix.py"
+input_sha256 = "2a8b61ee76350d653cd5b2cb08e05e5069a597451dd7eb5ba8a72d99255862a0"
+output_sha256 = "ecd3426bc5677102fc980aac1925bc8e3844007beb021f6ec2a40a2bb3b121ae"
+reason = "Describe the host role without disclosing local machine names or private coordination. Describe the development observation independently of the machine label."
+[[component.source_edit]]
+path = "scripts/paste-discard-native.py"
+input_sha256 = "02e4e07fdebd0afd11d8e9eb969b2b46b50a972964738f57bd5652460b1ae3fa"
+output_sha256 = "d7a1b75843febb96406a87c84a837612febef870e7328441453373b0ebded60a"
+reason = "Describe the host role without disclosing local machine names or private coordination."
+[[component.source_edit]]
+path = "scripts/qualification/accounted-conditions/run-cells.sh"
+input_sha256 = "1fd57e06a66af2eda5c0961cd45213fd7618c5bda207cc6096a122f0502c7c6c"
+output_sha256 = "ea327cd0e1826a5470a7e1496c8e86b4d17486ddb4e6e3533cbed585171d83ba"
+reason = "Describe the host role without disclosing local machine names or private coordination. Host-specific qualification is unavailable in a source snapshot. Keep offline and dry-run checks."
+[[component.source_edit]]
+path = "scripts/qualification/accounted-conditions/test_verdicts.py"
+input_sha256 = "4918367299e35d86140ee4a752bc62b36b51f68f6126a893e778c622500b6e9e"
+output_sha256 = "4824f19867bfbb30eedf70a3c8b855e3c73d104662a69b19c0a262666db39276"
+reason = "Use a relative archive location for the optional historical probe test."
+[[component.source_edit]]
+path = "scripts/qualification/accounted-conditions/verdicts.py"
+input_sha256 = "fc1c3f754a5f1f1c604176ce6252dd189adc8802d73feb3ab4a8d6ab8a191b65"
+output_sha256 = "776ad1de8490830c2576e40da268fee44f76a5d4d376517dea2cd76f2c89f436"
+reason = "Describe the host role without disclosing local machine names or private coordination."
 [[component.source_edit]]
 path = "scripts/qualification/composition/f2.sh"
 input_sha256 = "2e4b20aec0394608e478acc49bc5a60f2a4b3c62a2635d11b302ab4d5ae9df70"
 output_sha256 = "26543063eb73246d791a884e48da9561cd33d90b8962e05b9b13e7dfdb03406e"
 reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels."
 [[component.source_edit]]
+path = "scripts/qualification/native-c-workflow/adjudicate.py"
+input_sha256 = "9c28b873ef9f1b76220dd3f07d3d2423de0a2dd384b137238c6617bc679d0209"
+output_sha256 = "5eae8ffe0b475e4431c8f41afcf7cc3ba613caedad17255aec3972c358d7a8cf"
+reason = "Describe a measurement by its role."
+[[component.source_edit]]
+path = "scripts/qualification/native-c-workflow/boot-gate.py"
+input_sha256 = "7702133e46252bfed580e538a1069ae6758f8af8c1a90e354eac15415e35bd63"
+output_sha256 = "46a3a979d2b7c1fb0ce02daec58c5345a0fbd668bb34603de0aeb2fb299fd214"
+reason = "Use the public build-root placeholder for the qualification workflow and its route fixtures."
+[[component.source_edit]]
+path = "scripts/qualification/native-c-workflow/fixtures/mode0-reuse-02-route-receipt.txt"
+input_sha256 = "abb2452a6795b60dd2acb8ff02f2b252474165e491acb36d6b9cef3069b14a0c"
+output_sha256 = "66fe3b9db98e8e1b4538bfb016a26334d1ea97754e68f1d5d22628030e09ff8b"
+reason = "Use the public build-root placeholder for the qualification workflow and its route fixtures. Use a neutral fixture host for the route receipt test."
+[[component.source_edit]]
+path = "scripts/qualification/native-c-workflow/run-native-host.sh"
+input_sha256 = "adbb8b9bf2da96a16d7b901778c761b0be75eb251eebf776c5e0f70a74a415de"
+output_sha256 = "55c5c8dea1e6c494769647b51b8fbdb5a208b915c609f1955ab5cfbd3d8d3bfc"
+reason = "Use the public build-root placeholder for the qualification workflow and its route fixtures. Host-specific qualification is unavailable in a source snapshot. Keep offline and dry-run checks."
+[[component.source_edit]]
+path = "scripts/qualification/native-c-workflow/test_acquisition_compound.py"
+input_sha256 = "d20b3bf61cf3184b74e7373783677790a577e7afd98c1786faa9aaf773272d87"
+output_sha256 = "15c100b87ef897ff5178675145929b0d176eda81c6d0f170ffff81876be3a9ed"
+reason = "Use the public build-root placeholder for the qualification workflow and its route fixtures. Use a neutral fixture host for the route receipt test."
+[[component.source_edit]]
+path = "scripts/qualification/native-c-workflow/workflow-driver"
+input_sha256 = "9bffa3fae0063636ace55ddfe38ac0ebfa3635466c8bf3723a6a43e5dc0aaede"
+output_sha256 = "2eb2608b29b7e2ed6e9ccc15c5f132dd3667288d356eee7ab4eb37e873a7fb65"
+reason = "Use the public build-root placeholder and bind the driver to the edited boot gate."
+[[component.source_edit]]
+path = "scripts/reachability-baseline.json"
+input_sha256 = "5a8570a06faec9e1d5dfadaaba15a3919588eadf5c728e967b0ee97ac4ec43a3"
+output_sha256 = "c328e194d6a7cf3cb6c1fb4709137a28617f24bf486bbd381a3deab70771da00"
+reason = "Describe the host role without disclosing local machine names or private coordination."
+[[component.source_edit]]
 path = "scripts/run-agent-exec.sh"
 input_sha256 = "1b61af909b229cf4d240a56d79174ab878446882cb6ff816f5616701de61866e"
 output_sha256 = "3efccaa6bd86cdfcfe36f60ca24c20f17158b03cb58376c7378d21e8a7ad800b"
 reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels."
+[[component.source_edit]]
+path = "scripts/run-appnet-wire.sh"
+input_sha256 = "d8b9b0d02cf3fc0dacd1f1cfff9951f5c8e204ba0dd654a56deb814c7ed0cc24"
+output_sha256 = "d182e6bf569fe8aa9bebb417339a36e090e04a52a9d7401e4241399e08f04646"
+reason = "Describe the host role without disclosing local machine names or private coordination."
+[[component.source_edit]]
+path = "scripts/run-c-kit.sh"
+input_sha256 = "54ab377672517bc4828745efc74aa56752007257d94a65e49977fd8d0f39e235"
+output_sha256 = "ca78766a948d46569a729a26d385c6d7579095f796bfe060f7943f29f41b935e"
+reason = "The change Preview 2 made to this file, rebound by hand because its line 20 has since changed: refuse a kernel source checkout through inputs.sh instead of naming a development path."
 [[component.source_edit]]
 path = "scripts/run-clang-guest.sh"
 input_sha256 = "d0192f433e5e1497d1efe3db60bb6e9e8074280de275a565243d9c258cf094d5"
@@ -277,141 +597,166 @@ input_sha256 = "a66cee093bc0b3f6de22763b648bc18a19611efdb6cb67b5705fe13612d0227d
 output_sha256 = "37f1b08122d21201e4d05394b3ffa14e129cfb166e802616b48954158e824007"
 reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels."
 [[component.source_edit]]
+path = "scripts/run-perf-matrix.sh"
+input_sha256 = "40d3a79791217f78a0798c26840970fcdedde1c01013ace58ec14184d05df96f"
+output_sha256 = "d1c9ff42c4ea690db4c65062be2a7d5d5742cdf9aabf70dfd8b4f54cd20ea6f5"
+reason = "Describe the host role without disclosing local machine names or private coordination."
+[[component.source_edit]]
 path = "scripts/run-userland-matrix.sh"
 input_sha256 = "0f59dff6800d4f78b2db7276daba3be5e812c46253e8216c0c8cdea3cb488659"
 output_sha256 = "9ac4ff176874686f2e817ed18d09f7b920ef81866cbc015048de728590489d9d"
 reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels."
 [[component.source_edit]]
+path = "scripts/test-native-quic-entropy.py"
+input_sha256 = "289e7cbbfd6eae7f7937bed9e438382e0a617f048c735abe6a7639e36325b739"
+output_sha256 = "b20da58c80d50b9aba01bf9a3e00d69926bf621261503e35d4dd7d6b77c3f967"
+reason = "Describe the host role without disclosing local machine names or private coordination."
+[[component.source_edit]]
+path = "scripts/test-native-quic-link-peer.py"
+input_sha256 = "c608e5906e6b16b21050052c9a5f2ee211df50b5811f019c46dc842f4e89b3c6"
+output_sha256 = "d2e93d64e7b9ca22488fae1b330235b3b6abf817226b445e94681a4d832c2fbd"
+reason = "Describe the host role without disclosing local machine names or private coordination."
+[[component.source_edit]]
+path = "scripts/test-process-trace.py"
+input_sha256 = "351549ea269080c57d9d1f13d0ce615b236916f5f5cce1a5fcb6d1ed0210aba8"
+output_sha256 = "7165067064aa610927e97b0306b23b435935b83302c5ebbeb9a0097e6fd05d57"
+reason = "Describe the development observation independently of the machine label."
+[[component.source_edit]]
 path = "scripts/test-qualify-operator-binding.py"
-input_sha256 = "fdbd9a80248cfe6c9bd9ed19614e670104008783924741e18f30990c8da4a5b6"
-output_sha256 = "0765c8b7b327438bea90994dd1633f554b1c78d014280a501321411efff97a57"
+input_sha256 = "74801e7af56367c0873e05b362d5f684b589b9192f1fea6e80b551300c454e4b"
+output_sha256 = "34e3645f93ebc94b3aa0e7ae23254a00511172bd98ebbd80d6d962b941258231"
 reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels."
+[[component.source_edit]]
+path = "scripts/test-spawn-unit.py"
+input_sha256 = "0a094f5d7d8e4c7af3e38ea18cae8b8ecd775a30eb0244e77362fa631f66b2fa"
+output_sha256 = "bb06f11009a54586e7577079369b2682ce318ed5b5c7ed790db7058c0502fc53"
+reason = "Describe the development observation independently of the machine label."
 [[component.source_edit]]
 path = "scripts/test_app_a_vm_runner.py"
 input_sha256 = "6f0eb24ddc41bf7147fd72fdf9aacc5cc509761085b0ea35028f2203b12930d8"
 output_sha256 = "f4f5326aa1331dd93cbeb8565183696827134004bdc77f448d7f6014bfd13a7e"
 reason = "Use fixture values for the explicit SSH inputs."
 [[component.source_edit]]
+path = "scripts/test_console_join.py"
+input_sha256 = "ba5d8f5ad60f645fd876276602a22db168578939c22c48a237180ccf080677fe"
+output_sha256 = "64d63a6b1fd73ab13cf3cfc510a3237aaffe55c5e0b034f1336aa0ae60565f36"
+reason = "Describe the development observation independently of the machine label."
+[[component.source_edit]]
+path = "scripts/test_kernel_artifacts.py"
+input_sha256 = "2697f47124465f2ee1f511db8df29aaeecf88486f04dd0617696a45dadc084c9"
+output_sha256 = "a9cdacf8de0ae165e6e31f1f924505dc18a6054c900a851a4b4d7f213da88c21"
+reason = "Shared golden vector regenerated from the supplied assembly with a remapped DWARF build path. The stripped boot ELF is identical."
+[[component.source_edit]]
 path = "scripts/test_media.py"
-input_sha256 = "93b147ee9005484cd5e2ec3d606e36d5078615cb1ce4d127806bc4b47faaf6c5"
-output_sha256 = "96278d834f5c096257e88b9619fb302f45e3b2627835c46ced9254b3afba40e9"
+input_sha256 = "9c61f949e0cf76a62fd2a22dc2410e4e11f7eaa5872aacdf5358a8ea9d146683"
+output_sha256 = "da99c701a39338f8a82eb5129b653a74c78b60461a1db7bb04a5b792e503f17c"
 reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels."
+[[component.source_edit]]
+path = "scripts/test_operator_fixture.py"
+input_sha256 = "8237cd2d511cc42f012074a430016ba34a75e07b5ab72d9735711666abfbf06e"
+output_sha256 = "ebcf5e787d0ba90d19aeafd6341af8add7bc31400b91fd43aa29782be83e9666"
+reason = "Use a neutral login name in the synthetic sshd log fixture. Describe the development observation independently of the machine label."
+[[component.source_edit]]
+path = "scripts/test_picolibc_provenance.py"
+input_sha256 = "eef27af18ba15921217bf2c150b5443d47794bf04e4ef5526f6b17d2c826d174"
+output_sha256 = "42cea12e01dd1e76ca993471d87dce241923efb8c0636c357697f8b12c196c5f"
+reason = "The Preview 2 source review specified public inputs and archived labels."
+[[component.source_edit]]
+path = "scripts/test_storage_fence_frozen.py"
+input_sha256 = "60f0d3dae2143bb75a03337df6362a29241841f755229d74d40e17f8ed59e81b"
+output_sha256 = "be6e5946feb995dda2c95b061b5f5d788ded630f338881d98185b32bde95c8e1"
+reason = "Name review records by archived label, not by development-machine path. Refer to the retained review and delta by archived label."
 [[component.source_edit]]
 path = "scripts/testdata/candidate8-release-manifest-v1.toml"
 input_sha256 = "edd1dfb59302cb0496f95031ccdecce1262166c34db978f41b996010f14e1e6b"
 output_sha256 = "901f3414e0a72730683cc15d24693b828c980198a00057c998b5098290accd71"
 reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels."
 [[component.source_edit]]
-path = "scripts/test_storage_fence_frozen.py"
-input_sha256 = "b7e699fe08a0dd35c57e068a18560fdb3d34b004fd1d0dd6cc7312282d7bd287"
-output_sha256 = "fb55f0bb4e35d0959f169e7a0b7844be0a5c729996fe6c56d1dd2efcbf072ac7"
-reason = "Name review records by archived label, not by development-machine path. Refer to the retained review and delta by archived label."
+path = "served-core/src/appnet_session.rs"
+input_sha256 = "073ae12ae78209d21ce45c0aa31d33db0672462ff55ad6a39d277a714dfa2ba3"
+output_sha256 = "2d5a1c360b32d5ad004ed55f26c52492086375b8aa67a4b77649b25ce7ba05a3"
+reason = "Describe the development observation independently of the machine label."
 [[component.source_edit]]
-path = "scripts/run-c-kit.sh"
-input_sha256 = "fb3697ba4920c37df2f67e07f203e50b6bc8e1ce918ae1d18fe19f8efde11b62"
-output_sha256 = "64484cbc42f42f62e3652a9faedf91dc93b22d80460ce08d4d55c47784b9d15c"
-reason = "The change Preview 2 made to this file, rebound by hand because its line 20 has since changed: refuse a kernel source checkout through inputs.sh instead of naming a development path."
+path = "sh/tests/workflows.rs"
+input_sha256 = "494723ffb1587686e39b4e6c28c85c471b20feaefd57309afb95769f62404076"
+output_sha256 = "43e8b26c74e605d59ce3cb628216611f341f769456d798e48c7bfa76c833d066"
+reason = "Describe the host role without disclosing local machine names or private coordination."
 [[component.source_edit]]
-path = "scripts/test_operator_fixture.py"
-input_sha256 = "1e6e939a05a172856cbc9ca5f22b51b5c70c027b1b1595dad46216a91e0b00ee"
-output_sha256 = "791a65afde792b6e19fc9a56f4fc7d67cf382d2e5da83c544983b04846c0d6f3"
-reason = "Use a neutral login name in the synthetic sshd log fixture."
+path = "ssh/src/appnet_session.rs"
+input_sha256 = "fe76b73cbc3252b27ff6ce6b7a610e2bd855cdebb18a45e5631c37de7daa471f"
+output_sha256 = "3e555f016d050198f0737d584e10120d2e6bfe45080d4b97f9deaaec3dd6c7b3"
+reason = "Describe the development observation independently of the machine label."
 [[component.source_edit]]
-path = "vendor/README.md"
-input_sha256 = "9492d065c8c8c84a0434661797b8fe9f756ac6af069e3797d0267fa2614e1f1e"
-output_sha256 = "ced35d4102aa3584dad1f94901bee7e9ccedec863d8ddb2504af212d14734eff"
-reason = "Carried from the published Preview 2 curation by original-line hash: state the recorded Apache-2.0 decision for ABSD's own lines in the vendored crates, as provenance.toml does, instead of calling it undecided."
+path = "tests/boot-artifacts-v1/README.md"
+input_sha256 = "5827c346c2fbd249454aadcd33c26ac952d9671fc09c9f28cb90c760e8b6ccad"
+output_sha256 = "227ab1d814c26e28775f8d6780ca73136fe6cd7afd61388d7d4a578c3b561fce"
+reason = "Document portable regeneration of the shared vector."
 [[component.source_edit]]
-path = "scripts/qualification/accounted-conditions/test_verdicts.py"
-input_sha256 = "dd60686addf66aeb37ddfdb6a4988ce901345da6ee92b9d8a1e5d4aaf8c83005"
-output_sha256 = "76019b201334e363530351245466cc092a072a8ab262005d407105fb0407ff0d"
-reason = "Use a relative archive location for the optional historical probe test."
+path = "tests/boot-artifacts-v1/kernel.debug"
+input_sha256 = "f4eb42bb4fcc676bd6440c821f5567123209af4b6fd6f6ff47950d4b7a6634a6"
+output_sha256 = "fa7d48b0cf013f59fb465e79002d9adfee2257731bea13c9187e6b3e23771945"
+reason = "Shared golden vector regenerated from the supplied assembly with a remapped DWARF build path. The stripped boot ELF is identical."
 [[component.source_edit]]
-path = "scripts/qualification/native-c-workflow/test_acquisition_compound.py"
-input_sha256 = "d20b3bf61cf3184b74e7373783677790a577e7afd98c1786faa9aaf773272d87"
-output_sha256 = "75359e9da05fad1f18529d321aef30599b574dd330d4d00cd5108ac508c29cd6"
-reason = "Use the public build-root placeholder for the qualification workflow and its route fixtures."
+path = "tests/boot-artifacts-v1/kernel.json"
+input_sha256 = "725f05c72b14421a61f6a49880b13dc1312799e9e016c937dae8e096a1d162d0"
+output_sha256 = "884a47a069eca4a0556e767137564cd3a5db0ad9877f3250ce828454c4f4fb61"
+reason = "Shared golden vector regenerated from the supplied assembly with a remapped DWARF build path. The stripped boot ELF is identical."
 [[component.source_edit]]
-path = "scripts/qualification/native-c-workflow/run-native-host.sh"
-input_sha256 = "adbb8b9bf2da96a16d7b901778c761b0be75eb251eebf776c5e0f70a74a415de"
-output_sha256 = "8a62fee12be7bb4bc2b1c2b53b41cf30e86b896e9955875c5b729b9f1e0a0fdb"
-reason = "Use the public build-root placeholder for the qualification workflow and its route fixtures."
+path = "userland/TOOLBOX.md"
+input_sha256 = "6eb613831328ec13a778f88f5b1d000035ba93b3c00799cb75152a2f6808434c"
+output_sha256 = "835622d8b94f414354056601a21e57ced5e1583fd6789e6a1cfb56ec36deb869"
+reason = "Omit links to the development tracker. Keep the observed device, result and limitations while omitting local host names and links to private records."
 [[component.source_edit]]
-path = "scripts/qualification/native-c-workflow/workflow-driver"
-input_sha256 = "9bffa3fae0063636ace55ddfe38ac0ebfa3635466c8bf3723a6a43e5dc0aaede"
-output_sha256 = "2eb2608b29b7e2ed6e9ccc15c5f132dd3667288d356eee7ab4eb37e873a7fb65"
-reason = "Use the public build-root placeholder and bind the driver to the edited boot gate."
+path = "DESIGN.md"
+input_sha256 = "7ae09328934fc577136f7787e8efb58c386758cad876d3a97ab986b05c6b6491"
+output_sha256 = "b6508d83b01aa0c6c42a0fcbdfad51300fa54863ed5ec210fe49fc40e79b177e"
+reason = "Preserve technical scope and historical limitations without private research, operator or internal evidence references."
 [[component.source_edit]]
-path = "scripts/qualification/native-c-workflow/boot-gate.py"
-input_sha256 = "7702133e46252bfed580e538a1069ae6758f8af8c1a90e354eac15415e35bd63"
-output_sha256 = "46a3a979d2b7c1fb0ce02daec58c5345a0fbd668bb34603de0aeb2fb299fd214"
-reason = "Use the public build-root placeholder for the qualification workflow and its route fixtures."
+path = "PORTS-STATE.md"
+input_sha256 = "3a7f09c9b038ecd5765c368360e0a958dca34586f21a170e6d47345af37bff80"
+output_sha256 = "925187f9a6c1de6ae01d0d26193f501235c4d2d805e971802f5acf45e12dfa3d"
+reason = "Preserve technical scope and historical limitations without private research, operator or internal evidence references."
 [[component.source_edit]]
-path = "scripts/qualification/native-c-workflow/fixtures/mode0-reuse-02-route-receipt.txt"
-input_sha256 = "abb2452a6795b60dd2acb8ff02f2b252474165e491acb36d6b9cef3069b14a0c"
-output_sha256 = "64a47be3caa1f93e6284b465d40473baf5b4164ad264550645638365957f6913"
-reason = "Use the public build-root placeholder for the qualification workflow and its route fixtures."
+path = "docs/DESIGN-FORMAT3-CLEAN-STATE.md"
+input_sha256 = "196fe25a75b99a9c85e3c4adbee997123bc6ece16a1e1762e4538689aff06f77"
+output_sha256 = "63377c0f9bac392f370363d174b15c1a31e648050c54873250c27b5ba6618753"
+reason = "Preserve technical scope and historical limitations without private research, operator or internal evidence references."
+[[component.source_edit]]
+path = "docs/STATE-r2.md"
+input_sha256 = "b77f15baed06207e938de0ad8eb2b7092d0d3756c6334e99178e8c0a09b8008c"
+output_sha256 = "889967ce0e74c01e47707d3582f1d7de3ed3730fe818f26b20ed2510758198f4"
+reason = "Preserve technical scope and historical limitations without private research, operator or internal evidence references."
 [[component.source_edit]]
 path = "provenance/obligations.toml"
-input_sha256 = "3e4714022af0c46e83ddbe5c0de29edff16382970741d0c22f7f80218612627e"
-output_sha256 = "9e126b83acd05106f9c3c60adcf0ae48dd66d168835bf3016a8c3c9276aeb7b1"
+input_sha256 = "db14d409b898978d0fca8c24d2873631bbc578cbd7c99a24d57094f4fdc87080"
+output_sha256 = "e285a48de8cfc63bc8ea63a03000e18d58eaf7dced2ab1f34c556e78bafe555e"
 reason = "Declare the CCADB acknowledgement key and text in the exported release obligations."
+[[component.source_edit]]
+path = "docs/PROVENANCE.md"
+input_sha256 = "16daccbb8d87fd95ff6e1ae8d79c5e121bc4a05141f3e6266aa0d652676999ae"
+output_sha256 = "14939bfe9bb721be54d64c0d8d05d7659d0727ec69d1ef60cef346101f890178"
+reason = "State the recorded first-party licence and distinguish historical component checks from release evidence."
+[[component.source_edit]]
+path = "vendor/README.md"
+input_sha256 = "8704e5bb6dd91576568e856b83f73beaeb6b18402510541af4d9bf26ed0d0981"
+output_sha256 = "062b64a827f32b61610c2a5d67f3217eabab2d315f4418cbf005fa9eb0953ecf"
+reason = "State the recorded first-party licence and distinguish historical component checks from release evidence."
 
 [[component]]
 name = "platform-kit"
-role = "corresponding Platform source for the native C kit and POSIX adapter"
+role = "corresponding Platform source for the historical compiler inputs only. The refreshed kit belongs to platform"
 source = "absd-rust-std (private development repository)"
 commit = "0258024f24daaf34dca9aa38596095a4a0ac43c9"
 commit_date = "2026-11-09T20:53:32-05:00"
 source_tree = "241d8f3bce0cd7b6fc3183929fc562a4b79d6032"
 path = "platform-kit"
-tree = "51f602d9bcbfeaa0d61e1e56d98ac91935069286"
+tree = "c85ae04cacb5b80a395deb66669874edca7e051d"
 dest = "platform-kit"
 files = 1905
 excluded_files = 379
 exclude = ["docs/*/*", "cports/demand/*.log", "AGENTS.md", "fixtures/ag-native/reference/i-fresh-ag/ag/secrets/issuer.pk8", "docs/BUILD-REPRODUCIBILITY-20261017.md", "docs/C-PORTABILITY-ASSUMPTIONS.md", "docs/NATIVE-DHCP.md", "docs/NATIVE-ICMP-ECHO-PROOF.md", "docs/NATIVE-ICMP-ECHO.md", "docs/NATIVE-ICMP.md", "docs/NATIVE-IPV6-DAD-PROOF.md", "docs/NATIVE-IPV6-ECHO-PROOF.md", "docs/NATIVE-IPV6-MTU1280-PROOF.md", "docs/NATIVE-IPV6-ROUTED-TCP.md", "docs/NATIVE-QUIC-EXPERIMENT.md", "docs/NATIVE-SNTP-PROOF.md", "docs/NATIVE-SNTP.md", "docs/NATIVE-TCP.md", "docs/NATIVE-TLS-EXPERIMENT.md", "docs/NATIVE-UDP.md", "patches/ag-*.patch", "patches/nq-absd.patch", "patches/nightshiftd-absd.patch", "patches/pulse-*.patch", "ag/*", "nq/*", "provenance/upstream-notices/*", "integration/*", "durable/*", "tools/*", "fixtures/nightshift-pipeline/tools/*", "tcc/patches/*.patch", "tcc/build/*"]
 keep = ["integration/user-linker.ld", "docs/agent-exec-20261012/cases.tsv", "docs/c-ecosystem-20261010/qual/frame-retention/frame-retention.py", "docs/net-status/VECTORS.tsv", "docs/observations-health/vectors.json", "docs/agent-exec-20261012/inputs/in.txt"]
 filtered_tree = "8cd26f79ed8c4d5ed8b5ea1e55dae99f64d6ebeb"
-[[component.source_edit]]
-path = "scripts/test_picolibc_provenance.py"
-input_sha256 = "deb4ae239867754556c103f1f9023265e0979dd484e99bb16c67e91090fb5f97"
-output_sha256 = "e84da2c60a5b3a4e29df3246169bde656f585bcaef2599ec8e7f7721490b657a"
-reason = "The Preview 2 source review specified public inputs and archived labels."
-[[component.source_edit]]
-path = "docs/OPERATOR-RUNBOOK.md"
-input_sha256 = "677ad0bf649a859a6a9cbc87b17ff98d8c1a7d08eebd313dabcce4327a2a091b"
-output_sha256 = "7a4ca9123f575f7029f61eb2d3e42864acd1b1ee9b8729e97288b97c5445a02c"
-reason = "Replace private development-host or evidence locations with portable wording and retained evidence identities."
-[[component.source_edit]]
-path = "docs/HOST-SDK.md"
-input_sha256 = "b842a49e91051dc6d62bce5b4f76fbbab7d77bd7674be5ab098f567cd29a6d1a"
-output_sha256 = "3d7aa9ef847727188f41421fad943951181945cb1f4f3d8b81f5718c033edf20"
-reason = "Replace private development-host or evidence locations with portable wording and retained evidence identities."
-[[component.source_edit]]
-path = "docs/NATIVE-ICMP-ECHO-BOUNDARY.md"
-input_sha256 = "1d53142f36353d3746252e4fafc05bff4718cef3ff2b2bf1d1db1522193dde68"
-output_sha256 = "97dbb196fa74093ce780883f74e34bc74c1d332a9c6515c4d0ef5e1a943b6f48"
-reason = "Replace private development-host or evidence locations with portable wording and retained evidence identities."
-[[component.source_edit]]
-path = "docs/NATIVE-ICMP-ECHO-WIRE.md"
-input_sha256 = "9183256a5b99611a1a4d891ce2868a0ca22e680e58e85d591818898d77e1f70e"
-output_sha256 = "2a7b95ee8337a9007ab8c112d803ddaa6b971ab1602259b5f2d5338ea9555338"
-reason = "Replace private development-host or evidence locations with portable wording and retained evidence identities."
-[[component.source_edit]]
-path = "docs/NATIVE-TCP-LAST-REFUSAL-PROOF.md"
-input_sha256 = "9c9339103f9037a564ccb0d03dcfe14d85b3c3ee6e8552c5fec26ade5f7818fa"
-output_sha256 = "0daae30de3a5575de2a2dd805cfd72f41e358c02bd7ab2206cdb427e4a614c6d"
-reason = "Replace private development-host or evidence locations with portable wording and retained evidence identities. Keep the issue label while removing the private tracker link."
-[[component.source_edit]]
-path = "docs/NATIVE-TCP-SERVER-BOUNDARY.md"
-input_sha256 = "63837fd67e0094ade5dfc76772cbaf8df57e0e9923fc074ef7502fc1881821da"
-output_sha256 = "3fbcdec165731420d31e1635e175259b306342b5a4d7db5ad0f69e1ec0ca8d2d"
-reason = "Replace private development-host or evidence locations with portable wording and retained evidence identities."
-[[component.source_edit]]
-path = "docs/NATIVE-TCP-SERVER-PROOF.md"
-input_sha256 = "7610f95637824793c466bf9222cc8a686a8378b6047a3435c53fbbd0455a1b27"
-output_sha256 = "37765f918a2176fc3802acc59d9ac05e1e682a24b4c3c1f218d5764375efe9be"
-reason = "Replace private development-host or evidence locations with portable wording and retained evidence identities. Keep the issue label while removing the private tracker link."
 [[component.source_edit]]
 path = "c/vectors/startup/README.md"
 input_sha256 = "38b631239108ecd0b40dab90da616cab46861f387f26b6fab2364188f5540c6e"
@@ -423,15 +768,85 @@ input_sha256 = "9f03ef17f5e5a9a34b1532950cdbda337d6b158e737f698ca8fdf71fcaa5c626
 output_sha256 = "9d629fc80d8febdd17fa159e0b5dfb426f040e6a8b3755d39b271c074c2e2370"
 reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels."
 [[component.source_edit]]
+path = "docs/ALIBI.md"
+input_sha256 = "47bb600aa55f92d88a38e329adff77c11e8d05cc277850dfcaff9f0c70914c97"
+output_sha256 = "2f2f5e1fd2a58fbd182046deb381a7183120d96376ce11803b39c3f93ad5e4e9"
+reason = "Keep the issue label while removing the private tracker link."
+[[component.source_edit]]
 path = "docs/APP-A-VM-RUNNER.md"
 input_sha256 = "e2613d2e4eeec2e538f5ed9471979c1cba2f1eff71a49caf9eb1578ca2924642"
 output_sha256 = "767fb4f183f4f7a5cd499e84b58467af91eda2453fa39a66afe595ebf0cc1465"
 reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels."
 [[component.source_edit]]
+path = "docs/HOST-SDK.md"
+input_sha256 = "b842a49e91051dc6d62bce5b4f76fbbab7d77bd7674be5ab098f567cd29a6d1a"
+output_sha256 = "3d7aa9ef847727188f41421fad943951181945cb1f4f3d8b81f5718c033edf20"
+reason = "Replace private development-host or evidence locations with portable wording and retained evidence identities."
+[[component.source_edit]]
+path = "docs/LOCAL-CONSOLE.md"
+input_sha256 = "1bea18dc86a6cfcfce2f1de1ee591d87c82b005ded4ea62bfd36963e77234ed7"
+output_sha256 = "ee5c944181d0b0b979f116c3f3a3185d4aad47f12e76947c5725cdeaa821b938"
+reason = "Keep the observed device, result and limitations while omitting local host names and links to private records."
+[[component.source_edit]]
 path = "docs/NATIVE-DATAGRAM-LINK-FEEDBACK.md"
 input_sha256 = "2aed1ec3c676672b805ab066ac7a25d6a070c4062d9f80920c2d8172b77eb99b"
 output_sha256 = "a902cd1fb2b433c8de76e2d1a0985d5a9cc862d3235325b8fd257331b9e765b1"
 reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels."
+[[component.source_edit]]
+path = "docs/NATIVE-ICMP-ECHO-BOUNDARY.md"
+input_sha256 = "1d53142f36353d3746252e4fafc05bff4718cef3ff2b2bf1d1db1522193dde68"
+output_sha256 = "97dbb196fa74093ce780883f74e34bc74c1d332a9c6515c4d0ef5e1a943b6f48"
+reason = "Replace private development-host or evidence locations with portable wording and retained evidence identities."
+[[component.source_edit]]
+path = "docs/NATIVE-ICMP-ECHO-WIRE.md"
+input_sha256 = "9183256a5b99611a1a4d891ce2868a0ca22e680e58e85d591818898d77e1f70e"
+output_sha256 = "2a7b95ee8337a9007ab8c112d803ddaa6b971ab1602259b5f2d5338ea9555338"
+reason = "Replace private development-host or evidence locations with portable wording and retained evidence identities."
+[[component.source_edit]]
+path = "docs/NATIVE-INSTALLER.md"
+input_sha256 = "59ff302222d2cf3c849b9f5cbdd681fd6107c7b70bd2d8575ef0fc5ce37b6173"
+output_sha256 = "1574480866739e39de669f0a9b7377e5c7db399861f17c6cfeb5365cddf46dc2"
+reason = "Describe the host role without disclosing local machine names or private coordination. Keep the observed device, result and limitations while omitting local host names and links to private records."
+[[component.source_edit]]
+path = "docs/NATIVE-TCP-LAST-REFUSAL-PROOF.md"
+input_sha256 = "9c9339103f9037a564ccb0d03dcfe14d85b3c3ee6e8552c5fec26ade5f7818fa"
+output_sha256 = "0daae30de3a5575de2a2dd805cfd72f41e358c02bd7ab2206cdb427e4a614c6d"
+reason = "Replace private development-host or evidence locations with portable wording and retained evidence identities. Keep the issue label while removing the private tracker link."
+[[component.source_edit]]
+path = "docs/NATIVE-TCP-MTU-BOUNDARY-PROOF.md"
+input_sha256 = "614e3ba33366ecf1d1772c75e355e415ad8a48318e84299b38f74f7581b7ba2b"
+output_sha256 = "cf053dace8566c3273eb1118c9aa4f4867147e8366f83f933069556c895cf579"
+reason = "Keep the issue label while removing the private tracker link."
+[[component.source_edit]]
+path = "docs/NATIVE-TCP-MTU-DELEGATED-PROOF.md"
+input_sha256 = "fa60f9017e3df4431677b8c72655bc6a3fab5cc5706bd1fb1e7186da90df4f63"
+output_sha256 = "9af305c8204a310cb796c8739bc7a915de4bc45afacd32de45f43a9812c9b2d1"
+reason = "Keep the issue label while removing the private tracker link."
+[[component.source_edit]]
+path = "docs/NATIVE-TCP-SERVER-BOUNDARY.md"
+input_sha256 = "63837fd67e0094ade5dfc76772cbaf8df57e0e9923fc074ef7502fc1881821da"
+output_sha256 = "3fbcdec165731420d31e1635e175259b306342b5a4d7db5ad0f69e1ec0ca8d2d"
+reason = "Replace private development-host or evidence locations with portable wording and retained evidence identities."
+[[component.source_edit]]
+path = "docs/NATIVE-TCP-SERVER-PROOF.md"
+input_sha256 = "7610f95637824793c466bf9222cc8a686a8378b6047a3435c53fbbd0455a1b27"
+output_sha256 = "37765f918a2176fc3802acc59d9ac05e1e682a24b4c3c1f218d5764375efe9be"
+reason = "Replace private development-host or evidence locations with portable wording and retained evidence identities. Keep the issue label while removing the private tracker link."
+[[component.source_edit]]
+path = "docs/OPERATOR-RUNBOOK.md"
+input_sha256 = "677ad0bf649a859a6a9cbc87b17ff98d8c1a7d08eebd313dabcce4327a2a091b"
+output_sha256 = "7a4ca9123f575f7029f61eb2d3e42864acd1b1ee9b8729e97288b97c5445a02c"
+reason = "Replace private development-host or evidence locations with portable wording and retained evidence identities."
+[[component.source_edit]]
+path = "docs/SEAMS.md"
+input_sha256 = "e82c8434e671759bd9c264905cd87fd581713fc20f5b3be6ec5f52980c9fdd9b"
+output_sha256 = "bfc53eb9f444286ae151a4123e338398d92edde99c33d63895bc9ebd25c9f72a"
+reason = "Keep the issue label while removing the private tracker link."
+[[component.source_edit]]
+path = "docs/WRITABLE-ENTRY.md"
+input_sha256 = "8704b1afc6a8229d5875b09ca35262eda66ec0dbb3aae320ff4ba7dbbb775a13"
+output_sha256 = "41b9480caf78baa0e734f7ee9c9665812494d58376184ecb7da11d0fa9a9fe27"
+reason = "Keep the observed device, result and limitations while omitting local host names and links to private records."
 [[component.source_edit]]
 path = "fixtures/native-dhcp/captured-client.json"
 input_sha256 = "3f274ab041cd912e84007cfbcab5e461f942551599f1114289095aced4368d46"
@@ -442,6 +857,11 @@ path = "fixtures/native-dhcp/captured-offer.json"
 input_sha256 = "7979277ead39c34c54f97d869d0eed31ddfa87976d5d2df6dd4721c87e6c78fd"
 output_sha256 = "de2722971440ecd53d8387b7c15acc4b773cef180f86a0bf38b002daf35feabb"
 reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels."
+[[component.source_edit]]
+path = "man/porting.7"
+input_sha256 = "b4baa55226dbd819345b424eff00ef53600b91f6acdf94c4bd81f41b0bee78cf"
+output_sha256 = "d646d2ef2fad910aa9cc03f5cfc096c8383023c49defea9d19c97fe6d78c90e2"
+reason = "Keep the issue label while removing the private tracker link."
 [[component.source_edit]]
 path = "media/z2-usb.toml"
 input_sha256 = "f1bdd42ab221d4d7d52062314f2e374dbc67fd5aed779f111c9b9b49db36bd81"
@@ -460,8 +880,8 @@ reason = "Carried from the published Preview 2 curation by original-line hash. T
 [[component.source_edit]]
 path = "scripts/app-a-vm-runner.py"
 input_sha256 = "6148556c5a396fec94e8b72d9bc705d501864e79e68d7705f41183dc005a3cca"
-output_sha256 = "ec487f41f48ffaa1fd5cf23f6debb444c24279417f4977e6cd73fec5cca34b9c"
-reason = "Require caller inputs for the private SSH target and identity path and use the public relocation placeholder for remote staging."
+output_sha256 = "d47a2a77b856be756e6131a568acfe80714120cf8a26eba05e4742252fd11b7e"
+reason = "Require caller inputs for the private SSH target and identity path and use the public relocation placeholder for remote staging. Describe the development observation independently of the machine label."
 [[component.source_edit]]
 path = "scripts/check-storage-fence-frozen.py"
 input_sha256 = "cc8cd5254a43508dcde2ab31f77b2e5fe98e9c8b5475e7cd4f4d482c88cd1024"
@@ -478,6 +898,36 @@ input_sha256 = "20c01cb51bf77f307b454aaf240d1c2c84169a21ceb3401084a9bfda3e1e6473
 output_sha256 = "7ff8e6ebde3221eae231da9d09a8a4b37070f4506f27a515176a412da9915afc"
 reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels."
 [[component.source_edit]]
+path = "scripts/native-installer-e2e.py"
+input_sha256 = "e508a0d9204c4f5b29287b3d60e803e5d97c74143f8f39516526e159b59315e3"
+output_sha256 = "a245048d6fdc9dc78f159747942158cf22d2b7acb3649533ef47b381c5b89445"
+reason = "Describe the host role without disclosing local machine names or private coordination. Describe the development observation independently of the machine label."
+[[component.source_edit]]
+path = "scripts/native-ipv6-echo-matrix.py"
+input_sha256 = "a94e3291e5e4ec5902e8cd03f12f1b630a9a3fbfbfe97fed421eb7b10f290d58"
+output_sha256 = "19d1ef11d2391d145f4da23685a7cb7abb0fb4a595314b3444f2712a182bf3af"
+reason = "Describe the host role without disclosing local machine names or private coordination."
+[[component.source_edit]]
+path = "scripts/native-ipv6-mtu1280-matrix.py"
+input_sha256 = "a7aa2078f532c044c1d5d67fd2157476c978d4448b6af41bb39605f926273cec"
+output_sha256 = "5ed6a965efcf250bb3f70faf25540940c77de2de2ac6b0da2fb7657924fe5e87"
+reason = "Describe the host role without disclosing local machine names or private coordination."
+[[component.source_edit]]
+path = "scripts/native-ipv6-route-matrix.py"
+input_sha256 = "4b1fd7cd23cd3c0f8325961551c3eb034a3b511bb02ed2d7e3dbe53998cfb8c2"
+output_sha256 = "26b28715e95c1626ab4e41e388105036630902898a861c0689080ea9a8527108"
+reason = "Describe the host role without disclosing local machine names or private coordination."
+[[component.source_edit]]
+path = "scripts/native-ipv6-routed-tcp-matrix.py"
+input_sha256 = "0f93d3363dc4c05728cbfc53bf233df84089a116341843695b98a12f7de76a61"
+output_sha256 = "efb57063e3cf0ffffb0b444ddbce33631a44fb302e93266b8c38881da1bd716b"
+reason = "Describe the host role without disclosing local machine names or private coordination."
+[[component.source_edit]]
+path = "scripts/native-sntp-matrix-tests.py"
+input_sha256 = "baa07c36c8fba698cd039ec7d302e493acfaa8305812b013b8d2f8b92a0345d7"
+output_sha256 = "4f821dfc8f1a7d627490bc535ef0a7fa4fe238b3c0679daf1b6abcb1ce4c1bda"
+reason = "Describe the host role without disclosing local machine names or private coordination."
+[[component.source_edit]]
 path = "scripts/qualification/composition/f2.sh"
 input_sha256 = "2e4b20aec0394608e478acc49bc5a60f2a4b3c62a2635d11b302ab4d5ae9df70"
 output_sha256 = "26543063eb73246d791a884e48da9561cd33d90b8962e05b9b13e7dfdb03406e"
@@ -487,6 +937,11 @@ path = "scripts/run-agent-exec.sh"
 input_sha256 = "1b61af909b229cf4d240a56d79174ab878446882cb6ff816f5616701de61866e"
 output_sha256 = "3efccaa6bd86cdfcfe36f60ca24c20f17158b03cb58376c7378d21e8a7ad800b"
 reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels."
+[[component.source_edit]]
+path = "scripts/run-c-kit.sh"
+input_sha256 = "feae95fcb75626677427b1d8203745c3bb2efffe762011abcf3ad7ca120fd84b"
+output_sha256 = "ff2408533245f60c57604ad018c55f34f2f535f8f9db98a360233dd8f404ee84"
+reason = "The change Preview 2 made to this file, rebound by hand because its line 20 has since changed: refuse a kernel source checkout through inputs.sh instead of naming a development path."
 [[component.source_edit]]
 path = "scripts/run-clang-guest.sh"
 input_sha256 = "90ca42b571da0684b10d166f260311cfeb6911498bbff19c8c7decf03ed2a685"
@@ -498,10 +953,25 @@ input_sha256 = "9ca994fa66f92d21e52e9de32d52afa7cda5036700c6b43b3a5e0eae214820f6
 output_sha256 = "d5fbb78c6b40ec821d241b72d8ec4ccdb84b7350248448019dc3bf78e6f8eefe"
 reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels."
 [[component.source_edit]]
+path = "scripts/run-perf-matrix.sh"
+input_sha256 = "71f476e180080303c6a686911c2b0a93cb728141cc230464378bdfe650b66c8f"
+output_sha256 = "41f497554f04285ea236ed8316a2f7cc9073df36b5a644ac37dc1bccc4b8634b"
+reason = "Describe the host role without disclosing local machine names or private coordination."
+[[component.source_edit]]
 path = "scripts/run-userland-matrix.sh"
 input_sha256 = "7f8584215f9f15fcdb36e86ec2e9c8b079981b020083795d6b68cf8c7f4ea674"
 output_sha256 = "af86960a1b932d4fdfce9d54e10e8c26af32502f4c94068e581903656338006a"
 reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels."
+[[component.source_edit]]
+path = "scripts/test-native-quic-entropy.py"
+input_sha256 = "289e7cbbfd6eae7f7937bed9e438382e0a617f048c735abe6a7639e36325b739"
+output_sha256 = "b20da58c80d50b9aba01bf9a3e00d69926bf621261503e35d4dd7d6b77c3f967"
+reason = "Describe the host role without disclosing local machine names or private coordination."
+[[component.source_edit]]
+path = "scripts/test-native-quic-link-peer.py"
+input_sha256 = "c608e5906e6b16b21050052c9a5f2ee211df50b5811f019c46dc842f4e89b3c6"
+output_sha256 = "d2e93d64e7b9ca22488fae1b330235b3b6abf817226b445e94681a4d832c2fbd"
+reason = "Describe the host role without disclosing local machine names or private coordination."
 [[component.source_edit]]
 path = "scripts/test-qualify-operator-binding.py"
 input_sha256 = "30fee9360830f2f0f468498f7bc45cfe293d44adf83eeddd548c889aab0707d7"
@@ -518,45 +988,30 @@ input_sha256 = "c5c71d61dd25164c6a9f30f9df88c2eda97bdacebb52ba8396bbd985d5dc77e9
 output_sha256 = "d4ae5424f7a3821a842526479b4f853ce7c85b1361e98d077555e65a07746e58"
 reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels."
 [[component.source_edit]]
+path = "scripts/test_picolibc_provenance.py"
+input_sha256 = "deb4ae239867754556c103f1f9023265e0979dd484e99bb16c67e91090fb5f97"
+output_sha256 = "e84da2c60a5b3a4e29df3246169bde656f585bcaef2599ec8e7f7721490b657a"
+reason = "The Preview 2 source review specified public inputs and archived labels."
+[[component.source_edit]]
 path = "scripts/testdata/candidate8-release-manifest-v1.toml"
 input_sha256 = "edd1dfb59302cb0496f95031ccdecce1262166c34db978f41b996010f14e1e6b"
 output_sha256 = "901f3414e0a72730683cc15d24693b828c980198a00057c998b5098290accd71"
 reason = "Carried from the published Preview 2 curation by original-line hash. The Preview 2 source review specified public inputs and archived labels."
 [[component.source_edit]]
-path = "scripts/run-c-kit.sh"
-input_sha256 = "feae95fcb75626677427b1d8203745c3bb2efffe762011abcf3ad7ca120fd84b"
-output_sha256 = "ff2408533245f60c57604ad018c55f34f2f535f8f9db98a360233dd8f404ee84"
-reason = "The change Preview 2 made to this file, rebound by hand because its line 20 has since changed: refuse a kernel source checkout through inputs.sh instead of naming a development path."
+path = "userland/TOOLBOX.md"
+input_sha256 = "90529e054e1003accd13be69766655acd29e9d35a46061a3c53b8471e278bb67"
+output_sha256 = "1503cd59349afc1ed6be9e1588482ccaa75ece5db842e1351ed9c1585a8bf709"
+reason = "Keep the observed device, result and limitations while omitting local host names and links to private records."
 [[component.source_edit]]
 path = "vendor/README.md"
 input_sha256 = "9492d065c8c8c84a0434661797b8fe9f756ac6af069e3797d0267fa2614e1f1e"
 output_sha256 = "ced35d4102aa3584dad1f94901bee7e9ccedec863d8ddb2504af212d14734eff"
 reason = "Carried from the published Preview 2 curation by original-line hash: state the recorded Apache-2.0 decision for ABSD's own lines in the vendored crates, as provenance.toml does, instead of calling it undecided."
 [[component.source_edit]]
-path = "docs/ALIBI.md"
-input_sha256 = "47bb600aa55f92d88a38e329adff77c11e8d05cc277850dfcaff9f0c70914c97"
-output_sha256 = "2f2f5e1fd2a58fbd182046deb381a7183120d96376ce11803b39c3f93ad5e4e9"
-reason = "Keep the issue label while removing the private tracker link."
-[[component.source_edit]]
-path = "docs/NATIVE-TCP-MTU-BOUNDARY-PROOF.md"
-input_sha256 = "614e3ba33366ecf1d1772c75e355e415ad8a48318e84299b38f74f7581b7ba2b"
-output_sha256 = "cf053dace8566c3273eb1118c9aa4f4867147e8366f83f933069556c895cf579"
-reason = "Keep the issue label while removing the private tracker link."
-[[component.source_edit]]
-path = "docs/NATIVE-TCP-MTU-DELEGATED-PROOF.md"
-input_sha256 = "fa60f9017e3df4431677b8c72655bc6a3fab5cc5706bd1fb1e7186da90df4f63"
-output_sha256 = "9af305c8204a310cb796c8739bc7a915de4bc45afacd32de45f43a9812c9b2d1"
-reason = "Keep the issue label while removing the private tracker link."
-[[component.source_edit]]
-path = "docs/SEAMS.md"
-input_sha256 = "e82c8434e671759bd9c264905cd87fd581713fc20f5b3be6ec5f52980c9fdd9b"
-output_sha256 = "bfc53eb9f444286ae151a4123e338398d92edde99c33d63895bc9ebd25c9f72a"
-reason = "Keep the issue label while removing the private tracker link."
-[[component.source_edit]]
-path = "man/porting.7"
-input_sha256 = "b4baa55226dbd819345b424eff00ef53600b91f6acdf94c4bd81f41b0bee78cf"
-output_sha256 = "d646d2ef2fad910aa9cc03f5cfc096c8383023c49defea9d19c97fe6d78c90e2"
-reason = "Keep the issue label while removing the private tracker link."
+path = "docs/PROVENANCE.md"
+input_sha256 = "c1ca5251bf8299f9e179e5f729e0ed3f7c490f94dd90c334a0a1c3a1b6ce39ab"
+output_sha256 = "b3300f6c5f168605bd015e16097a6c7083a8b0381a34acbbb1b2aac6a326eb54"
+reason = "State the recorded first-party licence and distinguish historical component checks from release evidence."
 
 [[component]]
 name = "utils"

@@ -1,5 +1,10 @@
 # Native TCP MTU-refusal consumer
 
+> Historical smoltcp experiment. Use platform revision
+> `b485456eecf54e082aac228af7ef05def2fc95ca` for the complete probe sources,
+> fixtures and commands below. Current [native TCP](NATIVE-NETSTACK-DIFFERENCES.md)
+> resends smaller segments on the same connection.
+
 `tcp_mtu_service_probe` is an opt-in, finite native consumer of the experimental
 IPv4 stream v4 service. It uses the actual `stream::Client` and `Session` over
 a synchronous, bounded local `Pipe` fixture. The NIC comes from the existing

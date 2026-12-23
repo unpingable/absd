@@ -40,21 +40,30 @@ pub use absd_abi::memory as memory_object_abi;
 #[cfg(all(feature = "executable-memory-experiment", target_arch = "aarch64"))]
 compile_error!("executable-memory-experiment is x86_64 only in this implementation");
 
+pub mod accounting;
 pub mod acpi;
+pub mod acpi_s5;
 pub mod ahci_command;
 pub mod amdvi;
 pub mod ap_page;
 pub mod arch;
 pub mod authority_trace;
+pub mod bind_admit;
+pub mod bind_plan;
 pub mod boot_info;
 pub mod boot_line;
 pub mod byte_move;
 pub mod civil_clock;
+pub mod counter_deadline;
 pub mod declared_image;
 pub mod defer_log;
 pub mod departure;
+pub mod device_stop;
+pub mod disk_refusal;
+pub mod disk_select;
 pub mod dma_contain;
 pub mod dma_policy;
+pub mod dmar;
 pub mod e1000_ring;
 pub mod elf;
 #[cfg(feature = "executable-memory-experiment")]
@@ -65,6 +74,7 @@ pub mod fsd_escrow;
 #[cfg(test)]
 mod fsd_escrow_process_tests;
 pub mod handle;
+pub mod hda_codec;
 pub mod i219;
 pub mod i219_pci;
 pub mod i219_ring;
@@ -85,6 +95,8 @@ pub mod memory_object;
 #[cfg(feature = "memory-object-experiment")]
 pub mod memory_object_calls;
 pub mod nic_link;
+pub mod nvme_contain;
+pub mod nvme_grant;
 pub mod nvme_ready;
 pub mod object;
 pub mod observation;
@@ -111,11 +123,14 @@ pub mod spawn_startup;
 pub mod spawn_transition;
 pub mod staged_attachment;
 pub mod staged_spawn;
+pub mod stop_authority;
+pub mod stop_reason;
 pub mod storage_fence;
 pub mod survey_facts;
 pub mod thread_pointer;
 pub mod udev_policy;
 pub mod user_memory;
+pub mod vtd;
 // Exercise the final-binary-only stack audit in the ordinary host test suite.
 #[cfg(test)]
 mod stack_growth_audit;
@@ -131,9 +146,14 @@ pub mod topology;
 
 pub mod virtio_blk;
 pub mod virtio_completion;
+pub mod xhci_contain;
+pub mod xhci_grant;
+pub mod xhci_iso;
 pub mod xhci_legacy;
+pub mod xhci_quiesce;
 pub mod xhci_ring;
 pub mod xhci_scratch;
+pub mod xhci_slots;
 
 pub mod console_input;
 pub mod console_presentation;
@@ -143,6 +163,7 @@ pub mod kernel_stack_guard;
 pub mod owner_lock;
 pub mod serial_pace;
 pub mod serial_tx;
+pub mod smp_plan;
 
 #[cfg(all(
     feature = "frame-admission-v0",
@@ -153,13 +174,25 @@ compile_error!("supported frame admission cannot include private dispatch");
 #[cfg(feature = "frame-admission-v0")]
 pub mod frame_admission;
 
-#[cfg(feature = "mwm-experiment")]
+#[cfg(any(target_arch = "x86_64", feature = "mwm-experiment"))]
 pub mod display;
+pub mod firmware_window;
 pub mod frame_geometry;
+#[cfg(all(test, target_arch = "x86_64"))]
+mod framebuffer_host_tests;
+
 #[cfg(test)]
-mod framebuffer_copy;
+fn tsc_ordered() -> u64 {
+    0
+}
 pub mod gpt;
+#[cfg(test)]
+mod mmio_cache;
 pub mod pci_interrupt;
+pub mod ps2;
+pub mod ps2_scancode;
+pub mod usb_audio;
+pub mod usb_hub;
 pub mod usb_keyboard;
 pub mod xhci_irq;
 
@@ -178,7 +211,9 @@ mod arm64_fdt;
 #[cfg(test)]
 mod arm64_fdt_tests;
 
+pub mod pci_resources;
 pub mod pci_selection;
+pub mod pcm_output;
 
 // #115 builder class heap: a variant of the 384 MiB builder profile only; it
 // admits through the frame-admission core and never in a served build.
@@ -193,11 +228,13 @@ const _: () = assert!(
     "absd-abi builder-class-heap must come with the kernel feature"
 );
 
+// Host tests that include a kernel-binary module use its normal library imports.
+#[cfg(test)]
+extern crate self as absd_kernel;
+
 // The memory-object host tests run the real x86 page-table source
 // (`src/vm.rs`, otherwise part of the kernel binary and the example
 // fixtures) over an owned arena, as examples/large_envelope_vm.rs does.
-#[cfg(all(test, feature = "memory-object-experiment", target_arch = "x86_64"))]
-extern crate self as absd_kernel;
 #[cfg(all(test, feature = "memory-object-experiment", target_arch = "x86_64"))]
 mod kernel_lock {
     pub fn assert_current_owner() {
@@ -226,6 +263,7 @@ mod kernel_log_tests;
 pub mod native_installer;
 #[cfg(test)]
 mod native_installer_tests;
+pub mod root_binding;
 #[cfg(test)]
 mod runtime_launch_tests;
 #[cfg(test)]
@@ -257,3 +295,9 @@ mod region_observer_allocator_tests;
 mod region_observer_lifecycle_tests;
 #[cfg(all(test, feature = "regions-measurement"))]
 mod region_observer_wire_tests;
+
+#[cfg(test)]
+mod xhci_input_tests;
+
+#[cfg(test)]
+use xhci_input_tests::{self as xhci, device_mmio};

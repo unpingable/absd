@@ -36,6 +36,9 @@ commands here: process accounting is not enabled ..."). A child that exited
 own 126 or 127 (upstream read those as its failed exec); a faulted or killed
 child is 125 ("terminated (fault N)" or "(killed N)").
 
+Supported shebang scripts go through /bin/sh with the script path and
+arguments as separate operands before any construction.
+
 Preserved: input parsing (blanks, quotes, backslash, -E), -I substitution,
 -n, -r, -s, -t, -x, the default /bin/echo, upstream's not running the
 command when input has no arguments, and the 123 rule.
@@ -72,14 +75,14 @@ command when input has no arguments, and the 123 rule.
  static char  *argb;
  static char  *cmd[NARGS];
  static char  *eofstr;
-+/* The command's path (absd_spawn_search), found once: every batch runs the
++/* The command's path (absd_spawn_resolve), found once: every batch runs the
 +   same cmd[0]. */
-+static char   cmdpath[4096];
++static struct absd_spawn_program program;
 +static int    searcherr = -1;
  
  static int
  inputc(void)
-@@ -143,28 +148,62 @@
+@@ -143,28 +148,61 @@
  }
  
  static void
@@ -88,7 +91,7 @@ command when input has no arguments, and the 123 rule.
  {
 -	int status;
 +	if (searcherr < 0)
-+		searcherr = absd_spawn_search(cmd[0], cmdpath, sizeof(cmdpath));
++		searcherr = absd_spawn_resolve(cmd[0], &program);
 +}
  
 -	wait(&status);
@@ -104,7 +107,7 @@ command when input has no arguments, and the 123 rule.
 -	if (WIFSIGNALED(status))
 +/* Whether cmd[0..i-1], plus arg when given, is one spawn the runtime takes:
 +   at most ABSD_SPAWN_MAX_ARGC arguments after argv[0], and a startup record
-+   within its bound (absd_spawn_fits). A command the search did not find
++   within its bound (absd_spawn_program_check). A command the search did not find
 +   never starts: spawn() reports that, so nothing is bounded here. */
 +static int
 +fits(int i, char *arg)
@@ -115,8 +118,7 @@ command when input has no arguments, and the 123 rule.
 +		return 1;
 +	if (arg)
 +		cmd[i++] = arg;
-+	ok = absd_spawn_fits(cmdpath,
-+	                     (const char *const *)cmd, i);
++	ok = !absd_spawn_program_check(&program, (const char *const *)cmd, i);
 +	if (arg)
 +		cmd[--i] = NULL;
 +	return ok;
@@ -156,7 +158,7 @@ command when input has no arguments, and the 123 rule.
  	int first = 1;
  	char **p;
  
-@@ -178,16 +217,44 @@
+@@ -178,16 +216,44 @@
  		fputc('\n', stderr);
  	}
  
@@ -172,20 +174,20 @@ command when input has no arguments, and the 123 rule.
 +	/* Only a name found nowhere is 127; any other search error is 125. */
 +	if (searcherr) {
 +		weprintf("%s: %s\n", cmd[0],
-+		         searcherr == ENOENT ? "not found" : strerror(searcherr));
-+		exit(searcherr == ENOENT ? 127 : 125);
++		         absd_spawn_resolve_reason(searcherr));
++		exit(searcherr == ENOENT ? 127 : searcherr == ENOEXEC ? 126 : 125);
 +	}
 +	for (p = cmd; *p; p++)
 +		q.argc++;
 +	/* The child's argv[0] is the path it runs (absd_spawn.h); the name
 +	   as given stays cmd[0] for messages. */
 +	name = cmd[0];
-+	cmd[0] = cmdpath;
-+	q.path = cmdpath;
++	cmd[0] = program.path;
++	q.path = program.path;
 +	q.argv = (const char *const *)cmd;
 +	q.crash_record = absd_spawn_crash_follow;
 +	q.null_stdin = 1;
-+	r = absd_spawn_run(&q);
++	r = absd_spawn_program_run(&program, q);
 +	cmd[0] = name;
 +	if (r.error_number || r.cleanup_error || r.cleanup_pending ||
 +	    r.state == ABSD_SPAWN_RUNTIME_ERROR)
@@ -210,7 +212,7 @@ command when input has no arguments, and the 123 rule.
  }
  
  static void
-@@ -203,13 +270,13 @@
+@@ -203,13 +269,13 @@
  	int ret = 0, leftover = 0, i, j;
  	size_t argsz, argmaxsz;
  	size_t arglen, a;
@@ -228,7 +230,7 @@ command when input has no arguments, and the 123 rule.
  
  	ARGBEGIN {
  	case 'n':
-@@ -254,13 +321,23 @@
+@@ -254,13 +320,22 @@
  			argsz += strlen("/bin/echo") + 1;
  			i++;
  		}
@@ -236,8 +238,7 @@ command when input has no arguments, and the 123 rule.
 +		/* The command alone, in this environment, is a spawn the
 +		   runtime refuses: say why, as the unit would. */
 +		if (!searcherr && !fits(i, NULL)) {
-+			r.error_number = absd_spawn_check(cmdpath,
-+			                                  (const char *const *)cmd, i);
++			r.error_number = absd_spawn_program_check(&program, (const char *const *)cmd, i);
 +			stop(&r);
 +		}
  		while (leftover || (arg = poparg())) {
@@ -256,7 +257,7 @@ command when input has no arguments, and the 123 rule.
  				}
  				leftover = 1;
  				break;
-@@ -277,6 +354,10 @@
+@@ -277,6 +352,10 @@
  					argsz += strlen(cmd[j]);
  					free(p);
  				}

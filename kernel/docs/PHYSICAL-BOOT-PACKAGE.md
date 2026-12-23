@@ -5,8 +5,8 @@ and everything the evidence must look like. It extends
 docs/PHYSICAL-BOOT.md (the checklist) with exact pins, the exact screen, a
 failure table, and the media instructions. The pinned ThinkPad package
 was rehearsed on a QEMU laptop-shaped machine. Separate images were
-**demonstrated in development** on the HP Z2 Mini G3 (servo, 2026-10-05,
-survey, BSP suites and one NVMe read) and Igner (2026-11-04/07/08, census,
+**demonstrated in development** on the HP Z2 Mini G3 (test host, 2026-10-05,
+survey, BSP suites and one NVMe read) and the test machine (2026-11-04/07/08, census,
 AHCI and AMD-Vi checks, raw Ethernet and RAM-served SSH). See the
 [physical boot checklist](PHYSICAL-BOOT.md) for the run records.
 
@@ -104,8 +104,13 @@ writes and a flush).
 
 GRUB 2.12, `insmod all_video`, 10 second countdown, entries:
 
-1. `ABSD physical probe: boot suite, disks read-only` (default):
-   `multiboot2 /boot/absd-kernel suite halt-on-exit`
+1. `ABSD physical probe: boot suite, no disk bound by default` (default):
+   `multiboot2 /boot/absd-kernel suite halt-on-exit`. On a physical machine
+   this line binds no disk and reads none; the refusal line names the words
+   (`dma-experimental dma-uncontained=nvme@BB:DD.F`) that would bind the
+   NVMe controller read-only (docs/GENERIC-X86.md). ISOs built before the
+   binding migration read LBA 0 of the first NVMe namespace here; the pinned
+   digest and the observations recorded for it are of such an ISO.
 2. `ABSD kernel fault postmortem`:
    `multiboot2 /boot/absd-kernel kernel-fault-test halt-on-exit`
 

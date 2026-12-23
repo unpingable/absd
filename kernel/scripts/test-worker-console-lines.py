@@ -50,7 +50,7 @@ assert init.count('external_worker_startup(') == 2
 production = '\n'.join(item(user, marker) for marker in
                        ('pub struct LineBuffer', 'impl LineBuffer', 'impl core::fmt::Write for LineBuffer'))
 production += '\n' + '\n'.join(item(init, 'fn ' + name + '(') for name in
-                               ('external_line', 'external_chunk', 'external_split_notice', 'external_worker_chunk', 'external_worker_startup', 'external_output_end'))
+                               ('remaining_wait', 'external_line', 'external_chunk', 'external_split_notice', 'external_worker_chunk', 'external_worker_startup', 'external_output_end'))
 production += '\n' + init[init.index('static mut FSD_LOG_READERS:'):init.index('fn finish_fsd_logs(')]
 production += '\n' + item(init, 'fn finish_fsd_logs(')
 # Execute the terminal error arm from main. Only the served-mode
@@ -64,7 +64,7 @@ production += "static mut SERVED_REQUEST: Option<u64> = None; static mut SERVED_
 production += "fn served() -> bool { false }\n"
 production += f'#[path = "{ROOT}/user/src/init_failure.rs"] mod init_failure;\n'
 production += "impl Console {" + item(user, "pub fn line(self, arguments:") + "}\n"
-production += "fn recover_served(_:Console,_:&str,_:Option<u64>) -> i32 { panic!(\"unexpected served recovery\") }\n"
+production += "fn recover_served(_:Console,_:&str,_:Option<u64>,_:bool) -> i32 { panic!(\"unexpected served recovery\") }\n"
 production += "fn end_served(_:Console,_:u64,_:u64,_:bool) { panic!(\"unexpected served end\") }\n"
 production += ("fn actual_terminal_init_failure(console:Console, step:&str, generation:Option<u64>, mode:u64) -> i32 "
                + failure_arm[len(failure_marker) - 1:] + "\n")
@@ -72,7 +72,9 @@ production += ("fn actual_terminal_init_failure(console:Console, step:&str, gene
 prefix = (ROOT / 'scripts/fixtures/local-console-startup.rs').read_text().split('fn main() {', 1)[0]
 fixture = prefix.replace('@ROOT@', str(ROOT)).replace('@PRODUCTION@', production)
 fixture += (ROOT / 'scripts/fixtures/worker-console-lines.rs').read_text()
-stderr_block = item(init, 'if stderr_open {')
+assert init.count('if read_stderr {') == 1
+stderr_block = item(init, 'if read_stderr {')
+assert 'Pipe::from_raw(stderr_reader).read_timeout(' in stderr_block
 error_arm = item(stderr_block, 'Err(_) =>')
 fixture = fixture.replace('@STDERR_READ_ERROR@', error_arm[error_arm.index('{') + 1:-1])
 (out / 'fixture.rs').write_text(fixture)

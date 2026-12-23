@@ -16,6 +16,12 @@ pub fn activate() {
     ACTIVE.store(true, Ordering::Release);
 }
 pub fn acquire(cpu: u8) {
+    acquire_inner(cpu, None);
+}
+pub fn acquire_until(cpu: u8, deadline: u64) {
+    acquire_inner(cpu, Some(deadline));
+}
+fn acquire_inner(cpu: u8, deadline: Option<u64>) {
     crate::debug_assert_interrupts_disabled();
     assert_eq!(cpu, crate::cpu::id());
     if !active() {
@@ -23,7 +29,18 @@ pub fn acquire(cpu: u8) {
         return;
     }
     assert_ne!(OWNER.load(Ordering::Relaxed), cpu, "recursive kernel lock");
-    while OWNER.try_acquire(cpu).is_err() {
+    let check = || {
+        assert!(
+            deadline.is_none_or(|end| super::virtio::counter() < end),
+            "ARM kernel lock deadline expired"
+        );
+    };
+    loop {
+        check();
+        if OWNER.try_acquire(cpu).is_ok() {
+            check();
+            return;
+        }
         core::hint::spin_loop();
     }
 }

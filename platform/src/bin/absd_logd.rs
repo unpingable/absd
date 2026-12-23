@@ -7,6 +7,9 @@ mod collector;
 #[path = "../logd_request.rs"]
 mod logd_request;
 #[cfg(target_os = "absd")]
+#[path = "../stderr_line.rs"]
+mod stderr_line;
+#[cfg(target_os = "absd")]
 fn main() {
     absd_runtime::link_anchor();
     use absd_fsd::journal_rpc::RpcStore;

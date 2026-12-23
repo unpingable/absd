@@ -23,6 +23,7 @@ PINNED_UPSTREAM_ARCHIVE_SHA256 = frozenset({
     "037c0bdd2183d3a0009b3b421a98b9ec43cbc7dedeaaefeded646d1ed26d72d7",
     "44e2bab43dfe2c171743297631ce558c6d9ed38b87a66fd751cef617574b375e",
     "64e8c412e1c40fa6eb1a72d2b5cdbcbfe6ceca4cbea454edbad54557ffc747fa",
+    "7ae5b9fc6a8149bc45ea0ba3ba434a69a16d1460d19f6d01b6f04cc885b8e02b",
     "86f6bb67bcc7df3ba7a3f11da72eaeb2cf58c23e9a35a7dbcd316395d934c634",
 })
 MAX_MEMBER_BYTES = 256 << 20

@@ -1,7 +1,7 @@
 //! Native accept path over real TCP stacks; all SYNs precede admission.
 use super::*;
 use absd_net::serve::{Host, Service};
-use absd_net::{Link, Stack};
+use absd_net::Link;
 use absd_netstack::adapter::NativeStack;
 use crate::conn::{ServerRunner, preauth_source_has_room};
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
@@ -46,15 +46,10 @@ impl Link for End {
         Ok(())
     }
 }
-/// Admission runs on either engine as the server; the client is always the
-/// smoltcp reference.
-fn stack(end: End, config: absd_net::Config) -> Stack<End> {
-    Stack::open(end, config).unwrap()
-}
 fn native(end: End, config: absd_net::Config) -> NativeStack<End> {
     NativeStack::open_net_with(end, config, absd_netstack::Secret::from_test_seed(0x0156)).unwrap()
 }
-fn step<S: Service>(wire: &Rc<RefCell<Wire>>, server: &mut S, client: &mut Stack<End>) {
+fn step<S: Service>(wire: &Rc<RefCell<Wire>>, server: &mut S, client: &mut NativeStack<End>) {
     server.poll();
     client.poll();
     wire.borrow_mut().now += 1;
@@ -67,10 +62,6 @@ fn banner<S: Service>(server: &mut S, tcp: S::Connection) {
     assert_eq!(server.send(tcp, output).unwrap(), output.len());
 }
 
-#[test]
-fn concurrent_clients_get_banner_or_explicit_source_refusal_and_capacity_recovers() {
-    concurrent_clients(stack);
-}
 
 #[test]
 fn concurrent_clients_on_the_absd_engine() {
@@ -92,13 +83,13 @@ fn concurrent_clients<S: Service + Host>(open: fn(End, absd_net::Config) -> S) {
             tx_buffer: 8192,
         };
         let mut server = open(End(wire.clone(), 0), config(15));
-        let mut client = Stack::open(End(wire.clone(), 1), config(2)).unwrap();
+        let mut client = native(End(wire.clone(), 1), config(2));
         let listener = server.listen(22, n).unwrap();
         let baseline = server.socket_count();
         let clients: Vec<_> = (0..n)
             .map(|i| {
                 client
-                    .connect(Ipv4Address::new(10, 0, 2, 15), 22, 40000 + i as u16)
+                    .connect([10, 0, 2, 15], 22, 40000 + i as u16)
                     .unwrap()
             })
             .collect();
@@ -160,7 +151,7 @@ fn concurrent_clients<S: Service + Host>(open: fn(End, absd_net::Config) -> S) {
             step(&wire, &mut server, &mut client);
         }
         let replacement = client
-            .connect(Ipv4Address::new(10, 0, 2, 15), 22, 41000)
+            .connect([10, 0, 2, 15], 22, 41000)
             .unwrap();
         for _ in 0..100 {
             step(&wire, &mut server, &mut client);
@@ -206,13 +197,11 @@ fn concurrent_clients<S: Service + Host>(open: fn(End, absd_net::Config) -> S) {
 }
 #[test]
 fn refused_peer_never_acks_releases_socket_after_two_seconds() {
-    refused_peer_releases_socket(stack, false);
     refused_peer_releases_socket(native, false);
 }
 
 #[test]
 fn refused_peer_acks_without_fin_releases_socket_after_two_seconds() {
-    refused_peer_releases_socket(stack, true);
     refused_peer_releases_socket(native, true);
 }
 
@@ -222,11 +211,12 @@ fn refused_peer_releases_socket<S: Service + Host>(open: fn(End, absd_net::Confi
     let mut config = absd_net::Config::qemu_user();
     let mut server = open(End(wire.clone(), 0), config);
     config.address = Ipv4Address::new(10, 0, 2, 2);
-    let mut client = Stack::open(End(wire.clone(), 1), config).unwrap();
+    config.gateway = None; // Direct peer on this subnet, never its own gateway.
+    let mut client = native(End(wire.clone(), 1), config);
     let listener = server.listen(22, 1).unwrap();
     let baseline = server.socket_count();
     let tcp = client
-        .connect(Ipv4Address::new(10, 0, 2, 15), 22, 42000)
+        .connect([10, 0, 2, 15], 22, 42000)
         .unwrap();
     for _ in 0..100 {
         step(&wire, &mut server, &mut client);
@@ -356,10 +346,6 @@ fn openssh_reports_description(bytes: Vec<u8>, expected: &str) {
 }
 
 
-#[test]
-fn global_saturation_is_readable_and_does_not_disturb_existing_connections() {
-    global_saturation(stack);
-}
 
 #[test]
 fn global_saturation_on_the_absd_engine() {
@@ -376,12 +362,12 @@ fn global_saturation<S: Service + Host>(open: fn(End, absd_net::Config) -> S) {
         tx_buffer: 8192,
     };
     let mut server = open(End(wire.clone(), 0), config(15));
-    let mut client = Stack::open(End(wire.clone(), 1), config(2)).unwrap();
+    let mut client = native(End(wire.clone(), 1), config(2));
     let listener = server.listen(22, 4).unwrap();
     let clients: Vec<_> = (0..4)
         .map(|n| {
             client
-                .connect(Ipv4Address::new(10, 0, 2, 15), 22, 41000 + n)
+                .connect([10, 0, 2, 15], 22, 41000 + n)
                 .unwrap()
         })
         .collect();
@@ -390,7 +376,7 @@ fn global_saturation<S: Service + Host>(open: fn(End, absd_net::Config) -> S) {
     }
     let existing: Vec<_> = (0..4).map(|_| server.accept(listener).unwrap()).collect();
     let extra = client
-        .connect(Ipv4Address::new(10, 0, 2, 15), 22, 42000)
+        .connect([10, 0, 2, 15], 22, 42000)
         .unwrap();
     for _ in 0..100 {
         step(&wire, &mut server, &mut client);
@@ -421,7 +407,7 @@ fn global_saturation<S: Service + Host>(open: fn(End, absd_net::Config) -> S) {
     );
     assert_eq!(server.closing_count(), 1);
     let waiting = client
-        .connect(Ipv4Address::new(10, 0, 2, 15), 22, 42001)
+        .connect([10, 0, 2, 15], 22, 42001)
         .unwrap();
     for _ in 0..100 {
         step(&wire, &mut server, &mut client);

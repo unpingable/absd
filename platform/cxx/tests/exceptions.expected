@@ -1,0 +1,11 @@
+construct global
+construct local
+rtti ok
+construct outer
+construct inner
+destroy inner
+rethrow
+destroy outer
+caught ABSD C++
+destroy local
+destroy global

@@ -33,6 +33,7 @@ EXTERNAL_READER_INPUT ?=
 # Optional file server for `fsd` durable boots (DURABLE_OPTIONS=fsd): the
 # only holder of the read-write block handle; the worker gets channels.
 LOGD_FAULT ?= 0
+SSH_TRANSPORT_ELF ?=
 LOGD_ELF ?=
 FILE_SERVER_ELF ?=
 # Optional private inspector of the one read-only maintenance target
@@ -67,6 +68,11 @@ DURABLE_OPTIONS ?=
 # device of a `block-module` boot, src/ram_block.rs); empty means none.
 # Pair it with BLOCK_SELECT= so no disk selection rides along.
 DURABLE_MODULE ?=
+# The durable ISO's GRUB boot line: the durable-iso recipe writes exactly this
+# expansion, and `make durable-boot-line` prints the same one. The platform's
+# scripts/check-operator-boot-line.py uses that as a drift lint for this
+# Makefile; the checks of built ISOs are authoritative.
+DURABLE_BOOT_LINE = multiboot2 /boot/absd-kernel durable=$(DURABLE_STEP) $(DURABLE_OPTIONS) $(BLOCK_SELECT) dev-vm
 # Read-only input for dedicated importer steps 1–3 (legacy plan) or 6 (batch).
 ifneq ($(origin DURABLE_BATCH_INPUT),command line)
 override DURABLE_BATCH_INPUT :=
@@ -89,8 +95,11 @@ VIRTIO_SERIAL := absd
 # block syscalls are the same. BLOCK_SELECT is the boot option that selects
 # the device writable.
 BLOCK_DEVICE ?= ata
-BLOCK_SELECT = nvme-write=$(NVME_SERIAL)
+# No writable selector in an ordinary durable image. Only the explicit
+# disposable NVMe fixture opts into the scratch controller below.
+BLOCK_SELECT =
 ifeq ($(BLOCK_DEVICE),nvme)
+BLOCK_SELECT = nvme-write=$(NVME_SERIAL)
 BLOCK_ATTACH = -drive if=none,id=nvm,file="$$image",format=raw -device nvme,serial=$(NVME_SERIAL),drive=nvm
 BLOCK_IRQS = [0-9]*
 else ifeq ($(BLOCK_DEVICE),ata)
@@ -111,7 +120,7 @@ else
 $(error BLOCK_DEVICE must be ata, nvme, ahci or virtio)
 endif
 
-.PHONY: nic-cold-rx-measure provenance-check provenance-full whole-ram-iso whole-ram-test machine-recover-iso machine-recover-test xhci-iso xhci-test net-iso net-test durable-iso durable-reader-test broker-test spawn-image-test elf-matrix-test disclosure-probe-test block-probe-iso block-probe-test nvme-iso nvme-test ahci-iso ahci-test framebuffer-iso framebuffer-test physical-build physical-iso physical-iso-test physical-iso-gate survey-iso survey-gate laptop-test laptop-matrix check user build iso fault-iso kernel-fault-iso shell-iso fuzz-iso external-build external-iso external-test external-live-iso external-live-test external-live-reject external-live-negative run shell fault-test kernel-fault-test shell-test fuzz-test smoke mutants debug clean
+.PHONY: nic-cold-rx-measure durable-boot-line provenance-check provenance-full whole-ram-iso whole-ram-test machine-recover-iso machine-recover-test xhci-iso xhci-test net-iso net-test durable-iso durable-reader-test broker-test spawn-image-test elf-matrix-test disclosure-probe-test block-probe-iso block-probe-test nvme-iso nvme-test ahci-iso ahci-test framebuffer-iso framebuffer-test physical-build physical-iso physical-iso-test physical-iso-gate survey-iso survey-gate laptop-test laptop-matrix check user build iso fault-iso kernel-fault-iso shell-iso fuzz-iso external-build external-iso external-test external-live-iso external-live-test external-live-reject external-live-negative run shell fault-test kernel-fault-test shell-test fuzz-test smoke mutants debug clean
 
 # The complete canonical verification, in the order HANDOFF.md lists it.
 # Third-party material, licences and release obligations against the recorded
@@ -132,8 +141,38 @@ provenance-full:
 .PHONY: check-all
 check-all: check
 
+.PHONY: time-census-check
+time-census-check:
+	python3 -I scripts/test-time-census.py
+
 check:
 	python3 -I scripts/provenance.py check
+	python3 -I scripts/test-ahci-write-outcome.py
+	python3 -I scripts/test-console-arm.py
+	python3 -I scripts/test-console-peers.py
+	python3 -I scripts/test-installed-lifecycle.py
+	python3 -I scripts/test-installed-smp.py
+	python3 -I scripts/test-amdvi-edu-timeout.py
+	python3 -I scripts/test-broker-reclaim.py
+	python3 -I scripts/test-served-stop-deadline.py
+	python3 -I scripts/test-mwm-peer-retirement.py
+	python3 -I scripts/test-sound-release-reset.py
+	python3 -I scripts/test-xhci-recovery-clock.py
+	python3 -I scripts/test-native-install-finish.py
+	python3 -I scripts/test-igner-preflash.py
+	python3 -I scripts/test-xhci-console-privacy.py
+	python3 -I scripts/test-xhci-retained.py
+	python3 -I scripts/test-xhci-event-trace.py
+	python3 -I scripts/test-xhci-retirement-wiring.py
+	python3 -I scripts/test-xhci-command-completion.py
+	python3 -I scripts/test-served-finalizer-custody.py
+	python3 -I scripts/test-external-abort-custody.py
+	python3 -I scripts/test-mwm-retirement-follow-through.py
+	$(MAKE) mwm-session-test
+	python3 -I scripts/test-time-census.py
+	python3 -I scripts/check-nvme-not-bound.py --self-test
+	python3 -I scripts/check-xhci-unbound.py --self-test
+	python3 -I scripts/check-nic-exit-stop.py --self-test
 	python3 -I scripts/test-entry-ac.py --mutants
 	python3 -I scripts/test-executable-memory-serial.py
 	python3 -I scripts/test-runtime-memory-smp-order.py
@@ -142,10 +181,12 @@ check:
 	python3 -I scripts/test-kernel-stack-frames.py
 	$(MAKE) check-kernel-stack-frames
 	python3 -I scripts/test-production-refusal.py
+	python3 -I scripts/test-init-recovery-drain.py
 	python3 -I scripts/test-service-append-refusal.py
 	python3 -I scripts/test-service-append-refusal.py --mutants
 	python3 -I scripts/test-broker-roles.py --mutants
 	python3 -I scripts/test-smp-user-roles.py --mutants
+	python3 -I scripts/test-frame-gate-contract.py --mutants
 	python3 -I scripts/test_provenance.py
 	python3 -I scripts/test-iommu-mutants-verdict.py
 	python3 -I scripts/test-boot-mutant-verdict.py
@@ -157,6 +198,8 @@ check:
 	python3 -I scripts/test-isolated-entrypoints.py
 	python3 -I scripts/test-ram-module.py
 	python3 -I scripts/test-rust-build-flags.py
+	python3 -I scripts/check-firmware-window.py --self-test
+	$(MAKE) firmware-window-mutants
 	python3 -I scripts/test-kernel-stack-estimate.py
 	python3 -I scripts/test-boot-nx.py
 	python3 -I scripts/test_boot_kernel.py
@@ -206,12 +249,17 @@ check:
 	python3 -I scripts/ahci-block-test.py --self-test
 	python3 -I scripts/block-probe-commands.py --self-test
 	python3 -I scripts/evidence-digest.py --self-test
+	python3 -I scripts/amdvi-operator-smoke.py --self-test
 	python3 -I scripts/amdvi-oracle-smoke.py --self-test
+	python3 -I scripts/vtd-operator-smoke.py --self-test
+	python3 -I scripts/test-vtd-runtime.py
+	python3 -I scripts/test-vtd-observe.py
 	sh scripts/test-session-bound-model.sh
 	cargo test --workspace --exclude absd-user
 	$(MAKE) pcm-stop-fixture-test
 	$(MAKE) iommu-mutants
 	$(MAKE) xhci-credit-mutants
+	$(MAKE) xhci-slot-mutants
 	$(MAKE) xhci-credit-privacy
 	cargo fmt --all -- --check
 	cargo clippy --workspace --all-targets -- -D warnings
@@ -229,8 +277,9 @@ check:
 	$(MAKE) acpi-test
 	$(MAKE) tsc-calibration-test
 	$(MAKE) xhci-controller-test
-	USB_KEYBOARD_CASES='keyboard absent console-test' $(MAKE) usb-keyboard-test
+	USB_KEYBOARD_CASES='keyboard msi absent console-test' $(MAKE) usb-keyboard-test
 	USB_RECOVERY_CASES='cycles empty' $(MAKE) usb-keyboard-recovery-test
+	USB_KEYBOARD_ROUTE=msi USB_RECOVERY_CASES='cycles' $(MAKE) usb-keyboard-recovery-test
 	$(MAKE) debug
 	@echo 'check: all canonical targets passed'
 
@@ -246,6 +295,12 @@ user-frame-class-host-test:
 	cargo run --example user_frame_class --features udev-experiment
 	cargo test --lib --features udev-experiment udev_policy
 
+# Run only in an admitted QEMU worker, with a no-target installer ISO.
+.PHONY: protected-installer-console-test
+protected-installer-console-test:
+	@test -n "$(INSTALLER_TEST_ISO)" && test -n "$(INSTALLER_TEST_EVIDENCE)" || { echo 'set INSTALLER_TEST_ISO and INSTALLER_TEST_EVIDENCE'; exit 2; }
+	python3 -B -I scripts/test-protected-installer-console.py "$(INSTALLER_TEST_ISO)" "$(INSTALLER_TEST_EVIDENCE)"
+
 spawn-construction-host-test:
 	@work=$$(mktemp -d /tmp/absd-staged-host.XXXXXX); \
 	if python3 -B -I scripts/test-staged-spawn.py --work "$$work/run"; then rm -r "$$work"; else echo "host evidence: $$work"; exit 1; fi
@@ -258,9 +313,13 @@ fsd-preparing-host-test:
 frame-peak-host-test:
 	@work=$$(mktemp -d /tmp/absd-frame-peak-host.XXXXXX); \
 	if python3 -B -I scripts/test-frame-peak.py --work "$$work/run"; then rm -r "$$work"; else echo "host evidence: $$work"; exit 1; fi
-# The kernel alone cannot supply the paired runtime decoder source. This
-# explicit consumer is also selected by prehandoff.py --platform <tree>.
+# Paired host fixtures use the platform source selected by prehandoff.py --platform.
 ABSD_PLATFORM_SOURCE ?=
+.PHONY: local-console-startup-host-test
+local-console-startup-host-test:
+	@test -n "$(ABSD_PLATFORM_SOURCE)" || { echo 'set ABSD_PLATFORM_SOURCE to the paired platform worktree'; exit 2; }
+	python3 -I scripts/test-local-console-startup.py --platform "$(ABSD_PLATFORM_SOURCE)"
+
 fsd-bootstrap-host-test:
 	@test -n "$(ABSD_PLATFORM_SOURCE)" || { echo 'set ABSD_PLATFORM_SOURCE to the paired platform worktree'; exit 2; }
 	@work=$$(mktemp -d /tmp/absd-bootstrap-host.XXXXXX); \
@@ -273,7 +332,8 @@ broker-roles-parity-test:
 .PHONY: diagnostics-startup-test
 diagnostics-startup-test:
 	mkdir -p build/diagnostics-startup
-	rustc --edition=2024 --test scripts/fixtures/diagnostics-startup.rs -o build/diagnostics-startup/test
+	rustc --edition=2024 --crate-name absd_abi --crate-type=rlib abi/src/lib.rs -o build/diagnostics-startup/libabsd_abi.rlib
+	rustc --edition=2024 --test --extern absd_abi=build/diagnostics-startup/libabsd_abi.rlib scripts/fixtures/diagnostics-startup.rs -o build/diagnostics-startup/test
 	build/diagnostics-startup/test
 
 # The PCM stop fixture's sequence against controlled completion timing
@@ -299,6 +359,7 @@ user:
 # so it must not keep data below RSP.
 build:
 	$(KERNEL_X86_RUSTC) -- $(KERNEL_X86_FLAGS)
+	python3 -I scripts/check-firmware-window.py "$${CARGO_TARGET_DIR:-target}/debug/absd-kernel"
 
 .PHONY: check-kernel-stack-frames
 check-kernel-stack-frames:
@@ -342,7 +403,7 @@ suite-iso: fpu-build
 	python3 -I scripts/check-init-profile.py --kernel test $(SUITE_KERNEL)
 	mkdir -p build/suite-iso/boot/grub
 	cp $(SUITE_KERNEL) build/suite-iso/boot/absd-kernel
-	printf '%s\n' 'set timeout=0' 'menuentry "ABSD suite (test-init)" {' '  multiboot2 /boot/absd-kernel suite' '  boot' '}' > build/suite-iso/boot/grub/grub.cfg
+	printf '%s\n' 'set timeout=0' 'menuentry "ABSD suite (test-init)" {' '  multiboot2 /boot/absd-kernel suite dev-vm' '  boot' '}' > build/suite-iso/boot/grub/grub.cfg
 	$(BOOT_ISO) -o $(SUITE_ISO) build/suite-iso
 
 run: suite-iso
@@ -356,7 +417,7 @@ run: suite-iso
 tsc-stall-iso: fpu-build
 	mkdir -p build/tsc-stall-iso/boot/grub
 	cp $(SUITE_KERNEL) build/tsc-stall-iso/boot/absd-kernel
-	printf '%s\n' 'set timeout=0' 'menuentry "ABSD tsc calibration stall" {' '  multiboot2 /boot/absd-kernel tsc-calibration-stall' '  boot' '}' > build/tsc-stall-iso/boot/grub/grub.cfg
+	printf '%s\n' 'set timeout=0' 'menuentry "ABSD tsc calibration stall" {' '  multiboot2 /boot/absd-kernel tsc-calibration-stall dev-vm' '  boot' '}' > build/tsc-stall-iso/boot/grub/grub.cfg
 	$(BOOT_ISO) -o build/absd-tsc-stall.iso build/tsc-stall-iso
 
 .PHONY: tsc-calibration-test
@@ -373,7 +434,7 @@ tsc-calibration-kvm-test: suite-iso tsc-stall-iso
 fault-iso: fpu-build
 	mkdir -p build/fault-iso/boot/grub
 	cp $(SUITE_KERNEL) build/fault-iso/boot/absd-kernel
-	printf '%s\n' 'set timeout=0' 'menuentry "ABSD fault test" {' '  multiboot2 /boot/absd-kernel fault-test' '  boot' '}' > build/fault-iso/boot/grub/grub.cfg
+	printf '%s\n' 'set timeout=0' 'menuentry "ABSD fault test" {' '  multiboot2 /boot/absd-kernel fault-test dev-vm' '  boot' '}' > build/fault-iso/boot/grub/grub.cfg
 	$(BOOT_ISO) -o build/absd-fault.iso build/fault-iso
 
 fault-test: fault-iso
@@ -386,7 +447,7 @@ fault-test: fault-iso
 kernel-fault-iso: build
 	mkdir -p build/kernel-fault-iso/boot/grub
 	cp $(KERNEL) build/kernel-fault-iso/boot/absd-kernel
-	printf '%s\n' 'set timeout=0' 'menuentry "ABSD kernel fault test" {' '  multiboot2 /boot/absd-kernel kernel-fault-test' '  boot' '}' > build/kernel-fault-iso/boot/grub/grub.cfg
+	printf '%s\n' 'set timeout=0' 'menuentry "ABSD kernel fault test" {' '  multiboot2 /boot/absd-kernel kernel-fault-test dev-vm' '  boot' '}' > build/kernel-fault-iso/boot/grub/grub.cfg
 	$(BOOT_ISO) -o build/absd-kernel-fault.iso build/kernel-fault-iso
 
 # An unarmed ring-0 page fault must be reported and stop QEMU through
@@ -404,7 +465,7 @@ kernel-fault-test: kernel-fault-iso
 framebuffer-iso: build
 	mkdir -p build/framebuffer-iso/boot/grub
 	cp $(KERNEL) build/framebuffer-iso/boot/absd-kernel
-	printf '%s\n' 'set timeout=0' 'menuentry "ABSD framebuffer postmortem" {' '  multiboot2 /boot/absd-kernel kernel-fault-test halt-on-exit' '  boot' '}' > build/framebuffer-iso/boot/grub/grub.cfg
+	printf '%s\n' 'set timeout=0' 'menuentry "ABSD framebuffer postmortem" {' '  multiboot2 /boot/absd-kernel kernel-fault-test console-diag halt-on-exit dev-vm' '  boot' '}' > build/framebuffer-iso/boot/grub/grub.cfg
 	$(BOOT_ISO) -o build/absd-framebuffer.iso build/framebuffer-iso
 
 # The kernel-fault boot again, halting instead of exiting as a machine
@@ -428,7 +489,7 @@ WHOLE_RAM_CUTS := 0x140003000-0x140505000 0x161234000-0x161235000
 whole-ram-iso: fpu-build
 	mkdir -p build/whole-ram-iso/boot/grub
 	cp $(SUITE_KERNEL) build/whole-ram-iso/boot/absd-kernel
-	printf '%s\n' 'set timeout=0' $(foreach cut,$(WHOLE_RAM_CUTS),"cutmem $$(($(word 1,$(subst -, ,$(cut)))/1024))K $$(($(word 2,$(subst -, ,$(cut)))/1024))K") 'menuentry "ABSD whole RAM" {' '  multiboot2 /boot/absd-kernel whole-ram-test' '  boot' '}' > build/whole-ram-iso/boot/grub/grub.cfg
+	printf '%s\n' 'set timeout=0' $(foreach cut,$(WHOLE_RAM_CUTS),"cutmem $$(($(word 1,$(subst -, ,$(cut)))/1024))K $$(($(word 2,$(subst -, ,$(cut)))/1024))K") 'menuentry "ABSD whole RAM" {' '  multiboot2 /boot/absd-kernel whole-ram-test dev-vm' '  boot' '}' > build/whole-ram-iso/boot/grub/grub.cfg
 	$(BOOT_ISO) -o build/absd-whole-ram.iso build/whole-ram-iso
 
 # Whole-RAM frame tracking (docs/x86-whole-ram-20261015), under TCG: q35 with
@@ -458,7 +519,7 @@ fuzz-iso: fpu-build
 	python3 -I scripts/check-init-profile.py --kernel test build/fpu/target/debug/absd-kernel
 	mkdir -p build/fuzz-iso/boot/grub
 	cp build/fpu/target/debug/absd-kernel build/fuzz-iso/boot/absd-kernel
-	printf '%s\n' 'set timeout=0' 'menuentry "ABSD fuzz" {' '  multiboot2 /boot/absd-kernel fuzz' '  boot' '}' > build/fuzz-iso/boot/grub/grub.cfg
+	printf '%s\n' 'set timeout=0' 'menuentry "ABSD fuzz" {' '  multiboot2 /boot/absd-kernel fuzz dev-vm' '  boot' '}' > build/fuzz-iso/boot/grub/grub.cfg
 	$(BOOT_ISO) -o build/absd-fuzz.iso build/fuzz-iso
 
 # Thousands of random syscalls from ring 3: the kernel must refuse or serve
@@ -480,7 +541,7 @@ hostile-iso: fpu-build
 	python3 -I scripts/check-init-profile.py --kernel test build/fpu/target/debug/absd-kernel
 	mkdir -p build/hostile-iso/boot/grub
 	cp build/fpu/target/debug/absd-kernel build/hostile-iso/boot/absd-kernel
-	printf '%s\n' 'set timeout=0' 'menuentry "ABSD hostile" {' '  multiboot2 /boot/absd-kernel hostile' '  boot' '}' > build/hostile-iso/boot/grub/grub.cfg
+	printf '%s\n' 'set timeout=0' 'menuentry "ABSD hostile" {' '  multiboot2 /boot/absd-kernel hostile dev-vm' '  boot' '}' > build/hostile-iso/boot/grub/grub.cfg
 	$(BOOT_ISO) -o build/absd-hostile.iso build/hostile-iso
 
 # The hostile-userspace qualification boot (docs/HOSTILE-USERSPACE.md): every
@@ -552,6 +613,7 @@ external-build:
 	ABSD_EXTERNAL_READER_ELF="$$reader" ABSD_EXTERNAL_READER_INPUT="$$reader_input" \
 	ABSD_BROKER_POLICY="$(if $(BROKER_POLICY),$(abspath $(BROKER_POLICY)))" \
 	ABSD_FILE_SERVER_ELF="$(if $(FILE_SERVER_ELF),$(abspath $(FILE_SERVER_ELF)))" \
+	ABSD_SSH_TRANSPORT_ELF="$(if $(SSH_TRANSPORT_ELF),$(abspath $(SSH_TRANSPORT_ELF)))" \
 	ABSD_LOGD_ELF="$(if $(LOGD_ELF),$(abspath $(LOGD_ELF)))" \
 	ABSD_LOGD_FAULT="$(LOGD_FAULT)" \
 	ABSD_MAINTENANCE_INSPECTOR_ELF="$(if $(MAINTENANCE_INSPECTOR_ELF),$(abspath $(MAINTENANCE_INSPECTOR_ELF)))" \
@@ -561,6 +623,7 @@ external-build:
 	ABSD_OWNER_3_ELF="$(if $(OWNER_3_ELF),$(abspath $(OWNER_3_ELF)))" ABSD_OWNER_4_ELF="$(if $(OWNER_4_ELF),$(abspath $(OWNER_4_ELF)))" \
 	ABSD_EXTERNAL_USER_ELF="$$override" CARGO_TARGET_DIR="$(EXTERNAL_TARGET)" \
 	$(KERNEL_CARGO) rustc --bin absd-kernel $(if $(EXTERNAL_KERNEL_FEATURES),--features $(EXTERNAL_KERNEL_FEATURES)) -- -C relocation-model=static -C code-model=kernel -C no-redzone=yes -C link-arg=-Tlinker.ld -C link-arg=-nostdlib -C link-arg=-no-pie -C link-arg=-Wl,--build-id=sha1
+	python3 -I scripts/check-firmware-window.py "$(EXTERNAL_KERNEL)"
 
 linux-l2-artifacts:
 	ABSD_USER_LINUX_L2=1 sh scripts/build-user.sh build/linux-l2/user
@@ -574,7 +637,7 @@ linux-l2-iso-check:
 external-iso: external-build
 	mkdir -p build/external/iso/boot/grub
 	cp $(EXTERNAL_KERNEL) build/external/iso/boot/absd-kernel
-	printf '%s\n' 'set timeout=0' 'menuentry "ABSD external workload" {' '  multiboot2 /boot/absd-kernel external $(EXTERNAL_BOOT_OPTIONS)' '  boot' '}' > build/external/iso/boot/grub/grub.cfg
+	printf '%s\n' 'set timeout=0' 'menuentry "ABSD external workload" {' '  multiboot2 /boot/absd-kernel external $(EXTERNAL_BOOT_OPTIONS) dev-vm' '  boot' '}' > build/external/iso/boot/grub/grub.cfg
 	$(BOOT_ISO) -o build/absd-external.iso build/external/iso
 	$(MAKE) --no-print-directory linux-l2-iso-check ISO=build/absd-external.iso
 
@@ -596,7 +659,7 @@ mwm-build:
 mwm-demo-iso: mwm-build
 	mkdir -p build/mwm/demo/iso/boot/grub
 	cp build/mwm/target/debug/absd-kernel build/mwm/demo/iso/boot/absd-kernel
-	printf '%s\n' 'set timeout=0' 'menuentry "ABSD MWM demo" {' '  multiboot2 /boot/absd-kernel mwm-demo halt-on-exit' '  boot' '}' > build/mwm/demo/iso/boot/grub/grub.cfg
+	printf '%s\n' 'set timeout=0' 'menuentry "ABSD MWM demo" {' '  multiboot2 /boot/absd-kernel mwm-demo console-diag halt-on-exit dev-vm' '  boot' '}' > build/mwm/demo/iso/boot/grub/grub.cfg
 	$(BOOT_ISO) -o build/mwm/demo.iso build/mwm/demo/iso
 	@set -eu; set -- build/mwm/target/debug/build/absd-kernel-*/out/init.elf; test "$$#" -eq 1; \
 	sha256sum build/mwm/user/mwm.elf "$$1" build/mwm/target/debug/absd-kernel build/mwm/demo.iso > build/mwm/demo.sha256
@@ -604,7 +667,7 @@ mwm-demo-iso: mwm-build
 mwm-fault-iso: mwm-build
 	mkdir -p build/mwm/fault/iso/boot/grub
 	cp build/mwm/target/debug/absd-kernel build/mwm/fault/iso/boot/absd-kernel
-	printf '%s\n' 'set timeout=0' 'menuentry "ABSD MWM fault fixture" {' '  multiboot2 /boot/absd-kernel mwm-demo mwm-fault halt-on-exit' '  boot' '}' > build/mwm/fault/iso/boot/grub/grub.cfg
+	printf '%s\n' 'set timeout=0' 'menuentry "ABSD MWM fault fixture" {' '  multiboot2 /boot/absd-kernel mwm-demo mwm-fault console-diag halt-on-exit dev-vm' '  boot' '}' > build/mwm/fault/iso/boot/grub/grub.cfg
 	$(BOOT_ISO) -o build/mwm/fault.iso build/mwm/fault/iso
 	@set -eu; set -- build/mwm/target/debug/build/absd-kernel-*/out/init.elf; test "$$#" -eq 1; \
 	sha256sum build/mwm/user/mwm.elf "$$1" build/mwm/target/debug/absd-kernel build/mwm/fault.iso > build/mwm/fault.sha256
@@ -679,6 +742,8 @@ linux-l2-host-test:
 	cargo test -p absd-user random::tests
 	cargo test -p absd-kernel declared_image
 	cargo test -p absd-kernel --features frame-admission-core declared_image
+	cargo test -p absd-kernel --features low-region,frame-admission-v0 accounted_reservation_charges_shared_tables_and_unbacked_regions_exactly
+	cargo test --example l2_region_back --features frame-admission-core
 	cargo test -p absd-kernel regions_tests::back_
 	cargo run --example l2_region_back --features vm-read-count | grep -x 'L2 REGION BACK HOST OK placement=history-only search=page-by-page-equal rollback=exact reads=counted'
 	cargo test -p absd-kernel thread_pointer
@@ -741,7 +806,7 @@ external-input-close-test:
 external-live-iso: external-build
 	mkdir -p build/external-live/iso/boot/grub
 	cp $(EXTERNAL_KERNEL) build/external-live/iso/boot/absd-kernel
-	printf '%s\n' 'set timeout=0' 'menuentry "ABSD live external workload" {' '  multiboot2 /boot/absd-kernel external-live' '  boot' '}' > build/external-live/iso/boot/grub/grub.cfg
+	printf '%s\n' 'set timeout=0' 'menuentry "ABSD live external workload" {' '  multiboot2 /boot/absd-kernel external-live dev-vm' '  boot' '}' > build/external-live/iso/boot/grub/grub.cfg
 	$(BOOT_ISO) -o build/absd-external-live.iso build/external-live/iso
 
 # The host waits for userspace readiness and then sends a generic bounded
@@ -797,7 +862,7 @@ external-live-negative: external-live-iso
 block-probe-iso: build
 	mkdir -p build/block-probe-iso/boot/grub
 	cp $(KERNEL) build/block-probe-iso/boot/absd-kernel
-	printf '%s\n' 'set timeout=0' 'menuentry "ABSD block probe" {' '  multiboot2 /boot/absd-kernel block-probe $(BLOCK_SELECT)' '  boot' '}' > build/block-probe-iso/boot/grub/grub.cfg
+	printf '%s\n' 'set timeout=0' 'menuentry "ABSD block probe" {' '  multiboot2 /boot/absd-kernel block-probe $(BLOCK_SELECT) dev-vm' '  boot' '}' > build/block-probe-iso/boot/grub/grub.cfg
 	$(BOOT_ISO) -o build/absd-block-probe.iso build/block-probe-iso
 
 # BLOCK_TRACE=1 also records QEMU's command-issue and transfer events for
@@ -858,7 +923,7 @@ kernel-stack-overflow-iso: build fpu-build
 	if [ "$$found" != "$$want" ]; then echo "kernel-stack-overflow: fixture is not the fixed 264-byte level: $$found" >&2; exit 1; fi
 	mkdir -p build/kernel-stack-overflow-iso/boot/grub
 	cp $(SUITE_KERNEL) build/kernel-stack-overflow-iso/boot/absd-kernel
-	printf '%s\n' 'set timeout=0' 'menuentry "ABSD kernel stack overflow test" {' '  multiboot2 /boot/absd-kernel kernel-stack-overflow-test' '  boot' '}' > build/kernel-stack-overflow-iso/boot/grub/grub.cfg
+	printf '%s\n' 'set timeout=0' 'menuentry "ABSD kernel stack overflow test" {' '  multiboot2 /boot/absd-kernel kernel-stack-overflow-test dev-vm' '  boot' '}' > build/kernel-stack-overflow-iso/boot/grub/grub.cfg
 	$(BOOT_ISO) -o build/absd-kernel-stack-overflow.iso build/kernel-stack-overflow-iso >/dev/null 2>&1
 
 kernel-stack-overflow-test: kernel-stack-overflow-iso
@@ -884,7 +949,7 @@ nvme-iso: build
 	@set -eu; for phase in write:'nvme-qualify-write nvme-write=$(NVME_SERIAL)' verify:'nvme-qualify-verify' other:'nvme-qualify-write nvme-write=not-$(NVME_SERIAL)'; do \
 	  name=$${phase%%:*}; line=$${phase#*:}; \
 	  mkdir -p build/nvme-$$name-iso/boot/grub; cp $(KERNEL) build/nvme-$$name-iso/boot/absd-kernel; \
-	  printf '%s\n' 'insmod all_video' 'set timeout=0' 'menuentry "ABSD NVMe qualification" {' "  multiboot2 /boot/absd-kernel $$line" '  boot' '}' > build/nvme-$$name-iso/boot/grub/grub.cfg; \
+	  printf '%s\n' 'insmod all_video' 'set timeout=0' 'menuentry "ABSD NVMe qualification" {' "  multiboot2 /boot/absd-kernel $$line console-diag dev-vm" '  boot' '}' > build/nvme-$$name-iso/boot/grub/grub.cfg; \
 	  $(BOOT_ISO) -o build/absd-nvme-$$name.iso build/nvme-$$name-iso >/dev/null 2>&1; \
 	done
 
@@ -942,7 +1007,7 @@ ahci-iso: build
 	@set -eu; for phase in $(AHCI_PHASES); do \
 	  name=$${phase%%:*}; line=$${phase#*:}; \
 	  mkdir -p build/ahci-$$name-iso/boot/grub; cp $(KERNEL) build/ahci-$$name-iso/boot/absd-kernel; \
-	  printf '%s\n' 'insmod all_video' 'set timeout=0' 'menuentry "ABSD AHCI qualification" {' "  multiboot2 /boot/absd-kernel $$line" '  boot' '}' > build/ahci-$$name-iso/boot/grub/grub.cfg; \
+	  printf '%s\n' 'insmod all_video' 'set timeout=0' 'menuentry "ABSD AHCI qualification" {' "  multiboot2 /boot/absd-kernel $$line dev-vm" '  boot' '}' > build/ahci-$$name-iso/boot/grub/grub.cfg; \
 	  $(BOOT_ISO) -o build/absd-ahci-$$name.iso build/ahci-$$name-iso >/dev/null 2>&1; \
 	done
 
@@ -971,7 +1036,7 @@ gpt-partition-iso: build
 	@set -eu; for phase in $(GPT_PHASES); do \
 	  name=$${phase%%:*}; line=$${phase#*:}; \
 	  mkdir -p build/gpt-$$name-iso/boot/grub; cp $(KERNEL) build/gpt-$$name-iso/boot/absd-kernel; \
-	  printf '%s\n' 'insmod all_video' 'set timeout=0' 'menuentry "ABSD GPT partition qualification" {' "  multiboot2 /boot/absd-kernel $$line" '  boot' '}' > build/gpt-$$name-iso/boot/grub/grub.cfg; \
+	  printf '%s\n' 'insmod all_video' 'set timeout=0' 'menuentry "ABSD GPT partition qualification" {' "  multiboot2 /boot/absd-kernel $$line dev-vm" '  boot' '}' > build/gpt-$$name-iso/boot/grub/grub.cfg; \
 	  $(BOOT_ISO) -o build/absd-gpt-$$name.iso build/gpt-$$name-iso >/dev/null 2>&1; \
 	done
 
@@ -1014,8 +1079,8 @@ physical-iso: physical-build physical-suite-build
 	cp $(PHYSICAL_KERNEL) build/physical-iso/boot/absd-kernel
 	cp $(PHYSICAL_SUITE_KERNEL) build/physical-iso/boot/absd-suite-kernel
 	printf '%s\n' 'insmod all_video' 'set timeout=10' 'set default=0' \
-	  'menuentry "ABSD physical probe: boot suite, disks read-only" {' '  multiboot2 /boot/absd-suite-kernel suite halt-on-exit' '  boot' '}' \
-	  'menuentry "ABSD kernel fault postmortem" {' '  multiboot2 /boot/absd-kernel kernel-fault-test halt-on-exit' '  boot' '}' \
+	  'menuentry "ABSD physical probe: boot suite, no disk bound by default" {' '  multiboot2 /boot/absd-suite-kernel suite console-diag halt-on-exit' '  boot' '}' \
+	  'menuentry "ABSD kernel fault postmortem" {' '  multiboot2 /boot/absd-kernel kernel-fault-test console-diag halt-on-exit' '  boot' '}' \
 	  > build/physical-iso/boot/grub/grub.cfg
 	$(BOOT_ISO) -o build/absd-physical.iso build/physical-iso
 	@sha256sum build/absd-physical.iso $(PHYSICAL_KERNEL)
@@ -1031,15 +1096,15 @@ survey-iso: physical-build physical-suite-build
 	cp $(PHYSICAL_KERNEL) build/survey-iso/boot/absd-kernel
 	cp $(PHYSICAL_SUITE_KERNEL) build/survey-iso/boot/absd-suite-kernel
 	printf '%s\n' 'insmod all_video' 'set timeout=10' 'set default=0' \
-	  'menuentry "ABSD physical survey: identity only, disks and network untouched" {' '  multiboot2 /boot/absd-kernel survey halt-on-exit' '  boot' '}' \
-	  'menuentry "ABSD physical probe: boot suite, disks read-only" {' '  multiboot2 /boot/absd-suite-kernel suite halt-on-exit' '  boot' '}' \
-	  'menuentry "ABSD kernel fault postmortem" {' '  multiboot2 /boot/absd-kernel kernel-fault-test halt-on-exit' '  boot' '}' \
+	  'menuentry "ABSD physical survey: identity only, disks and network untouched" {' '  multiboot2 /boot/absd-kernel survey console-diag halt-on-exit' '  boot' '}' \
+	  'menuentry "ABSD physical probe: boot suite, no disk bound by default" {' '  multiboot2 /boot/absd-suite-kernel suite console-diag halt-on-exit' '  boot' '}' \
+	  'menuentry "ABSD kernel fault postmortem" {' '  multiboot2 /boot/absd-kernel kernel-fault-test console-diag halt-on-exit' '  boot' '}' \
 	  > build/survey-iso/boot/grub/grub.cfg
 	$(BOOT_ISO) -o $(SURVEY_ISO) build/survey-iso
 	@sha256sum $(SURVEY_ISO) $(PHYSICAL_KERNEL)
 
 # absd-coord #109 (docs/RTL8125.md): the read-only kernel with one RTL8125
-# bring-up mode as its only GRUB entry, for a VFIO guest on larry.
+# bring-up mode as its only GRUB entry, for a VFIO guest on a test host.
 # RTL8125_MODE is the command line, e.g. `make rtl8125-iso
 # RTL8125_MODE=rtl8125-probe`. Exits QEMU through isa-debug-exit when the
 # guest is given that device; halts otherwise.
@@ -1051,7 +1116,7 @@ rtl8125-iso: physical-build
 	mkdir -p build/rtl8125-iso/boot/grub
 	cp $(PHYSICAL_KERNEL) build/rtl8125-iso/boot/absd-kernel
 	printf '%s\n' 'set timeout=0' 'set default=0' \
-	  'menuentry "ABSD RTL8125: $(RTL8125_MODE)" {' '  multiboot2 /boot/absd-kernel $(RTL8125_MODE)' '  boot' '}' \
+	  'menuentry "ABSD RTL8125: $(RTL8125_MODE)" {' '  multiboot2 /boot/absd-kernel $(RTL8125_MODE) dev-vm' '  boot' '}' \
 	  > build/rtl8125-iso/boot/grub/grub.cfg
 	$(BOOT_ISO) -o $(RTL8125_ISO) build/rtl8125-iso
 	@sha256sum $(RTL8125_ISO) $(PHYSICAL_KERNEL)
@@ -1068,9 +1133,9 @@ ahci-census-iso: physical-build
 	mkdir -p build/ahci-census-iso/boot/grub
 	cp $(PHYSICAL_KERNEL) build/ahci-census-iso/boot/absd-kernel
 	printf '%s\n' 'insmod all_video' 'set timeout=10' 'set default=0' \
-	  'menuentry "ABSD AHCI census: IDENTIFY only, nothing written (halts on screen)" {' '  multiboot2 /boot/absd-kernel ahci-census halt-on-exit' '  boot' '}' \
+	  'menuentry "ABSD AHCI census: refused unless selected by dma-uncontained= (halts on screen)" {' '  multiboot2 /boot/absd-kernel ahci-census console-diag halt-on-exit' '  boot' '}' \
 	  'menuentry "ABSD AHCI census: IDENTIFY only, nothing written (exits QEMU)" {' '  multiboot2 /boot/absd-kernel ahci-census' '  boot' '}' \
-	  'menuentry "ABSD AHCI census: pretend-RAID refusal fixture (halts)" {' '  multiboot2 /boot/absd-kernel ahci-census ahci-census-pretend-raid halt-on-exit' '  boot' '}' \
+	  'menuentry "ABSD AHCI census: pretend-RAID refusal fixture (halts)" {' '  multiboot2 /boot/absd-kernel ahci-census ahci-census-pretend-raid console-diag halt-on-exit' '  boot' '}' \
 	  > build/ahci-census-iso/boot/grub/grub.cfg
 	$(BOOT_ISO) -o $(AHCI_CENSUS_ISO) build/ahci-census-iso
 	@sha256sum $(AHCI_CENSUS_ISO) $(PHYSICAL_KERNEL)
@@ -1081,13 +1146,13 @@ ahci-census-qemu-iso: physical-build
 	rm -rf build/ahci-census-qemu-iso
 	mkdir -p build/ahci-census-qemu-iso/boot/grub
 	cp $(PHYSICAL_KERNEL) build/ahci-census-qemu-iso/boot/absd-kernel
-	printf '%s\n' 'set timeout=0' 'menuentry "ABSD AHCI census (exits QEMU)" {' '  multiboot2 /boot/absd-kernel ahci-census' '  boot' '}' > build/ahci-census-qemu-iso/boot/grub/grub.cfg
+	printf '%s\n' 'set timeout=0' 'menuentry "ABSD AHCI census (exits QEMU)" {' '  multiboot2 /boot/absd-kernel ahci-census dev-vm' '  boot' '}' > build/ahci-census-qemu-iso/boot/grub/grub.cfg
 	$(BOOT_ISO) -o build/absd-ahci-census-qemu.iso build/ahci-census-qemu-iso
 ahci-census-raid-iso: physical-build
 	rm -rf build/ahci-census-raid-iso
 	mkdir -p build/ahci-census-raid-iso/boot/grub
 	cp $(PHYSICAL_KERNEL) build/ahci-census-raid-iso/boot/absd-kernel
-	printf '%s\n' 'set timeout=0' 'menuentry "ABSD AHCI census: pretend-RAID refusal fixture" {' '  multiboot2 /boot/absd-kernel ahci-census ahci-census-pretend-raid' '  boot' '}' > build/ahci-census-raid-iso/boot/grub/grub.cfg
+	printf '%s\n' 'set timeout=0' 'menuentry "ABSD AHCI census: pretend-RAID refusal fixture" {' '  multiboot2 /boot/absd-kernel ahci-census ahci-census-pretend-raid dev-vm' '  boot' '}' > build/ahci-census-raid-iso/boot/grub/grub.cfg
 	$(BOOT_ISO) -o build/absd-ahci-census-raid.iso build/ahci-census-raid-iso
 # The stuck-stop fixture: the first IDENTIFY's post-command engine stop is
 # treated as failed (QEMU's engine always stops), so the gate sees the
@@ -1096,7 +1161,7 @@ ahci-census-stuck-iso: physical-build
 	rm -rf build/ahci-census-stuck-iso
 	mkdir -p build/ahci-census-stuck-iso/boot/grub
 	cp $(PHYSICAL_KERNEL) build/ahci-census-stuck-iso/boot/absd-kernel
-	printf '%s\n' 'set timeout=0' 'menuentry "ABSD AHCI census: stuck engine stop fixture" {' '  multiboot2 /boot/absd-kernel ahci-census ahci-census-pretend-stuck-stop' '  boot' '}' > build/ahci-census-stuck-iso/boot/grub/grub.cfg
+	printf '%s\n' 'set timeout=0' 'menuentry "ABSD AHCI census: stuck engine stop fixture" {' '  multiboot2 /boot/absd-kernel ahci-census ahci-census-pretend-stuck-stop dev-vm' '  boot' '}' > build/ahci-census-stuck-iso/boot/grub/grub.cfg
 	$(BOOT_ISO) -o build/absd-ahci-census-stuck.iso build/ahci-census-stuck-iso
 
 .PHONY: ahci-census-test
@@ -1116,6 +1181,10 @@ survey-gate: survey-iso
 # with a patterned NVMe namespace attached: the whole screen must match the
 # serial stream, the namespace must be identified read-only, and the image
 # must be byte-for-byte unchanged afterwards.
+# The physical ISO carries no dev-vm word and selects no device, so the C7
+# bind planner binds no uncontained storage (docs/GENERIC-X86.md, owner ruling
+# 2026-12-04): the NVMe is refused (not-selected), stopped by the quiesce, and
+# its image is unchanged.
 physical-iso-test: physical-iso
 	@set -eu; image="build/physical-nvme.img"; rm -f "$$image"; truncate -s 2M "$$image"; \
 	printf 'ABSD PHYSICAL READ-ONLY WITNESS' | dd of="$$image" conv=notrunc status=none; \
@@ -1126,12 +1195,11 @@ physical-iso-test: physical-iso
 	  log="build/physical-$$firmware.serial.log"; extra=""; [ $$firmware = efi ] && extra="--firmware $(OVMF)"; \
 	  python3 -I scripts/framebuffer-check.py --iso build/absd-physical.iso --serial "$$log" --screen "build/physical-$$firmware.ppm" --until 'ABSD BOOT OK' --halt-code 0 --timeout 300 --qemu "$$attach" $$extra; \
 	  grep -qx 'BLOCK WRITES DISABLED: read-only build' "$$log"; \
-	  grep -qx 'NVME NAMESPACE nsid=1 lba_bytes=512 sectors=4096 access=read-only' "$$log"; \
-	  grep -qx 'BLOCK BACKEND nvme access=read-only' "$$log"; \
-	  grep -q '^NVME READ OK lba=0 ' "$$log"; grep -q '^TIMER OK ticks=' "$$log"; \
+	  python3 -I scripts/check-nvme-not-bound.py --record "$$log"; \
+	  grep -q '^TIMER OK ticks=' "$$log"; \
 	  grep -qx 'USER PREEMPTION OK' "$$log"; grep -qx 'ABSD BOOT OK' "$$log"; \
 	  test "$$before" = "$$(sha256sum < "$$image")"; \
-	  echo "physical-iso-test: $$firmware boot matched on screen; NVMe untouched"; \
+	  echo "physical-iso-test: $$firmware boot matched on screen; NVMe not bound (no dev-vm, no selection) and untouched"; \
 	done; rm -f "$$image"
 
 # The physical ISO's safety gate: the ISO's own kernel and GRUB entries,
@@ -1142,8 +1210,24 @@ physical-iso-gate: physical-iso-test
 
 # The laptop-shaped QEMU machine (scripts/laptop-test.sh): q35, OVMF, USB
 # boot, NVMe only, no serial port; all evidence read back from the screen.
-laptop-test: physical-iso nvme-iso
+laptop-test: physical-iso nvme-iso ps2-keyboard-iso
 	@sh scripts/laptop-test.sh build/absd-physical.iso build/absd-nvme-write.iso build/absd-nvme-verify.iso "$(QEMU)"
+	@sh scripts/ps2-keyboard-test.sh build/absd-ps2-keyboard-shell.iso build/absd-ps2-keyboard-refuse.iso "$(QEMU)"
+
+# The opt-in i8042 keyboard (docs/PS2-KEYBOARD.md) on the same machine: the
+# shell with `ps2-keyboard`, typed at through QEMU's PS/2 keyboard, and the
+# refused pairing with `usb-keyboard`. Part of laptop-test; also runs alone.
+.PHONY: ps2-keyboard-iso ps2-keyboard-test
+ps2-keyboard-iso: build
+	@set -eu; for phase in shell:'shell ps2-keyboard console-diag halt-on-exit' refuse:'shell ps2-keyboard usb-keyboard console-diag halt-on-exit'; do \
+	  name=$${phase%%:*}; line=$${phase#*:}; \
+	  mkdir -p build/ps2-keyboard-$$name-iso/boot/grub; cp $(KERNEL) build/ps2-keyboard-$$name-iso/boot/absd-kernel; \
+	  printf '%s\n' 'insmod all_video' 'set timeout=0' 'menuentry "ABSD PS/2 keyboard" {' "  multiboot2 /boot/absd-kernel $$line" '  boot' '}' > build/ps2-keyboard-$$name-iso/boot/grub/grub.cfg; \
+	  $(BOOT_ISO) -o build/absd-ps2-keyboard-$$name.iso build/ps2-keyboard-$$name-iso >/dev/null 2>&1; \
+	done
+
+ps2-keyboard-test: ps2-keyboard-iso
+	@sh scripts/ps2-keyboard-test.sh build/absd-ps2-keyboard-shell.iso build/absd-ps2-keyboard-refuse.iso "$(QEMU)"
 
 # Informational: one legacy assumption varied at a time on the laptop
 # machine; outcomes land in build/laptop-matrix/summary.txt.
@@ -1184,10 +1268,13 @@ xhci-iso: fpu-build
 	    both-alloc:'xhci-probe xhci-firmware=release xhci-scratchpads=8 xhci-fault=scratchpad-alloc xhci-rounds=2' \
 	    both-run-timeout:'xhci-probe xhci-firmware=release xhci-scratchpads=8 xhci-fault=run-timeout' \
 	    both-never:'xhci-probe xhci-firmware=never xhci-scratchpads=8' \
-	    both-ovmf:'xhci-probe xhci-firmware=delayed xhci-scratchpads=32'; do \
+	    both-ovmf:'xhci-probe xhci-firmware=delayed xhci-scratchpads=32' \
+	    quiesce:'xhci-quiesce' quiesce-release:'xhci-quiesce xhci-firmware=release' \
+	    quiesce-never:'xhci-quiesce xhci-firmware=never' quiesce-smi-stuck:'xhci-quiesce xhci-firmware=smi-stuck' \
+	    quiesce-reacquire:'xhci-quiesce xhci-firmware=reacquire'; do \
 	  name=$${phase%%:*}; line=$${phase#*:}; \
 	  mkdir -p build/xhci-$$name-iso/boot/grub; cp $(SUITE_KERNEL) build/xhci-$$name-iso/boot/absd-kernel; \
-	  printf '%s\n' 'insmod all_video' 'set timeout=0' 'menuentry "ABSD xHCI qualification" {' "  multiboot2 /boot/absd-kernel $$line" '  boot' '}' > build/xhci-$$name-iso/boot/grub/grub.cfg; \
+	  printf '%s\n' 'insmod all_video' 'set timeout=0' 'menuentry "ABSD xHCI qualification" {' "  multiboot2 /boot/absd-kernel $$line dev-vm" '  boot' '}' > build/xhci-$$name-iso/boot/grub/grub.cfg; \
 	  $(BOOT_ISO) -o build/absd-xhci-$$name.iso build/xhci-$$name-iso >/dev/null 2>&1; \
 	done
 
@@ -1199,7 +1286,7 @@ xhci-iso: fpu-build
 xhci-test: xhci-iso suite-iso
 	@sh scripts/xhci-test.sh "$(QEMU)"
 
-# Admitted stage 1 MSI-X controller cases. Ordinary boots do not probe USB.
+# Admitted stage 1 MSI-X controller cases and their MSI-only repeats. Ordinary boots do not probe USB.
 .PHONY: xhci-controller-iso xhci-controller-test
 xhci-controller-iso: fpu-build
 	@set -eu; for phase in base:'xhci-controller' observe:'xhci-controller xhci-observe' rounds:'xhci-controller xhci-rounds=3' \
@@ -1209,7 +1296,7 @@ xhci-controller-iso: fpu-build
 	    legacy-probe-loss:'xhci-controller xhci-firmware=reacquire'; do \
 	  name=$${phase%%:*}; line=$${phase#*:}; \
 	  mkdir -p build/xhci-controller-$$name-iso/boot/grub; cp $(SUITE_KERNEL) build/xhci-controller-$$name-iso/boot/absd-kernel; \
-	  printf '%s\n' 'set timeout=0' 'menuentry "ABSD USB controller" {' "  multiboot2 /boot/absd-kernel $$line" '  boot' '}' > build/xhci-controller-$$name-iso/boot/grub/grub.cfg; \
+	  printf '%s\n' 'set timeout=0' 'menuentry "ABSD USB controller" {' "  multiboot2 /boot/absd-kernel $$line dev-vm" '  boot' '}' > build/xhci-controller-$$name-iso/boot/grub/grub.cfg; \
 	  $(BOOT_ISO) -o build/absd-xhci-controller-$$name.iso build/xhci-controller-$$name-iso >/dev/null 2>&1; \
 	done
 
@@ -1237,14 +1324,14 @@ usb-keyboard-iso: build fault-qualification-build
 	  name=$${phase%%:*}; line=$${phase#*:}; \
 	  case $$name in masked|console-test|recover-late-entry|recover-reset-timeout|recover-enumeration-hold|combo-test) kernel=$(FAULT_KERNEL) ;; *) kernel=$(KERNEL) ;; esac; \
   mkdir -p build/usb-keyboard-$$name-iso/boot/grub; cp $$kernel build/usb-keyboard-$$name-iso/boot/absd-kernel; \
-	  printf '%s\n' 'set timeout=0' 'menuentry "ABSD USB keyboard" {' "  multiboot2 /boot/absd-kernel $$line" '  boot' '}' > build/usb-keyboard-$$name-iso/boot/grub/grub.cfg; \
+	  printf '%s\n' 'set timeout=0' 'menuentry "ABSD USB keyboard" {' "  multiboot2 /boot/absd-kernel $$line dev-vm" '  boot' '}' > build/usb-keyboard-$$name-iso/boot/grub/grub.cfg; \
 	  $(BOOT_ISO) -o build/absd-usb-keyboard-$$name.iso build/usb-keyboard-$$name-iso >/dev/null 2>&1; \
 	done
 	CARGO_TARGET_DIR=build/usb-keyboard-smp-target cargo rustc --bin absd-kernel --features smp-user-test -- -C relocation-model=static -C code-model=kernel -C no-redzone=yes -C link-arg=-Tlinker.ld -C link-arg=-nostdlib -C link-arg=-no-pie -C link-arg=-Wl,--build-id=sha1
 	mkdir -p build/usb-keyboard-combo-user-iso/boot/grub
 	cp build/usb-keyboard-smp-target/debug/absd-kernel build/usb-keyboard-combo-user-iso/boot/absd-kernel
 	sha256sum build/usb-keyboard-smp-target/debug/absd-kernel > build/usb-keyboard-combo-user-kernel.txt
-	printf '%s\n' 'set timeout=0' 'menuentry "ABSD USB refuses SMP user mode" {' '  multiboot2 /boot/absd-kernel smp-user-test usb-keyboard' '  boot' '}' > build/usb-keyboard-combo-user-iso/boot/grub/grub.cfg
+	printf '%s\n' 'set timeout=0' 'menuentry "ABSD USB refuses SMP user mode" {' '  multiboot2 /boot/absd-kernel smp-user-test usb-keyboard dev-vm' '  boot' '}' > build/usb-keyboard-combo-user-iso/boot/grub/grub.cfg
 	$(BOOT_ISO) -o build/absd-usb-keyboard-combo-user.iso build/usb-keyboard-combo-user-iso >/dev/null 2>&1
 
 .PHONY: usb-keyboard-test
@@ -1259,7 +1346,7 @@ net-iso: build fault-qualification-build
 	  name=$${phase%%:*}; line=$${phase#*:}; \
 	  case $$name in fault|hold|stuck) kernel=$(FAULT_KERNEL) ;; *) kernel=$(KERNEL) ;; esac; \
   mkdir -p build/net-$$name-iso/boot/grub; cp $$kernel build/net-$$name-iso/boot/absd-kernel; \
-	  printf '%s\n' 'set timeout=0' 'menuentry "ABSD NIC qualification" {' "  multiboot2 /boot/absd-kernel $$line" '  boot' '}' > build/net-$$name-iso/boot/grub/grub.cfg; \
+	  printf '%s\n' 'set timeout=0' 'menuentry "ABSD NIC qualification" {' "  multiboot2 /boot/absd-kernel $$line dev-vm" '  boot' '}' > build/net-$$name-iso/boot/grub/grub.cfg; \
 	  $(BOOT_ISO) -o build/absd-net-$$name.iso build/net-$$name-iso >/dev/null 2>&1; \
 	done
 
@@ -1295,6 +1382,7 @@ net-test: net-iso
 	grep -qx 'NET status=0 frames=0 processes=0 cells=0 pipes=0' $$log; \
 	grep -qx 'NIC STATS rx_frames=39 rx_refused=3 rx_missed=0 tx_frames=39 tx_refused=5 tx_errors=0 flags=1' $$log; \
 	grep -qx 'NET WORKLOAD OK' $$log; grep -qx 'ABSD BOOT OK' $$log; \
+	python3 -I scripts/check-nic-exit-stop.py $$log $$log.body; log=$$log.body; \
 	if grep -q 'PANIC\|KERNEL FAULT\|NIC DISABLED\|NIC PROBE LINK\|NIC TX HOLD\|NIC PROBE TX' $$log; then echo "net-test: unexpected output matching 'PANIC\|KERNEL FAULT\|NIC DISABLED\|NIC PROBE LINK\|NIC TX HOLD\|NIC PROBE TX' in $$log" >&2; exit 1; fi; \
 	log=build/net-linkdown.serial.log; \
 	timeout 180s python3 -I scripts/nic-reflect.py --link-down build/net-linkdown-sockets "$$log" $$common -cdrom build/absd-net-probe.iso; \
@@ -1308,16 +1396,17 @@ net-test: net-iso
 	grep -qx 'NIC PROBE OK' $$log; \
 	grep -qx 'NIC STATS rx_frames=39 rx_refused=3 rx_missed=0 tx_frames=40 tx_refused=5 tx_errors=0 flags=1' $$log; \
 	grep -qx 'NET WORKLOAD OK' $$log; grep -qx 'ABSD BOOT OK' $$log; \
+	python3 -I scripts/check-nic-exit-stop.py $$log $$log.body; log=$$log.body; \
 	if grep -q 'PANIC\|KERNEL FAULT\|NIC DISABLED\|NIC UNAVAILABLE\|NETWORK LINK OK\|NIC TX HOLD\|NIC PROBE TX' $$log; then echo "net-test: unexpected output matching 'PANIC\|KERNEL FAULT\|NIC DISABLED\|NIC UNAVAILABLE\|NETWORK LINK OK\|NIC TX HOLD\|NIC PROBE TX' in $$log" >&2; exit 1; fi; \
 	log=build/net-fault.serial.log; rm -f "$$log"; status=0; \
 	timeout 60s $$common -cdrom build/absd-net-fault.iso -serial file:$$log -nic user,model=e1000 >/dev/null 2>&1 || status=$$?; \
 	test "$$status" -eq 3; \
 	grep -qx 'NIC RING FAULT INJECTED rdh=35' $$log; \
-	grep -qx 'NIC DISABLED reason=rx-head-outside-ring head=35' $$log; \
+	grep -qx 'NIC DISABLED reason=rx-head-outside-ring head=35 latch=software-disabled rx-tx-stop=requested bme-readback=clear' $$log; \
 	grep -qx 'NIC FAIL CLOSED OK' $$log; \
 	grep -qx 'NIC STATS rx_frames=0 rx_refused=0 rx_missed=0 tx_frames=0 tx_refused=0 tx_errors=0 flags=2' $$log; \
 	grep -qx 'NET WORKLOAD OK' $$log; \
-	if grep -q 'NIC TX HOLD\|NIC PROBE TX' $$log; then echo "net-test: unexpected transmit-hold output in $$log" >&2; exit 1; fi; \
+	if grep -q 'NIC TX HOLD\|NIC PROBE TX\|path=e1000-exit\|NIC DISABLED reason=exit' $$log; then echo "net-test: unexpected transmit-hold output in $$log" >&2; exit 1; fi; \
 	log=build/net-txhold.serial.log; \
 	timeout 180s python3 -I scripts/nic-reflect.py --tx-hold build/net-txhold-sockets "$$log" $$common -cdrom build/absd-net-hold.iso; \
 	grep -q '^NIC TX HOLD FIXTURE ARMED mode=release kind=\(tctl\|software\)$$' $$log; \
@@ -1326,22 +1415,23 @@ net-test: net-iso
 	grep -qx 'NIC PROBE TX RELEASED tx_frames=2 tx_errors=1' $$log; \
 	grep -qx 'NIC STATS rx_frames=0 rx_refused=0 rx_missed=0 tx_frames=2 tx_refused=0 tx_errors=1 flags=1' $$log; \
 	grep -qx 'NET WORKLOAD OK' $$log; grep -qx 'ABSD BOOT OK' $$log; \
+	python3 -I scripts/check-nic-exit-stop.py $$log $$log.body; log=$$log.body; \
 	if grep -q 'PANIC\|KERNEL FAULT\|NIC DISABLED' $$log; then echo "net-test: unexpected output matching 'PANIC\|KERNEL FAULT\|NIC DISABLED' in $$log" >&2; exit 1; fi; \
 	log=build/net-txstuck.serial.log; \
 	timeout 180s python3 -I scripts/nic-reflect.py --tx-hold-stuck build/net-txstuck-sockets "$$log" $$common -cdrom build/absd-net-stuck.iso; \
 	grep -q '^NIC TX HOLD FIXTURE ARMED mode=stuck kind=\(tctl\|software\)$$' $$log; \
 	grep -qx 'NIC LINK DOWN AT PROBE rx_descriptors=32 tx_descriptors=16 buffer_bytes=2048' $$log; \
 	grep -q '^NIC PROBE TX HELD held_ticks=[0-9]* refused_ticks=\([0-9]\|[1-4][0-9]\)$$' $$log; \
-	grep -qx 'NIC DISABLED reason=tx-timeout' $$log; \
+	grep -qx 'NIC DISABLED reason=tx-timeout latch=software-disabled rx-tx-stop=requested bme-readback=clear tx=outcome-unknown' $$log; \
 	grep -qx 'NIC PROBE TX STUCK DISABLED tx_errors=2' $$log; \
 	grep -qx 'NIC STATS rx_frames=0 rx_refused=0 rx_missed=0 tx_frames=0 tx_refused=0 tx_errors=2 flags=2' $$log; \
 	grep -qx 'NET WORKLOAD OK' $$log; \
-	if grep -q 'PANIC\|KERNEL FAULT' $$log; then echo "net-test: unexpected output matching 'PANIC\|KERNEL FAULT' in $$log" >&2; exit 1; fi; \
+	if grep -q 'PANIC\|KERNEL FAULT\|path=e1000-exit\|NIC DISABLED reason=exit' $$log; then echo "net-test: unexpected output matching 'PANIC\|KERNEL FAULT' in $$log" >&2; exit 1; fi; \
 	log=build/net-absent.serial.log; rm -f "$$log"; status=0; \
 	timeout 60s $$common -cdrom build/absd-net-probe.iso -serial file:$$log -nic none >/dev/null 2>&1 || status=$$?; \
 	test "$$status" -eq 7; \
 	grep -qx 'NIC UNAVAILABLE Absent' $$log; grep -qx 'init: FAILED at no NIC generation=none phase=mode-7' $$log; \
-	grep -qx 'NET WORKLOAD FAILED' $$log; if grep -q 'NETWORK LINK OK\|ABSD BOOT OK\|NIC TX HOLD\|NIC PROBE TX' $$log; then echo "net-test: unexpected output matching 'NETWORK LINK OK\|ABSD BOOT OK\|NIC TX HOLD\|NIC PROBE TX' in $$log" >&2; exit 1; fi; \
+	grep -qx 'NET WORKLOAD FAILED' $$log; if grep -q 'NETWORK LINK OK\|ABSD BOOT OK\|NIC TX HOLD\|NIC PROBE TX\|path=e1000-exit\|NIC DISABLED' $$log; then echo "net-test: unexpected output matching 'NETWORK LINK OK\|ABSD BOOT OK\|NIC TX HOLD\|NIC PROBE TX\|path=e1000-exit\|NIC DISABLED' in $$log" >&2; exit 1; fi; \
 	echo 'net-test: NETWORK LINK OK, refusals, byte-exact reflection, oversize refused, link down at the probe granted and recovered, ring fault disables the NIC, transmit bound without carrier held and released, stuck hold disabled, absent NIC refused'
 
 durable-reader-test:
@@ -1370,6 +1460,7 @@ disclosure-probe-test:
 # the block device and a step cell, and `durable=N` selects what it does.
 # Booting is left to scripts/durable-boot.sh so a harness can preserve the
 # backing image across abrupt stops and fresh boots.
+durable-iso: override export ABSD_DURABLE_IMAGE := 1
 durable-iso: external-build
 	$(if $(DURABLE_MODULE),python3 -I scripts/igner-ram-iso.py --refuse-private "$(DURABLE_MODULE)")
 	mkdir -p build/durable/iso-$(DURABLE_STEP)/boot/grub
@@ -1378,15 +1469,19 @@ durable-iso: external-build
 	rm -f build/durable/iso-$(DURABLE_STEP)/boot/absd-operator.img build/durable/iso-$(DURABLE_STEP)/boot/batches.bin
 	$(if $(DURABLE_MODULE),python3 -I scripts/ram_module.py "$(DURABLE_MODULE)" build/durable/iso-$(DURABLE_STEP)/boot/absd-operator.img)
 	$(if $(DURABLE_BATCH_INPUT),test -n "$(filter 1 2 3 6,$(DURABLE_STEP))" && cp "$(DURABLE_BATCH_INPUT)" build/durable/iso-$(DURABLE_STEP)/boot/batches.bin)
-	printf '%s\n' 'insmod all_video' 'set timeout=0' 'menuentry "ABSD durable step" {' '  multiboot2 /boot/absd-kernel durable=$(DURABLE_STEP) $(DURABLE_OPTIONS) $(BLOCK_SELECT)' $(if $(DURABLE_MODULE),'  module2 /boot/absd-operator.img absd-block') $(if $(DURABLE_BATCH_INPUT),'  module2 /boot/batches.bin absd-import-batches') '  boot' '}' > build/durable/iso-$(DURABLE_STEP)/boot/grub/grub.cfg
+	printf '%s\n' 'insmod all_video' 'set timeout=0' 'menuentry "ABSD durable step" {' '  $(DURABLE_BOOT_LINE)' $(if $(DURABLE_MODULE),'  module2 /boot/absd-operator.img absd-block') $(if $(DURABLE_BATCH_INPUT),'  module2 /boot/batches.bin absd-import-batches') '  boot' '}' > build/durable/iso-$(DURABLE_STEP)/boot/grub/grub.cfg
 	$(BOOT_ISO) -o $(DURABLE_ISO) build/durable/iso-$(DURABLE_STEP)
 	$(MAKE) --no-print-directory linux-l2-iso-check ISO=$(DURABLE_ISO)
 	@echo "durable-iso: $(DURABLE_ISO)"
 
+# Prints the durable ISO's boot line for the given DURABLE_STEP/DURABLE_OPTIONS.
+durable-boot-line:
+	@printf '%s\n' '$(DURABLE_BOOT_LINE)'
+
 shell-iso: build
 	mkdir -p build/shell-iso/boot/grub
 	cp $(KERNEL) build/shell-iso/boot/absd-kernel
-	printf '%s\n' 'set timeout=0' 'menuentry "ABSD shell" {' '  multiboot2 /boot/absd-kernel shell' '  boot' '}' > build/shell-iso/boot/grub/grub.cfg
+	printf '%s\n' 'set timeout=0' 'menuentry "ABSD shell" {' '  multiboot2 /boot/absd-kernel shell dev-vm' '  boot' '}' > build/shell-iso/boot/grub/grub.cfg
 	$(BOOT_ISO) -o build/absd-shell.iso build/shell-iso
 
 # An interactive session over a serial socket: scripts/shell-session.py
@@ -1644,7 +1739,7 @@ mutants:
 		    $(KERNEL_CARGO) rustc --features test-init --bin absd-kernel -- -C relocation-model=static -C code-model=kernel -C no-redzone=yes -C link-arg=-Tlinker.ld -C link-arg=-nostdlib -C link-arg=-no-pie -C link-arg=-Wl,--build-id=sha1; \
 		  mkdir -p "$$scratch/iso/boot/grub"; \
 		  cp "$$scratch/target/debug/absd-kernel" "$$scratch/iso/boot/absd-kernel"; \
-		  printf '%s\n' 'set timeout=0' 'menuentry "ABSD suite mutant" {' '  multiboot2 /boot/absd-kernel suite' '  boot' '}' > "$$scratch/iso/boot/grub/grub.cfg"; \
+		  printf '%s\n' 'set timeout=0' 'menuentry "ABSD suite mutant" {' '  multiboot2 /boot/absd-kernel suite dev-vm' '  boot' '}' > "$$scratch/iso/boot/grub/grub.cfg"; \
 		  $(BOOT_ISO) -o "$$scratch/mutant.iso" "$$scratch/iso" >/dev/null 2>&1; \
 		  log="build/mutants/$$mutant.serial.log"; rm -f "$$log"; status=0; \
 		  timeout 30s $(QEMU) -cdrom "$$scratch/mutant.iso" -display none -serial "file:$$log" -no-reboot -no-shutdown -device isa-debug-exit,iobase=0xf4,iosize=0x04 >/dev/null 2>&1 || status=$$?; \
@@ -1657,7 +1752,16 @@ mutants:
 # overlaps increment 2 first accepted; pci_raw_bme disables the pure guard
 # function `pci::write32` calls (the writer itself is kernel-only). The host
 # tests must fail for every one. The kernel-side amdvi_claim_disabled
-# mutant is exercised by acpi-test instead (lane record).
+# mutant is exercised by acpi-test instead (lane record). The VT-d ones
+# (#117) cover the table, the plan, one unit's sequence, the session over
+# every unit (admission before any write, tables before translation,
+# rollback, per-function grants, invalidation on revoke, idle units
+# blocked), queued invalidation, the extended names and the target scope.
+# The five absd_mutant_bind_* mutants (src/bind_admit.rs, src/bind_plan.rs)
+# break the binding planner's arming rules: arm despite a refusal, offer the
+# uncontained route when containment is unavailable, accept a selection
+# without the profile, count the development profile as contained, and
+# report a bus-master clear that was not written.
 .PHONY: iommu-mutants
 iommu-mutants:
 	python3 -I scripts/iommu-mutants.py
@@ -1696,29 +1800,83 @@ shared-exec-memory-test:
 	cp build/external.serial.log build/shared-exec-memory-test/serial.log
 	python3 -I scripts/check-executable-memory-serial.py build/shared-exec-memory-test/serial.log
 
+.PHONY: device-wait-test
+device-wait-test:
+	python3 -I scripts/test-device-wait.py
+
 # Every behavioural bypass of the shared xHCI event consumer must fail to
 # compile (module privacy); see scripts/test-xhci-credit-privacy.py.
 .PHONY: xhci-credit-privacy
 xhci-credit-privacy:
+	python3 -I scripts/test-xhci-reuse.py
 	python3 -I scripts/test-xhci-credit-privacy.py --work build/xhci-credit-privacy
 
 # Each omitted guard of the shared xHCI interrupt-credit gate must fail a
 # host test. Per-site wiring mutants live in scripts/models/xhci-rearm.py.
+# Compile the same no_std modules and test filters directly. None uses the
+# embedded user images that a full Cargo build would rebuild for every cfg.
 .PHONY: xhci-credit-mutants
+# Firmware reset-read window (src/firmware_window.rs) and the bounded legacy
+# restart (src/acpi.rs): each mutant drops one guarantee and must fail a
+# host test. A separate target directory per mutant: Cargo judges staleness
+# by mtime, and RUSTFLAGS changes must not reuse the control's objects.
+.PHONY: firmware-window-mutants
+firmware-window-mutants:
+	@set -eu; dir=build/firmware-window-mutants; mkdir -p "$$dir"; \
+	CARGO_TARGET_DIR="$$dir/control" cargo test --lib -- firmware_window acpi::tests::legacy >"$$dir/control.log" 2>&1; \
+	grep -Eq '^test result: ok[.] [1-9][0-9]* passed' "$$dir/control.log"; \
+	for mutant in absd_mutant_firmware_window_unreserved absd_mutant_firmware_window_short \
+		absd_mutant_firmware_window_image_unchecked absd_mutant_legacy_reset_no_notice \
+		absd_mutant_legacy_reset_unbounded; do \
+		log="$$dir/$$mutant.log"; \
+		if CARGO_TARGET_DIR="$$dir/$$mutant" RUSTFLAGS="--cfg $$mutant" \
+			cargo test --lib -- firmware_window acpi::tests::legacy >"$$log" 2>&1; then \
+			echo "firmware-window-mutants: $$mutant survived ($$log)" >&2; exit 1; \
+		fi; \
+		grep -q '^test result: FAILED' "$$log" || { echo "firmware-window-mutants: $$mutant did not reach a test verdict ($$log)" >&2; exit 1; }; \
+		echo "firmware-window-mutants: $$mutant killed by $$(grep -c '^test .* FAILED$$' "$$log") test(s)"; \
+	done
+
 xhci-credit-mutants:
-	@set -eu; mkdir -p build/xhci-credit-mutants; \
+	@set -eu; dir=build/xhci-credit-mutants; mkdir -p "$$dir"; \
+	build_test() { \
+		{ printf '%s\n' '#![no_std]' '#[macro_use] extern crate std;'; \
+		  for m in pci_interrupt xhci_irq xhci_ring xhci_legacy; do \
+			printf '#[path = "src/%s.rs"] pub mod %s;\n' "$$m" "$$m"; \
+		  done; } | rustc --edition=2024 --test -C opt-level=2 - "$$@"; \
+	}; \
+	build_test -o "$$dir/control"; \
+	"$$dir/control" xhci_irq:: xhci_ring:: xhci_legacy:: >"$$dir/control.log"; \
+	grep -Eq '^test result: ok[.] [1-9][0-9]* passed' "$$dir/control.log"; \
 	for mutant in absd_mutant_xhci_credit_no_rearm_bypass absd_mutant_xhci_credit_no_final_rescan \
 		absd_mutant_xhci_credit_stale_baseline absd_mutant_xhci_credit_keep_generation \
 		absd_mutant_xhci_credit_excuse_unproven absd_mutant_xhci_credit_ready_unproven \
 		absd_mutant_xhci_credit_streak_refusal absd_mutant_xhci_credit_ack_after_erdp \
 		absd_mutant_xhci_layout_overlap_unchecked absd_mutant_xhci_walk_reserved_unchecked; do \
-		log="build/xhci-credit-mutants/$$mutant.log"; \
-		if CARGO_TARGET_DIR="build/xhci-credit-mutants/target-$$mutant" RUSTFLAGS="--cfg $$mutant" \
-			cargo test --lib -- xhci_irq:: xhci_ring:: xhci_legacy:: >"$$log" 2>&1; then \
+		log="$$dir/$$mutant.log"; \
+		build_test --cfg "$$mutant" -o "$$dir/$$mutant"; \
+		if "$$dir/$$mutant" xhci_irq:: xhci_ring:: xhci_legacy:: >"$$log" 2>&1; then \
 			echo "xhci-credit-mutants: $$mutant survived ($$log)" >&2; exit 1; \
 		fi; \
 		grep -q '^test result: FAILED' "$$log" || { echo "xhci-credit-mutants: $$mutant did not reach a test verdict ($$log)" >&2; exit 1; }; \
 		echo "xhci-credit-mutants: $$mutant killed by $$(grep -c '^test .* FAILED$$' "$$log") test(s)"; \
+	done
+
+# A missing Stop event must not block retirement, a stale event must not
+# complete or consume a successor's completion, and an unexpected completion
+# code must not become stale.
+.PHONY: xhci-slot-mutants
+xhci-slot-mutants:
+	@set -eu; mkdir -p build/xhci-slot-mutants; \
+	for mutant in absd_mutant_xhci_require_stop_event absd_mutant_xhci_credit_stale_td \
+		absd_mutant_xhci_drop_stop_code_guard absd_mutant_xhci_stale_after_reuse; do \
+		log="build/xhci-slot-mutants/$$mutant.log"; \
+		if CARGO_TARGET_DIR="build/xhci-slot-mutants/target-$$mutant" RUSTFLAGS="--cfg $$mutant" \
+			cargo test --lib -- xhci_slots:: >"$$log" 2>&1; then \
+			echo "xhci-slot-mutants: $$mutant survived ($$log)" >&2; exit 1; \
+		fi; \
+		grep -q '^test result: FAILED' "$$log" || { echo "xhci-slot-mutants: $$mutant did not reach a test verdict ($$log)" >&2; exit 1; }; \
+		echo "xhci-slot-mutants: $$mutant killed by $$(grep -c '^test .* FAILED$$' "$$log") test(s)"; \
 	done
 
 # The AMDVI HANDOFF check in acpi-test must be able to fail: a kernel built
@@ -1744,6 +1902,40 @@ amdvi-handoff-mutant: suite-iso
 # (QEMU 10.2.1 under the registered quirk; 8.2.2 is refused on EFRSup), so
 # it is not part of check: the ISO builds anywhere, the boot runs with
 # QEMU=<10.2.1 binary> (lane record).
+.PHONY: broker-reclaim-host-test
+broker-reclaim-host-test:
+	python3 -I scripts/test-broker-reclaim.py
+
+.PHONY: served-stop-deadline-host-test
+served-stop-deadline-host-test:
+	python3 -I scripts/test-served-stop-deadline.py
+
+.PHONY: mwm-peer-retirement-host-test
+mwm-peer-retirement-host-test:
+	python3 -I scripts/test-mwm-peer-retirement.py
+
+.PHONY: sound-release-reset-host-test
+sound-release-reset-host-test:
+	python3 -I scripts/test-sound-release-reset.py
+
+.PHONY: xhci-recovery-clock-host-test
+xhci-recovery-clock-host-test:
+	python3 -I scripts/test-xhci-recovery-clock.py
+	python3 -I scripts/test-xhci-reuse.py
+
+.PHONY: amdvi-edu-timeout-host-test
+amdvi-edu-timeout-host-test:
+	python3 -I scripts/test-amdvi-edu-timeout.py
+
+.PHONY: ahci-write-outcome-host-test
+ahci-write-outcome-host-test:
+	python3 -I scripts/test-ahci-write-outcome.py
+
+# Uses a linked Multiboot kernel and same-toolchain host libraries.
+.PHONY: portable-recovery-host-test
+portable-recovery-host-test:
+	python3 -IB scripts/test-portable-recovery.py "$(ABSD_PLATFORM_SOURCE)" "$(PORTABLE_KERNEL_ELF)" "$(KERNEL_HOST_LIB)" "$(PLATFORM_HOST_LIB)"
+
 amdvi-enforce-iso: build
 	mkdir -p build/amdvi-enforce-iso/boot/grub
 	cp $(KERNEL) build/amdvi-enforce-iso/boot/absd-kernel
@@ -1759,6 +1951,15 @@ amdvi-oracle-iso: build
 	printf '%s\n' 'set timeout=0' 'menuentry "ABSD AMD-Vi oracle" {' '  multiboot2 /boot/absd-kernel amdvi-oracle=1' '  boot' '}' > build/amdvi-oracle-iso/boot/grub/grub.cfg
 	$(BOOT_ISO) -o build/absd-amdvi-oracle.iso build/amdvi-oracle-iso >/dev/null 2>&1
 	sha256sum $(KERNEL) build/absd-amdvi-oracle.iso
+
+.PHONY: vtd-enforce-iso
+# Closed Q35/EDU software test (#117), not an ordinary or physical boot.
+vtd-enforce-iso: build
+	mkdir -p build/vtd-enforce-iso/boot/grub
+	cp $(KERNEL) build/vtd-enforce-iso/boot/absd-kernel
+	printf '%s\n' 'set timeout=0' 'menuentry "ABSD VT-d Q35 test" {' '  multiboot2 /boot/absd-kernel vtd-enforce-test' '  boot' '}' > build/vtd-enforce-iso/boot/grub/grub.cfg
+	$(BOOT_ISO) -o build/absd-vtd-enforce.iso build/vtd-enforce-iso >/dev/null 2>&1
+	sha256sum $(KERNEL) build/absd-vtd-enforce.iso
 
 .PHONY: amdvi-enforce-test
 amdvi-enforce-test:
@@ -1784,10 +1985,10 @@ amdvi-oracle-ahci-iso: build
 
 # The Igner bring-up ISO (docs/hardware/IGNER-CONTAINMENT.md): the read-only
 # physical kernel, without contain-qemu-fixture, one menu entry per step. The
-# addresses are the E5's; the census prints what a machine actually has. Edit an
-# entry at the GRUB menu (`e`) to change one or to fill in the disk serial.
-IGNER_AHCI ?= 05:00.1
-IGNER_RTL8125 ?= 01:00.0
+# census supplies addresses for the subsequent GRUB entries. Leave placeholders
+# unless the operator explicitly selects endpoints for this diagnostic ISO.
+IGNER_AHCI ?= ADDRESS
+IGNER_RTL8125 ?= ADDRESS
 IGNER_ISO := build/absd-igner-bringup.iso
 .PHONY: igner-iso
 igner-iso: physical-build
@@ -1796,9 +1997,9 @@ igner-iso: physical-build
 	cp $(PHYSICAL_KERNEL) build/igner-iso/boot/absd-kernel
 	printf '%s\n' 'insmod all_video' 'set timeout=-1' 'set default=0' \
 	  'menuentry "1 Census: IOMMU on, nothing armed" {' '  multiboot2 /boot/absd-kernel dma-contain=none halt-on-exit' '  boot' '}' \
-	  'menuentry "3a First DMA: read the disk serial (no disk selected)" {' '  multiboot2 /boot/absd-kernel block-probe dma-contain=ahci@$(IGNER_AHCI) ahci-disk=none-selected dma-contain-check halt-on-exit' '  boot' '}' \
-	  'menuentry "3b Forbidden-transfer check: edit SERIAL first" {' '  multiboot2 /boot/absd-kernel block-probe dma-contain=ahci@$(IGNER_AHCI) ahci-disk=SERIAL dma-contain-check halt-on-exit' '  boot' '}' \
-	  'menuentry "4 Network: needs a peer running the reflector" {' '  multiboot2 /boot/absd-kernel net-probe dma-contain=rtl8125@$(IGNER_RTL8125) net-rtl8125 halt-on-exit' '  boot' '}' \
+	  'menuentry "3a Read disk serial: check ADDRESS (no disk selected)" {' '  multiboot2 /boot/absd-kernel block-probe dma-contain=ahci@$(IGNER_AHCI) ahci-disk=none-selected dma-contain-check halt-on-exit' '  boot' '}' \
+	  'menuentry "3b Forbidden-transfer test: check ADDRESS and edit SERIAL" {' '  multiboot2 /boot/absd-kernel block-probe dma-contain=ahci@$(IGNER_AHCI) ahci-disk=SERIAL dma-contain-check halt-on-exit' '  boot' '}' \
+	  'menuentry "4 Network: check ADDRESS and start peer reflector" {' '  multiboot2 /boot/absd-kernel net-probe dma-contain=rtl8125@$(IGNER_RTL8125) net-rtl8125 halt-on-exit' '  boot' '}' \
 	  > build/igner-iso/boot/grub/grub.cfg
 	$(BOOT_ISO) -o $(IGNER_ISO) build/igner-iso >/dev/null 2>&1
 	@sha256sum $(IGNER_ISO) $(PHYSICAL_KERNEL)
@@ -1851,7 +2052,7 @@ clean:
 rt-iso: fpu-build
 	mkdir -p build/rt-iso/boot/grub
 	cp build/fpu/target/debug/absd-kernel build/rt-iso/boot/absd-kernel
-	printf '%s\n' 'set timeout=0' 'menuentry "ABSD RT experiment" {' '  multiboot2 /boot/absd-kernel rt-test' '  boot' '}' > build/rt-iso/boot/grub/grub.cfg
+	printf '%s\n' 'set timeout=0' 'menuentry "ABSD RT experiment" {' '  multiboot2 /boot/absd-kernel rt-test dev-vm' '  boot' '}' > build/rt-iso/boot/grub/grub.cfg
 	$(BOOT_ISO) -o build/absd-rt.iso build/rt-iso >/dev/null 2>&1
 
 rt-test: rt-iso
@@ -1864,7 +2065,7 @@ rt-test: rt-iso
 rt-class-iso: fpu-build
 	mkdir -p build/rtc-iso/boot/grub
 	cp build/fpu/target/debug/absd-kernel build/rtc-iso/boot/absd-kernel
-	printf '%s\n' 'set timeout=0' 'menuentry "ABSD bounded RT class" {' '  multiboot2 /boot/absd-kernel rt-class' '  boot' '}' > build/rtc-iso/boot/grub/grub.cfg
+	printf '%s\n' 'set timeout=0' 'menuentry "ABSD bounded RT class" {' '  multiboot2 /boot/absd-kernel rt-class dev-vm' '  boot' '}' > build/rtc-iso/boot/grub/grub.cfg
 	$(BOOT_ISO) -o build/absd-rtc.iso build/rtc-iso >/dev/null 2>&1
 
 rt-class-run: rt-class-iso
@@ -1886,7 +2087,7 @@ machine-recover-iso:
 	python3 -I scripts/check-init-profile.py --kernel test build/machine-recover/target/debug/absd-kernel
 	mkdir -p build/machine-recover-iso/boot/grub
 	cp build/machine-recover/target/debug/absd-kernel build/machine-recover-iso/boot/absd-kernel
-	printf '%s\n' 'set timeout=0' 'menuentry "ABSD machine recover right" {' '  multiboot2 /boot/absd-kernel machine-recover-test acpi-reset-qemu' '  boot' '}' > build/machine-recover-iso/boot/grub/grub.cfg
+	printf '%s\n' 'set timeout=0' 'menuentry "ABSD machine recover right" {' '  multiboot2 /boot/absd-kernel machine-recover-test acpi-reset-qemu dev-vm' '  boot' '}' > build/machine-recover-iso/boot/grub/grub.cfg
 	$(BOOT_ISO) -o build/absd-machine-recover.iso build/machine-recover-iso >/dev/null 2>&1
 
 machine-recover-test: machine-recover-iso
@@ -1923,7 +2124,7 @@ init-profile-test:
 	  python3 -I scripts/test-init-cache-isolation.py --work "$$scratch/run"
 
 FPU_QEMU = $(QEMU) -enable-kvm -cpu host -display none -no-reboot -no-shutdown -nic none -device isa-debug-exit,iobase=0xf4,iosize=0x04
-FPU_GRUB = printf '%s\n' 'set timeout=0' 'menuentry "ABSD fpu-test" {' '  multiboot2 /boot/absd-kernel fpu-test' '  boot' '}'
+FPU_GRUB = printf '%s\n' 'set timeout=0' 'menuentry "ABSD fpu-test" {' '  multiboot2 /boot/absd-kernel fpu-test dev-vm' '  boot' '}'
 
 fpu-build:
 	CARGO_TARGET_DIR=build/fpu/target $(KERNEL_CARGO) rustc --features test-init --bin absd-kernel -- -C relocation-model=static -C code-model=kernel -C no-redzone=yes -C link-arg=-Tlinker.ld -C link-arg=-nostdlib -C link-arg=-no-pie -C link-arg=-Wl,--build-id=sha1
@@ -2047,7 +2248,7 @@ spawn-aborted-test:
 portability-markers-test:
 	python3 -I scripts/test-portability-markers.py
 
-# Host-only frame v0 gate. No emulator or external effects. Run on crow
+# Host-only frame v0 gate. No emulator or external effects. Run on development-host
 # with nice 19, CARGO_BUILD_JOBS<=4 and a load monitor (stop above 8).
 .PHONY: check-frame-admission-host
 check-frame-admission-host:

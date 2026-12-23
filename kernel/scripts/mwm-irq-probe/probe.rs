@@ -1,4 +1,4 @@
-// Larry diagnostic source, installed only in the two measurement images.
+// test host diagnostic source, installed only in the two measurement images.
 const CLOSE: usize = 6;
 const PREFIX: usize = 7;
 const MINIMUM: usize = 16;

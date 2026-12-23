@@ -1,6 +1,6 @@
 #![cfg_attr(target_os = "absd", feature(restricted_std, absd_fs_ext))]
 
-const USAGE: &str = "usage: net https-fetch [--timeout SECONDS] HTTPS_URL FILE\n       net https-fetch --trust";
+const USAGE: &str = "usage: net https-fetch [--timeout SECONDS] HTTPS_URL FILE\n       net https-fetch --trust\n       net https-fetch --redirect HOST HTTPS_URL | net https-fetch --follow HOST SHA256 FILE";
 
 #[cfg(any(test, target_os = "absd"))]
 fn fetch_args(args: &[String]) -> Result<(&str, &str, u64), &'static str> {
@@ -20,6 +20,33 @@ fn fetch_args(args: &[String]) -> Result<(&str, &str, u64), &'static str> {
         }
         _ => Err(USAGE),
     }
+}
+
+#[cfg(any(test, target_os = "absd"))]
+fn destination(bytes: &[u8], host: &str) -> Result<absd_net::appnet::http::Url, &'static str> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "invalid redirect target")?;
+    let target = absd_native_tls_fixture::fetch::url(text)?;
+    if target.port != 443 || target.host != host {
+        return Err("redirect outside requested host on port 443");
+    }
+    Ok(target)
+}
+
+#[cfg(any(test, target_os = "absd"))]
+fn handoff(bytes: &[u8], host: &str) -> Result<absd_net::appnet::http::Url, &'static str> {
+    // Detect a first command killed partway through the pipe write.
+    destination(bytes.strip_suffix(b"\n").ok_or("incomplete redirect")?, host)
+}
+
+#[cfg(any(test, target_os = "absd"))]
+fn check_digest(expected: &str, actual: &str) -> Result<(), &'static str> {
+    if expected.len() != 64
+        || !expected.bytes().all(|b| b.is_ascii_hexdigit())
+        || !expected.eq_ignore_ascii_case(actual)
+    {
+        return Err("SHA-256 mismatch");
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "absd")]
@@ -222,13 +249,37 @@ mod native {
 
     pub fn command(args: &[String]) -> Result<(), String> {
         absd_runtime::link_anchor();
-        let (url, output, timeout_ms) = super::fetch_args(args)?;
+        // A separate process per request keeps each issuer scope single-use.
+        // The pipe carries only a bounded URL, never a socket or a grant.
+        let (target, output, timeout_ms, redirect, expected) = match args {
+            [flag, host, url] if flag == "--redirect" => {
+                (fetch::url(url)?, None, fetch::TIMEOUT_MS, Some(host), None)
+            }
+            [flag, host, digest, file] if flag == "--follow" => {
+                let mut bytes = Vec::new();
+                io::stdin()
+                    .take(1302)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| "reading redirect failed")?;
+                (
+                    super::handoff(&bytes, host)?,
+                    Some(file.as_str()),
+                    fetch::TIMEOUT_MS,
+                    None,
+                    Some(digest),
+                )
+            }
+            _ => {
+                let (url, file, timeout) = super::fetch_args(args)?;
+                (fetch::url(url)?, Some(file), timeout, None, None)
+            }
+        };
         if absd_runtime::nic::handle() != 0 || absd_runtime::has_block_device() {
             return Err("unexpected raw device authority".into());
         }
         let (requests, replies) =
             absd_runtime::netchan::channel(0).ok_or("start with the shell net prefix")?;
-        let target = fetch::url(url)?;
+
         let files = provisioned()?;
         let profile = match &files {
             Some((profile, _)) => Some(Profile::parse(text(profile)?)?),
@@ -254,29 +305,30 @@ mod native {
         let start = absd_runtime::boot_millis();
         let deadline = fetch::deadline(start, timeout_ms)?;
 
-        let mut result = Output::create(Path::new(output))?;
-        let report = Fetch {
+        let mut result = output
+            .map(|file| Output::create(Path::new(file)))
+            .transpose()?;
+        let fetch = Fetch {
             target: &target,
             trust: trust.clone(),
             time: time.clone(),
+        };
+        let pipe = KernelPipe {
+            request_reader: replies,
+            reply_writer: requests,
+        };
+        let hooks = Hooks {
+            now_ms: absd_runtime::boot_millis,
+            pause_ms: |_| absd_runtime::sleep_ticks(1),
+            // The shell cancels by retiring the child and its issued scope.
+            cancelled: || false,
+            io_event: |_| {},
+            phase_event: |_| {},
+        };
+        let report = match &mut result {
+            Some(file) => fetch.receive_with_timeout(pipe, start, timeout_ms, hooks, file),
+            None => fetch.receive_location(pipe, start, timeout_ms, hooks),
         }
-        .receive_with_timeout(
-            KernelPipe {
-                request_reader: replies,
-                reply_writer: requests,
-            },
-            start,
-            timeout_ms,
-            Hooks {
-                now_ms: absd_runtime::boot_millis,
-                pause_ms: |_| absd_runtime::sleep_ticks(1),
-                // The shell cancels by retiring the child and its issued scope.
-                cancelled: || false,
-                io_event: |_| {},
-                phase_event: |_| {},
-            },
-            &mut result,
-        )
         .map_err(|e| e.to_string())?;
         if report.outcome != Outcome::Success {
             return Err(format!(
@@ -289,7 +341,7 @@ mod native {
             ));
         }
         let leaf = report.leaf_der.ok_or("missing authenticated certificate")?;
-        let digest = result.publish(|| {
+        let guard = || {
             let bounds = time.bounds().ok_or("time unavailable before publication")?;
             trust.verify(&leaf, &report.intermediates_der, &target.host, bounds)?;
             time.checked_after(bounds)
@@ -299,7 +351,23 @@ mod native {
                 return Err("fetch deadline before publication");
             }
             Ok(())
-        })?;
+        };
+        if let Some(host) = redirect {
+            let bytes = report.document.ok_or("missing redirect")?;
+            super::destination(&bytes, host)?;
+            guard()?;
+            let mut out = io::stdout().lock();
+            out.write_all(&bytes)
+                .and_then(|()| out.write_all(b"\n"))
+                .and_then(|()| out.flush())
+                .map_err(|_| "redirect output failed")?;
+            return Ok(());
+        }
+        let result = result.ok_or("missing output")?;
+        if let Some(expected) = expected {
+            super::check_digest(expected, &fetch::hex(result.hash.clone().finish().as_ref()))?;
+        }
+        let digest = result.publish(guard)?;
         println!("https-fetch bytes={} sha256={digest}", report.http_body);
         Ok(())
     }
@@ -331,6 +399,52 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_hop_is_a_single_https_authority() {
+        let host = "release-assets.githubusercontent.com";
+        let target = destination(
+            b"https://release-assets.githubusercontent.com/a?x=y%20z&n=1",
+            host,
+        )
+        .unwrap();
+        assert_eq!(target.path, "/a?x=y%20z&n=1");
+        let line = b"https://release-assets.githubusercontent.com/a?x=y%20z&n=1\n";
+        assert_eq!(handoff(line, host).unwrap(), target);
+        for end in 0..line.len() {
+            assert!(handoff(&line[..end], host).is_err());
+        }
+        assert!(handoff(&[line.as_slice(), line.as_slice()].concat(), host).is_err());
+        for bad in [
+            "http://release-assets.githubusercontent.com/a",
+            "https://release-assets.githubusercontent.com.other/a",
+            "https://release-assets.githubusercontent.com@other/a",
+            "https://release-assets.githubusercontent.com:8443/a",
+            "https://release-assets.githubusercontent.com/a\\x",
+            "https://release-assets.githubusercontent.com/a#x",
+            "https://release-assets.githubusercontent.com/a\r\n",
+            "/a",
+            "//other/a",
+            "",
+            "https://127.0.0.1/",
+        ] {
+            assert!(destination(bad.as_bytes(), host).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn supplied_digest_must_match_whole_file() {
+        let hash = "ab".repeat(32);
+        assert!(check_digest(&hash.to_uppercase(), &hash).is_ok());
+        for wrong in [
+            String::new(),
+            hash[1..].into(),
+            "ac".repeat(32),
+            "gg".repeat(32),
+        ] {
+            assert!(check_digest(&wrong, &hash).is_err());
+        }
+    }
 
     fn fetch(args: &[&str]) -> Result<(String, String, u64), &'static str> {
         let args: Vec<_> = args.iter().map(|arg| arg.to_string()).collect();

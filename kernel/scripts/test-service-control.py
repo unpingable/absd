@@ -39,8 +39,8 @@ MUTANTS = [
      ""),
     # Rule 2: no ambient authority, no action without custody.
     ("authority: essential services stoppable", "service_control.rs",
-     "SERVICE_SSHD | SERVICE_FSD => return Refuse(Reason::Essential),",
-     "SERVICE_SSHD | SERVICE_FSD => {}"),
+     "SERVICE_FSD => return Refuse(Reason::Essential),",
+     "SERVICE_FSD => {}"),
     ("authority: unknown service accepted", "service_control.rs",
      "            _ => return Refuse(Reason::UnknownService),\n        }\n        if request.generation",
      "            _ => {}\n        }\n        if request.generation"),
@@ -51,6 +51,8 @@ MUTANTS = [
      "(Action::Start, Logd::Held | Logd::Exhausted | Logd::Retired) if named_last => Decision::Start,"),
     ("authority: malformed id accepted", "service_control.rs",
      "        if id == 0 {\n            return Err(Reason::Malformed);\n        }\n", ""),
+    ("authority: remote mutation", "service_control.rs",
+     "if request.session != 0 {", "if false {"),
     # Rule 4: graceful and forced are distinct, with a deadline.
     ("graceful: stop kills", "service_control.rs",
      "                } else if request.action == Action::Stop {\n                    Decision::Graceful",
@@ -67,7 +69,7 @@ MUTANTS = [
      "} else if request.action == Action::Kill {"),
     # Rule 5: every transition observable, none collapsed.
     ("record: authorized dropped", "service_control.rs",
-     "            self.emit(host, key, named, Kind::Authorized, None);\n", ""),
+     "            self.emit(host, key, named, Kind::Authorized, None);\n        }\n        match decision {", "        }\n        match decision {"),
     ("record: authorized before refusal", "service_control.rs",
      "        if !matches!(decision, Decision::Refuse(_)) {", "        if true {"),
     ("record: end without settlement", "service_control.rs",
@@ -164,14 +166,14 @@ MUTANTS = [
 ]
 
 
-def build_and_run(directory: Path, log: Path, lenient: bool = False) -> tuple[str, int]:
+def build_and_run(directory: Path, log: Path, lenient: bool = False, selection: tuple[str, ...] = ()) -> tuple[str, int]:
     """("compile", rc) when the source does not build, else ("test", rc).
     Mutants build with warnings allowed (a mutant may leave dead code); a
     mutant that does not build is not counted as killed."""
     binary = directory / "test"
     flags = ["-A", "warnings"] if lenient else ["-D", "warnings"]
     compile_ = subprocess.run(
-        ["rustc", "+1.95.0", "--edition", "2024", "--test", *flags,
+        ["rustc", "+1.95.0", "--edition", "2024", "--test", *flags, *selection,
          "-C", "debuginfo=0", str(directory / "service_control_tests.rs"), "-o", str(binary)],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
     if compile_.returncode:
@@ -187,6 +189,8 @@ def stage(directory: Path) -> None:
     (directory / "tests/fixtures").mkdir(parents=True)
     for name, source in SOURCES.items():
         shutil.copyfile(source, directory / "user/src" / name)
+    (directory / "abi/src").mkdir(parents=True)
+    shutil.copyfile(ROOT / "abi/src/restart_budget.rs", directory / "abi/src/restart_budget.rs")
     for fixture in FIXTURES:
         shutil.copyfile(fixture, directory / "tests/fixtures" / fixture.name)
 
@@ -209,6 +213,15 @@ def main() -> None:
     if status:
         sys.exit(f"service control host tests failed (status {status})")
     print("SERVICE CONTROL HOST TESTS OK")
+    # The same controller as a no-SSH image's init builds it: the worker is
+    # `served` in every line it writes (user/src/service_control.rs).
+    neutral = work / "no-ssh"
+    stage(neutral)
+    stage_, status = build_and_run(neutral / "user/src", work / "no-ssh.log", selection=("--cfg", 'feature="no-ssh"'))
+    print((work / "no-ssh.log").read_text(), end="")
+    if status:
+        sys.exit(f"service control host tests failed in the no-ssh selection (status {status})")
+    print("SERVICE CONTROL NO-SSH HOST TESTS OK")
     if not args.mutants:
         return
     survivors = []

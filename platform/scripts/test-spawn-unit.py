@@ -77,7 +77,7 @@ MUTANTS = (
     ("inherit-unexplained", "    if (r->crash_unsupported)\n        return", "    if (0)\n        return",
      "crash-inherit-unsupported"),
     ("argv-hole-accepted", "        if (!argv[i])\n            return EINVAL;\n", "", "argv-hole"),
-    # larry 2215: the runtime names the child itself.
+    # test host 2215: the runtime names the child itself.
     ("argv0-unchecked", "        strcmp(q->argv[0], q->path) ||\n", "", "argv0-differs"),
     ("whole-argv", "    const char *const *arg = q->argv + 1;\n    size_t argc = q->argc - 1;",
      "    const char *const *arg = q->argv;\n    size_t argc = q->argc;", "argv0-is-path"),
@@ -97,13 +97,32 @@ MUTANTS = (
     ("linux-codes-raw", "absd_errno_from_native((long)native)", "(int)-native", "translate"),
 )
 PATH_SCENARIOS = ("search-order", "search-empty-element", "search-relative-element", "search-unset",
-                  "search-slash", "search-missing", "search-too-long", "fits-argc", "fits-envc",
+                  "search-slash", "search-missing", "search-too-long",
+                  "resolve-dash", "resolve-header-limit", "resolve-absd-sh", "resolve-flags",
+                  "resolve-trim", "resolve-nonregular", "resolve-open-failure", "fits-argc", "fits-envc",
                   "fits-env-entry", "fits-bytes", "fits-invalid", "check-name", "check-env", "reason")
 PATH_MUTANTS = (
-    ("directory-accepted", "S_ISREG(st.st_mode)", "1", "search-order"),
+    ("directory-accepted", "&& S_ISREG(st.st_mode))\n                return 0;",
+     ")\n                return 0;", "search-order"),
     ("empty-element-skipped", "const char *dir = len ? p : \".\";", "const char *dir = p;", "search-empty-element"),
     ("unset-is-cwd", "        path = \"/bin\";", "        path = \"\";", "search-unset"),
     ("too-long-stops", "            too_long = 1;", "            return ENAMETOOLONG;", "search-too-long"),
+    ("script-dash-unprotected", "if (path[0] == '-')", "if (0)", "resolve-dash"),
+    ("script-header-limit-shrunk", "char header[128];", "char header[127];", "resolve-header-limit"),
+    ("script-header-limit-grown", "char header[128];", "char header[129];", "resolve-header-limit"),
+    ("script-header-limit-ignored", "if (length == (ssize_t)sizeof(header))", "if (0)", "resolve-header-limit"),
+    ("script-absd-sh-unsupported", 'sizeof("/bin/absd-sh")', 'sizeof("/bin/sh")', "resolve-absd-sh"),
+    ("script-flags-accepted",
+     'interpreter == sizeof("/bin/sh") - 1 && !memcmp(start, "/bin/sh", interpreter)',
+     'interpreter >= sizeof("/bin/sh") - 1 && !memcmp(start, "/bin/sh", sizeof("/bin/sh") - 1)',
+     "resolve-flags"),
+    ("script-leading-tab-untrimmed", " || *start == '\\t'", "", "resolve-trim"),
+    ("script-trailing-space-untrimmed", "end[-1] == ' ' || ", "", "resolve-trim"),
+    ("script-trailing-cr-untrimmed", " || end[-1] == '\\r'", "", "resolve-trim"),
+    ("script-nonregular-refused", "|| !S_ISREG(st.st_mode))\n        return 0;",
+     "|| !S_ISREG(st.st_mode))\n        return EINVAL;", "resolve-nonregular"),
+    ("script-open-failure-refused", "if (fd < 0)\n        return 0;",
+     "if (fd < 0)\n        return EINVAL;", "resolve-open-failure"),
 )
 # The request check and reason text, in absd_spawn.c (every variant).
 BOUNDS_MUTANTS = (

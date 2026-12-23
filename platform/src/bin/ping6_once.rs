@@ -1,9 +1,6 @@
 #![feature(restricted_std)]
 //! One fixed diagnostic via the parent's pipe. No NIC or spawn authority.
-use absd_net::ipv6::{
-    dad,
-    echo::{self, KernelPipe},
-};
+use absd_netstack::echo6::{self as echo, KernelPipe};
 fn budget(until: u64, last: &mut u64) -> Result<u64, String> {
     let now = absd_runtime::boot_millis();
     if now < *last || now >= until {
@@ -24,7 +21,7 @@ fn run() -> Result<(), String> {
         .parse()
         .map_err(|_| "stop invalid")?;
     let until = start
-        .checked_add(dad::TOTAL_MS)
+        .checked_add(echo::TOTAL_MS)
         .filter(|n| *n <= i64::MAX as u64)
         .ok_or("deadline overflow")?;
     if stop <= start || stop > until {

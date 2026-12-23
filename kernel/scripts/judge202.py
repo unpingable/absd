@@ -3,7 +3,7 @@
 
 Usage: python3 -I judge202.py CASE_DIR
 
-CASE_DIR layout (written by case202.py on servo; fixtures by test_judge202.py):
+CASE_DIR layout (written by case202.py on a test host; fixtures by test_judge202.py):
   run.json              trigger ("button"|"ssh"), nonce, qemu statuses,
                         host keys, SSH canary reads, trigger reply
   boot1.serial          raw COM1 file of the triggered boot

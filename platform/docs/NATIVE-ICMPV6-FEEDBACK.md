@@ -1,5 +1,15 @@
 # Complete-packet IPv6 UDP diagnostic observations
 
+The current `native-ipv6-feedback-probe` uses the native stack. Address
+validation runs inside the original eight-second budget. The owner grants
+the channel only after the address becomes preferred and checks for remaining
+grants, UDP endpoints, live TCP connections and listeners after revocation.
+The success line identifies the engine with `engine=absd-netstack`. The pinned matrix and the record
+below apply to the original source pair. A new wire observation is needed
+for the native implementation.
+
+## Historical reference implementation
+
 Source attempt `b74bdc11-c767-4dae-8fa7-e1b56561fb5a` starts from composed
 IPv6/DHCP `aa83b82a924ca0702bc4d854b490c7360e6531ec`, tree
 `06d9ab4a77aa7fc431ef706b447951052107dda1`. The registry seals the final source

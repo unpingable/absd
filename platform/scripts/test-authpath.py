@@ -13,7 +13,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-ENV = {**{k: v for k, v in os.environ.items() if k != "RUSTFLAGS"}, "RUSTC_BOOTSTRAP": "1"}
+ENV = {**{k: v for k, v in os.environ.items() if k not in ("RUSTFLAGS", "CARGO_TARGET_DIR")}, "RUSTC_BOOTSTRAP": "1"}
 READER = "runtime/src/authority_trace.rs"
 MODEL = "target/absd-utils-source/src/authpath.rs"
 MUTANTS = [
@@ -124,12 +124,11 @@ def mutants():
         shutil.copy(staged / "Cargo.toml", tree / "target/absd-utils-source/Cargo.toml")
         (tree / "tests/Cargo.toml").write_text(MANIFEST)
         (tree / "tests/lib.rs").write_text("")
-        target = Path(work) / "target"
+        def run(name):
+            with tempfile.TemporaryDirectory(prefix=f"target-{name}-", dir=work) as target:
+                return cargo(tree / "tests/Cargo.toml", target, capture_output=True, text=True, timeout=1200)
 
-        def run():
-            return cargo(tree / "tests/Cargo.toml", target, capture_output=True, text=True, timeout=1200)
-
-        control = run()
+        control = run("production")
         if control.returncode != 0 or "test result: ok." not in control.stdout:
             print(control.stdout[-2000:] + control.stderr[-2000:], file=sys.stderr)
             print("AUTHPATH READER MUTANTS FAILED: the unchanged copy does not pass")
@@ -140,7 +139,7 @@ def mutants():
             assert text.count(old) == 1, (name, text.count(old))
             source.write_text(text.replace(old, new))
             try:
-                result = run()
+                result = run(name)
             finally:
                 source.write_text(text)
             ran = "test result: FAILED" in result.stdout

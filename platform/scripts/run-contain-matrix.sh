@@ -68,12 +68,19 @@ fi
 # sshd with the qualification controls (ssh workspace, own target directory),
 # with the same source-path remap as build-ssh.sh.
 absd_rust_remap
-(cd "$root/ssh" && env -u CARGO_ENCODED_RUSTFLAGS -u RUSTFLAGS -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER \
+# The ABSD worker is built in served/ with its SSH frontend, as
+# build-ssh.sh builds the stock one (ssh/'s own `sshd` binary is the Linux
+# reference and refuses to build for ABSD).
+"$root/scripts/stage-served.sh"
+(cd "$root/served" && env -u CARGO_ENCODED_RUSTFLAGS -u RUSTFLAGS -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER \
     ABSD_REAL_RUSTC=$toolchain/bin/rustc ABSD_STAGED_SYSROOT=$sysroot RUSTC=$root/scripts/rustc-staged.sh \
     RUSTC_BOOTSTRAP=1 RUST_TARGET_PATH=$root/targets ABSD_PROGRAM_ARGS="--qualification-controls" \
     cargo +1.95.0 --config "$ABSD_RUST_REMAP" build -Z build-std=core,alloc,std,panic_abort --target x86_64-unknown-absd --release \
-    --offline --locked --target-dir "$out/target-ssh" --bin sshd)
-cp "$out/target-ssh/x86_64-unknown-absd/release/sshd" "$out/sshd-controls.elf"
+    --offline --locked --target-dir "$out/target-ssh" \
+    --no-default-features --features "native-netstack ssh dhcpv4" --bin absd-served)
+python3 -B -I "$root/scripts/check-native-netstack-elf.py" --write-controls "$root" "${out##*/}"
+python3 -B -I "$root/scripts/check-native-netstack-elf.py" --boot "$out/sshd-controls.elf"
+python3 -B -I "$root/scripts/check-ssh-worker.py" "$out/sshd-controls.elf"
 
 kernel=${ABSD_KERNEL_RUN:-}
 if [ -z "$kernel" ]; then

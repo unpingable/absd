@@ -1,0 +1,116 @@
+.Dd December 21, 2026
+.Dt VERSIONS 1
+.Os ABSD
+.Sh NAME
+.Nm versions
+.Nd inspect and recover personal file versions
+.Sh SYNOPSIS
+.Nm
+.Op Cm status
+.Nm
+.Cm list
+.Op Ar file
+.Nm
+.Cm save
+.Ar name file ...
+.Nm
+.Cm show | preview | restore | repair
+.Ar number file
+.Nm
+.Cm enable | disable
+.Ar directory
+.Nm
+.Cm reclaim
+.Nm
+.Cm limits
+.Ar count bytes
+.Nm
+.Cm purge
+.Ar file
+.Nm
+.Cm drop
+.Ar name
+.Sh DESCRIPTION
+New installations keep bounded history under
+.Pa /home/operator/Documents .
+Use
+.Cm status
+to see the actual settings.
+Upgraded installations without history require explicit enrollment.
+Use the operator's full writable home.
+.Pp
+Before truncation, removal, replacement or the first content change
+through an open handle, the file server saves nonempty previous contents.
+Closing and opening a file again starts another editing interval.
+Saving unchanged contents of the same object can reuse an older copy.
+A saved copy records bytes at a pathname, not continuity of a document.
+A failed edit can also leave a copy.
+.Pp
+Use
+.Cm save
+to pin several files together under a unique name of up to 32 ASCII
+letters, digits, underscores or hyphens.
+.Cm list
+shows version numbers.
+.Cm show
+reads at most 33554432 saved bytes in bounded chunks, verifies their complete
+saved SHA-256, then writes them to standard output. It withholds output if
+the saved object is damaged or changes during the read. The temporary spool
+uses private per-session scratch, is unlinked on ordinary completion, and is
+removed with any remaining session scratch at session teardown.
+.Cm preview
+compares the current file to a version without changing it.
+.Cm restore
+asks for confirmation and replaces only the selected file.
+Recheck the preview if the file or history has changed.
+Restore retains intervening contents and needs room for them.
+It does not restore permissions, credentials or running processes.
+.Pp
+.Cm enable
+and
+.Cm disable
+change automatic capture for a directory.
+Disabling leaves previous versions available.
+New installations allow 64 entries and 8388608 bytes including metadata.
+Upgrades retain the existing budget.
+Set limits between 1 and 64 entries and 1024 and 33554432 bytes.
+The index itself is bounded to 262144 bytes.
+Increasing the budget beyond 262144 enables a newer history format.
+Older systems cannot read it and may refuse edits in your home directory.
+Keep the original limits if you need to return to such a system.
+Old automatic entries expire first.
+Named entries stay until removed.
+If a version cannot fit or the disk fills, a protected change can fail.
+Leave free space for the replacement copy.
+Use
+.Cm reclaim
+to free interrupted copies and data no longer referenced by saved versions.
+If a saved payload is damaged or missing, use
+.Cm repair
+with the version number and original path.
+Only a current file with matching length and SHA-256 can supply the bytes.
+This repairs all references to the same saved content.
+It leaves the current file alone and requires an intact history index.
+.Pp
+Ordinary removal leaves history.
+.Cm purge
+removes all accessible history for one path including named entries.
+.Cm drop
+removes all remaining entries of one named point.
+Neither guarantees forensic erasure.
+.Sh EXAMPLES
+.Bd -literal -offset indent
+versions save draft Documents/a Documents/b
+versions list Documents/a
+versions preview 1 Documents/a
+versions restore 1 Documents/a
+versions enable projects
+.Ed
+.Sh CAVEATS
+Use personal data directories only.
+Hidden paths and conventional key and cache names are excluded.
+Arbitrarily named secrets cannot be detected from their contents.
+Keep them outside enrolled directories.
+.Sh SEE ALSO
+.Xr cp 1 ,
+.Xr rm 1

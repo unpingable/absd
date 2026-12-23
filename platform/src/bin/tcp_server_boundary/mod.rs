@@ -1,5 +1,6 @@
 //! Private native fixture prelude. No Interface poll, new protocol or net API.
 use super::*;
+use absd_net::stream::{Service as _, server::Service as _};
 use absd_net::datagram::channel::Pipe;
 use absd_net::stream::{self as s, server as v};
 
@@ -15,8 +16,8 @@ fn grant(port: u16) -> v::Grant {
     }
 }
 
-fn zero_effect(stack: &Stack<NicLink>, sockets: usize) -> Result<(), String> {
-    if stack.socket_count() != sockets || stack.stats().tx_frames != 0 {
+fn zero_effect(stack: &Stack<NicLink>, expected: usize) -> Result<(), String> {
+    if sockets(stack) != expected || stack.stats().tx_frames != 0 {
         return Err("negative socket/TX effect".into());
     }
     Ok(())
@@ -225,7 +226,7 @@ fn negative_child(stack: &mut Stack<NicLink>, whole_end: u64) -> Result<(), Stri
         let live = channel.poll(stack, &mut pipe);
         let after = clock(&mut last, frame_end)?;
         if !live {
-            if pipe.eof_ms.is_none() || channel.live() || stack.socket_count() != 0 {
+            if pipe.eof_ms.is_none() || channel.live() || sockets(stack) != 0 {
                 return Err("negative retirement not true EOF with zero sockets".into());
             }
             break after;

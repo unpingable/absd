@@ -12,7 +12,8 @@
 # BLOCK_DEVICE=ahci, which select it with `ahci-write=absd`), or
 # `laptop`: the same namespace on scripts/laptop-boot.py's `thinkpad`
 # machine (q35, OVMF, USB boot, no serial port), where SERIAL_LOG receives
-# the console transcript read back from the screen and the status is the
+# the console transcript read back from the screen. Build that ISO with
+# console-diag in DURABLE_OPTIONS. The status is the
 # one debug-exit would have produced. Extra QEMU words are passed through.
 #
 # Exit statuses (QEMU's debug-exit encoding, 4 * code + 3): 3 is an orderly

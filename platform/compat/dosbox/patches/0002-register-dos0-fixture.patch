@@ -1,0 +1,26 @@
+--- a/src/shell/shell.cpp
++++ b/src/shell/shell.cpp
+@@ -27,6 +27,9 @@
+ #include "shell.h"
+ #include "callback.h"
+ #include "support.h"
++#ifdef ABSD_DOS0_FIXTURE
++#include "dos0_com.h"
++#endif
+ 
+ 
+ Bitu call_shellstop;
+@@ -100,6 +103,13 @@
+ 		sprintf((autoexec_data+auto_len),"%s\r\n",(*it).c_str());
+ 	}
+ 	if(first_shell) VFILE_Register("AUTOEXEC.BAT",(Bit8u *)autoexec_data,(Bit32u)strlen(autoexec_data));
++#ifdef ABSD_DOS0_FIXTURE
++	static bool registered;
++	if (!registered) {
++		VFILE_Register("DOS0.COM",const_cast<Bit8u *>(dos0_com),sizeof(dos0_com));
++		registered = true;
++	}
++#endif
+ }
+ 
+ AutoexecObject::~AutoexecObject(){

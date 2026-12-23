@@ -47,7 +47,7 @@ Rust formatter must reproduce its bytes, and the Python standard JSON reader
 consumes those same bytes. It is an unpublished host protocol vector, not a
 native consumer result.
 
-Run the reader on crow against the exact closed producer's raw COM1 capture:
+Run the reader on development-host against the exact closed producer's raw COM1 capture:
 
 ```sh
 python3 -I scripts/check-region-observer.py SERIAL \

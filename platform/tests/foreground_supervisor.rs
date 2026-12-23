@@ -39,6 +39,10 @@ struct World {
     writes: Vec<(u64, usize, u64)>,
     partial: bool,
     now: u64,
+    display: bool,
+    drawn: bool,
+    raw: bool,
+    redrawn: bool,
 }
 static WORLD: Mutex<World> = Mutex::new(World {
     next: 100,
@@ -48,6 +52,10 @@ static WORLD: Mutex<World> = Mutex::new(World {
     writes: Vec::new(),
     partial: false,
     now: 0,
+    display: false,
+    drawn: false,
+    raw: false,
+    redrawn: false,
 });
 impl World {
     fn pipe(&mut self, capacity: usize) -> (u64, u64) {
@@ -91,7 +99,34 @@ impl World {
         ])
     }
 }
+pub mod process {
+    pub fn account_mode() -> Result<bool, i64> {
+        Ok(false)
+    }
+}
+pub mod child_endpoints {
+    // This fixture exercises legacy pipes, so it never creates accounted endpoints.
+    pub enum Ticket<const N: usize> {}
+
+    impl<const N: usize> Ticket<N> {
+        pub fn finish(self) -> Result<Parents<N>, i64> {
+            match self {}
+        }
+    }
+
+    pub enum Parents<const N: usize> {}
+
+    impl<const N: usize> Parents<N> {
+        pub fn into_pairs(self) -> ([(u64, u64); N], usize) {
+            match self {}
+        }
+    }
+}
 pub mod foreground {
+    pub fn arm_next_child() -> Result<super::child_endpoints::Ticket<1>, i64> {
+        unreachable!("accounted endpoints are outside this fixture")
+    }
+
     pub fn give_next_child() -> Result<(u64, u64), i64> {
         let mut world = super::WORLD.lock().unwrap();
         let (er, ew) = world.pipe(1024);
@@ -100,6 +135,36 @@ pub mod foreground {
         Ok((ew, rr))
     }
 }
+mod graphics {
+    pub struct Reservation;
+    impl Reservation {
+        pub fn revoke(self) -> Result<(), i64> { Ok(()) }
+        pub fn revoke_with_input(self, events: u64) -> Result<(), i64> {
+            self.revoke()?;
+            super::close(events)
+        }
+        pub fn activate(&self, child: u64) -> Result<(), i64> {
+            assert!(child > 0);
+            let mut world = super::WORLD.lock().unwrap();
+            assert!(world.raw);
+            world.display = true;
+            Ok(())
+        }
+    }
+    impl Drop for Reservation {
+        fn drop(&mut self) {
+            super::WORLD.lock().unwrap().display = false;
+        }
+    }
+}
+
+fn draw() -> Result<(), i64> {
+    let mut world = WORLD.lock().unwrap();
+    if !world.display { return Err(-116); }
+    world.drawn = true;
+    Ok(())
+}
+
 pub mod fsd {
     pub fn pipe_info(handle: u64) -> Result<[u64; 4], i64> {
         super::WORLD.lock().unwrap().info(handle)
@@ -163,6 +228,8 @@ pub fn standard_stream_handles() -> (u64, u64) {
 
 struct Child(std::process::Child);
 impl Child {
+    fn id(&self) -> u32 { self.0.id() }
+
     fn live() -> Self {
         Self(
             Command::new("/bin/cat")
@@ -203,8 +270,19 @@ struct Control {
     refuse_prepare: Option<Refusal>,
     refuse_commit: Option<Refusal>,
     wrong_reply: Option<Kind>,
+    graphical: bool,
 }
 impl Control {
+    // Only a terminal mode change can meet keys before its reply, and no
+    // case here requests one, so this facade never has a key to deliver.
+    fn ask_foreground_with_keys(
+        &mut self,
+        request: &Frame,
+        _: impl FnMut(Frame) -> io::Result<()>,
+    ) -> io::Result<Frame> {
+        self.ask_foreground(request)
+    }
+
     fn ask_foreground(&mut self, request: &Frame) -> io::Result<Frame> {
         // Validate the actual supervisor-produced message using its real
         // encoder/decoder; this facade models only the owner response.
@@ -221,6 +299,19 @@ impl Control {
         }
         assert_eq!(decoded, Some(*request));
         self.asked.push(*request);
+        if request.kind == Kind::PrepareGraphics {
+            self.graphical = true;
+        } else if self.graphical && request.kind == Kind::Commit {
+            WORLD.lock().unwrap().raw = true;
+        } else if self.graphical && request.kind == Kind::Retire {
+            let mut world = WORLD.lock().unwrap();
+            if world.display {
+                return Err(io::Error::other("producer restored while the child still had presentation"));
+            }
+            world.raw = false;
+            world.redrawn = true;
+            self.graphical = false;
+        }
         let refusal = if request.kind == Kind::Prepare {
             self.refuse_prepare.take()
         } else if request.kind == Kind::Commit {
@@ -233,7 +324,7 @@ impl Control {
                 Kind::Refused
             } else {
                 match request.kind {
-                    Kind::Prepare => Kind::Prepared,
+                    Kind::Prepare | Kind::PrepareGraphics => Kind::Prepared,
                     Kind::Commit => Kind::Ready,
                     Kind::Retire => Kind::Restored,
                     _ => panic!("unexpected request"),
@@ -821,4 +912,41 @@ fn strict_protocol_failure_keeps_all_children_for_the_batch_intent_barrier() {
                 "foreground poll must defer kill/reap to the batch owner");
     }
     // The existing owning Child wrapper kills/reaps these local cats on Drop.
+}
+
+
+#[test]
+fn killed_graphical_child_with_a_held_key_loses_both_paths_before_redraw() {
+    reset();
+    let (mut endpoint, peer) = arm(8, TERMINAL);
+    endpoint.graphics = Some(graphics::Reservation);
+    drain(peer);
+    let mut leases = Counter::new();
+    let mut requests = Counter::new();
+    let mut control = Control::default();
+    let mut children = vec![Some(Child::live())];
+    let mut outcomes = ran(1);
+    let mut pipeline = Pipeline::new(
+        vec![Some(endpoint)], vec![TERMINAL_ROUTE], vec![TERMINAL], &mut leases, &mut requests,
+    );
+    assert_eq!(draw(), Err(-116));
+    send(peer, 8, Kind::AcquireGraphics, 0, 1, &[]);
+    pipeline.poll(&mut control, &mut children, &mut outcomes).unwrap();
+    let ready = drain(peer)[0];
+    assert_eq!(ready.kind, Kind::Ready);
+    assert_eq!(draw(), Ok(()));
+    let press = Frame::new(Kind::RawKey, 8, ready.lease, control.asked[1].request_id, &[1, 26, 0, 0]).unwrap();
+    pipeline.event(press, &mut control).unwrap();
+    pipeline.poll(&mut control, &mut children, &mut outcomes).unwrap();
+    assert_eq!(drain(peer)[0].payload(), &[1, 26, 0, 0]);
+
+    let child = children[0].as_mut().unwrap();
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+    pipeline.child_ended(0, &mut control).unwrap();
+    assert_eq!(draw(), Err(-116));
+    pipeline.event(press, &mut control).unwrap();
+    assert!(drain(peer).is_empty());
+    let world = WORLD.lock().unwrap();
+    assert!(world.drawn && !world.raw && world.redrawn);
 }

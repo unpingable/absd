@@ -440,9 +440,14 @@ class AbsdTry(unittest.TestCase):
 
     def test_create_and_boot_with_long_multibyte_tmpdir(self):
         # The endpoint fits by character count but exceeds the Linux byte limit.
-        excess = 124 - len(os.fsencode(self.work)) - len(b"//absd-try-xxxxxxxx/console.sock")
-        suffix = "é" * (excess // 2) + "x" * (excess % 2)
-        temporary = self.work / suffix
+        # Use a sibling of the test workspace to leave room for the multibyte
+        # component when the receipt producer has a long scratch path.
+        socket_root = tempfile.TemporaryDirectory(prefix="", dir=self.work.parent)
+        self.addCleanup(socket_root.cleanup)
+        parent = pathlib.Path(socket_root.name)
+        excess = 124 - len(os.fsencode(parent)) - len(b"//absd-try-xxxxxxxx/console.sock")
+        suffix = "界" * (excess // 3) + "x" * (excess % 3)
+        temporary = parent / suffix
         temporary.mkdir()
         old_endpoint = temporary / "absd-try-xxxxxxxx" / "console.sock"
         self.assertLessEqual(len(str(old_endpoint)), 107)

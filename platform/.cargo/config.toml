@@ -7,7 +7,10 @@ target = "x86_64-unknown-absd"
 
 [target.x86_64-unknown-absd]
 rustflags = [
+  # Normalize relative panic locations for shared terminal sources to
+  # repository paths. Embedded /ssh/ denotes the credential namespace.
+  "--remap-path-prefix=src/bin/../../ssh/terminal/src/tty.rs=ssh/terminal/src/tty.rs",
+  "--remap-path-prefix=src/bin/../../ssh/terminal/src/paste.rs=ssh/terminal/src/paste.rs",
   "-C", "link-arg=-Tuser-linker.ld",
   "-C", "link-arg=--gc-sections",
-  "--cfg", "getrandom_backend=\"rdrand\"",
 ]

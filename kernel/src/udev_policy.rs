@@ -535,6 +535,7 @@ mod successor {
     pub struct BridgeSearch {
         target: Address,
         others: u32,
+        first_peer: Option<Address>,
         candidates: u32,
         found: Option<(Address, u32, u32)>,
     }
@@ -544,6 +545,7 @@ mod successor {
             Self {
                 target,
                 others: 0,
+                first_peer: None,
                 candidates: 0,
                 found: None,
             }
@@ -553,11 +555,17 @@ mod successor {
         pub fn visit(&mut self, at: Address, header: u32, buses: u32) {
             if at.0 == self.target.0 && at != self.target {
                 self.others += 1;
+                self.first_peer.get_or_insert(at);
             }
             if (header >> 16) & 0x7f == 1 && (buses >> 8) & 0xff == u32::from(self.target.0) {
                 self.candidates += 1;
                 self.found.get_or_insert((at, header, buses));
             }
+        }
+
+        /// Diagnostic evidence from the same census, never reset authority.
+        pub fn conflict(&self) -> (Option<Address>, Option<Address>) {
+            (self.found.map(|(at, _, _)| at), self.first_peer)
         }
 
         /// The one bridge whose reset reaches the target and nothing else.
@@ -913,7 +921,7 @@ mod tests {
         assert!(!admit_bar(u64::MAX - 0xfff, 0x1000), "wraps");
     }
 
-    /// The AX200's layout as gojira's `lspci -vvv` capture shows it (2026-11-28,
+    /// The AX200's layout as the build host's `lspci -vvv` capture shows it (2026-11-28,
     /// 0000:08:00.0): BAR 0 16 KiB, MSI-X Count=16, vector table BAR=0
     /// offset 0x2000 (16 * 16 bytes), PBA BAR=0 offset 0x3000 (8 bytes).
     const AX200_BAR0: u64 = 0x4000;
@@ -1321,7 +1329,7 @@ mod tests {
         in_order(
             body("fn stop("),
             &[
-                "if st.knob != policy::TestKnob::BusMasterStuck {\n        pci::disable_dma(function);\n    }\n    let bme = pci::bus_master(function);\n    if bme {\n        // Unproven for any successor (latched below), but never left on.\n        pci::disable_dma(function);\n    }",
+                "if st.knob != policy::TestKnob::BusMasterStuck {\n        crate::contain::fence(absd_kernel::stop_authority::Path::UdevStop, function, false);\n    }\n    let bme = pci::bus_master(function);\n    if bme {\n        // Unproven for any successor (latched below), but never left on.\n        crate::contain::fence(absd_kernel::stop_authority::Path::UdevStop, function, false);\n    }",
                 "msi_disable(function)",
                 "let msi = st.msi_cap != 0 && pci::read32(function, st.msi_cap) & (1 << 16) != 0;",
                 "OWNED.store(false",
@@ -1491,9 +1499,14 @@ mod tests {
             &[
                 "policy::BridgeSearch::new((function.bus, function.device, function.function));",
                 "pci::each(|candidate| {\n        search.visit(\n            (candidate.bus, candidate.device, candidate.function),\n            pci::read32(candidate, 0x0c),\n            pci::read32(candidate, 0x18),\n        );\n    });",
-                "let (bus, device, function) = search.finish()?;",
+                "let (bridge, peer) = search.conflict();",
+                "let (bus, device, function) = search.finish().inspect_err(|_| {",
+                "if let Some((b, d, f)) = bridge {",
+                "if let Some((b, d, f)) = peer {",
+                "})?;\n    Ok(pci::Function {",
             ],
         );
+        assert!(!body("fn parent_bridge(").contains("pci::write"));
         // Only the former owner's own address space ending clears it.
         in_order(
             body("pub fn address_space_gone("),
@@ -1631,8 +1644,14 @@ mod tests {
             ],
         );
         // Grantable in three places only: the boot state, the arm open
-        // accepts, and the gate above.
-        assert_eq!(udev.matches("Phase::Free").count(), 3);
+        // accepts, and the gate above. The read-only query skips that state.
+        let observation = body("pub(super) fn accounting_consumer(");
+        assert_eq!(observation.matches("Phase::Free").count(), 1);
+        assert!(observation.contains("Phase::Free => return None"));
+        assert_eq!(
+            udev.replace(observation, "").matches("Phase::Free").count(),
+            3
+        );
         // Evidence is set from read-backs in the quiesce only, and begins
         // each teardown with everything else unproven.
         assert_eq!(udev.matches("..Default::default()").count(), 1);
@@ -1861,7 +1880,7 @@ mod tests {
             status: 0,
             rings: [0; 4],
             cleared: [0; 4],
-            // As read on larry after the stop: no accept bit, no loopback.
+            // As read on a test host after the stop: no accept bit, no loopback.
             rxcfg: 0x4000_0e00,
             txcfg: 0x6710_0f00,
         };
@@ -1902,7 +1921,7 @@ mod tests {
 
     #[test]
     fn device_supplied_offsets_cannot_leave_config_space() {
-        // As on larry and on the RTL8822CE.
+        // As on a test host and on the RTL8822CE.
         assert_eq!(pcie_capability(0x70), 0x70);
         // The last place the whole capability fits, and the first it does not.
         assert_eq!(pcie_capability(PCIE_CAPABILITY_MAX), 0xc4);
@@ -1980,7 +1999,7 @@ mod tests {
             program(0x50, MASK),
             Some([Some((0x54, ADDRESS)), Some((0x58, 0xd1)), None, None])
         );
-        // 64-bit (larry's RTL8125B, control 0x0080 at 0x50): address low,
+        // 64-bit (test host's RTL8125B, control 0x0080 at 0x50): address low,
         // address high zero, data at +12. Never data at +8.
         assert_eq!(
             program(0x50, WIDE),
@@ -2030,7 +2049,7 @@ mod tests {
         const BRIDGE: u32 = 0x0001_0000;
         const ENDPOINT: u32 = 0;
         const TARGET: Address = (1, 0, 0);
-        // A q35 guest as on larry: host bridge, VGA, NIC, the root port at
+        // A q35 guest as on a test host: host bridge, VGA, NIC, the root port at
         // 00:03.0 with the target behind it, the LPC bridge and AHCI.
         let guest: [(Address, u32, u32); 6] = [
             ((0, 0, 0), ENDPOINT, 0),
@@ -2055,6 +2074,11 @@ mod tests {
         for other in [(1, 0, 1), (1, 1, 0), (1, 31, 7)] {
             let mut shared = guest.to_vec();
             shared.push((other, ENDPOINT, 0));
+            let mut observed = BridgeSearch::new(TARGET);
+            for &(at, header, buses) in &shared {
+                observed.visit(at, header, buses);
+            }
+            assert_eq!(observed.conflict(), (Some((0, 3, 0)), Some(other)));
             assert_eq!(
                 search(&shared),
                 Err(SuccessorRefusal::BridgeShared),

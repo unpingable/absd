@@ -4,19 +4,18 @@
 //! result for `RAX` or blocks the process with the state needed to finish
 //! the operation later.
 
-#[cfg(feature = "mwm-experiment")]
+#[cfg(any(target_arch = "x86_64", feature = "mwm-experiment"))]
 #[path = "syscalls/display.rs"]
 pub(crate) mod display;
 #[cfg(feature = "memory-object-experiment")]
 #[path = "syscalls/memory_object.rs"]
 pub(crate) mod memory_object;
-#[cfg(feature = "native-pcm-experiment")]
+#[cfg(target_arch = "x86_64")]
 #[path = "syscalls/pcm.rs"]
-mod pcm;
+pub(crate) mod pcm;
 #[cfg(feature = "udev-experiment")]
 #[path = "syscalls/udev.rs"]
 pub(crate) mod udev;
-use crate::block;
 use crate::sched::{
     Transfer, UserImage, activate_spawn, cells, deadline, deliver_outcome, discard_unpublished,
     enter_kernel_context_and_reap, now, pipes, spawn_image, spawn_many_copy, spawn_with, stats,
@@ -24,6 +23,7 @@ use crate::sched::{
 };
 use crate::serial;
 use crate::vm;
+use crate::{block, kernel_lock};
 use absd_kernel::arch::ExecutionState;
 use absd_kernel::authority_trace;
 use absd_kernel::handle::{
@@ -34,6 +34,8 @@ use absd_kernel::layout::{USER_HEAP_BASE, USER_HEAP_END};
 use absd_kernel::memory::PAGE_SIZE;
 use absd_kernel::object::{CellError, CellId, PipeId, PipeStatus};
 use absd_kernel::process::{MAX_PROCESSES, ProcessState, SpawnBinding, TransferWait, WaitKind};
+#[cfg(target_arch = "x86_64")]
+use absd_kernel::syscall::ERROR_BLOCK_WRITE_UNCERTAIN;
 use absd_kernel::syscall::{
     BLOCK_INFO_BYTES, BLOCK_MAX_READ_SECTORS, BLOCK_MAX_TRANSFER_SECTORS, BLOCK_SECTOR_BYTES,
     BLOCK_TRANSFER_BYTES, BOOT_ID_BYTES, BlockTransfer, ERROR_IO, MACHINE_RIGHT_RECOVER,
@@ -45,7 +47,7 @@ use absd_kernel::syscall::{
 };
 use absd_kernel::syscall::{
     CELL_RECORD_BYTES, ERROR_BAD_HANDLE, ERROR_FAULT, ERROR_INVALID, ERROR_NO_CHILD,
-    ERROR_NO_MEMORY, ERROR_NOT_IMPLEMENTED, ERROR_PIPE, ERROR_RIGHTS, ERROR_STALE,
+    ERROR_NO_MEMORY, ERROR_NOT_IMPLEMENTED, ERROR_PIPE, ERROR_RIGHTS, ERROR_STALE, ERROR_TIMEOUT,
     ERROR_TOO_MANY_HANDLES, MAX_MAP_PAGES, MAX_TRANSFER, OUTCOME_BYTES, SYS_CELL_CREATE,
     SYS_CELL_READ, SYS_CELL_TRANSITION, SYS_CELL_WAIT, SYS_CLOSE, SYS_DUPLICATE, SYS_EXIT,
     SYS_GETPID, SYS_MAP, SYS_PIPE_CREATE, SYS_PROTECT, SYS_READ, SYS_SLEEP, SYS_SPAWN, SYS_TIME,
@@ -79,7 +81,44 @@ mod platform;
 #[cfg(target_arch = "aarch64")]
 #[path = "arch/aarch64/syscall_platform.rs"]
 mod platform;
+#[path = "syscalls/status.rs"]
+pub(crate) mod status;
 pub(crate) use nic::wake_nic_receivers;
+
+/// Called only in the serialized BSP scheduler pass after timeout handling.
+/// Complete at most one observation per pass. A census may walk PCI, so
+/// rotate among ready callers rather than draining a burst in one pass.
+#[cfg(target_arch = "x86_64")]
+pub(crate) unsafe fn wake_nic_observer() {
+    crate::kernel_lock::assert_bsp_device_access();
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let start = NEXT.load(Ordering::Relaxed);
+    for offset in 0..MAX_PROCESSES {
+        let slot = (start + offset) % MAX_PROCESSES;
+        let task = &unsafe { table() }.entries[slot];
+        let WaitKind::NicObservation {
+            handle,
+            address,
+            query,
+        } = task.wait_kind
+        else {
+            continue;
+        };
+        if !task.can_wake() {
+            continue;
+        }
+        NEXT.store((slot + 1) % MAX_PROCESSES, Ordering::Relaxed);
+        // No table reference spans the direct read. Same authorization,
+        // range check, current owner sample and copy as for BSP callers.
+        let result = unsafe { observation::read(slot, handle, address, query) };
+        let task = &mut unsafe { table() }.entries[slot];
+        task.clear_wait();
+        task.task.context.set_result(result);
+        crate::sched::make_runnable(task);
+        break;
+    }
+}
 #[path = "syscalls/foreign.rs"]
 mod foreign;
 #[path = "syscalls/fsd_escrow.rs"]
@@ -115,6 +154,10 @@ pub extern "C" fn user_syscall_dispatch(frame: *mut u64) -> u64 {
     unsafe {
         let number = crate::arch_runtime::syscall_number(frame);
         crate::smp_measure::syscall(number);
+        // USB discovery can drop the lock. Hold no table references and
+        // check for a newly requested stop after the device continuation.
+        #[cfg(target_arch = "x86_64")]
+        crate::xhci::service_installed_keyboards();
         // Take what the arms need up front so no table borrow is held across
         // the calls below, each of which re-derives its own.
         let (current, pid, root, program, personality) = {
@@ -141,6 +184,7 @@ pub extern "C" fn user_syscall_dispatch(frame: *mut u64) -> u64 {
         #[cfg(feature = "test-init")]
         crate::sched::kernel_stack_overflow_fixture(current);
         let [arg0, arg1, arg2] = crate::arch_runtime::frame_arguments(frame);
+        let console_deadline = table().entries[current].console_write_deadline.take();
         // The one legacy-spawn enforcement point: every process-creating
         // number (fsd_enrollment::SPAWN_ENTRIES) passes here before routing.
         let gated = fsd_escrow::spawn_gate(current, number).err();
@@ -209,7 +253,8 @@ pub extern "C" fn user_syscall_dispatch(frame: *mut u64) -> u64 {
                 0x7fb0 => civil_info(current, arg0, arg1, arg2),
                 0x7fb1 => civil_update(current, arg0, arg1, arg2),
                 0x7fb2 => civil_mint(current, arg0, arg1, arg2),
-                0x7fc0 => syscall_log_read(current, arg0, arg1, arg2),
+                0x7fc0 => syscall_log_read(current, arg0, arg1, arg2, false),
+                0x7fca => syscall_log_read(current, arg0, arg1, arg2, true),
                 0x7fc2 => syscall_service_append(current, arg0, arg1, arg2),
                 0x7fc3 => syscall_diagnostics_mint(current, arg0, arg1, arg2),
                 absd_kernel::console_presentation::SYS_PRESENTATION => {
@@ -241,10 +286,20 @@ pub extern "C" fn user_syscall_dispatch(frame: *mut u64) -> u64 {
                         WaitOutcome::Retry => unreachable!("only a console write is retried"),
                     }
                 }
+                #[cfg(any(target_arch = "x86_64", feature = "mwm-experiment"))]
+                0x7fd1 | 0x7fd2 | 0x7fd5 | 0x7fd6 | absd_kernel::syscall::SYS_CONSOLE_CELL_SIZE => {
+                    display::call(current, number, arg0, arg1, arg2)
+                }
                 #[cfg(feature = "mwm-experiment")]
-                0x7fd0..=0x7fd4 | 0x7fdf => display::call(current, number, arg0, arg1, arg2),
-                #[cfg(feature = "native-pcm-experiment")]
-                0x7fe0..=0x7fe3 => pcm::call(current, number, arg0, arg1, arg2),
+                0x7fd0 | 0x7fd3 | 0x7fd4 | 0x7fdf => {
+                    display::call(current, number, arg0, arg1, arg2)
+                }
+                #[cfg(target_arch = "x86_64")]
+                absd_kernel::syscall::SYS_PCM_SUBMIT | absd_kernel::syscall::SYS_PCM_READY => {
+                    pcm::call(current, number, arg0, arg1, arg2)
+                }
+                #[cfg(all(target_arch = "x86_64", feature = "native-pcm-experiment"))]
+                0x7fe0 | 0x7fe3 => pcm::call(current, number, arg0, arg1, arg2),
                 #[cfg(feature = "udev-experiment")]
                 0x7fe4..=0x7fe7 => udev::call(current, number, arg0, arg1, arg2),
                 #[cfg(feature = "memory-object-experiment")]
@@ -317,7 +372,7 @@ pub extern "C" fn user_syscall_dispatch(frame: *mut u64) -> u64 {
                 0x7ff4 => {
                     syscall_spawn_image_inner(current, arg0, arg1, 0, Some(arg2 as usize), true)
                 }
-                SYS_WRITE => match syscall_write(current, arg0, arg1, arg2, 0) {
+                SYS_WRITE => match syscall_write(current, arg0, arg1, arg2, 0, console_deadline) {
                     WaitOutcome::Done(result) => result,
                     WaitOutcome::Blocked => {
                         crate::arch_runtime::set_frame_result(frame, 0);
@@ -325,6 +380,24 @@ pub extern "C" fn user_syscall_dispatch(frame: *mut u64) -> u64 {
                     }
                     WaitOutcome::Retry => console_write_retry(frame, current),
                 },
+                absd_abi::syscall::SYS_CONSOLE_DIAGNOSTIC => {
+                    let process = &table().entries[current];
+                    if !absd_kernel::kernel_log::root_init_role(
+                        process.pid,
+                        process.parent,
+                        process.program,
+                    ) {
+                        ERROR_RIGHTS
+                    } else if let Err(error) = process.handles.console(arg0, RIGHT_WRITE) {
+                        handle_error(error)
+                    } else {
+                        match console_write(current, arg1, arg2, u64::MAX, None, true) {
+                            WaitOutcome::Done(result) => result,
+                            WaitOutcome::Retry => console_write_retry(frame, current),
+                            WaitOutcome::Blocked => unreachable!("console writes retry"),
+                        }
+                    }
+                }
                 SYS_YIELD => {
                     crate::arch_runtime::set_frame_result(frame, 0);
                     switch_from_frame(frame, false);
@@ -417,7 +490,39 @@ pub extern "C" fn user_syscall_dispatch(frame: *mut u64) -> u64 {
                 SYS_MACHINE_STOP => syscall_machine_stop(current, pid, arg0, arg1),
                 SYS_MACHINE_RESTART => syscall_machine_restart(current, pid, arg0),
                 SYS_MACHINE_RECOVER => syscall_machine_recover(current, pid, arg0),
-                0x7fc1 => observation::read(current, arg0, arg1, arg2),
+                0x7fc1 => {
+                    let result = observation::read(current, arg0, arg1, arg2);
+                    #[cfg(target_arch = "x86_64")]
+                    if result == absd_kernel::syscall::ERROR_NOT_IMPLEMENTED
+                        && !crate::cpu::is_bootstrap_processor()
+                        && observation::device_query(arg2)
+                    {
+                        // The direct path checked Diagnostics before declining
+                        // AP device access. Keep the request in this task, not
+                        // a detached queue that can outlive cancellation.
+                        let waiter = &mut table().entries[current];
+                        waiter.wait_kind = WaitKind::NicObservation {
+                            handle: arg0,
+                            address: arg1,
+                            query: arg2,
+                        };
+                        waiter.wake_at = deadline(1000);
+                        waiter.state = ProcessState::Waiting;
+                        crate::arch_runtime::set_frame_result(frame, 0);
+                        switch_from_frame(frame, false);
+                    }
+                    result
+                }
+                absd_abi::status::SYS_ACCOUNTING => {
+                    status::read_accounting(current, arg0, arg1, arg2)
+                }
+                absd_abi::status::SYS_ACCOUNTING_V2 => {
+                    status::read_accounting_v2(current, arg0, arg1, arg2)
+                }
+                absd_abi::status::SYS_INIT_STATUS => status::read_init(current, arg0, arg1, arg2),
+                absd_abi::status::SYS_PUBLISH_INIT_STATUS => {
+                    status::publish_init(current, arg0, arg1, arg2)
+                }
                 SYS_BOOT_ID => syscall_boot_id(current, arg0),
                 SYS_WALL_CLOCK => rtc_wall_clock(),
                 SYS_FRAME_STATS => syscall_frame_stats(current, arg0),
@@ -444,7 +549,8 @@ pub extern "C" fn user_syscall_dispatch(frame: *mut u64) -> u64 {
                     }
                     WaitOutcome::Retry => unreachable!("only a console write is retried"),
                 },
-                SYS_TRANSFER => match syscall_transfer(current, arg0, arg1, arg2) {
+                SYS_TRANSFER => match syscall_transfer(current, arg0, arg1, arg2, console_deadline)
+                {
                     WaitOutcome::Done(result) => result,
                     WaitOutcome::Blocked => {
                         crate::arch_runtime::set_frame_result(frame, 0);
@@ -714,6 +820,58 @@ unsafe fn frame_admission_allowed(current: usize) -> bool {
     let p = &unsafe { table() }.entries[current];
     unsafe { (*core::ptr::addr_of!(FRAME_BOOTSTRAP)).allowed(p.pid, p.may_admit_frames) }
 }
+/// Bootstrap admission, or an outstanding exact replacement grant for a
+/// settled, reaped served transport: whether a reserved-spawn request may be
+/// read at all.
+#[cfg(feature = "frame-admission-v0")]
+unsafe fn frame_spawn_request_allowed(current: usize) -> bool {
+    let p = &unsafe { table() }.entries[current];
+    unsafe { (*core::ptr::addr_of!(FRAME_BOOTSTRAP)).may_request(p.pid, p.may_admit_frames) }
+}
+/// Whether this exact reserved spawn is admitted (`program` without flags).
+#[cfg(feature = "frame-admission-v0")]
+unsafe fn frame_spawn_allowed(current: usize, program: u64, frames: u64) -> bool {
+    let p = &unsafe { table() }.entries[current];
+    unsafe {
+        (*core::ptr::addr_of!(FRAME_BOOTSTRAP)).spawn_allowed(
+            p.pid,
+            p.may_admit_frames,
+            program,
+            frames,
+        )
+    }
+}
+/// The publication gate for `child`, a Created child of `current`: the
+/// same admission as its request, so a granted transport replacement
+/// publishes and no other reservation does after bootstrap.
+#[cfg(feature = "frame-admission-v0")]
+unsafe fn frame_publish_allowed(current: usize, child: u64, declared: bool) -> bool {
+    let table = unsafe { table() };
+    let p = &table.entries[current];
+    let program = table
+        .slot_of(child)
+        .map_or(u64::MAX, |slot| table.entries[slot].program as u64);
+    let reserved = unsafe { vm::frames() }
+        .reservation(child as u32)
+        .map(|(total, _)| total as u64);
+    unsafe {
+        (*core::ptr::addr_of!(FRAME_BOOTSTRAP)).publish_allowed(
+            p.pid,
+            p.may_admit_frames,
+            declared,
+            program,
+            reserved,
+        )
+    }
+}
+/// Init's exact wait consumed `child`, whose frames and reservation the
+/// kernel reclaimed at its terminal disposition. Only a released
+/// reservation can become a replacement grant.
+#[cfg(feature = "frame-admission-v0")]
+pub(crate) unsafe fn served_child_reaped(parent: u64, child: u64) {
+    let released = unsafe { vm::frames() }.reservation(child as u32).is_none();
+    unsafe { (*core::ptr::addr_of_mut!(FRAME_BOOTSTRAP)).reaped(parent, child, released) };
+}
 /// Whether user processes may run on an application processor. One answer
 /// for both routes that create a LINUX child, which must refuse when it is so.
 pub(crate) fn user_smp_enabled() -> bool {
@@ -839,7 +997,7 @@ unsafe fn supported_spawn_reserved(
     reserved1: u64,
     reserved2: u64,
 ) -> i64 {
-    let allowed = unsafe { frame_admission_allowed(current) };
+    let allowed = unsafe { frame_spawn_request_allowed(current) };
     let request =
         match absd_kernel::frame_admission::read_request(allowed, reserved1, reserved2, |raw| {
             let space = unsafe { table() }.entries[current].address_space;
@@ -854,6 +1012,16 @@ unsafe fn supported_spawn_reserved(
             Ok(request) => request,
             Err(code) => return code,
         };
+    // After bootstrap, only the granted transport replacement passes.
+    if !unsafe {
+        frame_spawn_allowed(
+            current,
+            request.program_and_flags & SPAWN_PROGRAM_MASK,
+            request.total_frames,
+        )
+    } {
+        return ERROR_RIGHTS;
+    }
     unsafe {
         syscall_spawn_many_copy_inner(
             current,
@@ -960,7 +1128,9 @@ unsafe fn syscall_spawn_many_copy_inner(
         Err(error) => return error.code(),
     };
     #[cfg(feature = "frame-admission-v0")]
-    if reservation.is_some() && !unsafe { frame_admission_allowed(current) } {
+    if let Some(total) = reservation
+        && !unsafe { frame_spawn_allowed(current, program, total as u64) }
+    {
         unsafe { discard_unpublished(child) };
         return ERROR_RIGHTS;
     }
@@ -978,6 +1148,20 @@ unsafe fn syscall_spawn_many_copy_inner(
         }
     }
     let result = unsafe { publish_child(current, child, no_spawn, SpawnAccounting::Legacy) };
+    #[cfg(feature = "frame-admission-v0")]
+    if result > 0
+        && let Some(total) = reservation
+    {
+        // Records the served transport (consuming any replacement grant).
+        unsafe {
+            (*core::ptr::addr_of_mut!(FRAME_BOOTSTRAP)).constructed(
+                parent,
+                child,
+                program,
+                total as u64,
+            )
+        };
+    }
     #[cfg(feature = "frame-admission-v0")]
     if result > 0 && program == absd_kernel::program::EXTERNAL_WORKLOAD {
         // Fixed served catalog policy: only the designated init can bind,
@@ -1311,9 +1495,9 @@ unsafe fn publish_child_inner(
                 return code;
             }
             #[cfg(feature = "frame-admission-v0")]
-            if unsafe { vm::frames() }.reservation(child as u32).is_some()
-                && !unsafe { frame_admission_allowed(current) }
-            {
+            if !unsafe {
+                frame_publish_allowed(current, child, accounting.owns_declared_reservation())
+            } {
                 unsafe { discard_unpublished_child(current, child, handle) };
                 return ERROR_RIGHTS;
             }
@@ -1409,6 +1593,7 @@ unsafe fn syscall_transfer(
     handle: u64,
     record: u64,
     direction: u64,
+    console_deadline: Option<u64>,
 ) -> WaitOutcome {
     if direction == absd_kernel::syscall::TRANSFER_POLL_QUERY {
         return WaitOutcome::Done(if handle == 0 && record == 0 {
@@ -1433,7 +1618,9 @@ unsafe fn syscall_transfer(
     let (address, length, timeout) = (word(0), word(1), word(2));
     match direction {
         TRANSFER_READ => unsafe { syscall_read(current, handle, address, length, timeout) },
-        TRANSFER_WRITE => unsafe { syscall_write(current, handle, address, length, timeout) },
+        TRANSFER_WRITE => unsafe {
+            syscall_write(current, handle, address, length, timeout, console_deadline)
+        },
         absd_kernel::syscall::TRANSFER_READ_POLL | absd_kernel::syscall::TRANSFER_WRITE_POLL => {
             if timeout != 0 {
                 return WaitOutcome::Done(ERROR_INVALID);
@@ -1856,8 +2043,14 @@ pub(crate) unsafe fn retain_object(object: Object, rights: u32) {
                 panic!("pipe retain failed: {error:?}");
             }
         }
-        #[cfg(feature = "mwm-experiment")]
-        Object::Display(_) => unsafe { display::state().retain(rights) },
+        #[cfg(any(target_arch = "x86_64", feature = "mwm-experiment"))]
+        Object::Display(generation) => unsafe {
+            display::state().retain_writer(generation, rights)
+        },
+        #[cfg(any(target_arch = "x86_64", feature = "mwm-experiment"))]
+        Object::DisplayPermit => {}
+        #[cfg(any(target_arch = "x86_64", feature = "mwm-experiment"))]
+        Object::DisplayController(_) => panic!("display controller cannot be copied"),
         #[cfg(feature = "udev-experiment")]
         Object::Udev(generation) => udev::retain(generation),
         #[cfg(feature = "memory-object-experiment")]
@@ -1908,13 +2101,16 @@ pub(crate) unsafe fn release_object(object: Object, rights: u32) {
                 Err(error) => panic!("pipe release failed: {error:?}"),
             }
         }
-        #[cfg(feature = "mwm-experiment")]
-        Object::Display(_) => unsafe {
-            display::state().release(rights);
-            if display::state().writers == 0 && rights & RIGHT_WRITE != 0 {
+        #[cfg(any(target_arch = "x86_64", feature = "mwm-experiment"))]
+        Object::Display(generation) => unsafe {
+            if display::state().release_writer(generation, rights) {
                 crate::framebuffer::clear_display();
             }
         },
+        #[cfg(any(target_arch = "x86_64", feature = "mwm-experiment"))]
+        Object::DisplayPermit => {}
+        #[cfg(any(target_arch = "x86_64", feature = "mwm-experiment"))]
+        Object::DisplayController(generation) => unsafe { display::retire(generation, false) },
         // A released maintenance-target handle may be the last one.
         Object::Block(id) => block::released(id),
         #[cfg(feature = "udev-experiment")]
@@ -2516,6 +2712,7 @@ unsafe fn syscall_write(
     address: u64,
     length: u64,
     timeout: u64,
+    console_deadline: Option<u64>,
 ) -> WaitOutcome {
     let table = unsafe { table() };
     let found = match table.entries[current].handles.lookup(handle) {
@@ -2550,7 +2747,9 @@ unsafe fn syscall_write(
         return WaitOutcome::Done(unsafe { handle_error(error) });
     }
     match found.object {
-        Object::Console => unsafe { console_write(current, address, length) },
+        Object::Console => unsafe {
+            console_write(current, address, length, timeout, console_deadline, false)
+        },
         Object::Pipe(id) => {
             let outcome =
                 unsafe { pipe_operation(current, id, address, length, true, timeout, false) };
@@ -2577,8 +2776,20 @@ unsafe fn syscall_write(
     }
 }
 
-unsafe fn console_write(current: usize, address: u64, length: u64) -> WaitOutcome {
-    let process = unsafe { &table().entries[current] };
+unsafe fn console_write(
+    current: usize,
+    address: u64,
+    length: u64,
+    timeout: u64,
+    pending: Option<u64>,
+    diagnostic: bool,
+) -> WaitOutcome {
+    let now = crate::sched::now();
+    let deadline = absd_kernel::serial_pace::write_deadline(now, timeout, pending);
+    if now >= deadline {
+        return WaitOutcome::Done(ERROR_TIMEOUT);
+    }
+    let process = unsafe { &mut table().entries[current] };
     let Ok(length) = usize::try_from(length) else {
         return WaitOutcome::Done(ERROR_INVALID);
     };
@@ -2594,11 +2805,13 @@ unsafe fn console_write(current: usize, address: u64, length: u64) -> WaitOutcom
     }
     #[cfg(all(feature = "console-retry-fixture", target_arch = "x86_64"))]
     if crate::console_retry_fixture::force(process.pid) {
+        process.console_write_deadline = Some(deadline);
         return WaitOutcome::Retry;
     }
-    let Some(written) = serial::console_write(&bytes[..length]) else {
+    let Some(written) = serial::console_write(&bytes[..length], diagnostic) else {
         // The serial queue is full and COM1 is still taking bytes: nothing
         // of this write was queued; it is issued again after a tick.
+        process.console_write_deadline = Some(deadline);
         return WaitOutcome::Retry;
     };
     #[cfg(all(feature = "console-retry-fixture", target_arch = "x86_64"))]
@@ -2635,13 +2848,22 @@ unsafe fn console_write_retry(frame: *mut u64, current: usize) -> i64 {
         .is_ok()
         && found[..trap.len()] == *trap;
     if !verified {
+        process.console_write_deadline = None;
         return ERROR_INVALID;
+    }
+    let limit = process
+        .console_write_deadline
+        .expect("console retry deadline");
+    let now = crate::sched::now();
+    if now >= limit {
+        process.console_write_deadline = None;
+        return ERROR_TIMEOUT;
     }
     #[cfg(all(feature = "console-retry-fixture", target_arch = "x86_64"))]
     crate::console_retry_fixture::refused(process.pid);
     process.state = ProcessState::Waiting;
     process.wait_kind = WaitKind::ConsoleWrite;
-    process.wake_at = deadline(1);
+    process.wake_at = Some(now.saturating_add(2).min(limit));
     unsafe {
         crate::arch_runtime::restart_syscall(frame);
         switch_from_frame(frame, false);
@@ -2911,9 +3133,15 @@ unsafe fn syscall_wait(
 fn block_error(error: block::BlockError) -> i64 {
     match error {
         block::BlockError::OutOfRange => ERROR_INVALID,
+        #[cfg(target_arch = "x86_64")]
+        block::BlockError::ReadTooLong => ERROR_INVALID,
         // Unreachable through a handle: a read-only device is granted
         // without the write right.
         block::BlockError::ReadOnly => ERROR_RIGHTS,
+        #[cfg(target_arch = "x86_64")]
+        block::BlockError::WriteUncertain => ERROR_BLOCK_WRITE_UNCERTAIN,
+        #[cfg(target_arch = "x86_64")]
+        block::BlockError::ContainmentLost => ERROR_IO,
         block::BlockError::Absent
         | block::BlockError::Device
         | block::BlockError::Timeout
@@ -3237,6 +3465,11 @@ unsafe fn syscall_resource_census(current: usize, address: u64) -> i64 {
 
 use platform::syscall_wall_clock as rtc_wall_clock;
 
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn installer_rtc() -> i64 {
+    rtc_wall_clock()
+}
+
 /// Resolves a machine handle carrying `rights`. Every refusal is written to
 /// the serial log with the caller's PID, so a host sees an attempt to end
 /// the machine that the kernel refused.
@@ -3356,7 +3589,13 @@ unsafe fn syscall_machine_recover(current: usize, pid: u64, handle: u64) -> i64 
 }
 
 /// Experimental read-only diagnostics: authority is checked before memory.
-unsafe fn syscall_log_read(current: usize, handle: u64, address: u64, reserved: u64) -> i64 {
+unsafe fn syscall_log_read(
+    current: usize,
+    handle: u64,
+    address: u64,
+    reserved: u64,
+    events: bool,
+) -> i64 {
     use absd_kernel::kernel_log::{
         FRAME_BYTES, LOG, authorize_reader_for, read_request, root_init_role,
     };
@@ -3379,7 +3618,12 @@ unsafe fn syscall_log_read(current: usize, handle: u64, address: u64, reserved: 
         Ok(v) => v,
         Err(e) => return e,
     };
-    let read = match LOG.read(cursor) {
+    let result = if events {
+        absd_kernel::kernel_log::read_events(cursor)
+    } else {
+        LOG.read(cursor)
+    };
+    let read = match result {
         Ok(v) => v,
         Err(e) => return e,
     };

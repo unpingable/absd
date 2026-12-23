@@ -1,4 +1,35 @@
-# Bounded static IPv6 DAD owner
+# IPv6 duplicate address detection
+
+The native IPv6 DNS service probe (`scripts/build-native-ipv6.sh`) uses
+NativeStack. It waits for a preferred address before granting the DNS
+child access. See [native stack differences](NATIVE-NETSTACK-DIFFERENCES.md).
+A completed observation cannot establish uniqueness or authenticate a peer.
+
+A poll processes at most 32 frames. A full batch leaves the address tentative
+until a later empty receive at or after the deadline. Other timers keep
+running. A change in the NIC missed-frame counter, including a reset,
+invalidates the current observation. An unchanged count from before the
+probe does not. Poll with carrier to retry. Continuous backlog or loss
+can prevent activation. An unreadable link returns LinkUnknown at setup
+or interrupts an observation. The DNS fixture allows two seconds for
+activation, so a restart can exhaust its budget. Run a fresh probe after
+the link stabilizes. The underlying adapter can retry on a longer deadline.
+
+Run the native probe against an isolated Linux peer with a free address,
+an occupied address and carrier down. Require bidirectional discovery
+and delegated A and AAAA lookups only in the first case. In the second,
+observe the solicitation and conflicting advertisement followed by
+Duplicate. In the third, require LinkDown at configuration. Neither refusal
+may start the DNS child. The host tests in `netstack/src/tests/contract6.rs`
+control queue order, counters and time independently.
+
+## Historical fixed-owner probe
+
+Replay the separate smoltcp DNS binaries, build script and matrix together
+at platform `881fad784`. The following historical description covers that
+fixture's startup jitter, absolute budgets, guard and terminal accounting.
+Those are not claims about the native service. Its old owner remains in
+the reference IPv6 echo diagnostics until their separate retirement.
 
 Source attempt `818f2c13-55db-4a96-a402-bb927c935789` starts from core
 `5df550ca4ee81f634a00b45a6ce7530e00fe8b8e`, tree

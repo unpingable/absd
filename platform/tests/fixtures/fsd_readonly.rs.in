@@ -1,0 +1,79 @@
+// Host boundaries for the real inspection entry and login.
+extern crate self as absd_runtime;
+use absd_fs::{Device, Error, Fs, SECTOR};
+use absd_fsd::write_guard::{PATH, State};
+use absd_served_core::local_auth;
+use std::io::{Read, Write};
+
+#[path = @COMMON@]
+mod common;
+mod readonly;
+
+fn sim_enter() {}
+fn sim_exit() {}
+fn link_anchor() {}
+
+pub fn startup_stream_handles() -> Option<(u64, u64)> {
+    Some((1, 2))
+}
+
+pub fn read_within(handle: u64, bytes: &mut [u8], _: u64) -> Result<usize, i64> {
+    assert_eq!(handle, 1);
+    Ok(std::io::stdin().read(bytes).unwrap())
+}
+
+pub fn write_within(handle: u64, bytes: &[u8], _: u64) -> Result<usize, i64> {
+    assert_eq!(handle, 2);
+    std::io::stdout().write_all(bytes).unwrap();
+    Ok(bytes.len())
+}
+
+pub fn sleep_ticks(ticks: u64) {
+    assert_eq!(ticks, 2000);
+}
+
+struct Reader(common::Disk);
+
+impl Device for Reader {
+    fn sectors(&self) -> u64 {
+        self.0.sectors()
+    }
+    fn read(&mut self, n: u64, bytes: &mut [u8; SECTOR]) -> Result<(), Error> {
+        self.0.read(n, bytes)
+    }
+    fn write(&mut self, _: u64, _: &[u8; SECTOR]) -> Result<(), Error> {
+        panic!("inspection wrote to disk")
+    }
+    fn flush(&mut self) -> Result<(), Error> {
+        panic!("inspection flushed disk")
+    }
+}
+
+mod storage {
+    use super::*;
+
+    thread_local! {
+        static MOUNT: std::cell::RefCell<Option<Fs<Reader>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub fn mount(format: bool, writable: bool) -> Result<(), ()> {
+        assert!(!format && !writable);
+        let disk = common::image();
+        let mut seed = Fs::mount(disk.clone(), true).unwrap();
+        seed.replace_file(PATH, &State::Dirty.bytes()).unwrap();
+        seed.replace_file(b"/ssh/local-login", include_bytes!("login"))
+            .unwrap();
+        if std::env::args().any(|arg| arg == "--fixture-changed") {
+            let record = absd_fsd::write_guard::local_record(include_bytes!("changed"));
+            seed.replace_file(b"/ssh/local-login", &record).unwrap();
+        }
+        seed.sync().unwrap();
+        drop(seed);
+        MOUNT.with(|slot| slot.replace(Some(Fs::mount(Reader(disk), false).unwrap())));
+        Ok(())
+    }
+
+    pub fn take_mounted() -> Option<Fs<Reader>> {
+        MOUNT.with(|slot| slot.take())
+    }
+}

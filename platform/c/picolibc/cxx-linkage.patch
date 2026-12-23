@@ -1,0 +1,123 @@
+--- a/alloca.h
++++ b/alloca.h
+@@ -15,6 +15,15 @@
+ #define alloca(size) __builtin_alloca(size)
+ #else
++#ifdef __cplusplus
++extern "C" {
++#endif
++
+ void *alloca(size_t);
++
++#ifdef __cplusplus
++}
+ #endif
+
+ #endif
++
++#endif
+--- a/poll.h
++++ b/poll.h
+@@ -38,4 +38,5 @@
+
+ #include <sys/cdefs.h>
++#include <sys/_types.h>
+
+ struct pollfd {
+@@ -68,5 +69,13 @@
+ #endif
+
++#ifdef __cplusplus
++extern "C" {
++#endif
++
+ int poll(struct pollfd[], nfds_t, int);
+
++#ifdef __cplusplus
++}
++#endif
++
+ #endif /* _POLL_H_ */
+--- a/stdio-bufio.h
++++ b/stdio-bufio.h
+@@ -116,4 +116,8 @@
+     }
+
++#ifdef __cplusplus
++extern "C" {
++#endif
++
+ #ifdef __STDIO_BUFIO_LOCKING
+ void __bufio_lock_init(FILE *f);
+@@ -175,3 +179,7 @@
+ int   __bufio_close_nf(FILE *f);
+
++#ifdef __cplusplus
++}
++#endif
++
+ #endif /* _STDIO_BUFIO_H_ */
+--- a/sys/_initfini.h
++++ b/sys/_initfini.h
+@@ -38,4 +38,8 @@
+ #include <stdlib.h>
+
++#ifdef __cplusplus
++extern "C" {
++#endif
++
+ /* These magic symbols are provided by the linker.  */
+ extern void (*__preinit_array_start[])(void) __weak;
+@@ -57,3 +61,7 @@
+ void __libc_fini_array(void);
+
++#ifdef __cplusplus
++}
++#endif
++
+ #endif /* __INITFINI_H_ */
+--- a/sys/iconvnls.h
++++ b/sys/iconvnls.h
+@@ -34,4 +34,8 @@
+ #include <sys/cdefs.h>
++#ifdef __cplusplus
++#include <bits/types/mbstate_t.h>
++#else
+ #include <wchar.h>
++#endif
+ #include <iconv.h>
+
+@@ -46,4 +50,8 @@
+ #define ICONV_NLS_TO   1
+
++#ifdef __cplusplus
++extern "C" {
++#endif
++
+ void        _iconv_nls_get_state(iconv_t cd, mbstate_t *ps, int direction);
+
+@@ -63,3 +71,7 @@
+ char       *_iconv_resolve_encoding_name(const char *ca);
+
++#ifdef __cplusplus
++}
++#endif
++
+ #endif /* __SYS_ICONVNLS_H__ */
+--- a/unctrl.h
++++ b/unctrl.h
+@@ -37,6 +37,14 @@
+ #define unctrllen(ch) __unctrllen[(ch) & 0xff]
+
++#ifdef __cplusplus
++extern "C" {
++#endif
++
+ extern const char * const __unctrl[256];    /* Control strings. */
+ extern const char         __unctrllen[256]; /* Control strings length. */
+
++#ifdef __cplusplus
++}
++#endif
++
+ #endif /* _UNCTRL_H_ */

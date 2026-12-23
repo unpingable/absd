@@ -6,6 +6,7 @@
 //! A principal is an authorized execution context (a remote or local
 //! session today; a service or boot component later). Its key is held by
 //! whatever authenticated it; nothing on the wire names a principal.
+use crate::serve::{LocalEcho, EchoStatus};
 use super::policy::{Context, Policy, Target, normalize_name};
 use super::{CLOSE, HEADER, Header, OPEN, RESOLVE, Refusal, STREAM, decode, encode, refusal};
 use crate::datagram::{self as d, Address};
@@ -18,10 +19,13 @@ use alloc::vec::Vec;
 /// `stream::Session::request` does; `revoke` aborts. The broker also checks
 /// the frame's peer itself, so a replacement engine (#156) cannot widen it.
 pub trait Engine {
+    fn local_echo(&mut self, _: LocalEcho) -> EchoStatus { EchoStatus::Unavailable }
     type Endpoint;
     fn grant(&mut self, peer: Address, lifetime_ms: u64) -> Result<Self::Endpoint, stream::Error>;
     fn request(&mut self, endpoint: &mut Self::Endpoint, inner: &[u8], reply: &mut [u8; d::MAX_MESSAGE]) -> usize;
     fn revoke(&mut self, endpoint: &mut Self::Endpoint);
+    /// The NIC monotonic clock used by the engine's grant deadlines.
+    fn now_ms(&self) -> u64;
 }
 
 /// System-wide bounds, independent of any one policy.
@@ -93,6 +97,8 @@ struct Resolution {
 
 struct ScopeState<T> {
     id: u64,
+    echo_started: bool,
+    echo_live: bool,
     policy: Policy,
     ends: u64,
     lookups: u32,
@@ -103,7 +109,7 @@ struct ScopeState<T> {
     /// Generations this scope's grants ended by expiry, their own lifetime
     /// or the scope's end (the newest [`MAX_LAPSED`]): a later request on
     /// one is refused `Expired`,
-    /// not `Stale`, so the client learns why it ended (larry m54fix-4).
+    /// not `Stale`, so the client learns why it ended (test host m54fix-4).
     lapsed: Vec<u32>,
     next_slot: u16,
 }
@@ -179,6 +185,9 @@ impl<T> Default for Broker<T> {
 }
 
 fn revoke_all<T, E: Engine<Endpoint = T>>(scope: &mut ScopeState<T>, engine: &mut E) {
+    if core::mem::take(&mut scope.echo_live) {
+        engine.local_echo(LocalEcho::Cancel(scope.id));
+    }
     for mut grant in scope.grants.drain(..) {
         engine.revoke(&mut grant.endpoint);
     }
@@ -263,6 +272,8 @@ impl<T> Broker<T> {
         let principal = self.principal(key)?;
         principal.scopes.push(ScopeState {
             id,
+            echo_started: false,
+            echo_live: false,
             policy,
             ends,
             lookups: 0,
@@ -317,6 +328,9 @@ impl<T> Broker<T> {
         for principal in self.principals.iter_mut().flatten() {
             for scope in &mut principal.scopes {
                 let scope_over = now >= scope.ends;
+                if scope_over && core::mem::take(&mut scope.echo_live) {
+                    engine.local_echo(LocalEcho::Cancel(scope.id));
+                }
                 let mut lapsed = Vec::new();
                 scope.grants.retain_mut(|grant| {
                     let keep = !scope_over && now < grant.expires;
@@ -363,12 +377,12 @@ impl<T> Broker<T> {
     }
 
     pub fn active(&self) -> bool {
-        self.total() != 0
+        self.total() != 0 || self.principals.iter().flatten().flat_map(|p| &p.scopes).any(|s| s.echo_live)
     }
 
     /// Whether anything (grant or remembered resolution) would need a fence.
     pub fn holds_state(&self) -> bool {
-        self.principals.iter().flatten().flat_map(|p| &p.scopes).any(|s| !s.grants.is_empty() || !s.resolved.is_empty())
+        self.principals.iter().flatten().flat_map(|p| &p.scopes).any(|s| s.echo_live || !s.grants.is_empty() || !s.resolved.is_empty())
     }
 
     /// Live grants of one principal, across its scopes.
@@ -413,6 +427,44 @@ impl<T> Broker<T> {
         }
         let mut minted = false;
         let result = match header.op {
+            super::LOCAL_ECHO => {
+                let deny = |r| Outcome::Reply(refusal(op, r, None));
+                if header.slot != 0 || header.generation != 0 {
+                    return deny(Refusal::Malformed);
+                }
+                let id = scope.id;
+                let action = match payload {
+                    [] if scope.echo_live => LocalEcho::Observe(id),
+                    [a,b,c,d] if !scope.echo_started => {
+                        let peer = [*a,*b,*c,*d];
+                        if !scope.policy.local_echo(peer, context) {
+                            return deny(Refusal::AddressDenied);
+                        }
+                        if !admit { return deny(Refusal::Unavailable); }
+                        lookup_times.retain(|&t| now.saturating_sub(t) < RATE_WINDOW_MS);
+                        if lookup_times.len() >= scope.policy.lookup_rate as usize {
+                            return deny(Refusal::Rate);
+                        }
+                        lookup_times.push(now);
+                        scope.echo_started = true;
+                        LocalEcho::Start { id, peer, until: scope.ends.min(now.saturating_add(2000)) }
+                    }
+                    [] | [_,_,_,_] => return deny(Refusal::Stale),
+                    _ => return deny(Refusal::Malformed),
+                };
+                let result = engine.local_echo(action);
+                scope.echo_live = result == EchoStatus::Pending;
+                match result {
+                    EchoStatus::Pending => Ok(encode(header, &[0])),
+                    EchoStatus::NoReply => Ok(encode(header, &[2])),
+                    EchoStatus::Reply(ms) => {
+                        let mut bytes = [1; 9];
+                        bytes[1..].copy_from_slice(&ms.to_be_bytes());
+                        Ok(encode(header, &bytes))
+                    }
+                    EchoStatus::Unavailable => Err((Refusal::Unavailable, None)),
+                }
+            }
             RESOLVE => {
                 return match resolve(scope, totals, lookup_times, now, context, header, payload, admit) {
                     Ok((name, resolver)) => Outcome::Resolve { scope: key, name, resolver },
@@ -649,12 +701,22 @@ fn stream_op<T, E: Engine<Endpoint = T>>(
         stream::READ if count > left => request[10..12].copy_from_slice(&(left as u16).to_be_bytes()),
         _ => {}
     }
+    let expires = scope.grants[at].expires;
     let mut reply = [0u8; d::MAX_MESSAGE];
     let length = engine.request(&mut scope.grants[at].endpoint, request, &mut reply).min(d::MAX_MESSAGE);
-    if length >= HEADER && reply[2] == 0 && matches!(request[1], stream::WRITE | stream::READ) {
+    let succeeded = length >= HEADER && reply[2] == 0;
+    if succeeded && matches!(request[1], stream::WRITE | stream::READ) {
         let moved = u16::from_be_bytes([reply[10], reply[11]]) as u64;
         scope.bytes += moved;
         totals.bytes += moved;
+    }
+    if engine.now_ms() >= expires {
+        let mut grant = scope.grants.remove(at);
+        engine.revoke(&mut grant.endpoint);
+        scope.lapse(grant.generation);
+        if !succeeded {
+            return Err((Refusal::Expired, None));
+        }
     }
     Ok(encode(Header { status: 0, ..header }, &reply[..length]))
 }
@@ -676,6 +738,7 @@ mod observation_tests {
             0
         }
         fn revoke(&mut self, _: &mut usize) { self.revoked += 1; }
+        fn now_ms(&self) -> u64 { 0 }
     }
     fn policy(lifetime_ms: u64, scope_ms: u64) -> Policy {
         let mut policy = Policy::parse(b"absd-net-access/1\nallow 198.51.100.7 80\nconnections 4\nopens 64\n").unwrap();

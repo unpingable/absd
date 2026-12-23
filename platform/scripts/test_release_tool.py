@@ -205,7 +205,7 @@ BUSYBOX_NOTE = bytes.fromhex(
 
 
 def fake_kernel_iso(kernel, step, worker, options="", server="", input_bytes=b"", work=None,
-                    operator_smp=False, logger="", log=print, inspector="", *, batch_input=None, fsd_accounted=None):
+                    operator_smp=False, logger="", log=print, inspector="", *, batch_input=None, fsd_accounted=None, no_ssh=False, transport="", local_console=True):
     """What the kernel's durable-iso target would make, as a description:
     the step, the worker's digest, and the importer's input stream."""
     assert operator_smp is False, "release fixture models only the default UP profile"
@@ -214,6 +214,7 @@ def fake_kernel_iso(kernel, step, worker, options="", server="", input_bytes=b""
     path.write_bytes(ISO_MAGIC + json.dumps({"step": step, "worker": sha(worker),
                                           "server": sha(server) if server else None,
                                           "logger": sha(logger) if logger else None,
+                                          "transport": sha(transport) if transport else None,
                                           "inspector": sha(inspector) if inspector else None,
                                           "input": input_bytes.hex()}).encode())
     # served_kernel.py records the profile it built with beside the ISO.
@@ -221,6 +222,8 @@ def fake_kernel_iso(kernel, step, worker, options="", server="", input_bytes=b""
     # The simulated producer also supplies its two fixed sidecar artifacts.
     pathlib.Path(str(path) + ".kernel.debug").write_bytes(b"FAKE FULL KERNEL\n")
     pathlib.Path(str(path) + ".kernel.json").write_text('{"fixture": "simulated importer"}\n')
+    # kernel_iso records the digest it validated beside the ISO it returns.
+    pathlib.Path(str(path) + ".validated-sha256").write_text(sha(path) + "\n")
     return path
 
 
@@ -318,7 +321,7 @@ def make_release(path, release_id, commit=COMMIT_A, keys=True, manifest=True, sc
     (path / "site-defaults" / "etc" / "network.conf").write_bytes(b"address 10.0.2.15\n")
     if keys:
         (path / "site-defaults" / "authorized_keys").write_bytes(b"ssh-ed25519 AAAAC3Nzfake operator\n")
-    for name in ("fixture-import.elf", "absd-fsd.elf", "absd-fsd-regenerate.elf", "sshd.elf", "absd-logd.elf"):
+    for name in ("fixture-import.elf", "absd-fsd.elf", "absd-fsd-regenerate.elf", "sshd.elf", "absd-logd.elf", "ssh-transport.elf"):
         (path / name).write_bytes(f"{name} of {release_id}\n".encode())
     (path / rel.ISO).write_bytes(operator_iso(f"{rel.ISO} of {release_id}\n"))
     (path / "release").write_bytes(record_bytes(release_id, **identity))
@@ -348,11 +351,12 @@ def make_release(path, release_id, commit=COMMIT_A, keys=True, manifest=True, sc
     return path
 
 
-# The halt-only served GRUB line release.py build writes (`net fsd served`)
+# The halt-only served GRUB line release.py build writes (`net fsd served no-poweroff`)
 # and the acpi-poweroff one of build-operator-image.sh's default ISO.
-GRUB_HALT = (b'insmod all_video\nset timeout=0\nmenuentry "ABSD durable step" {\n'
-             b'  multiboot2 /boot/absd-kernel durable=0 net fsd served nvme-write=absd\n  boot\n}\n')
-GRUB_POWEROFF = GRUB_HALT.replace(b"served nvme", b"served acpi-poweroff nvme")
+import operator_boot_binding as ob  # noqa: E402
+import operator_image as oi  # noqa: E402
+GRUB_HALT = ob.durable_grub(ob.durable_boot_line(0, oi.HALT_ONLY_OPTIONS))
+GRUB_POWEROFF = ob.durable_grub(ob.durable_boot_line(0, oi.OPERATOR_OPTIONS))
 
 
 def operator_iso(tag, grub=GRUB_HALT):
@@ -765,7 +769,8 @@ class ReleaseToolRefusals(unittest.TestCase):
         with mock.patch.object(rel.oi, "system_files", return_value=[]), \
                 mock.patch.object(rel.oi, "etc_files", return_value=[]), \
                 mock.patch.object(rel.oi, "kernel_iso", side_effect=fake_kernel_iso), \
-                mock.patch.object(rel.subprocess, "run", return_value=None):
+                mock.patch.object(rel.subprocess, "run", return_value=None), \
+                mock.patch.object(rel, "verify_validated"):
             with self.assertRaisesRegex(rel.Failed, "restricted_input"):
                 rel.cmd_build(Args(id="rel-a", platform=str(root), kernel=str(self.KA), out=str(out),
                                    replace=False, etc=None, authorized_keys=None,
@@ -789,7 +794,8 @@ class ReleaseToolRefusals(unittest.TestCase):
                 out = self.work / f"external-{kind}-release"
                 with mock.patch.object(rel.oi, "system_files", return_value=[]), \
                         mock.patch.object(rel.oi, "kernel_iso", side_effect=fake_kernel_iso), \
-                        mock.patch.object(rel.subprocess, "run", return_value=None):
+                        mock.patch.object(rel.subprocess, "run", return_value=None), \
+                        mock.patch.object(rel, "verify_validated"):
                     with self.assertRaises((rel.Failed, rel.oi.Failed)) as caught:
                         rel.cmd_build(Args(id="rel-a", platform=str(root), kernel=str(self.KA), out=str(out),
                                            replace=False, etc=str(external) if kind == "etc" else None,
@@ -814,7 +820,8 @@ class ReleaseToolRefusals(unittest.TestCase):
         with mock.patch.object(rel.oi, "system_files", return_value=[]), \
                 mock.patch.object(rel.oi, "etc_files", return_value=[]), \
                 mock.patch.object(rel.oi, "kernel_iso", side_effect=marked_iso), \
-                mock.patch.object(rel.subprocess, "run", return_value=None):
+                mock.patch.object(rel.subprocess, "run", return_value=None), \
+                mock.patch.object(rel, "verify_validated"):
             with self.assertRaisesRegex(rel.Failed, "restricted_input"):
                 rel.cmd_build(Args(id="rel-a", platform=str(root), kernel=str(self.KA), out=str(out),
                                    replace=False, etc=None, authorized_keys=None,
@@ -831,7 +838,8 @@ class ReleaseToolRefusals(unittest.TestCase):
         out = self.work / "raw-input-release"
         with mock.patch.object(rel.oi, "system_files", return_value=[]), \
                 mock.patch.object(rel.oi, "etc_files", return_value=[]), \
-                mock.patch.object(rel.subprocess, "run", return_value=None):
+                mock.patch.object(rel.subprocess, "run", return_value=None), \
+                mock.patch.object(rel, "verify_validated"):
             with self.assertRaisesRegex(rel.Failed, "restricted_input"):
                 rel.cmd_build(Args(id="rel-a", platform=str(root), kernel=str(self.KA), out=str(out),
                                    replace=False, etc=None, authorized_keys=None,
@@ -970,7 +978,7 @@ class ReleaseToolRefusals(unittest.TestCase):
         self.assertTrue(any("/share/absd-clang/" in path for path, _ in native.verified_tree_files()))
         out = self.a_selected()
         self.unchanged(out, sha(out / rel.IMAGE), rel.cmd_stage,
-                       "stage: the native C toolchain (/share/absd-clang/) needs --disk-profile 2g, not 128m",
+                       "stage: the native C toolchain (/share/absd-clang/) needs --disk-profile 2g, not 256m",
                        release=str(native.path), kernel=str(self.KB), target=str(out))
         self.assertEqual(self.boots, [])
 
@@ -1887,6 +1895,181 @@ class ReleaseToolRefusals(unittest.TestCase):
         self.assertEqual(rel.Target(out).selected(), "rel-a")
         self.assertFalse(list(out.glob("release-cache-*")))
 
+    def _release_build(self, out, kernel_iso=fake_kernel_iso, run=None):
+        root = self.A.path
+        if not (root / "commands/release").exists():
+            (root / "commands").mkdir(exist_ok=True)
+            (root / "commands/release").write_bytes(b"rel-a")
+        with mock.patch.object(rel.oi, "system_files", return_value=[]), \
+                mock.patch.object(rel.oi, "etc_files", return_value=[]), \
+                mock.patch.object(rel.oi, "kernel_iso", side_effect=kernel_iso), \
+                mock.patch.object(rel.subprocess, "run", side_effect=run or (lambda *a, **k: None)):
+            rel.cmd_build(Args(id="rel-a", platform=str(root), kernel=str(self.KA), out=str(out),
+                               replace=False, etc=None, authorized_keys=None), log=lambda _: None)
+
+    def test_release_build_refuses_a_selection_or_template_substituted_after_validation(self):
+        # R6 replay: an ISO substituted between the producer's validation and
+        # the release copy was blessed. The copy now admits only the bytes
+        # the validated record names.
+        for step, name in ((4, rel.SELECT_ISO), (1, "import-create.iso"), (6, "importer.iso")):
+            def substituting(kernel, s, *args, **kwargs):
+                path = fake_kernel_iso(kernel, s, *args, **kwargs)
+                if s == step:
+                    path.write_bytes(path.read_bytes() + b"\nsubstituted")
+                return path
+            with self.subTest(name), self.assertRaisesRegex(Exception, "not the validated"):
+                self._release_build(self.work / f"substituted-{step}", substituting)
+
+    def test_release_manifest_takes_only_the_validated_digests(self):
+        out = self.work / "validated-release"
+        calls = []
+        def manifest_tool(command, **kwargs):
+            calls.append(command)
+            # Stand in for release_manifest.py build: the records it writes
+            # come only from the validated digests it is handed.
+            given = dict(arg.removeprefix("--validated=").split("=", 1)
+                         for arg in command if arg.startswith("--validated="))
+            rm = load("release_manifest.py")
+            files = rm.artifacts(out, self.A.path, given)
+            (out / "release-manifest.toml").write_text("")
+            self.manifest_files = files
+        real_verify = rel.verify_validated
+        class Written:
+            def artifact_digests(inner):
+                return {name: entry["sha256"] for name, entry in self.manifest_files.items()}
+        with mock.patch.object(rel, "verify_validated",
+                               side_effect=lambda release, out_, validated: real_verify(Written(), out_, validated)):
+            self._release_build(out, run=manifest_tool)
+        (command,) = calls
+        given = dict(arg.removeprefix("--validated=").split("=", 1) for arg in command if arg.startswith("--validated="))
+        expected = {rel.ISO, rel.SELECT_ISO, *rel.IMPORT_ISOS.values()}
+        self.assertLessEqual(expected, set(given))
+        for name, digest in given.items():
+            self.assertEqual(digest, sha(out / name), name)
+            self.assertEqual(self.manifest_files[name]["sha256"], digest, name)
+
+    def test_release_records_refuse_bytes_that_are_not_the_validated_ones(self):
+        rm = load("release_manifest.py")
+        out = self.work / "records"
+        out.mkdir()
+        (out / rel.ISO).write_bytes(b"validated bytes")
+        validated = {rel.ISO: hashlib.sha256(b"validated bytes").hexdigest()}
+        self.assertEqual(rm.artifacts(out, self.A.path, validated)[rel.ISO]["sha256"], validated[rel.ISO])
+        (out / rel.ISO).write_bytes(b"substituted bytes")
+        with self.assertRaisesRegex(rm.Failed, "not the validated"):
+            rm.artifacts(out, self.A.path, validated)
+        with self.assertRaisesRegex(rm.Failed, "validated artifacts absent"):
+            rm.artifacts(out, self.A.path, {"select.iso": validated[rel.ISO]})
+        # The publish's final readback: the file, then the manifest record.
+        class Recorded:
+            def __init__(self, digests):
+                self.digests = digests
+            def artifact_digests(self):
+                return self.digests
+        with self.assertRaisesRegex(rel.Failed, "not the validated"):
+            rel.verify_validated(Recorded(validated), out, validated)
+        (out / rel.ISO).write_bytes(b"validated bytes")
+        rel.verify_validated(Recorded(validated), out, validated)
+        with self.assertRaisesRegex(rel.Failed, "manifest_mismatch"):
+            rel.verify_validated(Recorded({rel.ISO: "0" * 64}), out, validated)
+
+    def test_operator_build_binds_the_validated_digest_and_refuses_a_later_swap(self):
+        # R6 replay: OUT swapped after copy_validated was bound by MANIFEST.
+        out = self.work / "operator-swap"
+        (self.A.path / "sshd.elf").write_bytes(
+            b"\x7fELF\x00SERVED READY boot=\x00SERVED NET \x00SSH LISTENING port=\x00sshd: \x00"
+        )
+        def swap_after_copy(iso, destination):
+            pathlib.Path(destination).write_bytes(b"swapped after the validated copy")
+        staged = {}
+        def recording(kernel, step, *args, **kwargs):
+            staged["path"] = fake_kernel_iso(kernel, step, *args, **kwargs)
+            staged["digest"] = sha(staged["path"])
+            return staged["path"]
+        with mock.patch.object(rel.oi, "system_files", return_value=[]), \
+                mock.patch.object(rel.oi, "etc_files", return_value=[]), \
+                mock.patch.object(rel.oi, "authorized", return_value=b"fixture public key\n"), \
+                mock.patch.object(rel.oi, "import_boots"), \
+                mock.patch.object(rel.oi, "verify"), \
+                mock.patch.object(rel.oi, "check_successor_headroom",
+                                  return_value={"peak_extra_blocks": 0, "free_blocks": 0}), \
+                mock.patch.object(rel.kernel_artifacts, "copy_sidecars", side_effect=swap_after_copy), \
+                mock.patch.object(rel.oi, "kernel_iso", side_effect=recording):
+            with self.assertRaisesRegex(rel.oi.Failed, "not the validated"):
+                rel.oi.build(self.KA, out, self.work / "public-key", root=self.A.path,
+                             release_id="rel-a", log=lambda _: None)
+        self.assertIn(f'iso {staged["digest"]}', (out / "MANIFEST").read_text().splitlines())
+        self.assertNotEqual(sha(out / rel.oi.ISO), staged["digest"])
+
+    def _selection_cache(self, root, expected):
+        source, target_out = root / "source", root / "target"
+        source.mkdir(parents=True)
+        target_out.mkdir()
+        staged = source / rel.SELECT_ISO
+        staged.write_bytes(b"producer-validated selection ISO")
+        for sidecar in rel.kernel_artifacts.sidecars(staged):
+            sidecar.write_bytes(b"sidecar " + sidecar.name.encode())
+        (source / rel.SELECT_BOOT).write_bytes(b"boot script")
+
+        class Target:
+            image = target_out / "absd-operator.img"
+            out = target_out
+            def tree(self):
+                return {}
+            def release_iso(self, release_id):
+                return self.out / "releases" / release_id / rel.ISO
+        built = {"release": Args(id="r7", kernel_commit=lambda: "k" * 40), "iso": staged,
+                 "script": source / rel.SELECT_BOOT, "requires_config": False,
+                 "importer_sha256": "1" * 64, "tree_sha256": "2" * 64, "boot_iso_sha256": "3" * 64}
+        if expected is not None:
+            built["expected_digests"] = expected
+        return Target(), built, staged
+
+    def test_selection_cache_records_the_validated_digest_and_refuses_a_swap(self):
+        # R7 replay: the cache's ISO was swapped after its publish and
+        # select.toml took a fresh hash of it; the consumer accepted it.
+        root = self.work / "selection-cache"
+        original = hashlib.sha256(b"producer-validated selection ISO").hexdigest()
+        target, built, _ = self._selection_cache(root, {rel.SELECT_ISO: original})
+        real_publish = rel.publish_selection_file
+        def swap_after_publish(path, **kwargs):
+            real_publish(path, **kwargs)
+            if path.name == rel.SELECT_ISO and kwargs.get("source") is not None:
+                path.write_bytes(b"substituted cached selection ISO")
+        with mock.patch.object(rel, "publish_selection_file", side_effect=swap_after_publish):
+            fields = rel.install_select_cache(target, built)
+        self.assertEqual(fields["iso_sha256"], original)
+        target.release_iso("r7").write_bytes(b"served")
+        with mock.patch.object(rel, "check_staged_slot", return_value=None), \
+                self.assertRaisesRegex(rel.Failed, "select_cache_mismatch"):
+            rel.select_cache(target, "r7", tree={})
+
+    def test_selection_cache_without_a_validated_digest_is_refused(self):
+        target, built, _ = self._selection_cache(self.work / "unvalidated-cache", None)
+        with self.assertRaisesRegex(rel.Failed, "select_cache_unvalidated"):
+            rel.install_select_cache(target, built)
+
+    def test_release_member_records_come_from_the_bytes_read_once(self):
+        # R7 replay: a swap-and-restore of the release ISO during the member
+        # reads gave RELEASE BUILT with transient member records. The member
+        # records now come from a private snapshot of the bytes read once.
+        rm = load("release_manifest.py")
+        release_dir = self.work / "members"
+        release_dir.mkdir()
+        (release_dir / rel.ISO).write_bytes(b"what the release path holds later")
+        seen = []
+        def contents(iso):
+            seen.append((pathlib.Path(iso), pathlib.Path(iso).read_bytes()))
+            (release_dir / rel.ISO).write_bytes(b"transient substitute")
+            return {"boot/grub/grub.cfg": "g"}
+        with mock.patch.object(rm, "iso_contents", side_effect=contents), \
+                mock.patch.object(rm, "kernel_artifacts", side_effect=lambda iso: {"boot": pathlib.Path(iso).read_bytes()}):
+            iso, kernel = rm.iso_member_records(release_dir, b"validated bytes")
+        ((path, data),) = seen
+        self.assertNotEqual(path.parent, release_dir)
+        self.assertEqual(data, b"validated bytes")
+        self.assertEqual(kernel, {"boot": b"validated bytes"})
+
     def test_release_build_installs_normal_fsd_even_when_regenerate_is_available(self):
         root = self.A.path
         (root / "commands").mkdir()
@@ -1895,13 +2078,15 @@ class ReleaseToolRefusals(unittest.TestCase):
         with mock.patch.object(rel.oi, "system_files", return_value=[]), \
                 mock.patch.object(rel.oi, "etc_files", return_value=[]), \
                 mock.patch.object(rel.oi, "kernel_iso", side_effect=fake_kernel_iso), \
-                mock.patch.object(rel.subprocess, "run", return_value=None):
+                mock.patch.object(rel.subprocess, "run", return_value=None), \
+                mock.patch.object(rel, "verify_validated"):
             rel.cmd_build(Args(id="rel-a", platform=str(root), kernel=str(self.KA), out=str(out),
                                replace=False, etc=None, authorized_keys=None), log=lambda _: None)
         desc = json.loads((out / rel.ISO).read_bytes()[len(ISO_MAGIC):])
         self.assertEqual(desc["server"], sha(root / "absd-fsd.elf"))
         self.assertNotEqual(desc["server"], sha(root / "absd-fsd-regenerate.elf"))
         self.assertEqual(desc["logger"], sha(root / "absd-logd.elf"))
+        self.assertEqual(desc["transport"], sha(root / "ssh-transport.elf"))
         self.assertEqual((out / "absd-logd.elf").read_bytes(), (root / "absd-logd.elf").read_bytes())
         artifacts = load("release_manifest.py").artifacts(out, root)
         for step, name in rel.IMPORT_ISOS.items():
@@ -1924,7 +2109,8 @@ class ReleaseToolRefusals(unittest.TestCase):
         with mock.patch.object(rel.oi, "system_files", return_value=[]), \
                 mock.patch.object(rel.oi, "etc_files", return_value=[]), \
                 mock.patch.object(rel.oi, "kernel_iso", side_effect=fake_kernel_iso), \
-                mock.patch.object(rel.subprocess, "run", return_value=None):
+                mock.patch.object(rel.subprocess, "run", return_value=None), \
+                mock.patch.object(rel, "verify_validated"):
             rel.cmd_build(Args(id="rel-a", platform=str(root), kernel=str(self.KA), out=str(out),
                                replace=False, etc=None, authorized_keys=None,
                                local_login_verifier=str(verifier)), log=lambda _: None)
@@ -1940,6 +2126,8 @@ class ReleaseToolRefusals(unittest.TestCase):
                 mock.patch.object(rel.oi, "check_successor_headroom",
                                   return_value={"peak_extra_blocks": 0, "free_blocks": 0}), \
                 mock.patch.object(rel.oi, "manifest"), \
+                mock.patch.object(rel.oi, "check_selection", side_effect=lambda root, ssh: (
+                    root / "sshd.elf", root / "absd-fsd.elf", root / "absd-logd.elf")), \
                 mock.patch.object(rel.oi, "kernel_iso", side_effect=fake_kernel_iso):
             rel.oi.build(self.KA, out, self.work / "public-key", root=self.A.path,
                          release_id="rel-a", log=lambda _: None)
@@ -2734,6 +2922,12 @@ class ReleaseToolRefusals(unittest.TestCase):
         seed = self.clone_boots()
         dest = self.work / "clone"
         lines = []
+        options = []
+        fake_iso = rel.oi.kernel_iso
+        def checked_iso(*args, **kwargs):
+            options.append(kwargs.get("options"))
+            return fake_iso(*args, **kwargs)
+        rel.oi.kernel_iso = checked_iso
         rel.cmd_restore(Args(target=str(dest), backup=str(backup), clone=True, release=str(self.A.path),
                              kernel=str(self.KA), key=str(self.work / "key"), target_identity="lab-2"),
                         log=lines.append)
@@ -2743,6 +2937,7 @@ class ReleaseToolRefusals(unittest.TestCase):
         self.assertEqual(rel.select_cache(target, "rel-a")["release"], "rel-a")
         fields = self.assert_cache(dest, self.A, self.KA)
         self.assertEqual([b["step"] for b in self.boots], [0])
+        self.assertEqual(options[-1], rel.oi.HALT_ONLY_OPTIONS)
         self.assertEqual(self.boots[0]["server"], sha(self.A.path / "absd-fsd-regenerate.elf"))
         self.assertEqual(self.boots[0]["logger"], sha(self.A.path / "absd-logd.elf"))
         self.assertNotEqual(self.boots[0]["server"], sha(self.A.path / "absd-fsd.elf"))
@@ -2944,6 +3139,11 @@ class ReleaseToolRefusals(unittest.TestCase):
             files[name] = data
             write_disk(target.image, files, fs_format=state["format"], fs_id=state["fs_id"], seq=state["seq"])
 
+        def offline(image, release):
+            put(rel.Target(image.parent), guard.PATH, guard.encode("dirty"))
+
+        matrix.charge_before_ready = offline
+
         class MatrixBoot:
             def __init__(self, target, iso, name, port):
                 self.target, self.name, self.proc = target, name, self
@@ -2968,7 +3168,7 @@ class ReleaseToolRefusals(unittest.TestCase):
                         destroyed.write_bytes(b"changed retained image\n")
                     if fault == "retained-missing":
                         destroyed.unlink()
-                if name == "case6":
+                if name == "case6" and fault == "mismatch-write":
                     put(target, guard.PATH, guard.encode("dirty"))
                 if name == "case6-successor":
                     if fault == "cold-write":
@@ -3107,7 +3307,7 @@ class ReleaseToolRefusals(unittest.TestCase):
     def test_switch_matrix_cold_successor_controls_cannot_pass(self):
         for fault in ("cold-write", "cold-mutation", "cold-reset", "cold-listener", "cold-no-accounting", "cold-status",
                       "cold-prefix", "cold-echo", "cold-suffix", "cold-duplicate",
-                      "mismatch-prefix", "mismatch-echo", "mismatch-suffix", "mismatch-duplicate"):
+                      "mismatch-write", "mismatch-prefix", "mismatch-echo", "mismatch-suffix", "mismatch-duplicate"):
             with self.subTest(fault=fault):
                 results, calls, work, rc = self.run_switch_matrix({6}, fault)
                 self.assertEqual(rc, 1, results)
@@ -3856,8 +4056,8 @@ class ReleaseToolRefusals(unittest.TestCase):
     def test_declared_end_reads_the_boot_line_of_the_image(self):
         out = self.a_selected()
         for grub, end in ((self.GRUB_POWEROFF, "poweroff"), (self.GRUB_HALT, "halt"),
-                          (self.GRUB_HALT.replace(b"served nvme", b"served smp-operator=2 nvme"), "halt"),
-                          (self.GRUB_POWEROFF.replace(b"poweroff nvme", b"poweroff smp-operator=4 nvme"), "poweroff")):
+                          (self.GRUB_HALT.replace(b"no-poweroff usb-keyboard", b"no-poweroff smp-operator=2 usb-keyboard"), "halt"),
+                          (self.GRUB_POWEROFF.replace(b"poweroff usb-keyboard", b"poweroff smp-operator=4 usb-keyboard"), "poweroff")):
             with self.subTest(end=end, grub=grub):
                 self.operator_iso(out, grub)
                 self.assertEqual(rel.declared_end(out / rel.ISO), end)
@@ -3867,7 +4067,7 @@ class ReleaseToolRefusals(unittest.TestCase):
         (out / rel.ISO).write_bytes(b"not an ISO\n")
         with self.assertRaisesRegex(rel.Failed, "boot_image_undeclared: .*cannot be read"):
             rel.declared_end(out / rel.ISO)
-        self.operator_iso(out, self.GRUB_HALT.replace(b"served nvme", b"served debug nvme"))
+        self.operator_iso(out, self.GRUB_HALT.replace(b"no-poweroff usb-keyboard", b"no-poweroff debug"))
         with self.assertRaisesRegex(rel.Failed, "boot_image_undeclared: .*not a canonical operator line"):
             rel.declared_end(out / rel.ISO)
 
@@ -4458,12 +4658,10 @@ class OperatorImageCapacity(unittest.TestCase):
         return self.data_blocks(image_bytes) - used >= peak + -(-peak // 4)
 
     def test_floor_holds_the_successor_with_its_quarter_of_headroom(self):
-        # 128 MiB (owner, 2026-11-02) holds today's successor with the quarter
-        # check_successor_headroom requires, and still does after the
-        # composition grows by half; the guard catches growth beyond that.
-        self.assertTrue(self.holds(rel.oi.IMAGE_BYTES, 4))
-        self.assertTrue(self.holds(rel.oi.IMAGE_BYTES, 6))
-        self.assertFalse(self.holds(rel.oi.IMAGE_BYTES, 8))
+        # Compare the historical RC2 payload under the legacy and default profiles.
+        self.assertTrue(self.holds(128 << 20, 6))
+        self.assertFalse(self.holds(128 << 20, 8))
+        self.assertTrue(self.holds(rel.oi.IMAGE_BYTES, 8))
         # The old size refused the successor outright (rc2-run-1); 72 MiB
         # would hold it, but not its quarter.
         self.assertLess(self.data_blocks(64 << 20) - self.USED, self.PEAK)

@@ -19,7 +19,8 @@ path = "src/bin/quic_service_probe.rs"
 # not resolve the tree/ links, so any other spelling is a second package of
 # the same name.
 [dependencies]
-absd-net = { path = "../tls/tree/net" }
+absd-net = { path = "../tls/tree/net", default-features = false }
+absd-netstack = { path = "../tls/tree/netstack" }
 absd-native-tls-fixture = { path = "../tls" }
 bytes = "=1.12.1"
 quinn-proto = { version = "=0.11.19", default-features = false, features = ["rustls-ring"] }
@@ -35,8 +36,6 @@ absd-broker = { path = "../tls/tree/broker" }
 
 [patch.crates-io]
 ring = { path = "tree/ring" }
-# absd-net's smoltcp with patches/smoltcp-0.14-absd-isn.patch (scripts/stage-smoltcp.sh).
-smoltcp = { path = "tree/smoltcp" }
 
 [workspace]
 

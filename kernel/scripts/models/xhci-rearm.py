@@ -323,12 +323,12 @@ def check_shared(mutant=None):
 # privacy cannot: that the privacy itself stays in place, and that every
 # ready point demands route proof.
 CONSUMER_FILES = ("src/xhci.rs", "src/xhci_events.rs", "src/xhci_irq.rs",
-                  "src/xhci_keyboard.rs", "src/xhci_keyboard_recovery.rs")
+                  "src/xhci_keyboard.rs", "src/xhci_keyboard_recovery.rs", "src/xhci_iso_out.rs",
+                  "src/xhci_portable.rs")
 PRIVATE = (
     ("src/xhci_events.rs", r"\n(pub[^ ]* )?fn take\(", "fn take("),
     ("src/xhci_events.rs", r"\n    (pub[^ ]* )?consumer: Consumer,", "    consumer: Consumer,"),
-    ("src/xhci_events.rs", r"\n(pub[^ ]* )?static mut EVENT_RING: Page", "static mut EVENT_RING: Page"),
-    ("src/xhci_events.rs", r"\n(pub[^ ]* )?static mut ERST: Page", "static mut ERST: Page"),
+    ("src/xhci_events.rs", r"\n(?:pub\(super\) )?struct RingPage\((pub[^ ]* )?bool\);", "RingPage(bool)"),
     ("src/xhci_events.rs", r"\n(pub[^ ]* )?static mut CREDIT: ", "static mut CREDIT: "),
     ("src/xhci_irq.rs", r"\n    (pub[^ ]* )?const fn new\(\) -> Self \{\n        Self \{\n            generation: 0,", "Credit::new"),
     ("src/xhci_events.rs", r"\n    (pub[^ ]* )?fn ring_write32\(", "    fn ring_write32("),
@@ -340,9 +340,11 @@ PRIVATE = (
 )
 READY = (
     ("src/xhci.rs", "for _ in 0..NOOPS {", 'serial::write("XHCI COMMAND RING OK round=");'),
-    ("src/xhci_keyboard.rs", "c.keyboard_configure(slot, port, speed, keyboard)?;",
-     "return Ok(Some((port, slot, keyboard)));"),
-    ("src/xhci_keyboard_recovery.rs", "Step::SetIdle => {", "r.set_phase(Phase::Running);"),
+    ("src/xhci_keyboard.rs", "let selection = (|| -> Result<Bindings, XhciError> {",
+     "Ok(bound)"),
+    ("src/xhci_portable.rs", "self.portable_disable_slot(slot)?;\n        }\n        if self.polled_console {",
+     "return Ok(self.first_input());"),
+    ("src/xhci_keyboard_recovery.rs", "fn finish_binding(&self, r: &mut Runtime)", "r.set_phase(Phase::Running);"),
 )
 
 
@@ -359,7 +361,7 @@ def wiring(sources):
     if sources["src/xhci.rs"].count("!events::ring_register(self, offset)") != 2:
         problems.append("src/xhci.rs: read32/write32 do not both refuse event-ring registers")
     if re.search(r"\bIR_(ERDP|ERSTBA|ERSTSZ)\b", sources["src/xhci.rs"] + sources["src/xhci_keyboard.rs"]
-                 + sources["src/xhci_keyboard_recovery.rs"]):
+                 + sources["src/xhci_keyboard_recovery.rs"] + sources["src/xhci_iso_out.rs"]):
         problems.append("event-ring register named outside src/xhci_events.rs")
     for path, needle, ready in READY:
         text = sources[path]
@@ -368,28 +370,62 @@ def wiring(sources):
             continue
         span = text[text.index(needle):]
         span = span[:span.index(ready)]
-        if "route_proven()" not in span:
+        # Calling it is not enough. A refusal must leave before the ready point.
+        if not re.search(r"route_proven\(\)\?;|if let Err\(error\) = self\.route_proven\(\) \{", span):
             problems.append(f"{path}: declares ready without route_proven")
     return problems
 
 
+def dma_set_wiring(sources):
+    driver = sources["src/xhci.rs"]
+    if len(re.findall(r"\breserve_set\s*\(", driver)) != 3:
+        return "expected one reserve_set call each in probe and recovery"
+    if len(re.findall(r"\bDMA_BUDGET\s*\.\s*reserve\s*\(", driver)) != 1:
+        return "expected one budget reservation in reserve_set"
+    if not re.search(r"self\.pool\.quarantine\(\);\s*let set = reserve_set\(self\.polled_console\)\?;", driver):
+        return "recovery must quarantine before reserving a successor"
+    if any(re.search(r"\.\s*free\s*\(|\bimpl\s+Drop\b", sources[path])
+           for path in CONSUMER_FILES):
+        return "xHCI must keep its retired frames out of the allocator"
+    return None
+
+
 SITE_MUTANTS = {
-    "ready-unproven-init": ("src/xhci_keyboard.rs", "c.keyboard_configure(slot, port, speed, keyboard)?;",
+    "ready-unproven-init": ("src/xhci_keyboard.rs", "let selection = (|| -> Result<Bindings, XhciError> {",
                             "c.route_proven()?;", ""),
-    "ready-unproven-recovery": ("src/xhci_keyboard_recovery.rs", "Step::SetIdle => {",
+    "ready-proof-ignored": ("src/xhci_keyboard.rs", "let selection = (|| -> Result<Bindings, XhciError> {",
+                            "c.route_proven()?;", "let _ = c.route_proven();"),
+    "ready-unproven-polled": ("src/xhci_portable.rs",
+                              "self.portable_disable_slot(slot)?;\n        }\n        if self.polled_console {",
+                              "self.route_proven()?;", ""),
+    "ready-unproven-recovery": ("src/xhci_keyboard_recovery.rs", "fn finish_binding(&self, r: &mut Runtime)",
                                 "r.controller.route_proven()?;", ""),
     "ready-unproven-controller": ("src/xhci.rs", "for _ in 0..NOOPS {",
                                   "if let Err(error) = self.route_proven() {",
                                   "if let Err(error) = Ok::<(), XhciError>(()) {"),
     "take-published": ("src/xhci_events.rs", "/// through `next`", "\nfn take(", "\npub(super) fn take("),
     "count-published": ("src/xhci_irq.rs", "pub struct Snapshot {", "    count: u64,", "    pub count: u64,"),
-    "event-ring-published": ("src/xhci_events.rs", "use absd_kernel", "\nstatic mut EVENT_RING:", "\npub(super) static mut EVENT_RING:"),
+    "event-role-published": ("src/xhci_events.rs", "pub(super) struct RingPage", "RingPage(bool)", "RingPage(pub(super) bool)"),
     "credit-new-published": ("src/xhci_irq.rs", "pub struct Credit {", "    const fn new() -> Self {", "    pub const fn new() -> Self {"),
-    "events-not-leaf": ("src/xhci_events.rs", "use absd_kernel", "\nstatic mut EVENT_RING:", "\nmod inner {}\nstatic mut EVENT_RING:"),
+    "events-not-leaf": ("src/xhci_events.rs", "use absd_kernel", "\npub(super) const DMA_PAGES:", "\nmod inner {}\npub(super) const DMA_PAGES:"),
     "write-guard-dropped": ("src/xhci.rs", "    fn write32(&self, offset: u64, value: u32) {",
                             "!events::ring_register(self, offset)", "true"),
     "ring-writer-published": ("src/xhci_events.rs", "impl Controller {", "    fn ring_write32(", "    pub(super) fn ring_write32("),
     "acknowledge-published": ("src/xhci_irq.rs", "pub fn snapshot(", "    fn acknowledge(", "    pub fn acknowledge("),
+}
+
+DMA_SET_MUTANTS = {
+    "probe-double-reservation": ("src/xhci.rs", "reserve_set(controller.polled_console).map_err",
+                                 "reserve_set(controller.polled_console).map_err",
+                                 "reserve_set(controller.polled_console)?;\n    let set = reserve_set(controller.polled_console).map_err"),
+    "recovery-double-reservation": ("src/xhci.rs", "self.pool.quarantine();",
+                                    "let set = reserve_set(self.polled_console)?;",
+                                    "let set = reserve_set(self.polled_console)?;\n            let set = reserve_set(self.polled_console)?;"),
+    "recovery-frees-retired-frame": (
+        "src/xhci.rs", "let set = reserve_set(self.polled_console)?;", "let set = reserve_set(self.polled_console)?;",
+        "let set = reserve_set(self.polled_console)?;\n"
+        "            let _ = unsafe { crate::vm::frames() }.free(Frame(self.set().base), FrameOwner::Kernel);",
+    ),
 }
 
 
@@ -460,8 +496,17 @@ def main():
     for name, (path, anchor, old, new) in SITE_MUTANTS.items():
         if not wiring(mutate(sources, path, anchor, old, new)):
             raise SystemExit(f"xHCI credited-consumer wiring mutant survived {name}")
-    print(f"xHCI credited-consumer wiring: consumer privacy held, three ready sites need proof; "
+    print(f"xHCI credited-consumer wiring: consumer privacy held, four ready sites need proof; "
           f"{len(SITE_MUTANTS)} per-site mutants fail")
+
+    problem = dma_set_wiring(sources)
+    if problem:
+        raise SystemExit(f"xHCI DMA-set wiring FAIL {problem}")
+    for name, (path, anchor, old, new) in DMA_SET_MUTANTS.items():
+        problem = dma_set_wiring(mutate(sources, path, anchor, old, new))
+        if problem is None:
+            raise SystemExit(f"xHCI DMA-set wiring mutant survived {name}")
+        print(f"xHCI DMA-set wiring rejected {name}: {problem}")
 
 
 if __name__ == "__main__":

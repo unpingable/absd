@@ -203,8 +203,7 @@ class Scenario:
 
     def cold(self, target, iso, name):
         if name == "B-selection-A-image-refused":
-            state = image_read(target.image); state["files"][n.guard.PATH] = n.guard.encode("dirty").hex()
-            image_write(target.image, state)
+
             reason = "wrong_reason" if self.injection == "P06-reason" else "release_mismatch"
             return b"ABSD KERNEL BOOT\nRELEASE REFUSED reason=" + reason.encode() + b"\n", "7"
         if self.injection == "fence-image":
@@ -228,6 +227,11 @@ class Scenario:
                 ("cmd_backup", self.cmd_backup), ("cmd_restore", self.cmd_restore), ("cmd_stage", self.cmd_stage),
                 ("cmd_select", self.cmd_select), ("recovery_snapshot", self.snapshot)):
                 stack.enter_context(mock.patch.object(n.rel, name, value))
+            def offline(image, release):
+                state = image_read(image)
+                state["files"][n.guard.PATH] = n.guard.encode("dirty").hex()
+                image_write(image, state)
+            stack.enter_context(mock.patch.object(n, "charge_before_ready", offline))
             stack.enter_context(mock.patch.object(n, "inventory", inventory))
             stack.enter_context(mock.patch.object(n.subprocess, "run", self.ssh_run))
             stack.enter_context(mock.patch.object(n.subprocess, "check_output", self.git_output))

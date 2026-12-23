@@ -1,6 +1,6 @@
 #![feature(restricted_std)]
 //! One fixed probe through its startup pipe; no NIC or spawn authority.
-use absd_net::echo::{self, KernelPipe};
+use absd_netstack::echo::{self, KernelPipe};
 fn budget(until: u64, last: &mut u64) -> Result<u64, String> {
     let now = absd_runtime::boot_millis();
     if now < *last || now >= until {

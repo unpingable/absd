@@ -131,9 +131,9 @@ class RecoveryControls(unittest.TestCase):
         bounds.start(); self.addCleanup(bounds.stop)
         slot_bounds = mock.patch.multiple(resume, DEVICE_SECTORS=sectors, IMAGE_BYTES=size)
         slot_bounds.start(); self.addCleanup(slot_bounds.stop)
-        # This suite's 512 KiB synthetic disk stands in for the default
-        # profile; patch the shared write policy as well as the old aliases.
-        policy_bounds = mock.patch.object(resume.operator_geometry, "DEFAULT_IMAGE_BYTES", size)
+        # Preserve the legacy read ceiling and exact-profile write policy
+        # in the reduced geometry, with the cap just above the fixture disk.
+        policy_bounds = mock.patch.object(resume.operator_geometry, "LEGACY_IMAGE_BYTES", size)
         policy_bounds.start(); self.addCleanup(policy_bounds.stop)
         # is_writable_size() reads PROFILES, not DEFAULT_IMAGE_BYTES: map the
         # default profile to the fixture size so the image_size policy is

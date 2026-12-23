@@ -1,7 +1,12 @@
 #[cfg(test)]
 mod tests {
     use super::*;
-    use absd_net::Stack;
+    use absd_net::serve::Host;
+    use absd_netstack::{Secret, adapter::NativeStack};
+
+    fn open<L: absd_net::Link>(link: L, config: absd_net::Config) -> Result<NativeStack<L>, absd_netstack::ConfigError> {
+        NativeStack::open_net_with(link, config, Secret::from_test_seed(42))
+    }
     use crate::{GRANT, NOW, REQUESTS, SAMPLE};
     use std::sync::atomic::Ordering::Relaxed;
     #[test]
@@ -47,7 +52,7 @@ mod tests {
             server: Some([10, 0, 2, 2]),
             ..crate::etc::Time::DEFAULT
         };
-        let mut stack = Stack::open(Link, absd_net::Config::qemu_user()).unwrap();
+        let mut stack = open(Link, absd_net::Config::qemu_user()).unwrap();
         let mut service = Service::new(config);
         service.poll(&mut stack, false);
         assert!(!service.poller.active());
@@ -154,6 +159,7 @@ mod tests {
         ready: u64,
         duration: u64,
         refusal: Option<u8>,
+        pressure: bool,
     ) -> (Option<u64>, usize) {
         NOW.store(0, Relaxed);
         GRANT.store(1, Relaxed);
@@ -166,7 +172,7 @@ mod tests {
         let mut peer_config = absd_net::Config::qemu_user();
         peer_config.address = [10, 0, 2, 2].into();
         peer_config.gateway = None;
-        let mut peer = Stack::open(
+        let mut peer = open(
             Node {
                 wire: wire.clone(),
                 side: 1,
@@ -175,7 +181,7 @@ mod tests {
         )
         .unwrap();
         let mut client =
-            Stack::open(Node { wire, side: 0 }, absd_net::Config::qemu_user()).unwrap();
+            open(Node { wire, side: 0 }, absd_net::Config::qemu_user()).unwrap();
         let endpoint = peer
             .datagram_bind(Grant {
                 local_port: 12300,
@@ -193,6 +199,24 @@ mod tests {
         };
         let mut service = Service::new(config);
 
+        if pressure {
+            // Cancel twice before the neighbor answers. Neither abandoned
+            // request may reach the server after the endpoint is reused.
+            for _ in 0..2 {
+                service.poll(&mut client, true);
+                assert_eq!(client.engine().arp_queued(), 1);
+                service.poll(&mut client, false);
+                assert_eq!(client.engine().arp_queued(), 0);
+            }
+            // A different socket now fills the queue for this neighbor.
+            let address = Address { ip: [10, 0, 2, 2], port: 12301 };
+            let other = client.datagram_bind(Grant { local_port: 50001, peer: address }).unwrap();
+            for _ in 0..absd_netstack::Limits::standard().arp_queue_per_entry {
+                client.datagram_send(other, address, b"busy").unwrap();
+            }
+            service.poll(&mut client, true);
+            assert!(service.pending.is_some());
+        }
         let mut accepted = None;
         let mut snapshots = 0;
         let mut queries = 0;
@@ -256,7 +280,7 @@ mod tests {
         (accepted, queries)
     }
     fn acquire(initial: Option<(u64, u32)>, rise: u64, ready: u64) -> u64 {
-        let (accepted, _) = exercise(initial, rise, ready, ready + 10_000, None);
+        let (accepted, _) = exercise(initial, rise, ready, ready + 10_000, None, false);
         accepted.expect("actual Service failed declared controlled recovery case")
     }
     #[test]
@@ -271,7 +295,7 @@ mod tests {
             server: Some([10, 0, 2, 2]),
             ..crate::etc::Time::DEFAULT
         };
-        let mut stack = Stack::open(Link, absd_net::Config::qemu_user()).unwrap();
+        let mut stack = open(Link, absd_net::Config::qemu_user()).unwrap();
         let mut service = Service::new(config);
         for now in (0..3_600_000).step_by(100) {
             NOW.store(now, Relaxed);
@@ -298,7 +322,7 @@ mod tests {
     fn actual_service_honours_real_peer_kod_and_stratum_refusals() {
         for stratum in [0, 16] {
             crate::NOTES.lock().unwrap().clear();
-            let (accepted, queries) = exercise(None, 0, 0, 3_600_000, Some(stratum));
+            let (accepted, queries) = exercise(None, 0, 0, 3_600_000, Some(stratum), false);
             assert!(accepted.is_none());
             assert!(
                 queries <= 1,
@@ -313,7 +337,7 @@ mod tests {
     #[test]
     fn actual_service_timeout_retries_are_capped_and_summarized() {
         crate::NOTES.lock().unwrap().clear();
-        let (accepted, queries) = exercise(None, 0, u64::MAX, 3_600_000, None);
+        let (accepted, queries) = exercise(None, 0, u64::MAX, 3_600_000, None, false);
         assert!(accepted.is_none());
         assert!(
             queries <= 60,
@@ -327,7 +351,7 @@ mod tests {
             server: Some([10, 0, 2, 2]),
             ..crate::etc::Time::DEFAULT
         };
-        let mut stack = Stack::open(Link, absd_net::Config::qemu_user()).unwrap();
+        let mut stack = open(Link, absd_net::Config::qemu_user()).unwrap();
         let mut service = Service::new(config);
         let mut now = 0;
         for pause in [1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000] {
@@ -357,6 +381,44 @@ mod tests {
             0,
         );
     }
+    #[test]
+    fn time_recovers_after_another_socket_fills_the_neighbor_queue() {
+        let (accepted, queries) = exercise(None, 0, 0, 2000, None, true);
+        assert_eq!(queries, 1);
+        assert!((100..2000).contains(&accepted.unwrap()));
+        let requests = REQUESTS.lock().unwrap();
+        let set = requests.iter().find(|r| r[4] == 1 && r[8] == 3).unwrap();
+        assert_eq!(u64::from_le_bytes(set[40..48].try_into().unwrap()), accepted.unwrap() - 100);
+    }
+
+    #[test]
+    fn unresolved_neighbor_retries_are_paced_and_expire() {
+        let mut service = configured_service();
+        let mut stack = open(Link, absd_net::Config::qemu_user()).unwrap();
+        let address = Address { ip: [10, 0, 2, 2], port: 12301 };
+        let other = stack.datagram_bind(Grant { local_port: 50001, peer: address }).unwrap();
+        for _ in 0..absd_netstack::Limits::standard().arp_queue_per_entry {
+            stack.datagram_send(other, address, b"busy").unwrap();
+        }
+        service.poll(&mut stack, true);
+        let first = service.pending.expect("queue pressure");
+        assert_eq!(first.1, 100);
+        NOW.store(99, Relaxed);
+        service.poll(&mut stack, true);
+        assert_eq!(service.pending, Some(first));
+        NOW.store(100, Relaxed);
+        service.poll(&mut stack, true);
+        assert_eq!(service.pending, Some((first.0, 200)));
+        NOW.store(absd_net::sntp::TOTAL_MS, Relaxed);
+        service.poll(&mut stack, true);
+        assert!(!service.poller.active());
+        assert!(service.pending.is_none() && service.endpoint.is_none());
+        assert!(stack.configuration_busy());
+        stack.datagram_close(other).unwrap();
+        assert!(!stack.configuration_busy());
+        assert_eq!(service.next, absd_net::sntp::TOTAL_MS + 1000);
+    }
+
     fn configured_service()->Service {
         NOW.store(0,Relaxed);GRANT.store(1,Relaxed);REQUESTS.lock().unwrap().clear();
         REQUEST.store(false,Relaxed);MANUAL_RESET.store(false,Relaxed);
@@ -365,7 +427,7 @@ mod tests {
     }
     #[test]
     fn configuration_target_retires_live_time_endpoint_before_real_stack_reconfigure() {
-        let mut service=configured_service();let mut stack=Stack::open(Link,absd_net::Config::qemu_user()).unwrap();
+        let mut service=configured_service();let mut stack=open(Link,absd_net::Config::qemu_user()).unwrap();
         service.poll(&mut stack,true);assert!(stack.configuration_busy());
         service.configuration_transition(&mut stack,Some(2));assert!(!stack.configuration_busy());
         let old=stack.config();stack.reconfigure_ipv4(absd_net::Config{address:[10,0,2,17].into(),..old}).unwrap();
@@ -373,7 +435,7 @@ mod tests {
     }
     #[test]
     fn configuration_trial_clear_then_restore_retires_new_time_query_again() {
-        let mut service=configured_service();let mut stack=Stack::open(Link,absd_net::Config::qemu_user()).unwrap();
+        let mut service=configured_service();let mut stack=open(Link,absd_net::Config::qemu_user()).unwrap();
         service.poll(&mut stack,true);service.configuration_transition(&mut stack,Some(1));
         service.configuration_transition(&mut stack,None);NOW.store(100,Relaxed);operator("sync").unwrap();service.poll(&mut stack,true);
         assert!(stack.configuration_busy());service.configuration_transition(&mut stack,Some(1));assert!(!stack.configuration_busy());
@@ -382,7 +444,7 @@ mod tests {
     }
     #[test]
     fn configuration_repeated_target_keeps_unrelated_socket_and_original_retry_due() {
-        let mut service=configured_service();let mut stack=Stack::open(Link,absd_net::Config::qemu_user()).unwrap();service.poll(&mut stack,true);
+        let mut service=configured_service();let mut stack=open(Link,absd_net::Config::qemu_user()).unwrap();service.poll(&mut stack,true);
         let other=stack.datagram_bind(absd_net::datagram::Grant{local_port:50001,peer:absd_net::datagram::Address{ip:[10,0,2,2],port:40123}}).unwrap();
         NOW.store(100,Relaxed);service.configuration_transition(&mut stack,Some(1));assert!(stack.configuration_busy());
         stack.datagram_close(other).unwrap();assert!(!stack.configuration_busy());

@@ -231,7 +231,7 @@ def main():
                           capture_output=True, text=True)
     cfg = (args.work / "physical-grub.cfg").read_text() if grub.returncode == 0 else ""
     entries = re.findall(r"multiboot2 /boot/absd-kernel (.*)$", cfg, re.M)
-    if not entries or entries[0] != "ahci-census halt-on-exit" or "set default=0" not in cfg:
+    if not entries or entries[0] != "ahci-census console-diag halt-on-exit" or "set default=0" not in cfg:
         raise SystemExit(f"physical ISO: default entry must be the halting census, got {entries}")
     print(f"  ok   physical ISO: default entry halts on screen; entries {entries}")
 

@@ -17,6 +17,9 @@
 //!                 `machine_stop` through every small handle value; prints
 //!                 each refusal, exits 0 only if all were refused
 
+#[path = "../../src/stderr_line.rs"]
+mod stderr_line;
+
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
@@ -114,7 +117,7 @@ fn main() {
             std::process::exit(if runtime == -9 && retired == -38 && refused == 256 { 0 } else { 1 });
         }
         _ => {
-            eprintln!("sshtest: stderr | zeros N | drip | sleep MS | after MS | fault | exit N | ticks | stop");
+            stderr_line::line("sshtest: stderr | zeros N | drip | sleep MS | after MS | fault | exit N | ticks | stop".into());
             std::process::exit(2);
         }
     }

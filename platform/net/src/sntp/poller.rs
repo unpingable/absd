@@ -72,6 +72,13 @@ impl Poller {
         packet[40..48].copy_from_slice(&nonce);
         Action::Send(packet)
     }
+    /// Exclude local admission retries from RTT, keeping the original deadline.
+    /// Neighbor resolution after stack admission is still part of this estimate.
+    pub fn admitted(&mut self) {
+        if self.active {
+            self.sent = self.last;
+        }
+    }
     pub fn step(
         &mut self,
         now: u64,
@@ -98,6 +105,14 @@ impl Poller {
             return self.send(now, entropy);
         }
         if let Some(bytes) = packet {
+            // Neighbor resolution can release successive requests together.
+            // A valid response to a spent attempt cannot settle this one.
+            if self.nonces[..self.attempt - 1]
+                .iter()
+                .any(|nonce| parse_reply(bytes, *nonce).is_ok())
+            {
+                return Action::None;
+            }
             match parse_reply(bytes, self.nonces[self.attempt - 1]) {
                 Ok(claim) => {
                     self.active = false;
@@ -174,6 +189,22 @@ mod tests {
             Action::Failed(Error::Entropy)
         );
     }
+    #[test]
+    fn previous_reply_cannot_cancel_or_satisfy_current_attempt() {
+        let mut p = Poller::new();
+        p.start(0, entropy);
+        let next = p.step(2000, None, |out| {
+            out.fill(2);
+            Ok(())
+        });
+        assert!(matches!(next, Action::Send(_)));
+        assert_eq!(p.step(2010, Some(&reply(&[1; 8])), entropy), Action::None);
+        assert!(matches!(
+            p.step(2020, Some(&reply(&[2; 8])), entropy),
+            Action::Accepted { rtt_ms: 20, .. }
+        ));
+    }
+
     #[test]
     fn bounded_retry_cannot_reuse_nonce_or_wait_forever() {
         let mut p = Poller::new();

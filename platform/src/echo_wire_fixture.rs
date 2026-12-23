@@ -1,7 +1,4 @@
 //! Private qualification-only observer; no production Link or Echo changes.
-#[cfg(test)]
-use crate::{FRAME_MAX, Link, LinkReading, NicBackend};
-#[cfg(not(test))]
 use absd_net::{FRAME_MAX, Link, LinkReading, NicBackend};
 use std::{cell::RefCell, rc::Rc, vec::Vec};
 pub const LOCAL: [u8; 4] = [192, 0, 2, 100];

@@ -35,21 +35,18 @@ pub(crate) fn prepublication_gap(current: usize, child: u64, handle: u64) {
         claim,
     };
     assert_eq!(CREATED_PID.swap(child, Ordering::AcqRel), 0);
-    ap::start_bsp_stop_fixture(token);
-    let start = unsafe { core::arch::x86_64::_rdtsc() };
+    let deadline = ap::start_bsp_stop_fixture(token);
     kernel_lock::release(kernel_lock::BSP);
     unsafe { asm!("sti", options(nomem, nostack)) };
     while !ap::poll_bsp_stop_committed(token) {
-        if unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start) >= ap::FIXTURE_STOP_TSC_BOUND
-        {
+        if !kernel_lock::before_deadline(deadline) {
             unsafe { asm!("cli", options(nomem, nostack)) };
-            kernel_lock::acquire(kernel_lock::BSP);
             panic!("Created spawner stop was not committed");
         }
         core::hint::spin_loop();
     }
     unsafe { asm!("cli", options(nomem, nostack)) };
-    kernel_lock::acquire(kernel_lock::BSP);
+    kernel_lock::acquire_until(kernel_lock::BSP, deadline);
     let table = unsafe { sched::table() };
     assert_eq!(table.entries[current].pid, token.pid);
     assert_eq!(table.entries[current].cpu_owner, Some(token.claim));

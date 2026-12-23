@@ -1,5 +1,5 @@
 status 1
 --- stdout
 ?
-shell commands are not supported on this system
+w !cmd cannot pipe editor lines; write them to a file and use !cmd < file
 --- stderr

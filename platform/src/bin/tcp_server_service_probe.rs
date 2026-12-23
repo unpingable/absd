@@ -1,7 +1,8 @@
 #![feature(restricted_std)]
 //! Dedicated boot: one bounded server capability and a pipe-only echo child.
 use absd_net::datagram::channel::KernelPipe;
-use absd_net::{Config, NicLink, Stack};
+use absd_net::{Config, NicLink};
+use absd_netstack::adapter::NativeStack as Stack;
 use absd_net::{datagram as d, stream::server::Channel};
 mod tcp_server_boundary;
 use absd_runtime::{
@@ -123,6 +124,18 @@ fn spawn_child(negative: bool) -> Result<(Child, KernelPipe, Handle), String> {
     core::mem::forget((parent_in, parent_out));
     Ok((child, pipe, result_in))
 }
+fn sockets(stack: &Stack<NicLink>) -> usize {
+    let tcp = stack.engine().tcp();
+    tcp.listener_count() + tcp.live_count()
+}
+
+fn check_retired(stack: &Stack<NicLink>) -> Result<(), String> {
+    if !stack.service_resources_idle() || (7005..=7013).any(|port| stack.engine().tcp().reserved(port)) {
+        return Err("retained grant, reservation or socket".into());
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     absd_runtime::link_anchor();
     let whole_start = absd_runtime::boot_millis();
@@ -137,7 +150,7 @@ fn run() -> Result<(), String> {
         rx_buffer: 1024,
         tx_buffer: 1024,
     };
-    let mut stack = Stack::open(nic, config).map_err(|e| format!("stack {e:?}"))?;
+    let mut stack = Stack::open_net(nic, config).map_err(|e| format!("stack {e:?}"))?;
     println!("TCP SERVER NEG BEGIN v=1 whole_start_ms={whole_start} whole_until_ms={whole_end}");
     tcp_server_boundary::run(&mut stack, whole_end)?;
     if absd_runtime::boot_millis()
@@ -146,10 +159,8 @@ fn run() -> Result<(), String> {
     {
         return Err("insufficient whole-fixture time for original positive grant".into());
     }
-    let initial_stats = stack.stats();
-    if initial_stats.tcp_server_peer_dropped != 0
-        || initial_stats.last_tcp_server_peer_refusal.is_some()
-    {
+    check_retired(&stack)?;
+    if stack.engine().tcp4_peer_refusals() != (0, None) {
         return Err("initial refusal observation".into());
     }
     println!("TCP SERVER PEER REFUSAL BASELINE v=1 count=0 last=none");
@@ -181,14 +192,14 @@ fn run() -> Result<(), String> {
     loop {
         let now = absd_runtime::boot_millis();
         if now < last || now >= until || now >= whole_end {
-            stack.stream_server_fence();
+            stack.stream_fence();
             return Err("owner clock/deadline".into());
         }
         last = now;
         let live = channel.poll(&mut stack, &mut pipe);
         // This fixture has no other sockets: LISTEN is the only constructor.
         // The peer runner also requires no eligible SYN before this marker.
-        if !listen_announced && stack.socket_count() == 1 {
+        if !listen_announced && sockets(&stack) == 1 {
             println!("TCP SERVER LISTEN READY sockets=1");
             listen_announced = true;
         }
@@ -196,7 +207,7 @@ fn run() -> Result<(), String> {
         stack.poll();
         let after = absd_runtime::boot_millis();
         if after < last || after >= until || after >= whole_end {
-            stack.stream_server_fence();
+            stack.stream_fence();
             return Err("owner clock/deadline after I/O".into());
         }
         last = after;
@@ -240,7 +251,7 @@ fn run() -> Result<(), String> {
                 .ok_or("drain overflow")?
                 .min(until)
                 .min(whole_end);
-            while stack.socket_count() != 0 {
+            while sockets(&stack) != 0 {
                 let now = absd_runtime::boot_millis();
                 if now < last || now >= drain {
                     break;
@@ -249,18 +260,16 @@ fn run() -> Result<(), String> {
                 stack.poll();
                 stack.wait(1);
             }
-            stack.stream_server_fence();
-            if stack.socket_count() != 0 {
-                return Err("sockets retained".into());
-            }
-            let stats = stack.stats();
-            if let Some(last) = stats.last_tcp_server_peer_refusal {
+            stack.stream_fence();
+            check_retired(&stack)?;
+            let (count, last) = stack.engine().tcp4_peer_refusals();
+            if let Some(last) = last {
                 let source = std::net::Ipv4Addr::from(last.source.ip);
                 let destination = std::net::Ipv4Addr::from(last.destination.ip);
                 let expected = std::net::Ipv4Addr::from(last.expected_peer.ip);
                 println!(
                     "TCP SERVER PEER REFUSAL FINAL v=1 count={} source={}:{} destination={}:{} expected_peer={}:{} flags={} seq={} frame_bytes={}",
-                    stats.tcp_server_peer_dropped,
+                    count,
                     source,
                     last.source.port,
                     destination,

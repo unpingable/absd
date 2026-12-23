@@ -93,7 +93,7 @@ fn prepare(request: &RawSpawn) -> Result<KernelOps, i64> {
         let nofs = matches!(plan, crate::fsd::Plan::NoFs);
         if control.as_ref().is_some_and(|c| !c.is_deferred()) || foreground.as_ref().is_some_and(|f| !f.is_deferred())
             || net.as_ref().is_some_and(|n| !n.can_attach_accounted()) || terminal.as_ref().is_some_and(|t| !t.is_deferred())
-            || cfg!(feature = "native-pcm-delegate") || (!nofs && BLOCK.load(Ordering::Relaxed) != 0) {
+            || (!nofs && BLOCK.load(Ordering::Relaxed) != 0) {
             return Err(-38);
         }
         let flags = if nofs { flags | (1 << 37) } else { flags };
@@ -105,7 +105,7 @@ fn prepare(request: &RawSpawn) -> Result<KernelOps, i64> {
         // here, before any Created, pipe or FSD request. The record is
         // encoded once, for the vector this shape fixes, and kept.
         let captured = crate::startup_layout::Captured {
-            stdio: request.stdio, live_terminal: crate::terminal::handle(), live_diagnostics: crate::diagnostics_handle(),
+            stdio: request.stdio, live_terminal: crate::terminal::handle(), live_diagnostics: crate::process::take_diagnostics_for_child(),
             control: control.is_some(), foreground: foreground.is_some(), terminal_intent: terminal.is_some(),
             nets: net.as_ref().map_or(0, |net| net.pairs().len()), escrow: matches!(plan, crate::fsd::Plan::Escrow(_)),
             args: &args, env: &env, cwd: &child_cwd, path: &path,
@@ -215,7 +215,7 @@ impl Ops for KernelOps {
     fn reserves(&self) -> bool { matches!(self.plan, crate::fsd::Plan::Escrow(_)) }
     fn commit(&mut self, token: u64, reserve: &[u8]) -> Result<u64, i64> {
         let child = match self.plan {
-            crate::fsd::Plan::Escrow(_) => crate::fsd::commit_reserved(token, reserve)?,
+            crate::fsd::Plan::Escrow(ref selection) => crate::fsd::commit_reserved(token, reserve, selection)?,
             _ => result(unsafe { syscall3(SYS_SPAWN_COMMIT, token, 0, 0) }).map_err(image_error)?,
         };
         if let Some(created) = self.created.as_mut() { created.token = None; }

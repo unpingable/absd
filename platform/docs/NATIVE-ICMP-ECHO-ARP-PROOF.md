@@ -1,5 +1,11 @@
 # Directional ARP proof successor
 
+See the [current IPv4 diagnostic](NATIVE-ICMP-ECHO.md) for C10.
+
+## Historical reference implementation
+
+Use platform `b85d23fb0` for the earlier source layout and replay scripts.
+
 Source attempt `171b2d52-b2a5-4f27-852c-0b1d278b0428` adds a separate
 `native-echo-matrix-arp.py` runner and `native-echo-matrix-arp-tests.py`
 artifact controls. Every input from corrected core

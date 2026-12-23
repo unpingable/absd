@@ -24,12 +24,13 @@ values['@ATTACH_STAGE@']=item(staged,'pub(crate) unsafe fn attach(')
 values['@WITH_LOADED_RESERVATION@']=item(staged,'pub(crate) unsafe fn with_loaded_reservation')
 values['@RESERVED_TARGET@']=item(staged,'pub(crate) unsafe fn fsd_reserved_target(')
 values['@COMMIT_RESERVATION@']=item(staged,'pub(crate) unsafe fn commit_reservation(')
-# The existing cache-synchronization effect is the same explicit host boundary
-# as install_reserved; all admission checks in complete are left unchanged.
+# Substitute only the Native cache effect. Keep the slot lookup, declared
+# image arms and their cfgs in the extracted completion function.
 complete=item(staged,'pub(crate) unsafe fn complete(')
-cache='crate::arch_runtime::sync_executable(&space, &child.image);'
+cache='Image::Native(image) => crate::arch_runtime::sync_executable(&space, image),'
+host_cache='Image::Native(_) => unsafe { synchronize_image(&child) },'
 assert complete.count(cache)==1
-values['@COMPLETE_STAGE@']=complete.replace(cache,'unsafe{synchronize_image(&child)};',1)
+values['@COMPLETE_STAGE@']=complete.replace(cache,host_cache,1).replace('let space =','let _space =',1)
 
 values['@INSTALL_RESERVED@']=item(staged,'pub(crate) unsafe fn install_reserved(')
 values['@PUBLISH_UNPUBLISHED@']=item(staged,'pub(crate) enum SpawnAccounting {')+'\n'+item(staged,'pub(crate) struct Constructed {')+'\n'+item(staged,'impl SpawnAccounting {')+'\n'+item(staged,'impl Unpublished {')
@@ -44,6 +45,7 @@ values['@UNPUBLISHED_DROP@']=item(staged,'impl Drop for Unpublished')
 values['@ABORT_ARM@']=item((ROOT/'src/syscalls/staged_spawn.rs').read_text(),'        SYS_SPAWN_ABORT =>')
 values['@STAGED_SLOT@']=item(staged,'unsafe fn slot(')
 values['@VALIDATE_STAGE@']=item(staged,'pub(crate) unsafe fn validate(')
+values['@VALIDATE_KIND@']=item(staged,'unsafe fn validate_kind(')
 values['@TAKE_STAGE@']=item(staged,'pub(crate) unsafe fn take(')
 for marker,name in [('@PUBLISH_CHILD@','unsafe fn publish_child('),('@PUBLISH_CHILD_INNER@','unsafe fn publish_child_inner('),('@DISCARD_CHILD_HANDLE@','unsafe fn discard_unpublished_child(')]:values[marker]=item(call,name)
 for marker, name in [('@PIPE_POLL@','unsafe fn pipe_poll('),('@PIPE_OPERATION@','unsafe fn pipe_operation('),('@TRY_PIPE_TRANSFER@','unsafe fn try_pipe_transfer('),('@SYSCALL_TRANSFER@','unsafe fn syscall_transfer(')]:values[marker]=item(call,name)
@@ -58,7 +60,8 @@ if compile.returncode:print(compile.stdout+compile.stderr);raise SystemExit(comp
 result=subprocess.run([str(a.work/'fixture')],capture_output=True,text=True);(a.work/'run.log').write_text(result.stdout+result.stderr);print(result.stdout+result.stderr,end='')
 if result.returncode:raise SystemExit(result.returncode)
 if a.mutants:
- for name,anchor,replacement in [('publication-skips-post-gap-accounting','''            if let Err(code) = unsafe { accounting.admit(current) } {
+ for name,anchor,replacement in [('complete-skips-native-cache-sync',host_cache,'Image::Native(_) => {},'),
+                                ('publication-skips-post-gap-accounting','''            if let Err(code) = unsafe { accounting.admit(current) } {
                 unsafe { discard_unpublished_child(current, child, handle) };
                 return code;
             }''',''),('constructed-admission-assumes-live-account','crate::syscalls::fsd_construction_live(construction.target)','Ok(())'),('nofs-publisher-forgets-construction','Some(_) => SpawnAccounting::UnaccountedConstruction(self.flags),','Some(_) => SpawnAccounting::Legacy,'),('nofs-skips-unaccounted-policy','SpawnAccounting::UnaccountedConstruction(child.flags).admit(current)','Ok::<(), i64>(())'),('nofs-publishes-after-account-fence','unsafe { crate::syscalls::fsd_construction_live(reservation.target()) }?;',''),('kill-without-fence','unsafe { fence_fsd_process(index) };',''),('intent-without-fence','        unsafe { crate::syscalls::fence_fsd_process(slot) };',''),('target-without-load-gate','if !stage.is_complete() {\n        return Err(ERROR_AGAIN);\n    }',''),('target-destructive-lookup','let stage = unsafe { slot(current) }\n        .get(token)\n        .map_err(|_| ERROR_INVALID)?;\n    if !stage.is_complete()', 'let stage = unsafe { slot(current) }.take(token).map_err(|_| ERROR_INVALID)?;\n    if !stage.is_complete()'),('poll-becomes-wait','Ok(None) if poll => WaitOutcome::Done(absd_kernel::syscall::ERROR_AGAIN),',''),('allocation-after-attach','if state.attached || state.redeemed {\n        return Err(ERROR_INVALID);\n    }',''),('created-abort-without-fence','unsafe { crate::syscalls::fence_fsd_process(index) };',''),('commit-retains-handle-on-refusal','table.entries[current]\n                .handles\n                .close(handle)\n                .expect("new process handle changed before publication");','            let _ = handle;'),('commit-skips-stack-prevalidation','unsafe { check_user_range(&space, USER_STACK_TOP - 24, 16, true) }\n            .map_err(|_| ERROR_FAULT)?;','')]:
@@ -69,6 +72,8 @@ if a.mutants:
   if compiled.returncode:raise RuntimeError(name+' did not compile')
   run=subprocess.run([str(path/'fixture')],capture_output=True,text=True);(path/'run.log').write_text(run.stdout+run.stderr)
   if run.returncode!=101 or 'panicked at' not in run.stderr:raise RuntimeError(name+' was not rejected by assertions')
+  if name=='complete-skips-native-cache-sync' and 'Native cache sync must run once' not in run.stderr:
+   raise RuntimeError(name+' did not reach the cache-sync assertion')
   print('RED '+name+': assertion rejected incorrect transition')
 
 

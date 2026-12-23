@@ -1,10 +1,104 @@
 //! Native evaluation of the pinned upstream conch shell AST. No fork emulation.
 use super::*;
-use conch_parser::{ast as a, lexer::Lexer, parse::DefaultParser};
+use conch_parser::{
+    ast as a,
+    lexer::Lexer,
+    parse::{DefaultParser, ParseError},
+    token::Token,
+};
+use std::borrow::Cow;
 use std::io::Read;
 
-type Program = Vec<a::TopLevelCommand<String>>;
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(super) enum Trap {
+    Exit,
+    Int,
+    Term,
+}
+
+impl Trap {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Exit => "EXIT",
+            Self::Int => "INT",
+            Self::Term => "TERM",
+        }
+    }
+
+    fn parse(name: &str) -> Result<Self, String> {
+        match name {
+            "EXIT" | "0" => Ok(Self::Exit),
+            "INT" | "SIGINT" | "2" => Ok(Self::Int),
+            "TERM" | "SIGTERM" | "15" => Ok(Self::Term),
+            _ => Err(format!(
+                "trap: unsupported event {name}; use EXIT, INT or TERM"
+            )),
+        }
+    }
+}
+
+type SourceFunctions = Rc<BTreeMap<usize, String>>;
+
+#[derive(Debug)]
+pub(super) struct Program {
+    commands: Vec<a::TopLevelCommand<String>>,
+    functions: SourceFunctions,
+}
+
+#[derive(Clone)]
+pub(super) struct Function {
+    body: Rc<a::DefaultCompoundCommand>,
+    source: SourceFunctions,
+}
+
 type Word = a::TopLevelWord<String>;
+
+#[derive(Clone)]
+pub(super) struct Alias {
+    text: String,
+    words: Vec<Word>,
+}
+
+impl Alias {
+    fn parse(text: &str) -> Result<Self, String> {
+        let refused = || "alias: replacement must be one simple command and its arguments".to_string();
+        if text.len() > 4096 { return Err("alias: replacement exceeds 4096 bytes".into()); }
+        if text.is_empty() {
+            return Ok(Self {
+                text: String::new(),
+                words: Vec::new(),
+            });
+        }
+        let mut parser = DefaultParser::new(Lexer::new(text.chars()));
+        let a::PipeableCommand::Simple(command) = parser.simple_command().map_err(|_| refused())?
+            else { return Err(refused()); };
+        parser.skip_whitespace();
+        if parser.pos().byte != text.len() || !command.redirects_or_env_vars.is_empty() {
+            return Err(refused());
+        }
+        let words = command.redirects_or_cmd_words.into_iter().map(|item| match item {
+            a::RedirectOrCmdWord::CmdWord(word) => Ok(word),
+            a::RedirectOrCmdWord::Redirect(_) => Err(refused()),
+        }).collect::<Result<Vec<_>, _>>()?;
+        Ok(Self { text: text.into(), words })
+    }
+
+    fn definition(&self, name: &str) -> String {
+        format!("{name}='{}'", self.text.replace('\'', "'\\''"))
+    }
+}
+
+// Only an unquoted literal command word can name an alias.
+fn alias_name(word: &Word) -> Option<String> {
+    let literal = |part: &a::DefaultWord| match part {
+        a::Word::Simple(a::SimpleWord::Literal(name)) => Some(name.clone()),
+        _ => None,
+    };
+    match &word.0 {
+        a::ComplexWord::Single(part) => literal(part),
+        a::ComplexWord::Concat(parts) => parts.iter().map(literal).collect::<Option<String>>(),
+    }
+}
 
 #[cfg(test)]
 std::thread_local! {
@@ -15,16 +109,42 @@ pub(super) fn parse_program(source: &str) -> Result<Program, String> {
     if source.len() > MAX_SCRIPT_BYTES {
         return Err("script exceeds 1 MiB".into());
     }
-    let program = DefaultParser::new(Lexer::new(source.chars()))
+    let mut parser = DefaultParser::new(Lexer::new(source.chars()));
+    parser.track_functions(|command| {
+        let a::PipeableCommand::FunctionDef(_, body) = command else {
+            unreachable!()
+        };
+        Rc::as_ptr(body) as usize
+    });
+    let mut commands = Vec::new();
+    while let Some(command) = parser.complete_command().map_err(|e| e.to_string())? {
+        commands.push(command);
+    }
+    validate_program(&commands, &BTreeSet::new(), 0, true)?;
+    let functions = parser
+        .take_function_sources()
         .into_iter()
-        .collect::<Result<Program, _>>()
-        .map_err(|e| e.to_string())?;
-    validate_program(&program, &BTreeSet::new(), 0)?;
-    Ok(program)
+        .filter_map(|(id, spans)| {
+            let mut definition = source.get(spans.declaration)?.trim_end().to_string();
+            definition.push('\n');
+            for heredoc in spans.trailing_heredocs {
+                definition.push_str(source.get(heredoc)?);
+                if !definition.ends_with('\n') {
+                    definition.push('\n');
+                }
+            }
+            Some((id, definition))
+        })
+        .collect();
+    Ok(Program {
+        commands,
+        functions: Rc::new(functions),
+    })
 }
 
 pub(super) enum Continuation {
     Complete,
+    LineJoin,
     Syntax,
     SingleQuote,
     Heredoc(HeredocDelimiter),
@@ -37,7 +157,7 @@ impl Continuation {
             // complete input still goes through the parser before execution.
             Self::SingleQuote => line.contains('\''),
             Self::Heredoc(delimiter) => delimiter.may_finish(line),
-            Self::Complete | Self::Syntax => true,
+            Self::Complete | Self::LineJoin | Self::Syntax => true,
         }
     }
 }
@@ -74,42 +194,91 @@ impl HeredocDelimiter {
 
 /// An unmatched opener reports its opener, not the stopping position. Use
 /// the parser's actual cursor to distinguish EOF from a bad middle token.
-pub(super) fn continuation(source: &str) -> Continuation {
+fn classify(source: &str, joins: &mut Vec<usize>) -> Continuation {
     #[cfg(test)]
     CONTINUATION_PARSE_CALLS.with(|count| count.set(count.get() + 1));
     let mut parser = DefaultParser::new(Lexer::new(source.chars()));
-    loop {
+    if source.contains("\\\n") {
+        parser.track_line_joins();
+    }
+    let state = loop {
         match parser.complete_command() {
             Ok(Some(_)) => {}
-            Ok(None) => return Continuation::Complete,
+            Ok(None) => break Continuation::Complete,
             Err(error) => {
-                if parser.pos().byte < source.trim_end().len() {
-                    return Continuation::Complete;
+                // An escape can split a token required by the grammar, such
+                // as the name or operator inside a parameter substitution.
+                if let ParseError::BadSubst(Token::Backslash, pos)
+                | ParseError::Unexpected(Token::Backslash, pos) = error
+                    && source.get(pos.byte..pos.byte + 2) == Some("\\\n")
+                {
+                    joins.push(pos.byte);
                 }
-                return match error {
-                    conch_parser::parse::ParseError::UnterminatedHeredoc(word, _, strip_tabs) => {
+                if parser.pos().byte < source.trim_end().len() {
+                    break Continuation::Complete;
+                }
+                break match error {
+                    ParseError::UnterminatedHeredoc(word, _, strip_tabs) => {
                         Continuation::Heredoc(HeredocDelimiter {
                             word,
                             strip_tabs,
                             joined_tail: source.ends_with("\\\n") || source.ends_with('\\'),
                         })
                     }
-                    conch_parser::parse::ParseError::Unmatched(conch_parser::token::Token::SingleQuote, _) => {
-                        Continuation::SingleQuote
-                    }
-                    conch_parser::parse::ParseError::UnexpectedEOF
-                    | conch_parser::parse::ParseError::Unmatched(..)
-                    | conch_parser::parse::ParseError::IncompleteCmd(..) => Continuation::Syntax,
+                    ParseError::Unmatched(Token::SingleQuote, _) => Continuation::SingleQuote,
+                    ParseError::UnexpectedEOF
+                    | ParseError::Unmatched(..)
+                    | ParseError::IncompleteCmd(..) => Continuation::Syntax,
                     _ => Continuation::Complete,
                 };
             }
         }
+    };
+    joins.extend_from_slice(parser.line_joins());
+    state
+}
+
+/// The parser locates active escapes. Remove them from interactive source
+/// before lexing it again so split names and operators become single tokens.
+/// Keep the admitted source intact for byte accounting and cancellation.
+pub(super) fn interactive_source(source: &str) -> (Continuation, Cow<'_, str>) {
+    let mut text = Cow::Borrowed(source);
+    let mut joins = Vec::new();
+    loop {
+        let state = classify(&text, &mut joins);
+        // Buffered subparses can visit tokens out of source order.
+        joins.sort_unstable();
+        joins.dedup();
+        joins.retain(|&pos| text.get(pos..pos + 2) == Some("\\\n"));
+        // Joining a substitution opener or a heredoc operator can change
+        // which *later* pairs are in literal text. Let the parser see that
+        // opener before trusting its classification of the following pairs.
+        if let Some(index) = joins
+            .iter()
+            .position(|&pos| matches!(text.as_bytes()[..pos].last(), Some(b'$' | b'<')))
+        {
+            joins.truncate(index + 1);
+        }
+        if joins.is_empty() {
+            return (state, text);
+        }
+        if joins.last() == Some(&(text.len() - 2)) {
+            return (Continuation::LineJoin, text);
+        }
+        let mut joined = String::with_capacity(text.len() - joins.len() * 2);
+        let mut start = 0;
+        for pos in joins.drain(..) {
+            joined.push_str(&text[start..pos]);
+            start = pos + 2;
+        }
+        joined.push_str(&text[start..]);
+        text = Cow::Owned(joined);
     }
 }
 
 #[cfg(test)]
 pub(super) fn incomplete(source: &str) -> bool {
-    !matches!(continuation(source), Continuation::Complete)
+    !matches!(interactive_source(source).0, Continuation::Complete)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -125,11 +294,15 @@ struct State {
     vars: BTreeMap<String, String>,
     exported: BTreeSet<String>,
     positional: Vec<String>,
-    functions: BTreeMap<String, a::DefaultCompoundCommand>,
+    functions: BTreeMap<String, Function>,
+    aliases: BTreeMap<String, Alias>,
     loop_control: Option<bool>,
     loop_depth: usize,
     return_scope: ReturnScope,
     errexit: bool,
+    exited_on_error: bool,
+    pipefail: bool,
+    traps: BTreeMap<Trap, String>,
 }
 
 impl<H: Host> Shell<H> {
@@ -140,6 +313,39 @@ impl<H: Host> Shell<H> {
             self.vars.insert(key, value);
         }
     }
+    pub(super) fn login_profile(&mut self, out: &mut dyn Write, err: &mut dyn Write) -> Flow {
+        let home = self.vars.get("HOME").map_or("/", String::as_str);
+        let path = resolve(&resolve(&self.cwd, home), ".profile");
+        let mut source = match self.host.open_read(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Flow::Continue,
+            Err(error) => {
+                let _ = writeln!(err, "absd-sh: {path}: {error}");
+                return Flow::Continue;
+            }
+        };
+        let errexit = self.errexit;
+        self.exited_on_error = false;
+        let result = read_source(&mut source)
+            .and_then(|text| parse_program(&text))
+            .and_then(|program| {
+                self.with_return_scope(|shell| shell.eval_parsed(&program, out, err))
+            });
+        let exited_on_error = std::mem::take(&mut self.exited_on_error);
+        match result {
+            Ok(Flow::Exit(code)) if exited_on_error => {
+                self.errexit = errexit;
+                let _ = writeln!(err, "absd-sh: {path}: stopped by errexit (status {code})");
+                Flow::Continue
+            }
+            Ok(flow) => flow,
+            Err(error) => {
+                let _ = writeln!(err, "absd-sh: {path}: {error}");
+                Flow::Continue
+            }
+        }
+    }
+
     pub fn set_positional(&mut self, args: Vec<String>) {
         self.positional = args;
     }
@@ -150,10 +356,14 @@ impl<H: Host> Shell<H> {
             exported: self.exported.clone(),
             positional: self.positional.clone(),
             functions: self.functions.clone(),
+            aliases: self.aliases.clone(),
             loop_control: self.loop_control,
             loop_depth: self.loop_depth,
             return_scope: self.return_scope,
             errexit: self.errexit,
+            exited_on_error: self.exited_on_error,
+            pipefail: self.pipefail,
+            traps: self.traps.clone(),
         }
     }
     fn restore(&mut self, state: State) {
@@ -162,10 +372,31 @@ impl<H: Host> Shell<H> {
         self.exported = state.exported;
         self.positional = state.positional;
         self.functions = state.functions;
+        self.aliases = state.aliases;
         self.loop_control = state.loop_control;
         self.loop_depth = state.loop_depth;
         self.return_scope = state.return_scope;
         self.errexit = state.errexit;
+        self.exited_on_error = state.exited_on_error;
+        self.pipefail = state.pipefail;
+        self.traps = state.traps;
+        self.sync_interrupt_disposition();
+    }
+    fn interrupt_disposition(&self) -> InterruptDisposition {
+        match self.traps.get(&Trap::Int) {
+            Some(action) if action.is_empty() => InterruptDisposition::Ignored,
+            Some(_) => InterruptDisposition::Trapped,
+            None => InterruptDisposition::Default,
+        }
+    }
+    fn sync_interrupt_disposition(&mut self) {
+        self.host
+            .set_interrupt_disposition(self.interrupt_disposition());
+    }
+    fn inherit_child_traps(&mut self) {
+        self.traps
+            .retain(|event, action| *event != Trap::Exit && action.is_empty());
+        self.sync_interrupt_disposition();
     }
     fn with_fresh_loop_context<T>(&mut self, body: impl FnOnce(&mut Self) -> T) -> T {
         let control = self.loop_control.take();
@@ -186,15 +417,88 @@ impl<H: Host> Shell<H> {
             || self.return_scope == ReturnScope::Returning
             || self.loop_control.is_some()
             || self.halted
-            || self.host.ended()
+            || (self.host.ended() && !self.handling_trap)
     }
+    fn run_trap(&mut self, signal: Trap, out: &mut dyn Write, err: &mut dyn Write) -> Flow {
+        let Some(action) = self.traps.get(&signal).cloned() else {
+            return Flow::Continue;
+        };
+        if signal == Trap::Exit {
+            self.traps.remove(&signal);
+        }
+        let status = self.status;
+        let halted = std::mem::take(&mut self.halted);
+        let steps = std::mem::take(&mut self.steps);
+        let handling = std::mem::replace(&mut self.handling_trap, true);
+        let previous = self.errexit_suppressed;
+        self.errexit_suppressed += 1;
+        let flow = self.eval_text(&action, out, err);
+        self.errexit_suppressed = previous;
+        self.handling_trap = handling;
+        self.steps = steps;
+        self.halted |= halted;
+        self.status = status;
+        flow
+    }
+
+    pub(super) fn handle_interrupt(&mut self, out: &mut dyn Write, err: &mut dyn Write) -> Flow {
+        let disposition = self.interrupt_disposition();
+        if disposition == InterruptDisposition::Ignored {
+            return Flow::Continue;
+        }
+        self.status = STATUS_INTERRUPTED;
+        if disposition == InterruptDisposition::Trapped && !self.handling_trap {
+            self.host.discard_pending_input();
+            let _ = self.host.prompt_cancelled();
+            if !self.host.ended() {
+                self.halted = false;
+                let flow = self.run_trap(Trap::Int, out, err);
+                self.status_ignored = true;
+                return flow;
+            }
+        }
+        Flow::Continue
+    }
+
+    pub(super) fn finish_trap(
+        &mut self,
+        signal: Trap,
+        status: i32,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+    ) -> i32 {
+        self.status = status;
+        match self.run_trap(signal, out, err) {
+            Flow::Continue => status,
+            Flow::Exit(code) => code,
+        }
+    }
+
+    pub(super) fn eval_parsed(
+        &mut self,
+        program: &Program,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+    ) -> Result<Flow, String> {
+        let previous = std::mem::replace(&mut self.function_source, program.functions.clone());
+        let result = self.eval_program(&program.commands, out, err);
+        self.function_source = previous;
+        result
+    }
+
     pub(super) fn eval_program(
         &mut self,
         program: &[a::TopLevelCommand<String>],
         out: &mut dyn Write,
         err: &mut dyn Write,
     ) -> Result<Flow, String> {
-        validate_program(program, &self.functions.keys().cloned().collect(), 0)?;
+        let allow_jobs = !matches!(self.output_context[0].as_ref(), Destination::Capture(_));
+        validate_program(
+            program,
+            &self.functions.keys().cloned().collect(),
+            0,
+            allow_jobs,
+        )?;
         self.depth += 1;
         if self.depth > 64 {
             self.depth -= 1;
@@ -215,13 +519,36 @@ impl<H: Host> Shell<H> {
             if self.steps > 100_000 {
                 return Err("execution step limit (100000) exceeded".into());
             }
-            if self.host.interrupted() {
-                self.status = STATUS_INTERRUPTED;
-                self.halted = true;
-                return Ok(Flow::Continue);
+            if !self.handling_trap {
+                let interrupted = self.host.interrupted();
+                if self.host.ended() {
+                    self.status = STATUS_INTERRUPTED;
+                    self.halted = true;
+                    return Ok(Flow::Continue);
+                }
+                if interrupted {
+                    self.halted = true;
+                    let flow = self.handle_interrupt(out, err);
+                    if self.stopped(flow) {
+                        return Ok(flow);
+                    }
+                }
             }
             let list = match &command.0 {
-                a::Command::Job(_) => return Err("background jobs are not supported".into()),
+                a::Command::Job(list) => {
+                    self.eval_job(list, out, err)?;
+                    let flow =
+                        if self.halted && !self.host.ended() && self.interrupt_disposition() == InterruptDisposition::Trapped
+                        {
+                            self.handle_interrupt(out, err)
+                        } else {
+                            Flow::Continue
+                        };
+                    if self.stopped(flow) {
+                        return Ok(flow);
+                    }
+                    continue;
+                }
                 a::Command::List(list) => list,
             };
             let mut flow = self.with_status_reporting(list.rest.is_empty(), |shell| {
@@ -248,6 +575,190 @@ impl<H: Host> Shell<H> {
         }
         Ok(Flow::Continue)
     }
+    fn eval_job(
+        &mut self,
+        list: &a::DefaultAndOrList,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+    ) -> Result<(), String> {
+        let state = self.save();
+        let result: Result<_, String> = (|| {
+            let stages = if let a::ListableCommand::Single(a::PipeableCommand::Simple(simple)) =
+                &list.first
+            {
+                let (command, assignments) = self.expand_command(simple, err)?;
+                for (key, value) in assignments {
+                    self.exported.insert(key.clone());
+                    self.vars.insert(key, value);
+                }
+                vec![self.prepare_stage(command, false, true)?]
+            } else if let a::ListableCommand::Pipe(false, commands) = &list.first {
+                self.prepare_pipeline(commands, true, err)?
+            } else {
+                return Err(BACKGROUND_SYNTAX.into());
+            };
+            if self.halted {
+                return Ok((STATUS_INTERRUPTED, true));
+            }
+            Ok(self.pipeline_with(stages, out, err, false, false, true))
+        })();
+        self.restore(state);
+        let (status, interrupted) = result?;
+        self.status = status;
+        self.halted |= interrupted || self.host.ended();
+        Ok(())
+    }
+
+    fn prepare_pipeline(
+        &mut self,
+        commands: &[a::DefaultPipeableCommand],
+        background: bool,
+        err: &mut dyn Write,
+    ) -> Result<Vec<Command>, String> {
+        let mut stages = Vec::with_capacity(commands.len());
+        for command in commands {
+            let a::PipeableCommand::Simple(simple) = command else {
+                return Err("compound commands in pipelines are not supported".into());
+            };
+            let (command, assignments) = self.expand_command(simple, err)?;
+            if !assignments.is_empty() {
+                return Err(
+                    "command-local assignments in pipelines are not supported; export first".into(),
+                );
+            }
+            if !stages.is_empty() && command.stdin.is_some() {
+                return Err("input cannot come from both a file and a pipe".into());
+            }
+            stages.push(self.prepare_stage(
+                command,
+                !background && stages.is_empty(),
+                background,
+            )?);
+        }
+        Ok(stages)
+    }
+
+    fn prepare_stage(
+        &mut self,
+        mut command: Command,
+        head: bool,
+        background: bool,
+    ) -> Result<Command, String> {
+        let Some(name) = command.words.first().cloned() else {
+            return Err("a pipeline or background stage requires a command name".into());
+        };
+        if unsupported_builtin(&name) {
+            return Err(format!("unsupported builtin `{name}`"));
+        }
+        let function = self.functions.contains_key(&name);
+        let native_ps = name == "ps" && command.words.len() > 1;
+        let inline_head = head
+            && command.stdin.is_none()
+            && command.redirects.is_empty()
+            && is_output_builtin(&name);
+        if !function
+            && !native_ps
+            && (matches!(
+                name.as_str(),
+                "jobs" | "wait" | "kill" | "shutdown" | "reboot" | "passwd" | "network" | "clock" | "config" | "svc"
+            ) || (cfg!(not(feature="no-ssh")) && name=="ssh-enroll") || matches!(name.as_str(), "ps" | "authpath" | "lastcrash") && !inline_head)
+        {
+            let reason = if background {
+                "requires the foreground shell"
+            } else {
+                "cannot run in a pipeline"
+            };
+            return Err(format!("{name}: {reason}"));
+        }
+        if !function && (native_ps || inline_head) {
+            return Ok(command);
+        }
+        if !function && !language_builtin(&name) && !is_builtin(&name) {
+            // The ABSD image loader accepts native executables. A visible
+            // shell script needs the same interpreter as a standalone one.
+            if background
+                && !matches!(name.as_str(), "ro" | "nofs" | "net" | "access")
+                && let Ok(path) = self.locate(&name, command.default_path)
+                && path != "/bin/https-document"
+                && let Ok(mut file) = self.host.open_read(&path)
+            {
+                let mut marker = [0; 2];
+                if file.read_exact(&mut marker).is_ok() && marker == *b"#!" {
+                    command.words[0] = if name.contains('/') {
+                        name.clone()
+                    } else {
+                        path
+                    };
+                    command.words.insert(0, "/bin/absd-sh".into());
+                    command.stage_label = Some(name);
+                }
+            }
+            return Ok(command);
+        }
+
+        let mut source = String::new();
+        for name in ["HOME", "PATH", "PWD"] {
+            if !self.vars.contains_key(name) {
+                source.push_str(&format!("'unset' {name}\n"));
+            }
+        }
+        for (name, value) in &self.vars {
+            if valid_name(name) && !self.exported.contains(name) {
+                source.push_str(&format!("{name}={}\n", quote(value)));
+            }
+        }
+        for (name, alias) in &self.aliases {
+            source.push_str(&format!("'alias' {}\n", alias.definition(name)));
+        }
+        for (event, action) in &self.traps {
+            if *event != Trap::Exit && action.is_empty() {
+                source.push_str(&format!("'trap' '' {}\n", event.name()));
+            }
+        }
+        if self.pipefail {
+            source.push_str("'set' -o pipefail\n");
+        }
+        if self.errexit && self.errexit_suppressed == 0 {
+            source.push_str("'set' -e\n");
+        }
+        for (name, function) in &self.functions {
+            let key = Rc::as_ptr(&function.body) as usize;
+            let definition = function
+                .source
+                .get(&key)
+                .ok_or_else(|| format!("{name}: no replayable function source"))?;
+            let parsed = parse_program(definition)?;
+            if !matches!(parsed.commands.as_slice(), [a::TopLevelCommand(a::Command::List(list))]
+                if list.rest.is_empty() && matches!(&list.first,
+                    a::ListableCommand::Single(a::PipeableCommand::FunctionDef(parsed_name, parsed_body))
+                    if parsed_name == name && parsed_body == &function.body))
+            {
+                return Err(format!(
+                    "{name}: function source did not replay the definition"
+                ));
+            }
+            source.push_str(definition);
+            if source.len() > MAX_SCRIPT_BYTES {
+                return Err("pipeline shell source exceeds 1 MiB".into());
+            }
+        }
+        if source.len() > MAX_SCRIPT_BYTES {
+            return Err("pipeline shell source exceeds 1 MiB".into());
+        }
+        let mut words = vec![
+            "/bin/absd-sh".into(),
+            STAGE_OPTION.into(),
+            self.status.to_string(),
+            source,
+            self.positional.len().to_string(),
+        ];
+        words.extend(self.positional.iter().cloned());
+        words.append(&mut command.words);
+        command.words = words;
+        command.stage_label = Some(name);
+        Ok(command)
+    }
+
     // All callers identify a tested-status context: reporting and errexit use
     // separate state, since a fresh nested shell resets only errexit suppression.
     fn with_status_reporting<T>(&mut self, enabled: bool, body: impl FnOnce(&mut Self) -> T) -> T {
@@ -268,7 +779,14 @@ impl<H: Host> Shell<H> {
     ) -> Result<Flow, String> {
         let report = !matches!(command, a::ListableCommand::Pipe(true, _));
         self.with_status_reporting(report, |shell| {
-            let flow = shell.eval_listable_inner(command, out, err)?;
+            let mut flow = shell.eval_listable_inner(command, out, err)?;
+            if flow == Flow::Continue
+                && shell.halted
+                && !shell.host.ended()
+                && shell.interrupt_disposition() == InterruptDisposition::Trapped
+            {
+                flow = shell.handle_interrupt(out, err);
+            }
             if shell.status != 0 && shell.errexit_suppressed != 0 {
                 shell.status_ignored = true;
             }
@@ -280,6 +798,7 @@ impl<H: Host> Shell<H> {
                 && !shell.status_ignored
                 && !shell.halted
             {
+                shell.exited_on_error = true;
                 return Ok(Flow::Exit(shell.status));
             }
             Ok(flow)
@@ -299,32 +818,9 @@ impl<H: Host> Shell<H> {
                 } else {
                     let saved = self.save();
                     let result: Result<Flow, String> = (|| {
-                        let mut expanded = Vec::new();
-                        for command in commands {
-                            let a::PipeableCommand::Simple(simple) = command else {
-                                return Err(
-                                    "compound commands in pipelines are not supported".into()
-                                );
-                            };
-                            let (cmd, assignments) = self.expand_command(simple, err)?;
-                            if !assignments.is_empty() {
-                                return Err("command-local assignments in pipelines are not supported; export first".into());
-                            }
-                            if cmd.words.is_empty()
-                                || language_builtin(&cmd.words[0])
-                                || self.functions.contains_key(&cmd.words[0])
-                            {
-                                return Err(
-                                    "script builtins and functions in pipelines are not supported"
-                                        .into(),
-                                );
-                            }
-                            expanded.push(cmd);
-                        }
-                        for (index, cmd) in expanded.iter().enumerate() {
-                            if index > 0 && cmd.stdin.is_some() {
-                                return Err("input cannot come from both a file and a pipe".into());
-                            }
+                        let expanded = self.prepare_pipeline(commands, false, err)?;
+                        if self.halted {
+                            return Ok(Flow::Continue);
                         }
                         Ok(self.execute(expanded, out, err))
                     })();
@@ -350,7 +846,13 @@ impl<H: Host> Shell<H> {
             a::PipeableCommand::Simple(simple) => self.eval_simple(simple, out, err),
             a::PipeableCommand::Compound(compound) => self.eval_compound(compound, out, err),
             a::PipeableCommand::FunctionDef(name, body) => {
-                self.functions.insert(name.clone(), (**body).clone());
+                self.functions.insert(
+                    name.clone(),
+                    Function {
+                        body: body.clone(),
+                        source: self.function_source.clone(),
+                    },
+                );
                 self.status = 0;
                 Ok(Flow::Continue)
             }
@@ -378,8 +880,17 @@ impl<H: Host> Shell<H> {
             Brace(body) => self.eval_program(body, out, err),
             Subshell(body) => {
                 let state = self.save();
+                self.inherit_child_traps();
                 let result =
                     self.with_fresh_loop_context(|shell| shell.eval_program(body, out, err));
+                if let Ok(flow) = result {
+                    let code = if let Flow::Exit(code) = flow {
+                        code
+                    } else {
+                        self.status
+                    };
+                    self.status = self.finish_trap(Trap::Exit, code, out, err);
+                }
                 self.restore(state);
                 // A subshell failure is a new eligible pipeline result.
                 self.status_ignored = false;
@@ -491,6 +1002,24 @@ impl<H: Host> Shell<H> {
             }
         }
     }
+    fn expand_alias(&self, word: &Word) -> Result<Option<Vec<Word>>, String> {
+        if self.aliases.is_empty() { return Ok(None); }
+        let Some(name) = alias_name(word) else { return Ok(None); };
+        let Some(alias) = self.aliases.get(&name) else { return Ok(None); };
+        let mut seen = BTreeSet::from([name]);
+        let mut words = alias.words.clone();
+        while let Some(name) = words.first().and_then(alias_name) {
+            let Some(alias) = self.aliases.get(&name) else { break; };
+            if !seen.insert(name) { break; }
+            let replacement_len = words.len() - 1 + alias.words.len();
+            if seen.len() > 64 || replacement_len > 4096 {
+                return Err("alias expansion exceeds its limit".into());
+            }
+            words.splice(..1, alias.words.iter().cloned());
+        }
+        Ok(Some(words))
+    }
+
     fn expand_command(
         &mut self,
         command: &a::DefaultSimpleCommand,
@@ -530,13 +1059,17 @@ impl<H: Host> Shell<H> {
             }
         }
         prefix?;
+        let mut command_word = true;
         for item in &command.redirects_or_cmd_words {
             match item {
-                a::RedirectOrCmdWord::CmdWord(word) => cmd.words.extend(self.expand_word(
-                    word,
-                    cmd.words.first().map(String::as_str) != Some("export"),
-                    err,
-                )?),
+                a::RedirectOrCmdWord::CmdWord(word) => {
+                    let aliases = if command_word { self.expand_alias(word)? } else { None };
+                    command_word = false;
+                    for word in aliases.as_deref().unwrap_or(std::slice::from_ref(word)) {
+                        let split = !matches!(cmd.words.first().map(String::as_str), Some("export" | "alias"));
+                        cmd.words.extend(self.expand_word(word, split, err)?);
+                    }
+                }
                 a::RedirectOrCmdWord::Redirect(r) => self.expand_redirect(&mut cmd, r, err)?,
             }
         }
@@ -637,7 +1170,7 @@ impl<H: Host> Shell<H> {
     ) -> Result<Flow, String> {
         self.status_ignored = false;
         let (cmd, assignments) = self.expand_command(simple, err)?;
-        if self.halted || self.host.ended() {
+        if self.halted || (self.host.ended() && !self.handling_trap) {
             self.status = STATUS_INTERRUPTED;
             return Ok(Flow::Continue);
         }
@@ -710,17 +1243,104 @@ impl<H: Host> Shell<H> {
             }
         }
     }
-    fn eval_expanded(
+    pub(super) fn eval_expanded(
+        &mut self,
+        mut cmd: Command,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+    ) -> Result<Flow, String> {
+        let mut words = cmd.words.as_slice();
+        let mut bypass_functions = false;
+        let mut default_path = false;
+        while words[0] == "command" && (bypass_functions || !self.functions.contains_key("command"))
+        {
+            let form = command_options(&words[1..]);
+            if let Ok((CommandMode::Execute, use_default, operands @ [_, ..])) = form {
+                default_path |= use_default;
+                words = operands;
+                bypass_functions = true;
+                continue;
+            }
+            return self.with_redirects(&cmd, out, err, |shell, out, err| {
+                shell.status = match form {
+                    Ok((CommandMode::Execute, _, _)) => 0,
+                    Ok((mode, use_default, [name])) => {
+                        shell.describe_command(name, mode, default_path || use_default, out, err)
+                    }
+                    Ok(_) => {
+                        let _ = writeln!(err, "absd-sh: command: -v and -V take one name");
+                        STATUS_USAGE
+                    }
+                    Err((status, message)) => {
+                        let _ = writeln!(err, "absd-sh: command: {message}");
+                        status
+                    }
+                };
+                Ok(Flow::Continue)
+            });
+        }
+        let prefixes = cmd.words.len() - words.len();
+        cmd.words.drain(..prefixes);
+        cmd.default_path = default_path;
+        self.eval_resolved(cmd, bypass_functions, out, err)
+    }
+
+    fn describe_command(
+        &mut self,
+        name: &str,
+        mode: CommandMode,
+        default_path: bool,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+    ) -> i32 {
+        if let Some(alias) = self.aliases.get(name) {
+            return write_line(out, err, &format!("alias {}", alias.definition(name)));
+        }
+        let category = if shell_keyword(name) {
+            "shell keyword"
+        } else if name != "return" && self.functions.contains_key(name) {
+            "shell function"
+        } else if language_builtin(name) || is_builtin(name) {
+            "shell builtin"
+        } else {
+            if unsupported_builtin(name) {
+                return 1;
+            }
+            let Ok(path) = self.locate(name, default_path) else {
+                return 1;
+            };
+            // A slash operand bypasses search but must still exist here.
+            if name.contains('/') && !matches!(self.host.is_executable(&path), Ok(true)) {
+                return 1;
+            }
+            return match mode {
+                CommandMode::Verbose => write_line(out, err, &format!("{name} is {path}")),
+                _ => write_line(out, err, &path),
+            };
+        };
+        match mode {
+            CommandMode::Verbose => write_line(out, err, &format!("{name} is a {category}")),
+            _ => write_line(out, err, name),
+        }
+    }
+
+    fn eval_resolved(
         &mut self,
         cmd: Command,
+        bypass_functions: bool,
         out: &mut dyn Write,
         err: &mut dyn Write,
     ) -> Result<Flow, String> {
         let name = cmd.words[0].as_str();
         let args = &cmd.words[1..];
+        let function = if bypass_functions {
+            None
+        } else {
+            self.functions.get(name)
+        };
         if matches!(cmd.stdin, Some(CommandInput::Bytes(_)))
             && (language_builtin(name)
-                || self.functions.contains_key(name)
+                || function.is_some()
                 || (is_builtin(name) && (name != "ps" || args.is_empty())))
         {
             return Err("heredocs require a native consuming command".into());
@@ -728,21 +1348,21 @@ impl<H: Host> Shell<H> {
         if unsupported_builtin(name) {
             return Err(format!("unsupported builtin `{name}`"));
         }
-        if (language_builtin(name) || self.functions.contains_key(name))
+        if (language_builtin(name) || function.is_some())
             && (cmd.stdin.is_some() || !cmd.redirects.is_empty())
         {
             let mut plain = cmd.clone();
             plain.stdin = None;
             plain.redirects.clear();
             return self.with_redirects(&cmd, out, err, |shell, out, err| {
-                shell.eval_expanded(plain, out, err)
+                shell.eval_resolved(plain, bypass_functions, out, err)
             });
         }
         if name == "return" {
             self.return_from_scope(args, err);
             return Ok(Flow::Continue);
         }
-        if let Some(body) = self.functions.get(name).cloned() {
+        if let Some(function) = function.cloned() {
             let args = std::iter::once(
                 self.positional
                     .first()
@@ -752,9 +1372,11 @@ impl<H: Host> Shell<H> {
             .chain(cmd.words[1..].iter().cloned())
             .collect();
             let positional = std::mem::replace(&mut self.positional, args);
+            let source = std::mem::replace(&mut self.function_source, function.source);
             let result = self.with_fresh_loop_context(|shell| {
-                shell.with_return_scope(|shell| shell.eval_compound(&body, out, err))
+                shell.with_return_scope(|shell| shell.eval_compound(&function.body, out, err))
             });
+            self.function_source = source;
             self.positional = positional;
             // Function invocation has its own pipeline status, unlike a brace group.
             self.status_ignored = false;
@@ -780,6 +1402,116 @@ impl<H: Host> Shell<H> {
                 self.status = 0;
             }
             match name {
+                "trap" => {
+                    if args.is_empty() {
+                        for (event, action) in &self.traps {
+                            self.status |= write_line(
+                                out,
+                                err,
+                                &format!("trap -- {} {}", quote(action), event.name()),
+                            );
+                        }
+                        return Ok(Flow::Continue);
+                    }
+                    let operands = if args[0] == "--" { &args[1..] } else { args };
+                    let [action, signals @ ..] = operands else {
+                        return Err("trap: expected an action and EXIT, INT or TERM".into());
+                    };
+                    if signals.is_empty() {
+                        return Err("trap: expected an event".into());
+                    }
+                    let signals = signals
+                        .iter()
+                        .map(|name| Trap::parse(name))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    if action == "-" {
+                        for event in signals {
+                            self.traps.remove(&event);
+                        }
+                    } else {
+                        parse_program(action)?;
+                        for event in signals {
+                            self.traps.insert(event, action.clone());
+                        }
+                    }
+                    self.sync_interrupt_disposition();
+                }
+                "jobs" => {
+                    if !args.is_empty() {
+                        return Err("jobs: takes no arguments".into());
+                    }
+                    for (number, pid, label) in self.host.jobs() {
+                        self.status |= write_line(out, err, &format!("[{number}]\t{pid}\t{label}"));
+                    }
+                }
+                "kill" => {
+                    let (signal, operands) = match args {
+                        [flag, rest @ ..] if flag == "--" => (None, rest),
+                        [flag, signal, rest @ ..] if flag == "-s" => (Some(signal.as_str()), rest),
+                        [flag, rest @ ..] if flag.starts_with('-') => {
+                            (flag.strip_prefix('-'), rest)
+                        }
+                        _ => (None, args),
+                    };
+                    if matches!(signal, Some("15" | "TERM" | "SIGTERM")) {
+                        let _ = writeln!(
+                            err,
+                            "absd-sh: kill: TERM is unavailable. Use kill -9 to force end a job"
+                        );
+                        self.status = 1;
+                        return Ok(Flow::Continue);
+                    }
+                    let (None | Some("9" | "KILL" | "SIGKILL"), [id]) = (signal, operands) else {
+                        return Err("kill: expected [-9|-KILL|-s KILL] PID or %job".into());
+                    };
+                    let target = if let Some(number) = id.strip_prefix('%') {
+                        number.parse::<u32>().map(JobId::Number)
+                    } else {
+                        id.parse::<u32>().map(JobId::Pid)
+                    }
+                    .map_err(|_| "kill: expected a decimal PID or %job number")?;
+                    if let Err(error) = self.host.kill_job(target) {
+                        if error.kind() == io::ErrorKind::NotFound {
+                            let _ = writeln!(err, "absd-sh: kill: unknown job {id}");
+                        } else {
+                            let _ = writeln!(err, "absd-sh: kill: job {id}: {error}");
+                        }
+                        self.status = 1;
+                    }
+                }
+                "wait" => {
+                    let id = match args {
+                        [] => None,
+                        [id] => match id.parse::<u32>() {
+                            Ok(id) => Some(id),
+                            Err(_) => {
+                                let _ = writeln!(err, "absd-sh: wait: unknown job {id}");
+                                self.status = STATUS_NOT_FOUND;
+                                return Ok(Flow::Continue);
+                            }
+                        },
+                        _ => return Err("wait: expected at most one job ID".into()),
+                    };
+                    self.status = match self.host.wait_job(id, err) {
+                        Ok(status) => status,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                            let _ = writeln!(
+                                err,
+                                "absd-sh: wait: unknown job {}",
+                                id.unwrap_or_default()
+                            );
+                            STATUS_NOT_FOUND
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                            self.halted = true;
+                            STATUS_INTERRUPTED
+                        }
+                        Err(error) => {
+                            let _ = writeln!(err, "absd-sh: wait: {error}");
+                            STATUS_ABNORMAL
+                        }
+                    };
+                }
                 ":" | "true" => {}
                 "false" => self.status = 1,
                 "export" => {
@@ -798,6 +1530,43 @@ impl<H: Host> Shell<H> {
                         self.exported.insert(key.into());
                     }
                 }
+                "alias" => {
+                    if args.is_empty() {
+                        for (name, alias) in &self.aliases {
+                            if write_line(out, err, &format!("alias {}", alias.definition(name))) != 0 {
+                                self.status = 1;
+                                break;
+                            }
+                        }
+                    }
+                    for arg in args {
+                        if let Some((name, text)) = arg.split_once('=') {
+                            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_!%,@-".contains(&b)) {
+                                return Err(format!("alias: {name}: invalid alias name"));
+                            }
+                            self.aliases.insert(name.into(), Alias::parse(text)?);
+                        } else if let Some(alias) = self.aliases.get(arg) {
+                            self.status |= write_line(out, err, &format!("alias {}", alias.definition(arg)));
+                        } else {
+                            let _ = writeln!(err, "absd-sh: alias: {arg}: not found");
+                            self.status = 1;
+                        }
+                    }
+                }
+                "unalias" => {
+                    if args == ["-a"] {
+                        self.aliases.clear();
+                    } else if args.is_empty() {
+                        return Err("unalias: expected a name or -a".into());
+                    } else {
+                        for arg in args {
+                            if self.aliases.remove(arg).is_none() {
+                                let _ = writeln!(err, "absd-sh: unalias: {arg}: not found");
+                                self.status = 1;
+                            }
+                        }
+                    }
+                }
                 "unset" => {
                     for arg in args {
                         self.vars.remove(arg);
@@ -805,23 +1574,56 @@ impl<H: Host> Shell<H> {
                     }
                 }
                 "set" => {
+                    if matches!(args, [flag] if flag == "-o" || flag == "+o") {
+                        for (name, enabled) in
+                            [("errexit", self.errexit), ("pipefail", self.pipefail)]
+                        {
+                            let line = if args[0] == "-o" {
+                                format!("{name}\t{}", if enabled { "on" } else { "off" })
+                            } else {
+                                format!("set {}o {name}", if enabled { "-" } else { "+" })
+                            };
+                            self.status |= write_line(out, err, &line);
+                        }
+                        return Ok(Flow::Continue);
+                    }
                     let mut rest = args;
                     let mut option = self.errexit;
-                    while let Some(flag) = rest.first() {
-                        match flag.as_str() {
-                            "-e" => option = true,
-                            "+e" => option = false,
+                    let mut pipefail = self.pipefail;
+                    while let Some((flag, tail)) = rest.split_first() {
+                        rest = match (flag.as_str(), tail) {
+                            ("-e", tail) => {
+                                option = true;
+                                tail
+                            }
+                            ("+e", tail) => {
+                                option = false;
+                                tail
+                            }
+                            ("-o" | "+o", [name, tail @ ..])
+                                if name == "pipefail" || name == "errexit" =>
+                            {
+                                if name == "pipefail" {
+                                    pipefail = flag == "-o";
+                                } else {
+                                    option = flag == "-o";
+                                }
+                                tail
+                            }
                             _ => break,
-                        }
-                        rest = &rest[1..];
+                        };
                     }
                     if rest.first().map(String::as_str) == Some("--") {
                         self.positional.truncate(1);
                         self.positional.extend_from_slice(&rest[1..]);
                     } else if !rest.is_empty() || args.is_empty() {
-                        return Err("set: supported forms are -e, +e and -- [ARG...]".into());
+                        return Err(
+                            "set: supported forms are -e, +e, -o/+o [errexit|pipefail] and -- [ARG...]"
+                                .into(),
+                        );
                     }
                     self.errexit = option;
+                    self.pipefail = pipefail;
                 }
                 "shift" => {
                     let count = match args {
@@ -860,28 +1662,23 @@ impl<H: Host> Shell<H> {
             }
             return Ok(Flow::Continue);
         }
-        if program_path(&self.cwd, name) == "/bin/https-document"
-            && !(cmd.words.len() == 2 && cmd.words[1] == "--sample")
+        // Builtins and authority wrappers retain their precedence. Resolve
+        // a shebang operand through the same search as a native command.
+        if ((!is_builtin(name) && !matches!(name, "ro" | "nofs"))
+            || (name == "ps" && !args.is_empty()))
+            && let Ok(path) = self.locate(name, cmd.default_path)
+            && (path != "/bin/https-document" || args == ["--sample"])
+            && let Ok(mut file) = self.host.open_read(&path)
         {
-            return Ok(self.execute(vec![cmd], out, err));
-        }
-        // Scripts use the same fixed-/bin or explicit-path lookup as native
-        // commands. Builtins and authority wrappers retain their precedence.
-        if (!is_builtin(name) && !matches!(name, "ro" | "nofs"))
-            || (name == "ps" && !args.is_empty())
-        {
-            let path = program_path(&self.cwd, name);
-            if let Ok(mut file) = self.host.open_read(&path) {
-                let mut prefix = [0; 2];
-                if file.read_exact(&mut prefix).is_ok() && prefix == *b"#!" {
-                    let mut script_args = cmd.words.clone();
-                    if !name.contains('/') {
-                        script_args[0] = path;
-                    }
-                    return self.with_redirects(&cmd, out, err, |shell, out, err| {
-                        shell.invoke_script(&script_args, false, out, err)
-                    });
+            let mut prefix = [0; 2];
+            if file.read_exact(&mut prefix).is_ok() && prefix == *b"#!" {
+                let mut script_args = cmd.words.clone();
+                if !name.contains('/') {
+                    script_args[0] = path;
                 }
+                return self.with_redirects(&cmd, out, err, |shell, out, err| {
+                    shell.invoke_script(&script_args, false, out, err)
+                });
             }
         }
         Ok(self.execute(vec![cmd], out, err))
@@ -950,11 +1747,7 @@ impl<H: Host> Shell<H> {
                 .host
                 .open_read(&path)
                 .map_err(|e| format!("{name}: {e}"))?;
-            let mut text = String::new();
-            file.by_ref()
-                .take((MAX_SCRIPT_BYTES + 1) as u64)
-                .read_to_string(&mut text)
-                .map_err(|e| format!("{name}: {e}"))?;
+            let text = read_source(&mut file).map_err(|e| format!("{name}: {e}"))?;
             if text.starts_with("#!") {
                 let interpreter = text.lines().next().unwrap()[2..].trim();
                 if !matches!(interpreter, "/bin/sh" | "/bin/absd-sh") {
@@ -969,10 +1762,15 @@ impl<H: Host> Shell<H> {
         let reporting = self.report_native_status;
         if !source {
             self.errexit = invocation_errexit;
+            if !entry {
+                self.pipefail = false;
+            }
+            self.aliases.clear();
+            self.inherit_child_traps();
             self.errexit_suppressed = 0;
             self.return_scope = ReturnScope::Outside;
         }
-        if !source || program.is_empty() {
+        if !source || program.commands.is_empty() {
             self.status = 0;
         }
         if !source || args.len() > 1 {
@@ -981,14 +1779,25 @@ impl<H: Host> Shell<H> {
         self.loop_control = None;
         self.loop_depth = 0;
         if !source {
-            let result = self.eval_program(&program, out, err);
+            let result = self.eval_parsed(&program, out, err);
+            if let Ok(flow) = result {
+                let mut code = if let Flow::Exit(code) = flow {
+                    code
+                } else {
+                    self.status
+                };
+                if entry && self.host.termination_requested() {
+                    code = self.finish_trap(Trap::Term, code, out, err);
+                }
+                self.status = self.finish_trap(Trap::Exit, code, out, err);
+            }
             self.restore(saved);
             self.errexit_suppressed = suppression;
             self.report_native_status = reporting;
             self.status_ignored = false;
             result.map(|_| Flow::Continue)
         } else {
-            let result = self.with_return_scope(|shell| shell.eval_program(&program, out, err));
+            let result = self.with_return_scope(|shell| shell.eval_parsed(&program, out, err));
             self.positional = saved.positional;
             self.loop_control = saved.loop_control;
             self.loop_depth = saved.loop_depth;
@@ -1036,7 +1845,7 @@ impl<H: Host> Shell<H> {
         result
     }
 
-    fn parameter(&self, param: &a::DefaultParameter) -> String {
+    pub(super) fn parameter(&self, param: &a::DefaultParameter) -> String {
         use a::Parameter::*;
         match param {
             Var(name) => self.vars.get(name).cloned().unwrap_or_default(),
@@ -1055,10 +1864,11 @@ impl<H: Host> Shell<H> {
                 .collect::<Vec<_>>()
                 .join(" "),
             Dollar => std::process::id().to_string(),
-            Dash | Bang => String::new(),
+            Bang => self.last_job.map(|id| id.to_string()).unwrap_or_default(),
+            Dash => String::new(),
         }
     }
-    fn param_set(&self, param: &a::DefaultParameter, null: bool) -> bool {
+    pub(super) fn param_set(&self, param: &a::DefaultParameter, null: bool) -> bool {
         let set = match param {
             a::Parameter::Var(name) => self.vars.contains_key(name),
             a::Parameter::Positional(n) => (*n as usize) < self.positional.len(),
@@ -1076,6 +1886,7 @@ impl<H: Host> Shell<H> {
         match sub {
             Command(program) => {
                 let saved = self.save();
+                self.inherit_child_traps();
                 let saved_status = self.status;
                 let saved_ignored = self.status_ignored;
                 let capture = Capture::new();
@@ -1086,8 +1897,17 @@ impl<H: Host> Shell<H> {
                     Rc::new(Destination::Capture(capture.clone())),
                 );
                 let result = self.eval_program(program, &mut capture.clone(), err);
+                let status = if let Ok(flow) = result {
+                    let code = if let Flow::Exit(code) = flow {
+                        code
+                    } else {
+                        self.status
+                    };
+                    self.finish_trap(Trap::Exit, code, &mut capture.clone(), err)
+                } else {
+                    self.status
+                };
                 self.output_context[0] = output_context;
-                let status = self.status;
                 self.restore(saved);
                 self.status = saved_status;
                 self.status_ignored = saved_ignored;
@@ -1346,6 +2166,18 @@ fn append(fields: &mut [Field], text: &str, glob: bool, split: bool, keep_empty:
     last.glob.extend(std::iter::repeat_n(glob, text.len()));
     last.keep_empty |= keep_empty;
 }
+fn quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+fn read_source(file: &mut impl Read) -> Result<String, String> {
+    let mut text = String::new();
+    file.take((MAX_SCRIPT_BYTES + 1) as u64)
+        .read_to_string(&mut text)
+        .map_err(|error| error.to_string())?;
+    Ok(text)
+}
+
 fn valid_name(name: &str) -> bool {
     let mut chars = name.chars();
     matches!(chars.next(), Some(c) if c == '_' || c.is_ascii_alphabetic())
@@ -1357,12 +2189,19 @@ fn language_builtin(name: &str) -> bool {
         ":" | "true"
             | "false"
             | "export"
+            | "alias"
+            | "unalias"
             | "unset"
+            | "jobs"
+            | "wait"
+            | "kill"
+            | "trap"
             | "set"
             | "shift"
             | "break"
             | "continue"
             | "return"
+            | "command"
             | "sh"
             | "/bin/sh"
             | "absd-sh"
@@ -1371,19 +2210,76 @@ fn language_builtin(name: &str) -> bool {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommandMode {
+    Execute,
+    Brief,
+    Verbose,
+}
+
+fn command_options(mut words: &[String]) -> Result<(CommandMode, bool, &[String]), (i32, String)> {
+    let mut mode = CommandMode::Execute;
+    let mut default_path = false;
+    while let Some((word, rest)) = words.split_first() {
+        if word == "--" {
+            return Ok((mode, default_path, rest));
+        }
+        let Some(options) = word.strip_prefix('-').filter(|options| !options.is_empty()) else {
+            break;
+        };
+        for option in options.chars() {
+            let query = match option {
+                'p' => {
+                    default_path = true;
+                    continue;
+                }
+                'v' => CommandMode::Brief,
+                'V' => CommandMode::Verbose,
+                _ => return Err((STATUS_NOT_FOUND, format!("invalid option -{option}"))),
+            };
+            if mode != CommandMode::Execute && mode != query {
+                return Err((STATUS_USAGE, "-v and -V cannot be combined".into()));
+            }
+            mode = query;
+        }
+        words = rest;
+    }
+    Ok((mode, default_path, words))
+}
+
+fn shell_keyword(name: &str) -> bool {
+    // The reserved words and standalone tokens recognized by conch.
+    matches!(
+        name,
+        "!" | "{"
+            | "}"
+            | "case"
+            | "do"
+            | "done"
+            | "elif"
+            | "else"
+            | "esac"
+            | "fi"
+            | "for"
+            | "function"
+            | "if"
+            | "in"
+            | "then"
+            | "until"
+            | "while"
+    )
+}
+
 fn unsupported_builtin(name: &str) -> bool {
     matches!(
         name,
         "read"
-            | "trap"
             | "exec"
             | "eval"
-            | "wait"
             | "local"
             | "getopts"
             | "ulimit"
             | "umask"
-            | "jobs"
             | "fg"
             | "bg"
     )
@@ -1417,10 +2313,14 @@ fn static_word(word: &Word) -> Option<String> {
 }
 /// Validate structural support before evaluation: unsupported forms in a later
 /// statement, dead branch or nested substitution must not leave earlier effects.
+const BACKGROUND_SYNTAX: &str =
+    "background execution of compound commands, negation or AND/OR lists is unsupported";
+
 fn validate_program(
     program: &[a::TopLevelCommand<String>],
     inherited_functions: &BTreeSet<String>,
     depth: usize,
+    allow_jobs: bool,
 ) -> Result<(), String> {
     if depth > 64 {
         return Err("shell nesting exceeds 64 levels".into());
@@ -1446,8 +2346,16 @@ fn validate_program(
         }
     }
     for command in program {
-        let a::Command::List(list) = &command.0 else {
-            return Err("background jobs are not supported".into());
+        let list = match &command.0 {
+            a::Command::List(list) => list,
+            a::Command::Job(_) if !allow_jobs => {
+                return Err("background commands are unsupported in command substitution".into());
+            }
+            a::Command::Job(list) if list.rest.is_empty()
+                && matches!(list.first,
+                    a::ListableCommand::Single(a::PipeableCommand::Simple(_))
+                    | a::ListableCommand::Pipe(false, _)) => list,
+            a::Command::Job(_) => return Err(BACKGROUND_SYNTAX.into()),
         };
         for item in std::iter::once(&list.first).chain(list.rest.iter().map(|item| match item {
             a::AndOr::And(v) | a::AndOr::Or(v) => v,
@@ -1482,7 +2390,7 @@ fn validate_program(
                         if heredoc
                             && (words.is_empty()
                                 || name.as_ref().is_some_and(|name| {
-                                    language_builtin(name)
+                                    (name != "command" && language_builtin(name))
                                         || functions.contains(name)
                                         || (is_builtin(name) && !(name == "ps" && words.len() > 1))
                                 }))
@@ -1494,21 +2402,22 @@ fn validate_program(
                                 return Err(format!("unsupported builtin `{name}`"));
                             }
                             if parts.len() > 1
-                                && (language_builtin(name) || functions.contains(name))
+                                && !functions.contains(name)
+                                && ((cfg!(not(feature="no-ssh")) && name=="ssh-enroll") || matches!(
+                                    name.as_str(),
+                                    "jobs"
+                                        | "wait"
+                                        | "kill"
+                                        | "passwd"
+                                        | "network"
+                                        | "shutdown"
+                                        | "reboot"
+                                        | "clock"
+                                        | "config"
+                                        | "svc"
+                                ))
                             {
-                                return Err(
-                                    "script builtins and functions in pipelines are not supported"
-                                        .into(),
-                                );
-                            }
-                            if parts.len() > 1 && is_control_builtin(name) {
                                 return Err(format!("{name}: cannot run in a pipeline"));
-                            }
-                            if index > 0
-                                && is_output_builtin(name)
-                                && !(name == "ps" && words.len() > 1)
-                            {
-                                return Err(format!("{name}: a builtin can only start a pipeline"));
                             }
                         }
                         let mut streams = BTreeSet::new();
@@ -1523,7 +2432,8 @@ fn validate_program(
                                     }
                                 }
                                 a::RedirectOrEnvVar::Redirect(r) => {
-                                    let fd = validate_redirect(r, &functions, depth + 1)?;
+                                    let fd =
+                                        validate_redirect(r, &functions, depth + 1)?;
                                     if !streams.insert(fd) && fd == 0 {
                                         return Err("duplicate input redirection".into());
                                     }
@@ -1536,7 +2446,8 @@ fn validate_program(
                                     validate_word(w, &functions, depth + 1)?
                                 }
                                 a::RedirectOrCmdWord::Redirect(r) => {
-                                    let fd = validate_redirect(r, &functions, depth + 1)?;
+                                    let fd =
+                                        validate_redirect(r, &functions, depth + 1)?;
                                     if !streams.insert(fd) && fd == 0 {
                                         return Err("duplicate input redirection".into());
                                     }
@@ -1547,10 +2458,11 @@ fn validate_program(
                             return Err("input cannot come from both a file and a pipe".into());
                         }
                         if let Some(name) = &name {
-                            if is_control_builtin(name) && !streams.is_empty() {
+                            if parts.len() == 1 && is_control_builtin(name) && !streams.is_empty() {
                                 return Err(format!("{name}: takes no redirection"));
                             }
-                            if (language_builtin(name) || functions.contains(name))
+                            if parts.len() == 1 && ((name != "command" && language_builtin(name))
+                                || functions.contains(name))
                                 && streams.contains(&0)
                             {
                                 return Err("input redirection on interpreted scripts/compounds is unsupported; redirect the consuming command".into());
@@ -1561,7 +2473,7 @@ fn validate_program(
                         if parts.len() > 1 {
                             return Err("compound commands in pipelines are not supported".into());
                         }
-                        validate_compound(compound, &functions, depth + 1)?;
+                        validate_compound(compound, &functions, depth + 1, allow_jobs)?;
                     }
                     a::PipeableCommand::FunctionDef(name, body) => {
                         if unsupported_builtin(name) {
@@ -1572,7 +2484,7 @@ fn validate_program(
                                 "function definitions in pipelines are not supported".into()
                             );
                         }
-                        validate_compound(body, &functions, depth + 1)?;
+                        validate_compound(body, &functions, depth + 1, allow_jobs)?;
                     }
                 }
             }
@@ -1584,6 +2496,7 @@ fn validate_compound(
     command: &a::DefaultCompoundCommand,
     functions: &BTreeSet<String>,
     depth: usize,
+    allow_jobs: bool,
 ) -> Result<(), String> {
     let mut streams = BTreeSet::new();
     for redirect in &command.io {
@@ -1595,21 +2508,21 @@ fn validate_compound(
     }
     use a::CompoundCommandKind::*;
     match &command.kind {
-        Brace(body) | Subshell(body) => validate_program(body, functions, depth + 1)?,
+        Brace(body) | Subshell(body) => validate_program(body, functions, depth + 1, allow_jobs)?,
         While(pair) | Until(pair) => {
-            validate_program(&pair.guard, functions, depth + 1)?;
-            validate_program(&pair.body, functions, depth + 1)?;
+            validate_program(&pair.guard, functions, depth + 1, allow_jobs)?;
+            validate_program(&pair.body, functions, depth + 1, allow_jobs)?;
         }
         If {
             conditionals,
             else_branch,
         } => {
             for pair in conditionals {
-                validate_program(&pair.guard, functions, depth + 1)?;
-                validate_program(&pair.body, functions, depth + 1)?;
+                validate_program(&pair.guard, functions, depth + 1, allow_jobs)?;
+                validate_program(&pair.body, functions, depth + 1, allow_jobs)?;
             }
             if let Some(body) = else_branch {
-                validate_program(body, functions, depth + 1)?;
+                validate_program(body, functions, depth + 1, allow_jobs)?;
             }
         }
         For { words, body, .. } => {
@@ -1618,7 +2531,7 @@ fn validate_compound(
                     validate_word(word, functions, depth + 1)?;
                 }
             }
-            validate_program(body, functions, depth + 1)?;
+            validate_program(body, functions, depth + 1, allow_jobs)?;
         }
         Case { word, arms } => {
             validate_word(word, functions, depth + 1)?;
@@ -1626,7 +2539,7 @@ fn validate_compound(
                 for word in &arm.patterns {
                     validate_word(word, functions, depth + 1)?;
                 }
-                validate_program(&arm.body, functions, depth + 1)?;
+                validate_program(&arm.body, functions, depth + 1, allow_jobs)?;
             }
         }
     }
@@ -1658,7 +2571,11 @@ fn validate_redirect(
     validate_word(word, functions, depth + 1)?;
     Ok(fd)
 }
-fn validate_word(word: &Word, functions: &BTreeSet<String>, depth: usize) -> Result<(), String> {
+fn validate_word(
+    word: &Word,
+    functions: &BTreeSet<String>,
+    depth: usize,
+) -> Result<(), String> {
     if depth > 64 {
         return Err("shell nesting exceeds 64 levels".into());
     }
@@ -1676,7 +2593,7 @@ fn validate_word(word: &Word, functions: &BTreeSet<String>, depth: usize) -> Res
             if let a::SimpleWord::Subst(sub) = word {
                 use a::ParameterSubstitution::*;
                 match &**sub {
-                    Command(program) => validate_program(program, functions, depth + 1)?,
+                    Command(program) => validate_program(program, functions, depth + 1, false)?,
                     Len(_) | Arith(None) => {}
                     Arith(Some(expr)) => validate_arithmetic(expr, depth + 1)?,
                     Default(_, _, word)

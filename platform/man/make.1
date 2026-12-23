@@ -27,11 +27,15 @@ and
 .Fl c
 arguments. Recipes run one at a time; their stdout, stderr and stdin are
 the caller's.
+Running recipes requires the accounted FSD profile and a spawn right.
+On a legacy image, run the recipe commands directly from the session shell
+or use an accounted image. See
+.Xr process 7 .
 Macros given on the command line override the makefile's.
 .Fl r
 disables the built-in rules,
 .Fl n
-prints the commands without running them,
+prints the commands without running ordinary recipes,
 and
 .Fl i
 or a leading
@@ -45,6 +49,9 @@ as a whole.
 A recipe shell that is killed or faults stops
 .Nm
 even under those options.
+A recipe marked with
+.Ql +
+still requires spawn authority in a dry run.
 .Pp
 A target is rebuilt when it is missing, when its time is unknown, or when
 a prerequisite is not strictly older than it.
@@ -64,5 +71,5 @@ make -r CFLAGS= all
 .Ed
 .Sh SEE ALSO
 .Xr absd-sh 1 ,
-.Xr cc 1 ,
-.Xr pdpmake 7
+.Xr pdpmake 7 ,
+.Xr process 7

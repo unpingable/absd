@@ -8,6 +8,9 @@
 #![allow(dead_code)]
 #[path = "logd_policy.rs"]
 mod logd_policy;
+#[path = "../../abi/src/restart_budget.rs"]
+#[allow(dead_code)]
+mod restart_budget;
 #[path = "service_control.rs"]
 mod service_control;
 
@@ -62,7 +65,7 @@ impl Fake {
     }
     /// What `logd_spawn` does after a successful spawn.
     fn spawn(&mut self) {
-        self.policy.spawned();
+        self.policy.spawned(self.now);
         self.generation += 1;
         self.child = Some(Child {
             generation: self.generation,
@@ -315,7 +318,7 @@ fn essential_unknown_and_absent_services_are_refused_and_recorded() {
     let mut host = Fake::new();
     let mut control = Controller::new();
     for (service, reason) in [
-        (SERVICE_SSHD, "reason=essential_service"),
+        (SERVICE_SSHD, "reason=local_only"),
         (SERVICE_FSD, "reason=essential_service"),
         (9, "reason=unknown_service"),
     ] {
@@ -514,9 +517,16 @@ fn the_acceptance_sequence_records_every_transition_in_order() {
         lines[0],
         "service-control id=1 session=2 action=stop service=logd generation=1 pid=4 transition=requested"
     );
+    // The default build's line is the one existing consumers read.
+    #[cfg(not(feature = "no-ssh"))]
     assert_eq!(
         lines[1],
         "service-control id=1 session=2 action=stop service=logd generation=1 pid=4 transition=authorized via=sshd-session-channel"
+    );
+    #[cfg(feature = "no-ssh")]
+    assert_eq!(
+        lines[1],
+        "service-control id=1 session=2 action=stop service=logd generation=1 pid=4 transition=authorized via=served-session-channel"
     );
     assert_eq!(lines[2], dispatched.trim_end());
     assert_eq!(
@@ -610,15 +620,33 @@ fn an_unrequested_crash_writes_history_but_no_control_transition() {
 // ---- status and custody mapping ----
 
 #[test]
+fn fallback_status_names_only_the_selected_worker() {
+    let mut text = String::new();
+    Fake::new().ssh_status(false, &mut text);
+    assert_eq!(text, format!("service={WORKER_NAME} state=absent control=local\n"));
+    text.clear();
+    Fake::new().ssh_status(true, &mut text);
+    assert!(text.is_empty());
+}
+
+#[test]
 fn status_names_every_service_and_the_current_incarnation() {
     let mut host = Fake::new();
     let mut control = Controller::new();
     control.tick(&mut host);
     let (verdict, text) = ask(&mut control, &mut host, request(1, Action::Status, 0, 0, 0));
     assert_eq!(verdict, Verdict::Answered);
+    #[cfg(not(feature = "no-ssh"))]
     assert_eq!(
         text,
-        "service=sshd state=running pid=3 control=essential\n\
+        "service=sshd state=absent control=local\n\
+         service=fsd state=running pid=2 control=essential\n\
+         service=logd state=running generation=1 pid=4 crash_restarts=0 control=operator\n"
+    );
+    #[cfg(feature = "no-ssh")]
+    assert_eq!(
+        text,
+        "service=served state=running pid=3 control=essential\n\
          service=fsd state=running pid=2 control=essential\n\
          service=logd state=running generation=1 pid=4 crash_restarts=0 control=operator\n"
     );
@@ -979,4 +1007,15 @@ fn a_reply_write_never_outlasts_its_deadline() {
     }));
     assert!(!write_bounded(&[&[1u8; 4][..]], u64::MAX, || 0, |_| Err(-32)));
     assert!(!write_bounded(&[&[1u8; 4][..]], u64::MAX, || 0, |_| Ok(0)));
+}
+
+#[test]
+fn local_repair_cannot_create_an_absent_transport(){
+    let mut host=Fake::new();
+    let mut control=Controller::new();
+    let mut r=request(55,Action::Start,SERVICE_SSHD,1,3);
+    r.session=0;
+    let (_,line)=ask(&mut control,&mut host,r);
+    assert!(line.contains("reason=not_present"));
+    assert!(host.effects.is_empty());
 }

@@ -196,7 +196,28 @@ struct Row<R> {
     pair: Option<[R; 2]>,
     ever_committed: bool,
     fenced: bool,
+    consumer: Option<ConsumerStamp>,
 }
+/// Observation metadata from a successful publication, with no authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConsumerStamp {
+    pub pid: u64,
+    pub incarnation: u64,
+    pub bound_root: Option<(u64, u64)>,
+    pub slot: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct AccountingLease {
+    pub reference: ReservationRef,
+    pub consumer: ConsumerStamp,
+    pub account: AccountRef,
+    pub source_fenced: bool,
+    pub issuer: IssuerIdentity,
+    pub source: SourceRef,
+    pub constructor_pid: u64,
+}
+
 impl<R> Row<R> {
     const fn empty() -> Self {
         Self {
@@ -206,6 +227,7 @@ impl<R> Row<R> {
             pair: None,
             ever_committed: false,
             fenced: true,
+            consumer: None,
         }
     }
 }
@@ -807,6 +829,7 @@ impl<R: Endpoint> EscrowTable<R> {
             pair: None,
             ever_committed: false,
             fenced: false,
+            consumer: None,
         };
         construction.first = Some(First {
             reference,
@@ -995,6 +1018,38 @@ impl<R: Endpoint> EscrowTable<R> {
             }
         }
     }
+    /// The kernel adapter calls this in the same serialized turn as successful
+    /// redemption, with identity captured during the actual child publication.
+    pub fn record_consumer(&mut self, reference: ReservationRef, consumer: ConsumerStamp) {
+        let row = &mut self.rows[reference.slot as usize];
+        assert_eq!(row.issue, reference.issue);
+        assert_eq!(row.phase, Phase::Committed);
+        assert_eq!(row.metadata.unwrap().target.process, consumer.pid);
+        assert_ne!(consumer.incarnation, 0);
+        assert!(row.consumer.is_none());
+        row.consumer = Some(consumer);
+    }
+
+    pub fn accounting_lease(&self, slot: usize) -> Option<AccountingLease> {
+        let row = self.rows.get(slot)?;
+        if row.phase != Phase::Committed {
+            return None;
+        }
+        let metadata = row.metadata?;
+        Some(AccountingLease {
+            reference: ReservationRef {
+                slot: slot as u8,
+                issue: row.issue,
+            },
+            consumer: row.consumer?,
+            account: metadata.target.account,
+            source_fenced: row.fenced,
+            issuer: metadata.issuer,
+            source: metadata.source,
+            constructor_pid: metadata.target.constructor,
+        })
+    }
+
     pub fn status(
         &self,
         constructor: u64,
@@ -1264,4 +1319,4 @@ impl<R: Endpoint> Default for EscrowTable<R> {
 mod tests;
 // For the process-table composition test in `crate::fsd_escrow_process_tests`.
 #[cfg(test)]
-pub(crate) use tests::{pair, target};
+pub(crate) use tests::{End, close_servers, pair, target};

@@ -8,6 +8,9 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+# No default features: the image selection (`ssh` or `no-ssh`) is made once,
+# by the program being built, and reaches the core through that program.
+absd-served-core = { path = "../../served-core", default-features = false }
 # As sshd names them (ssh/Cargo.toml).
 sunset = { version = "=0.6.0", default-features = false, features = ["std"] }
 getrandom = "0.4"

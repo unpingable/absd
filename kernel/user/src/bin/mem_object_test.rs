@@ -20,6 +20,7 @@ use absd_abi::memory::{
 };
 use absd_abi::program::EXTERNAL_WORKLOAD;
 use absd_abi::syscall::{Outcome, RIGHT_READ, RIGHT_WRITE, SpawnHandleCopy};
+use absd_user::child_guard::wait_probe;
 use absd_user::{Child, MultiStart, Pipe, close, duplicate, getpid, spawn_many_copy, wait};
 use core::fmt::Write as _;
 
@@ -585,7 +586,7 @@ fn creator_exit(mut out: absd_user::Console) -> Result<(), &'static str> {
     Pipe::from_raw(go_writer)
         .write_all(b"g")
         .map_err(|_| "go")?;
-    match wait(Some(peer.child)).map_err(|_| "wait creator")? {
+    match wait_probe(peer.child, 5_000).map_err(|_| "creator wait or cleanup")? {
         Outcome::Exited(0) => {}
         _ => return Err("creator outcome"),
     }
@@ -676,7 +677,7 @@ fn expect_exec_fault(command: u8, expected_error: u64) -> Result<(), &'static st
     commands
         .write_all(&[command])
         .map_err(|_| "fault probe command")?;
-    let outcome = wait(Some(child)).map_err(|_| "fault probe wait")?;
+    let outcome = wait_probe(child, 5_000).map_err(|_| "fault probe wait or cleanup")?;
     close(commands.raw()).map_err(|_| "fault probe close")?;
     match outcome {
         Outcome::Faulted {

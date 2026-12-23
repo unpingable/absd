@@ -316,7 +316,8 @@ int main(int argc, char **argv)
         assert(r.state == ABSD_SPAWN_NOT_STARTED && r.error_number == ENOTSUP && r.unaccounted);
         assert(r.native_error == 0 && !begins && !spawns && !r.cleanup_pending);
         assert(!strcmp(absd_spawn_reason(&r),
-                       "process accounting is not enabled (accounted FSD profile required)"));
+                       "process accounting is not enabled (accounted FSD profile required); "
+                       "run the command directly from the session shell"));
         account = 1;
         r = run("/bin/tool", tool, 2, ABSD_SPAWN_CRASH_OFF);
         assert(r.state == ABSD_SPAWN_EXITED && spawns == 1);

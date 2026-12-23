@@ -19,7 +19,7 @@ import ssh_absd
 
 PUBLIC = 'ssh-ed25519 ' + 'A' * 68
 KEY = f'SSH HOST KEY LOADED {PUBLIC} SHA256:fixture\n'
-MOUNTS = '/ssh:ro,/bin:ro,/etc:ro,/var/log:rw,/var/log/journal:ro,/var/log/journal-health:ro,/var/state:ro,/var/state/facts:rw'
+MOUNTS = '/ssh:ro,/bin:ro,/etc:ro,/var/log:rw,/var/log/journal:ro,/var/log/journal-health:ro,/var/state:ro,/var/state/facts:rw,/home/operator/Services/bin/notebook-a:ro,/home/operator/Services/bin/notebook-b:ro,/home/operator/Services/bin/absd_publish:ro'
 TAIL = 'SSH ENTROPY OK source=rdrand\nSSH LISTENING port=22\n'
 
 
@@ -35,7 +35,7 @@ def frames(text):
 
 
 class StorageOracle(unittest.TestCase):
-    def start(self, serial, accounted=False):
+    def start(self, serial, accounted=False, netdump=None):
         """Run start() through its real storage assertion, without a guest."""
         cls = ssh_absd.AbsdTarget
         if accounted:
@@ -64,15 +64,39 @@ class StorageOracle(unittest.TestCase):
         if accounted:
             target.host_public_from_image = lambda: re.search(
                 r'SSH HOST KEY (?:GENERATED|LOADED) (ssh-ed25519 \S+)', target.output()).group(1)
-        with patch.object(ssh_absd.subprocess, 'Popen', return_value=Mock()), \
+        with patch.object(ssh_absd.subprocess, 'Popen', return_value=Mock()) as popen, \
              patch.object(ssh_absd, 'end_boots_on_signal'), \
              patch.object(ssh_absd, 'wait_rx_setup'), \
              patch.object(ssh_absd, 'LIVE_BOOTS', set()):
-            return target.start()
+            self.popen = popen
+            return target.start(netdump=netdump)
+
+    def test_netdump_is_attached_after_the_network_backend(self):
+        self.start(frames(KEY + mount_line() + TAIL), netdump='/tmp/native.pcap')
+        command = self.popen.call_args.args[0]
+        self.assertLess(command.index('-device'), command.index('-object'))
+        self.assertEqual(command[-2:], ['-object', 'filter-dump,id=pcap,netdev=n0,file=/tmp/native.pcap'])
 
     def refuse(self, text):
         with self.assertRaisesRegex(ssh_absd.Failed, "^sshd storage is not the file server's:"):
             self.start(frames(KEY + text + TAIL))
+
+    def test_seed_projection_does_not_need_python_cryptography(self):
+        target = ssh_absd.AbsdTarget.__new__(ssh_absd.AbsdTarget)
+        target.tree = Mock(return_value={ssh_absd.SEED_PATH: bytes(range(32))})
+        with patch.dict(sys.modules, {'cryptography': None, 'cryptography.hazmat': None,
+                                      'cryptography.hazmat.primitives': None,
+                                      'cryptography.hazmat.primitives.asymmetric': None,
+                                      'cryptography.hazmat.primitives.asymmetric.ed25519': None}):
+            self.assertEqual(target.host_public_from_image(),
+                             'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4')
+
+    def test_openssl_failure_uses_the_matrix_diagnostic(self):
+        target = ssh_absd.AbsdTarget.__new__(ssh_absd.AbsdTarget)
+        target.tree = Mock(return_value={ssh_absd.SEED_PATH: bytes(range(32))})
+        with patch.object(ssh_absd.subprocess, 'run', side_effect=OSError('missing openssl')):
+            with self.assertRaises(ssh_absd.Failed):
+                target.host_public_from_image()
 
     def test_exact_current_mounts(self):
         result = self.start(frames(KEY + mount_line() + TAIL))
@@ -82,6 +106,11 @@ class StorageOracle(unittest.TestCase):
 
     def test_accounted_r2_boot_transcript(self):
         serial = (ROOT / 'scripts/fixtures/userland-accounted-r2-boot.serial.log').read_bytes()
+        # Keep R2 frozen. Its obsolete rights must fail even at the right capacity.
+        with self.assertRaisesRegex(ssh_absd.Failed, "^sshd storage is not the file server's:"):
+            self.start(serial, accounted=True)
+        old = MOUNTS.split(',/home/')[0]
+        serial = frames(ssh_absd.captured(serial).replace(old, MOUNTS))
         result = self.start(serial, accounted=True)
         self.assertEqual(result['entropy'], 'ok')
         with self.assertRaisesRegex(ssh_absd.Failed, "^sshd storage is not the file server's:"):
@@ -95,6 +124,8 @@ class StorageOracle(unittest.TestCase):
             mount_line(MOUNTS.replace('/var/log/journal:ro', '/var/log/journal:rw')),
             mount_line(MOUNTS.replace('/var/log/journal-health:ro', '/var/log/journal-health:rw')),
             mount_line(MOUNTS.replace('/var/log/journal-health:ro,', '')),
+            mount_line(MOUNTS.split(',/home/')[0]),
+            mount_line(MOUNTS.replace('notebook-a:ro', 'notebook-a:rw')),
             mount_line(MOUNTS + ',/extra:rw'),
             mount_line(MOUNTS + ',/var/log/journal:ro'),
             'diagnostic: ' + mount_line(),

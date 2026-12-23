@@ -4,7 +4,8 @@
 # _LARGEFILE64_SOURCE. The library objects are compiled once for both products.
 ZLIB_A := $(UP)/zlib/absd/zlib-1.3.2
 ZLIB_L := $(UP)/zlib/linux/zlib-1.3.2
-ZLIB_FLAGS := -O2 -DHAVE_UNISTD_H=1 -DHAVE_STDARG_H=1 -DHAVE_HIDDEN
+ZLIB_EXTRA_FLAGS ?=
+ZLIB_FLAGS := -O2 -DHAVE_UNISTD_H=1 -DHAVE_STDARG_H=1 -DHAVE_HIDDEN $(ZLIB_EXTRA_FLAGS)
 ZLIB_NAMES := adler32 compress crc32 deflate gzclose gzlib gzread gzwrite infback \
   inffast inflate inftrees trees uncompr zutil
 ZLIB_OBJS := $(patsubst %,$(OBJ)/absd/zlib/%.o,$(ZLIB_NAMES))

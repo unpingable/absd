@@ -5,7 +5,10 @@
 # bytes, then (Task 12) the shell-route matrix.
 # A program listed in c/tests/kit/divergences.txt must differ from Linux:
 # its ABSD output is pinned in c/tests/kit/absd-expected/<program>.out and
-# the boot must match that exactly (status 0 and reclamation still enforced).
+# the boot must match that exactly (status 0 and reclamation still enforced),
+# or, where the output carries a figure that moves with the kernel's memory
+# footprint, in <program>.re, a regex the whole output must match. Such a
+# case's capacity is held by <program>.capacity (scripts/c-kit-capacity.py).
 # A row keyed embedded:<program> diverges on this route only; on the shell
 # route that program must equal Linux.
 # ABSD_SKIP_BUILD=1 reuses build-c-kit.sh output; a kit without a
@@ -21,6 +24,7 @@ export LC_ALL=C
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 . "$root/scripts/inputs.sh"
 python3 -B -I "$root/scripts/test-c-kit-confirmation.py"
+python3 -B -I "$root/scripts/c-kit-capacity.py" --self-test
 camp=$(dirname "$root")
 kernel=${ABSD_KERNEL_RUN:?set ABSD_KERNEL_RUN to a disposable kernel clone}
 [ -d "$kernel" ] || { echo "run-c-kit: ABSD_KERNEL_RUN $kernel is not a directory" >&2; exit 1; }
@@ -169,25 +173,48 @@ run_embedded() {
         id=$program; [ "$stdin" = - ] || id=$program.${stdin%.*}
         input=$work/$id.input expected=$work/$id.expected
         reason=$(awk -F "$tab" -v p="$program" '$1 == p || $1 == "embedded:" p { print $2 }' "$tests/divergences.txt")
-        boot_expected=$expected
+        boot_expected=$expected mode=exact
         if [ -n "$reason" ]; then
-            boot_expected=$tests/absd-expected/$program.out
-            if ! [ -f "$boot_expected" ]; then
+            # A pin is exact bytes (<program>.out) or, where the output carries
+            # a figure that moves with the kernel's memory footprint, a regex
+            # over the whole output (<program>.re); never both.
+            pin=$tests/absd-expected/$program
+            if [ -f "$pin.out" ] && [ -f "$pin.re" ]; then
+                echo "run-c-kit: $program has both an exact and a regex pin" >&2; exit 1
+            elif [ -f "$pin.re" ]; then
+                [ -f "$pin.capacity" ] ||
+                    { echo "run-c-kit: $program is pinned by $pin.re without $pin.capacity" >&2; exit 1; }
+                boot_expected=$pin.re mode=regex
+                if python3 -I -c 'import re, sys; sys.exit(re.fullmatch(open(sys.argv[1], "rb").read(), open(sys.argv[2], "rb").read()) is None)' \
+                    "$boot_expected" "$expected"; then
+                    echo "run-c-kit: $program is listed as diverging but its pinned ABSD regex matches Linux" >&2; exit 1
+                fi
+            elif ! [ -f "$pin.out" ]; then
                 boot_expected=$dir/$id.unpinned; : > "$boot_expected"
-            elif cmp -s "$boot_expected" "$expected"; then
+            elif cmp -s "$pin.out" "$expected"; then
                 echo "run-c-kit: $program is listed as diverging but its pinned ABSD output equals Linux" >&2; exit 1
+            else
+                boot_expected=$pin.out
             fi
         fi
         started=$(date +%s)
         nice -n 10 make --no-print-directory -C "$kernel" external-test QEMU="$qemu" EXTERNAL_USER_ELF="$dir/$program" \
-            EXTERNAL_INPUT="$input" EXTERNAL_EXPECTED="$boot_expected" >"$dir/$id.boot.log" 2>&1 ||
+            EXTERNAL_INPUT="$input" EXTERNAL_EXPECTED="$boot_expected" EXTERNAL_EXPECTED_MODE="$mode" >"$dir/$id.boot.log" 2>&1 ||
             { cat "$dir/$id.boot.log"; cp "$kernel/build/external.serial.log" "$dir/$id.serial.log" 2>/dev/null || true
               python3 -I "$kernel/scripts/check-external-output.py" --print "$dir/$id.serial.log" > "$dir/$id.absd.out" 2>/dev/null || true
-              [ -n "$reason" ] && ! [ -f "$tests/absd-expected/$program.out" ] &&
+              [ -n "$reason" ] && ! [ -f "$tests/absd-expected/$program.out" ] && ! [ -f "$tests/absd-expected/$program.re" ] &&
                   echo "run-c-kit: no pinned ABSD output for diverging $program; review $dir/$id.absd.out and pin it as $tests/absd-expected/$program.out" >&2
               echo "run-c-kit: $compiler $id failed on the embedded route" >&2; exit 1; }
         cp "$kernel/build/external.serial.log" "$dir/$id.serial.log"
         grep -qx 'EXTERNAL status=0 frames=0 processes=0 cells=0 pipes=0' "$dir/$id.serial.log"
+        # A native-limit case's capacity: the live heap at refusal, measured into
+        # $dir/$id.capacity and held within 3% of the anchored baseline.
+        if [ "$mode" = regex ]; then
+            python3 -I "$kernel/scripts/check-external-output.py" --print "$dir/$id.serial.log" > "$dir/$id.absd.out"
+            python3 -B -I "$root/scripts/c-kit-capacity.py" check "$tests/absd-expected/$program.capacity" \
+                "$dir/$id.absd.out" "$dir/$id.capacity" ||
+                { echo "run-c-kit: $compiler $id capacity below its baseline" >&2; exit 1; }
+        fi
         echo "$id $(( $(date +%s) - started ))" >> "$dir/boot-seconds"
         if [ -n "$reason" ]; then
             echo "C KIT DIVERGES $program :: $reason"

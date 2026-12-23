@@ -95,9 +95,10 @@ fn retained_address(boot: Option<&[u8; 32]>) -> Result<(), String> {
                     record.prefix,
                     gateway,
                 ))?,
-                Ipv4Source::Engine => {
+                Ipv4Source::Engine | Ipv4Source::Dhcp => {
                     emit(&format!(
-                        "retained effective inet={}/{} gateway={}\n",
+                        "retained {} inet={}/{} gateway={}\n",
+                        if record.ipv4_source == Ipv4Source::Dhcp { "DHCP" } else { "effective" },
                         inspect::dotted(record.address),
                         record.prefix,
                         gateway,
@@ -117,7 +118,7 @@ fn retained_address(boot: Option<&[u8; 32]>) -> Result<(), String> {
                 "    source=/var/log/network-status origin={} boot={} recovery={}\n",
                 match record.origin {
                     absd_fsd::net_status::Origin::Defaults => "defaults",
-                    absd_fsd::net_status::Origin::File => "/etc/network.conf",
+                    absd_fsd::net_status::Origin::File | absd_fsd::net_status::Origin::Dhcp(..) => "/etc/network.conf",
                 },
                 boot_label(boot),
                 record.recovery
@@ -159,7 +160,7 @@ pub fn entry(tool: Tool, args: &[String]) -> i32 {
     };
     let usage = match tool {
         Tool::Ifconfig => "usage: ifconfig [-a] | --help",
-        Tool::Netstat => "usage: netstat -i [-n] | --help",
+        Tool::Netstat => "usage: netstat [-i] [-n] | --help",
     };
     match inspect::parse_args(tool, args) {
         Err(reason) => {

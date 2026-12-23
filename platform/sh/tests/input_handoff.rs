@@ -90,6 +90,7 @@ impl Host for Inherited {
                 command.args(stage.args).stdout(Stdio::piped()).stderr(Stdio::piped());
                 let bytes = match stage.stdin {
                     Input::Inherit => { command.stdin(Stdio::inherit()); None },
+                    Input::Null => { command.stdin(Stdio::null()); None },
                     Input::Bytes(bytes) => { command.stdin(Stdio::piped()); Some(bytes) },
                     _ => panic!("input handoff fixture accepts inherited or heredoc input"),
                 };

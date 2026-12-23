@@ -1,7 +1,5 @@
 //! Bounded framing shared by a native stream or an explicitly paired DNS grant.
 use super::{Error, Grant, Service, Session};
-#[cfg(feature = "smoltcp")]
-use crate::{Link, Stack};
 use crate::{
     datagram::{
         MAX_MESSAGE,
@@ -49,10 +47,6 @@ pub struct Channel<H = Session> {
 impl Channel<Session> {
     pub fn grant<S: Service + ?Sized>(stack: &mut S, grant: Grant) -> Result<Self, Error> {
         Ok(Self::new(Session::grant(stack, grant)?))
-    }
-    #[cfg(feature = "smoltcp")]
-    pub fn grant_mtu_refusal<L: Link>(stack: &mut Stack<L>, grant: Grant) -> Result<Self, Error> {
-        Ok(Self::new(Session::grant_mtu_refusal(stack, grant)?))
     }
 }
 impl<H> Channel<H> {

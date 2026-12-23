@@ -1,3 +1,5 @@
+pub mod pointer_reports;
+
 #[cfg(test)]
 use std::vec::Vec;
 
@@ -57,6 +59,168 @@ pub fn set_emergency() {
     }
 }
 
+/// Relative mouse counts or tablet display pixels (down and right positive).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PointerEvent {
+    pub dx: i16,
+    pub dy: i16,
+    pub wheel: i16,
+    pub buttons: u8,
+}
+
+impl PointerEvent {
+    pub fn encode(self) -> [u8; 8] {
+        let [xl, xh] = self.dx.to_le_bytes();
+        let [yl, yh] = self.dy.to_le_bytes();
+        let [wl, wh] = self.wheel.to_le_bytes();
+        [xl, xh, yl, yh, wl, wh, self.buttons, 0]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(i64)]
+pub enum PointerPoll {
+    Empty = 0,
+    Event = 1,
+    Unavailable = 2,
+}
+
+const POINTER_CAPACITY: usize = 128;
+const EMPTY_POINTER: PointerEvent = PointerEvent {
+    dx: 0,
+    dy: 0,
+    wheel: 0,
+    buttons: 0,
+};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PointerQueue {
+    holder: u64,
+    events: [PointerEvent; POINTER_CAPACITY],
+    first: usize,
+    count: usize,
+    buttons: u8,
+    delivered_buttons: u8,
+    observed_buttons: u8,
+    suppressed_buttons: u8,
+    loss_pending: bool,
+    coalesced: Option<[i64; 3]>,
+}
+
+impl PointerQueue {
+    const fn new() -> Self {
+        Self {
+            holder: 0,
+            events: [EMPTY_POINTER; POINTER_CAPACITY],
+            first: 0,
+            count: 0,
+            buttons: 0,
+            delivered_buttons: 0,
+            observed_buttons: 0,
+            suppressed_buttons: 0,
+            loss_pending: false,
+            coalesced: None,
+        }
+    }
+
+    fn reset(&mut self, holder: u64) {
+        self.holder = holder;
+        self.discard_unread();
+        self.delivered_buttons = 0;
+        self.suppressed_buttons = self.observed_buttons;
+        self.loss_pending = false;
+    }
+
+    fn discard_unread(&mut self) {
+        self.first = 0;
+        self.count = 0;
+        self.buttons = 0;
+        self.coalesced = None;
+    }
+
+    fn push(&mut self, event: PointerEvent) {
+        if event.dx == 0 && event.dy == 0 && event.wheel == 0 && event.buttons == self.buttons {
+            return;
+        }
+        self.buttons = event.buttons;
+        // Once the queue fills, compact the unread samples and accumulate
+        // into the same sum until the holder drains it.
+        if self.count == POINTER_CAPACITY {
+            let mut sum = [0; 3];
+            for &unread in &self.events {
+                Self::accumulate(&mut sum, unread);
+            }
+            self.coalesced = Some(sum);
+            self.count = 0;
+        }
+        if let Some(sum) = &mut self.coalesced {
+            Self::accumulate(sum, event);
+        } else {
+            self.events[(self.first + self.count) % POINTER_CAPACITY] = event;
+            self.count += 1;
+        }
+    }
+
+    fn accumulate(sum: &mut [i64; 3], event: PointerEvent) {
+        for (axis, delta) in sum.iter_mut().zip([event.dx, event.dy, event.wheel]) {
+            *axis = axis.saturating_add(i64::from(delta));
+        }
+    }
+
+    fn read(
+        &mut self,
+        source_available: bool,
+        copy: impl FnOnce(&[u8; 8]) -> bool,
+    ) -> Result<PointerPoll, i64> {
+        // A holder that saw a press must see its release even if the device
+        // reattaches before the next poll. The loss notice precedes new input.
+        if self.loss_pending {
+            if self.delivered_buttons != 0 {
+                if !copy(&EMPTY_POINTER.encode()) {
+                    return Err(ERROR_FAULT);
+                }
+                self.delivered_buttons = 0;
+                return Ok(PointerPoll::Event);
+            }
+            self.loss_pending = false;
+            return Ok(PointerPoll::Unavailable);
+        }
+        if !source_available {
+            return Ok(PointerPoll::Unavailable);
+        }
+
+        let event = if let Some(sum) = self.coalesced {
+            let [dx, dy, wheel] =
+                sum.map(|axis| axis.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16);
+            PointerEvent {
+                dx,
+                dy,
+                wheel,
+                buttons: self.buttons,
+            }
+        } else if self.count != 0 {
+            self.events[self.first]
+        } else {
+            return Ok(PointerPoll::Empty);
+        };
+        if !copy(&event.encode()) {
+            return Err(ERROR_FAULT);
+        }
+
+        self.delivered_buttons = event.buttons;
+        if let Some(mut sum) = self.coalesced {
+            for (axis, delta) in sum.iter_mut().zip([event.dx, event.dy, event.wheel]) {
+                *axis -= i64::from(delta);
+            }
+            self.coalesced = (sum != [0; 3]).then_some(sum);
+        } else {
+            self.first = (self.first + 1) % POINTER_CAPACITY;
+            self.count -= 1;
+        }
+        Ok(PointerPoll::Event)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DisplayState {
     pub writers: u32,
@@ -65,6 +229,8 @@ pub struct DisplayState {
     pub high_water: u64,
     pub masked: bool,
     pub active: bool,
+    scoped: bool,
+    pointer: PointerQueue,
     pub geometry: Option<Geometry>,
     #[cfg(test)]
     pub pixels: Vec<u8>,
@@ -89,6 +255,8 @@ impl DisplayState {
             high_water: 0,
             masked: false,
             active: false,
+            scoped: false,
+            pointer: PointerQueue::new(),
             geometry: None,
             #[cfg(test)]
             pixels: Vec::new(),
@@ -118,7 +286,7 @@ impl DisplayState {
         if !framebuffer_ready {
             return Err(ERROR_IO);
         }
-        if self.writers != 0 || self.next_generation == u64::MAX {
+        if self.scoped || self.writers != 0 || self.next_generation == u64::MAX {
             return Err(ERROR_AGAIN);
         }
         let generation = self.next_generation;
@@ -136,6 +304,179 @@ impl DisplayState {
         self.retain(RIGHT_WRITE);
         set_presentation_owned(true);
         Ok(handle)
+    }
+
+    pub fn reserve(
+        &mut self,
+        table: &mut HandleTable,
+        permit: u64,
+        geometry: Option<Geometry>,
+    ) -> Result<u64, i64> {
+        let grant = table.lookup(permit).map_err(handle_error)?;
+        if grant.object != Object::DisplayPermit {
+            return Err(ERROR_BAD_HANDLE);
+        }
+        grant.require(RIGHT_WRITE).map_err(handle_error)?;
+        let geometry = geometry
+            .filter(|g| {
+                g.bytes_per_pixel == 4
+                    && g.red == (Channel { shift: 16, bits: 8 })
+                    && g.green == (Channel { shift: 8, bits: 8 })
+                    && g.blue == (Channel { shift: 0, bits: 8 })
+            })
+            .ok_or(ERROR_IO)?;
+        if self.scoped || self.writers != 0 || self.next_generation == u64::MAX {
+            return Err(ERROR_AGAIN);
+        }
+        let generation = self.next_generation;
+        let controller = table
+            .insert(Object::DisplayController(generation), RIGHT_WRITE)
+            .map_err(handle_error)?;
+        self.next_generation += 1;
+        self.generation = generation;
+        self.high_water = 0;
+        self.scoped = true;
+        self.active = false;
+        self.geometry = Some(geometry);
+        Ok(controller)
+    }
+
+    pub fn control(&self, table: &HandleTable, controller: u64) -> Result<u64, i64> {
+        let grant = table.lookup(controller).map_err(handle_error)?;
+        let Object::DisplayController(generation) = grant.object else {
+            return Err(ERROR_BAD_HANDLE);
+        };
+        grant.require(RIGHT_WRITE).map_err(handle_error)?;
+        if !self.scoped || generation != self.generation {
+            return Err(ERROR_STALE);
+        }
+        Ok(generation)
+    }
+
+    pub fn grant_writer(&mut self, table: &mut HandleTable, controller: u64) -> Result<u64, i64> {
+        let generation = self.control(table, controller)?;
+        self.writer(table, generation)
+    }
+
+    fn writer(&mut self, table: &mut HandleTable, generation: u64) -> Result<u64, i64> {
+        let writer = table
+            .insert(Object::Display(generation), RIGHT_READ | RIGHT_WRITE)
+            .map_err(handle_error)?;
+        self.retain(RIGHT_WRITE);
+        Ok(writer)
+    }
+
+    pub fn activate(&mut self, table: &HandleTable, controller: u64) -> Result<(), i64> {
+        self.activate_for(table, controller, 0)
+    }
+
+    pub fn activate_for(
+        &mut self,
+        table: &HandleTable,
+        controller: u64,
+        holder: u64,
+    ) -> Result<(), i64> {
+        self.control(table, controller)?;
+        if self.active || self.writers == 0 {
+            return Err(ERROR_AGAIN);
+        }
+        self.pointer.reset(holder);
+        self.active = true;
+        self.masked = false;
+        set_presentation_owned(true);
+        Ok(())
+    }
+
+    /// Zero identifies acquisition outside an active Session.
+    pub fn pointer_generation(&self) -> u64 {
+        if self.active && self.pointer.holder != 0 {
+            self.generation
+        } else {
+            0
+        }
+    }
+
+    pub fn pointer_report(&mut self, generation: u64, mut event: PointerEvent) {
+        let active = self.pointer_generation();
+        let queue = &mut self.pointer;
+        queue.observed_buttons = event.buttons;
+        queue.suppressed_buttons &= event.buttons;
+        if generation == 0 || generation != active {
+            // An old descriptor can complete after activation. Observe its
+            // button state for suppression, without publishing its motion.
+            queue.suppressed_buttons |= event.buttons;
+            return;
+        }
+        event.buttons &= !queue.suppressed_buttons;
+        queue.push(event);
+    }
+
+    /// The decoder has tentative motion with no reliable button observation.
+    pub fn pointer_motion(&mut self, generation: u64, mut event: PointerEvent) {
+        if generation == 0 || generation != self.pointer_generation() {
+            return;
+        }
+        event.buttons = self.pointer.buttons;
+        self.pointer.push(event);
+    }
+
+    pub fn pointer_lost(&mut self) {
+        if self.pointer_generation() != 0 {
+            let queue = &mut self.pointer;
+            queue.discard_unread();
+            queue.suppressed_buttons = queue.observed_buttons;
+            queue.loss_pending = true;
+        }
+    }
+
+    pub fn try_pointer(
+        &mut self,
+        table: &HandleTable,
+        handle: u64,
+        pid: u64,
+        source_available: bool,
+        copy: impl FnOnce(&[u8; 8]) -> bool,
+    ) -> Result<PointerPoll, i64> {
+        self.check(table, handle, self.generation, RIGHT_READ)?;
+        let queue = &mut self.pointer;
+        if !self.scoped || pid == 0 || queue.holder != pid {
+            return Err(ERROR_RIGHTS);
+        }
+        queue.read(source_available, copy)
+    }
+
+    /// A matching reservation retired. The result records whether active
+    /// pixels and the console cursor need clearing.
+    pub fn retire(&mut self, generation: u64) -> Option<bool> {
+        if !self.scoped || generation != self.generation {
+            return None;
+        }
+        self.scoped = false;
+        self.pointer.reset(0);
+        self.writers = 0;
+        let clear = core::mem::take(&mut self.active);
+        if clear {
+            set_presentation_owned(false);
+        }
+        Some(clear)
+    }
+
+    pub fn retain_writer(&mut self, generation: u64, rights: u32) {
+        if generation == self.generation && (self.scoped || self.active) {
+            self.retain(rights);
+        }
+    }
+
+    pub fn release_writer(&mut self, generation: u64, rights: u32) -> bool {
+        if generation != self.generation || rights & RIGHT_WRITE == 0 || self.writers == 0 {
+            return false;
+        }
+        if self.scoped {
+            self.writers -= 1;
+            return false;
+        }
+        self.release(rights);
+        self.writers == 0
     }
 
     pub fn retain(&mut self, rights: u32) {
@@ -171,6 +512,16 @@ impl DisplayState {
             return Err(ERROR_STALE);
         }
         found.require(rights).map_err(handle_error)
+    }
+
+    /// PCM uses the scoped foreground writer. The private MWM writer does
+    /// not grant audio, even while it can present.
+    pub fn playback_generation(&self, table: &HandleTable, writer: u64) -> Result<u64, i64> {
+        self.check(table, writer, self.generation, RIGHT_WRITE)?;
+        if !self.scoped {
+            return Err(ERROR_STALE);
+        }
+        Ok(self.generation)
     }
 
     pub fn info(&self, table: &HandleTable, handle: u64) -> Result<[u8; 48], i64> {
@@ -276,6 +627,9 @@ impl DisplayState {
         sequence: u64,
         generation: u64,
     ) -> Result<(), i64> {
+        if self.scoped {
+            return Err(ERROR_RIGHTS);
+        }
         self.check(table, handle, generation, RIGHT_WRITE)?;
         if sequence == 0 || sequence <= self.high_water || self.high_water == u64::MAX {
             return Err(ERROR_STALE);
@@ -293,6 +647,9 @@ impl DisplayState {
         fault_boot: bool,
         quiescent: bool,
     ) -> Result<(), i64> {
+        if self.scoped {
+            return Err(ERROR_RIGHTS);
+        }
         self.check(table, handle, generation, RIGHT_WRITE)?;
         if !fault_boot || !quiescent {
             return Err(ERROR_INVALID);
@@ -454,6 +811,85 @@ mod tests {
         let mut table = HandleTable::new(1);
         let handle = state.open(&mut table, 1, true).unwrap();
         (state, table, handle)
+    }
+
+    #[test]
+    fn playback_requires_a_live_foreground_writer() {
+        let (mut state, mut owner, legacy) = open_fixture();
+        assert_eq!(state.playback_generation(&owner, legacy), Err(ERROR_STALE));
+        state.release(RIGHT_WRITE);
+
+        let permit = owner.insert(Object::DisplayPermit, RIGHT_WRITE).unwrap();
+        let controller = state
+            .reserve(&mut owner, permit, Some(default_geometry()))
+            .unwrap();
+        let writer = state.grant_writer(&mut owner, controller).unwrap();
+        let reader = owner
+            .insert(Object::Display(state.generation), RIGHT_READ)
+            .unwrap();
+        assert_eq!(
+            state.playback_generation(&owner, permit),
+            Err(ERROR_BAD_HANDLE)
+        );
+        assert_eq!(
+            state.playback_generation(&owner, controller),
+            Err(ERROR_BAD_HANDLE)
+        );
+        assert_eq!(state.playback_generation(&owner, writer), Err(ERROR_STALE));
+
+        state.activate(&owner, controller).unwrap();
+        let generation = state.playback_generation(&owner, writer).unwrap();
+        assert_eq!(state.playback_generation(&owner, reader), Err(ERROR_RIGHTS));
+        assert_eq!(state.retire(generation), Some(true));
+        assert_eq!(state.playback_generation(&owner, writer), Err(ERROR_STALE));
+
+        let successor = state
+            .reserve(&mut owner, permit, Some(default_geometry()))
+            .unwrap();
+        let fresh_writer = state.grant_writer(&mut owner, successor).unwrap();
+        state.activate(&owner, successor).unwrap();
+        assert_ne!(
+            state.playback_generation(&owner, fresh_writer).unwrap(),
+            generation
+        );
+        assert_eq!(state.playback_generation(&owner, writer), Err(ERROR_STALE));
+        assert_eq!(state.retire(generation), None);
+        assert!(state.playback_generation(&owner, fresh_writer).is_ok());
+    }
+
+    #[test]
+    fn revoked_foreground_alias_cannot_draw_into_the_successor() {
+        let mut state = DisplayState::new();
+        let mut owner = HandleTable::new(2);
+        let mut child = HandleTable::new(3);
+        let permit = owner.insert(Object::DisplayPermit, RIGHT_WRITE).unwrap();
+        let controller = state
+            .reserve(&mut owner, permit, Some(default_geometry()))
+            .unwrap();
+        let writer = state.writer(&mut child, state.generation).unwrap();
+        let first = state.generation;
+        assert_eq!(
+            state.check(&child, writer, first, RIGHT_WRITE),
+            Err(ERROR_STALE)
+        );
+        state.activate(&owner, controller).unwrap();
+        assert_eq!(state.check(&child, writer, first, RIGHT_WRITE), Ok(()));
+        assert!(mirror_suppressed());
+
+        assert_eq!(state.retire(first), Some(true));
+        assert!(!mirror_suppressed());
+        let successor = state
+            .reserve(&mut owner, permit, Some(default_geometry()))
+            .unwrap();
+        let _successor_writer = state.grant_writer(&mut owner, successor).unwrap();
+        state.activate(&owner, successor).unwrap();
+        assert_eq!(state.retire(first), None);
+        state.release_writer(first, RIGHT_WRITE);
+        assert_eq!(
+            state.check(&child, writer, first, RIGHT_WRITE),
+            Err(ERROR_STALE)
+        );
+        assert!(mirror_suppressed());
     }
 
     #[test]
@@ -961,5 +1397,623 @@ mod tests {
             Err(ERROR_NOT_IMPLEMENTED)
         );
         assert_eq!(boot_init_word(false, false, false, false), Ok(None));
+    }
+}
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::*;
+
+    fn active_pointer() -> (DisplayState, HandleTable, u64, u64) {
+        let mut state = DisplayState::new_const();
+        let mut owner = HandleTable::new(47);
+        let permit = owner.insert(Object::DisplayPermit, RIGHT_WRITE).unwrap();
+        let control = state
+            .reserve(&mut owner, permit, Some(default_geometry()))
+            .unwrap();
+        let writer = state.grant_writer(&mut owner, control).unwrap();
+        state.activate_for(&owner, control, 17).unwrap();
+        let generation = state.pointer_generation();
+        (state, owner, writer, generation)
+    }
+
+    #[test]
+    fn pointer_burst_coalesces_unread_motion_wheel_and_latest_buttons() {
+        let (mut state, owner, writer, generation) = active_pointer();
+        for i in 0..10_000 {
+            state.pointer_report(
+                generation,
+                PointerEvent {
+                    dx: 3,
+                    dy: -2,
+                    wheel: 1,
+                    buttons: if i == 9_999 { 2 } else { 1 },
+                },
+            );
+        }
+        assert_eq!(
+            state.try_pointer(&owner, writer, 17, true, |_| false),
+            Err(ERROR_FAULT)
+        );
+        assert_eq!(
+            state.try_pointer(&owner, writer, 17, true, |bytes| {
+                assert_eq!(*bytes, [0x30, 0x75, 0xe0, 0xb1, 0x10, 0x27, 2, 0]);
+                true
+            }),
+            Ok(PointerPoll::Event)
+        );
+        assert_eq!(
+            state.try_pointer(&owner, writer, 17, true, |_| panic!("unexpected sample")),
+            Ok(PointerPoll::Empty)
+        );
+    }
+
+    #[test]
+    fn pointer_large_sum_drains_in_wire_sized_chunks() {
+        let (mut state, owner, writer, generation) = active_pointer();
+        for _ in 0..1_000 {
+            state.pointer_report(
+                generation,
+                PointerEvent {
+                    dx: 100,
+                    dy: -90,
+                    wheel: 1,
+                    buttons: 1,
+                },
+            );
+        }
+        let mut total = (0, 0, 0);
+        for _ in 0..4 {
+            assert_eq!(
+                state.try_pointer(&owner, writer, 17, true, |bytes| {
+                    total.0 += i32::from(i16::from_le_bytes([bytes[0], bytes[1]]));
+                    total.1 += i32::from(i16::from_le_bytes([bytes[2], bytes[3]]));
+                    total.2 += i32::from(i16::from_le_bytes([bytes[4], bytes[5]]));
+                    assert_eq!(bytes[6], 1);
+                    true
+                }),
+                Ok(PointerPoll::Event)
+            );
+        }
+        assert_eq!(total, (100_000, -90_000, 1_000));
+        assert_eq!(
+            state.try_pointer(&owner, writer, 17, true, |_| panic!("unexpected sample")),
+            Ok(PointerPoll::Empty)
+        );
+    }
+
+    #[test]
+    fn pointer_loss_releases_buttons_and_keeps_the_holder_across_reattach() {
+        let (mut state, owner, writer, generation) = active_pointer();
+        let held = PointerEvent {
+            buttons: 1,
+            dx: 5,
+            ..PointerEvent::default()
+        };
+        state.pointer_report(generation, held);
+        assert_eq!(
+            state.try_pointer(&owner, writer, 17, true, |bytes| *bytes == held.encode()),
+            Ok(PointerPoll::Event)
+        );
+
+        state.pointer_report(generation, held);
+        state.pointer_lost();
+        assert_eq!(
+            state.try_pointer(&owner, writer, 18, false, |_| panic!(
+                "wrong PID during loss"
+            )),
+            Err(ERROR_RIGHTS)
+        );
+        assert_eq!(
+            state.try_pointer(&owner, writer, 17, false, |bytes| *bytes == [0; 8]),
+            Ok(PointerPoll::Event)
+        );
+        for available in [false, false, true] {
+            let expected = if available {
+                PointerPoll::Empty
+            } else {
+                PointerPoll::Unavailable
+            };
+            assert_eq!(
+                state.try_pointer(&owner, writer, 17, available, |_| panic!("lost motion")),
+                Ok(expected)
+            );
+        }
+
+        let fresh = PointerEvent {
+            dx: -9,
+            dy: 6,
+            ..PointerEvent::default()
+        };
+        state.pointer_report(generation, fresh);
+        assert_eq!(
+            state.try_pointer(&owner, writer, 17, true, |bytes| *bytes == fresh.encode()),
+            Ok(PointerPoll::Event)
+        );
+    }
+
+    #[test]
+    fn pointer_reattach_before_poll_preserves_the_loss_notice_and_new_input() {
+        let (mut state, owner, writer, generation) = active_pointer();
+        state.pointer_lost();
+        let fresh = PointerEvent {
+            dx: 8,
+            ..PointerEvent::default()
+        };
+        state.pointer_report(generation, fresh);
+        assert_eq!(
+            state.try_pointer(&owner, writer, 17, true, |_| panic!(
+                "notice must precede resumed events"
+            )),
+            Ok(PointerPoll::Unavailable)
+        );
+        assert_eq!(
+            state.try_pointer(&owner, writer, 17, true, |bytes| *bytes == fresh.encode()),
+            Ok(PointerPoll::Event)
+        );
+    }
+
+    #[test]
+    fn pointer_authority_expires_and_discards_pending_input() {
+        let mut state = DisplayState::new_const();
+        let mut owner = HandleTable::new(47);
+        let permit = owner.insert(Object::DisplayPermit, RIGHT_WRITE).unwrap();
+        let control = state
+            .reserve(&mut owner, permit, Some(default_geometry()))
+            .unwrap();
+        let stale = state.grant_writer(&mut owner, control).unwrap();
+        state.activate_for(&owner, control, 17).unwrap();
+        let generation = state.pointer_generation();
+        let sample = PointerEvent {
+            dx: 42,
+            dy: -8,
+            buttons: 1,
+            wheel: 1,
+        };
+        state.pointer_report(generation, sample);
+        assert_eq!(
+            state.try_pointer(&owner, stale, 18, true, |_| panic!("wrong PID")),
+            Err(ERROR_RIGHTS)
+        );
+        assert_eq!(
+            state.try_pointer(&owner, stale, 17, true, |_| false),
+            Err(ERROR_FAULT)
+        );
+        assert_eq!(
+            state.try_pointer(&owner, stale, 17, true, |bytes| *bytes == sample.encode()),
+            Ok(PointerPoll::Event)
+        );
+        state.pointer_report(generation, sample);
+        assert_eq!(state.retire(state.generation), Some(true));
+        assert_eq!(
+            state.try_pointer(&owner, stale, 17, true, |_| panic!("stale")),
+            Err(ERROR_STALE)
+        );
+        let control = state
+            .reserve(&mut owner, permit, Some(default_geometry()))
+            .unwrap();
+        let writer = state.grant_writer(&mut owner, control).unwrap();
+        state.activate_for(&owner, control, 19).unwrap();
+        state.pointer_report(generation, sample);
+        assert_eq!(
+            state.try_pointer(&owner, writer, 19, true, |_| panic!("previous input")),
+            Ok(PointerPoll::Empty)
+        );
+        state.pointer_report(state.pointer_generation(), sample);
+        let motion_only = PointerEvent {
+            buttons: 0,
+            ..sample
+        };
+        assert_eq!(
+            state.try_pointer(&owner, writer, 19, true, |bytes| *bytes
+                == motion_only.encode()),
+            Ok(PointerPoll::Event)
+        );
+        state.pointer_report(state.pointer_generation(), PointerEvent::default());
+        state.pointer_report(state.pointer_generation(), sample);
+        assert_eq!(
+            state.try_pointer(&owner, writer, 19, true, |bytes| *bytes == sample.encode()),
+            Ok(PointerPoll::Event)
+        );
+    }
+
+    #[test]
+    fn unconfirmed_ps2_motion_cannot_clear_held_button_suppression() {
+        let mut state = DisplayState::new_const();
+        let mut owner = HandleTable::new(47);
+        let permit = owner.insert(Object::DisplayPermit, RIGHT_WRITE).unwrap();
+        let control = state
+            .reserve(&mut owner, permit, Some(default_geometry()))
+            .unwrap();
+        let writer = state.grant_writer(&mut owner, control).unwrap();
+        state.activate_for(&owner, control, 19).unwrap();
+        let generation = state.pointer_generation();
+        let held = PointerEvent {
+            buttons: 1,
+            ..PointerEvent::default()
+        };
+        let motion = PointerEvent {
+            dx: 5,
+            ..PointerEvent::default()
+        };
+        state.pointer_report(generation, held);
+        assert_eq!(
+            state.try_pointer(&owner, writer, 19, true, |_| true),
+            Ok(PointerPoll::Event)
+        );
+        state.pointer_lost();
+        state.pointer_motion(generation, motion);
+        assert_eq!(
+            state.try_pointer(&owner, writer, 19, true, |bytes| *bytes
+                == PointerEvent::default().encode()),
+            Ok(PointerPoll::Event)
+        );
+        assert_eq!(
+            state.try_pointer(&owner, writer, 19, true, |_| false),
+            Ok(PointerPoll::Unavailable)
+        );
+        assert_eq!(
+            state.try_pointer(&owner, writer, 19, true, |bytes| *bytes == motion.encode()),
+            Ok(PointerPoll::Event)
+        );
+        state.pointer_report(generation, held);
+        assert_eq!(
+            state.try_pointer(&owner, writer, 19, true, |_| false),
+            Ok(PointerPoll::Empty)
+        );
+        state.pointer_report(generation, PointerEvent::default());
+        state.pointer_report(generation, held);
+        assert_eq!(
+            state.try_pointer(&owner, writer, 19, true, |bytes| *bytes == held.encode()),
+            Ok(PointerPoll::Event)
+        );
+    }
+}
+
+#[cfg(test)]
+mod pointer_report_tests {
+    use super::PointerEvent;
+    use super::pointer_reports::{AuxIdle, AuxPackets, AuxStep, UsbReports};
+
+    #[test]
+    fn usb_pointer_formats_preserve_motion_and_rebase_tablet_at_generation_change() {
+        let mut usb = UsbReports::new();
+        assert_eq!(
+            usb.mouse(&[3, 0x80, 4]),
+            Some(PointerEvent {
+                dx: -128,
+                dy: 4,
+                wheel: 0,
+                buttons: 3,
+            })
+        );
+        assert_eq!(usb.mouse(&[0, 0, 0, 0xff]).unwrap().wheel, -1);
+        assert_eq!(
+            usb.tablet(1, (32768, 32768), &[0, 8, 0, 12, 0, 0])
+                .unwrap()
+                .dx,
+            0
+        );
+        assert_eq!(
+            usb.tablet(1, (32768, 32768), &[4, 4, 0, 15, 0, 1]),
+            Some(PointerEvent {
+                dx: -4,
+                dy: 3,
+                wheel: 1,
+                buttons: 4,
+            })
+        );
+        assert_eq!(
+            usb.tablet(2, (32768, 32768), &[0, 64, 0, 64, 0, 0])
+                .unwrap()
+                .dx,
+            0
+        );
+        assert_eq!(
+            usb.tablet(2, (32768, 32768), &[0, 64, 0x80, 64, 0, 0]),
+            None
+        );
+    }
+
+    #[test]
+    fn tablet_maps_to_pixels_without_discarding_subpixel_movement() {
+        let mut tablet = UsbReports::new();
+        assert_eq!(
+            tablet
+                .tablet(4, (1024, 768), &[0, 0, 0, 0, 0, 0])
+                .unwrap()
+                .dx,
+            0
+        );
+        for x in 1..32 {
+            assert_eq!(
+                tablet
+                    .tablet(4, (1024, 768), &[0, x, 0, 0, 0, 0])
+                    .unwrap()
+                    .dx,
+                0
+            );
+        }
+        assert_eq!(
+            tablet.tablet(4, (1024, 768), &[2, 32, 0, 0, 64, 0xff]),
+            Some(PointerEvent {
+                dx: 1,
+                dy: 384,
+                wheel: -1,
+                buttons: 2
+            })
+        );
+        assert_eq!(
+            tablet.tablet(4, (1024, 768), &[0, 0xff, 0x7f, 0xff, 0x7f, 0]),
+            Some(PointerEvent {
+                dx: 1022,
+                dy: 383,
+                wheel: 0,
+                buttons: 0
+            })
+        );
+        assert_eq!(
+            tablet.tablet(4, (1024, 768), &[0; 6]),
+            Some(PointerEvent {
+                dx: -1023,
+                dy: -767,
+                wheel: 0,
+                buttons: 0
+            })
+        );
+    }
+
+    #[test]
+    fn ps2_garbage_prefix_recovers_motion() {
+        for wheel in [false, true] {
+            let mut aux = AuxPackets::new(wheel);
+            assert_eq!(aux.feed(Some(0), 1), AuxStep::Lost);
+            for byte in [0x40, 0x48, 0x88, 0xfa, 0xc8] {
+                assert_eq!(aux.feed(Some(byte), 1), AuxStep::Pending);
+            }
+            let packet = [0x28, 12, 0xfc, 0xff];
+            let (last, rest) = packet[..if wheel { 4 } else { 3 }].split_last().unwrap();
+            for &byte in rest {
+                assert_eq!(aux.feed(Some(byte), 2), AuxStep::Pending);
+            }
+            assert_eq!(
+                aux.feed(Some(*last), 2),
+                AuxStep::Resynced(Some(PointerEvent {
+                    dx: 12,
+                    dy: 4,
+                    wheel: i16::from(wheel),
+                    buttons: 0,
+                }))
+            );
+        }
+    }
+
+    #[test]
+    fn ps2_transport_gap_discards_partial_and_resumes_motion() {
+        let mut aux = AuxPackets::new(true);
+        assert_eq!(aux.feed(Some(0x09), 1), AuxStep::Pending);
+        assert_eq!(aux.feed(Some(5), 1), AuxStep::Pending);
+        assert_eq!(aux.feed(None, 1), AuxStep::Lost);
+        for byte in [0, 0xfe, 0x08, 18, 3] {
+            assert_eq!(aux.feed(Some(byte), 2), AuxStep::Pending);
+        }
+        let motion = PointerEvent {
+            dx: 18,
+            dy: -3,
+            wheel: 0,
+            buttons: 0,
+        };
+        assert_eq!(aux.feed(Some(0), 2), AuxStep::Resynced(Some(motion)));
+        for byte in [0x08, 18, 3] {
+            assert_eq!(aux.feed(Some(byte), 3), AuxStep::Pending);
+        }
+        assert_eq!(aux.feed(Some(0), 3), AuxStep::Unconfirmed(motion));
+    }
+
+    #[test]
+    fn ps2_failed_scans_fence_only_inside_the_window() {
+        use crate::ps2::SERVICE_BYTES;
+        let mut aux = AuxPackets::new(false);
+        assert_eq!(aux.feed(None, 0), AuxStep::Lost);
+        let bad_batch = |aux: &mut AuxPackets, tick| {
+            for _ in 1..SERVICE_BYTES {
+                assert_eq!(aux.feed(Some(0xc8), tick), AuxStep::Pending);
+            }
+            aux.feed(Some(0xc8), tick)
+        };
+        assert_eq!(bad_batch(&mut aux, 0), AuxStep::Retry);
+        assert_eq!(bad_batch(&mut aux, 1000), AuxStep::Retry);
+        assert_eq!(bad_batch(&mut aux, 1001), AuxStep::Retry);
+        assert_eq!(bad_batch(&mut aux, 2000), AuxStep::Fenced);
+        for byte in [0x08, 18, 3] {
+            assert_eq!(aux.feed(Some(byte), 2001), AuxStep::Pending);
+        }
+    }
+
+    #[test]
+    fn ps2_completed_hunt_clears_failed_attempts() {
+        let mut aux = AuxPackets::new(false);
+        assert_eq!(aux.feed(None, 0), AuxStep::Lost);
+        assert_eq!(aux.feed(None, 1), AuxStep::Retry);
+        assert_eq!(aux.feed(None, 2), AuxStep::Retry);
+        for byte in [0x08, 18] {
+            assert_eq!(aux.feed(Some(byte), 3), AuxStep::Pending);
+        }
+        aux.discard_partial();
+        // Establish phase while suppressing motion from the old generation.
+        assert_eq!(aux.feed(Some(3), 3), AuxStep::Resynced(None));
+        assert_eq!(aux.feed(None, 4), AuxStep::Lost);
+        assert_eq!(aux.feed(None, 5), AuxStep::Retry);
+        assert_eq!(aux.feed(None, 6), AuxStep::Retry);
+        assert_eq!(aux.feed(None, 7), AuxStep::Fenced);
+    }
+
+    fn aux_packet(aux: &mut AuxPackets, bytes: &[u8], tick: u64) -> AuxStep {
+        let (last, prefix) = bytes.split_last().unwrap();
+        for &byte in prefix {
+            assert_eq!(aux.feed(Some(byte), tick), AuxStep::Pending);
+        }
+        aux.feed(Some(*last), tick)
+    }
+
+    #[test]
+    fn ps2_mismatched_stream_fences_without_phantom_buttons() {
+        // Opus's r3 replay: a reset device streams three-byte reports to
+        // a wheel decoder. There are no buttons in any real header.
+        let mut aux = AuxPackets::new(true);
+        let mut seed = 12345u32;
+        let mut phantom = 0;
+        let mut fences = 0;
+        for report in 0..1000 {
+            seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+            let dx = ((seed >> 16) % 21) as i8 - 10;
+            let dy = ((seed >> 8) % 21) as i8 - 10;
+            let flags = 8 | (u8::from(dx < 0) << 4) | (u8::from(dy < 0) << 5);
+            for byte in [flags, dx as u8, dy as u8] {
+                match aux.feed(Some(byte), report * 10) {
+                    AuxStep::Packet(event)
+                    | AuxStep::Unconfirmed(event)
+                    | AuxStep::Resynced(Some(event)) => {
+                        phantom += usize::from(event.buttons != 0);
+                    }
+                    AuxStep::Fenced => fences += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!((fences, phantom), (1, 0));
+    }
+
+    #[test]
+    fn ps2_resync_cycles_fence_at_the_rolling_window_edge() {
+        let mut aux = AuxPackets::new(false);
+        for tick in [0, 1000, 1001] {
+            assert_eq!(aux.feed(None, tick), AuxStep::Lost);
+            assert!(matches!(
+                aux_packet(&mut aux, &[8, 18, 3], tick),
+                AuxStep::Resynced(Some(_))
+            ));
+        }
+        assert_eq!(aux.feed(None, 2000), AuxStep::Lost);
+        assert_eq!(aux_packet(&mut aux, &[8, 18, 3], 2000), AuxStep::Fenced);
+        assert_eq!(aux.feed(Some(8), 2001), AuxStep::Pending);
+    }
+
+    #[test]
+    fn ps2_post_hunt_buttons_wait_for_a_clean_predecessor() {
+        let mut aux = AuxPackets::new(false);
+        assert_eq!(aux.feed(None, 0), AuxStep::Lost);
+        let pressed = [9, 18, 3];
+        let neutral = PointerEvent {
+            dx: 18,
+            dy: -3,
+            ..PointerEvent::default()
+        };
+        assert_eq!(
+            aux_packet(&mut aux, &pressed, 1),
+            AuxStep::Resynced(Some(neutral))
+        );
+        assert_eq!(
+            aux_packet(&mut aux, &pressed, 2),
+            AuxStep::Unconfirmed(neutral)
+        );
+        assert_eq!(
+            aux_packet(&mut aux, &pressed, 3),
+            AuxStep::Packet(PointerEvent {
+                buttons: 1,
+                ..neutral
+            })
+        );
+    }
+
+    #[test]
+    fn ps2_quiet_bat_restarts_with_negotiated_width() {
+        let mut aux = AuxPackets::new(true);
+        // An orphaned byte cannot consume a later BAT.
+        assert_eq!(aux.feed(Some(8), 0), AuxStep::Pending);
+        assert_eq!(aux.idle(20), AuxIdle::Lost);
+        assert_eq!(aux.feed(Some(0xaa), 300), AuxStep::Pending);
+        assert_eq!(aux.feed(Some(0), 301), AuxStep::Pending);
+        assert_eq!(aux.idle(320), AuxIdle::Pending);
+        assert_eq!(aux.idle(321), AuxIdle::Reset);
+        assert_eq!(aux.idle(322), AuxIdle::Pending);
+        aux.reset_format(false);
+        let motion = PointerEvent {
+            dx: 18,
+            dy: -3,
+            ..PointerEvent::default()
+        };
+        assert_eq!(
+            aux_packet(&mut aux, &[9, 18, 3], 330),
+            AuxStep::Unconfirmed(motion)
+        );
+        assert_eq!(
+            aux_packet(&mut aux, &[9, 18, 3], 340),
+            AuxStep::Packet(PointerEvent {
+                buttons: 1,
+                ..motion
+            })
+        );
+    }
+
+    #[test]
+    fn ps2_overflow_prefix_is_motion_and_repeated_bat_fences() {
+        let mut aux = AuxPackets::new(true);
+        assert_eq!(aux.feed(Some(0xaa), 0), AuxStep::Pending);
+        assert_eq!(aux.feed(Some(0), 1), AuxStep::Pending);
+        assert_eq!(aux.idle(3), AuxIdle::Pending);
+        assert_eq!(
+            aux_packet(&mut aux, &[0, 0], 4),
+            AuxStep::Packet(PointerEvent {
+                dx: 0,
+                dy: 256,
+                buttons: 2,
+                wheel: 0,
+            })
+        );
+        assert_eq!(aux.idle(30), AuxIdle::Pending);
+        for tick in [100, 200] {
+            assert_eq!(aux_packet(&mut aux, &[0xaa, 0], tick), AuxStep::Pending);
+            assert_eq!(aux.idle(tick + 20), AuxIdle::Reset);
+            aux.reset_format(true);
+        }
+        assert_eq!(aux_packet(&mut aux, &[0xaa, 0], 300), AuxStep::Pending);
+        assert_eq!(aux.idle(320), AuxIdle::Fenced);
+        assert_eq!(aux.feed(Some(8), 321), AuxStep::Pending);
+    }
+
+    #[test]
+    fn ps2_sign_extension_wheel_and_boundary_discard() {
+        let mut aux = AuxPackets::new(true);
+        for byte in [0x39, 0, 0xff] {
+            assert_eq!(aux.feed(Some(byte), 0), AuxStep::Pending);
+        }
+        assert_eq!(
+            aux.feed(Some(0xff), 0),
+            AuxStep::Packet(PointerEvent {
+                dx: -256,
+                dy: 1,
+                wheel: 1,
+                buttons: 1,
+            })
+        );
+        assert_eq!(aux.feed(Some(0x08), 0), AuxStep::Pending);
+        aux.discard_partial();
+        // Complete the orphan rather than treating its payload as sync.
+        for byte in [0x08, 0x08, 0x08] {
+            assert_eq!(aux.feed(Some(byte), 0), AuxStep::Pending);
+        }
+        for byte in [0x08, 5, 4] {
+            assert_eq!(aux.feed(Some(byte), 0), AuxStep::Pending);
+        }
+        assert_eq!(
+            aux.feed(Some(0), 0),
+            AuxStep::Packet(PointerEvent {
+                dx: 5,
+                dy: -4,
+                wheel: 0,
+                buttons: 0,
+            })
+        );
     }
 }

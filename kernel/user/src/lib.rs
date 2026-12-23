@@ -29,6 +29,7 @@ pub mod ledger;
 pub mod linux;
 pub mod linux_elf;
 pub mod linux_file;
+pub mod linux_launch;
 pub mod linux_stack;
 pub mod linux_syscalls;
 #[cfg(feature = "mwm-session")]
@@ -60,17 +61,17 @@ pub mod semantic_trace;
 
 pub use allocator::MapAllocator;
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "linked-runtime")))]
 use core::ffi::c_void;
 
 pub use absd_abi::program;
 pub use absd_abi::syscall::Outcome;
 pub use absd_abi::syscall::PipeInfo;
 use absd_abi::syscall::{
-    BLOCK_INFO_BYTES, ERROR_IO, ERROR_NOT_EXECUTABLE, PIPE_INFO_BYTES, SPAWN_IMAGE_REQUEST_BYTES,
-    SYS_BLOCK_FLUSH, SYS_BLOCK_INFO, SYS_BLOCK_READ, SYS_BLOCK_READ_MANY, SYS_BLOCK_WRITE,
-    SYS_BLOCK_WRITE_MANY, SYS_MACHINE_RECOVER, SYS_MACHINE_RESTART, SYS_MACHINE_STOP,
-    SYS_PIPE_INFO, SYS_SPAWN_IMAGE, SpawnImageRequest,
+    BLOCK_INFO_BYTES, ERROR_BLOCK_WRITE_UNCERTAIN, ERROR_IO, ERROR_NOT_EXECUTABLE, PIPE_INFO_BYTES,
+    SPAWN_IMAGE_REQUEST_BYTES, SYS_BLOCK_FLUSH, SYS_BLOCK_INFO, SYS_BLOCK_READ,
+    SYS_BLOCK_READ_MANY, SYS_BLOCK_WRITE, SYS_BLOCK_WRITE_MANY, SYS_MACHINE_RECOVER,
+    SYS_MACHINE_RESTART, SYS_MACHINE_STOP, SYS_PIPE_INFO, SYS_SPAWN_IMAGE, SpawnImageRequest,
 };
 pub use absd_abi::syscall::{BLOCK_MAX_READ_SECTORS, BLOCK_MAX_TRANSFER_SECTORS, BlockTransfer};
 pub use absd_abi::syscall::{
@@ -161,6 +162,9 @@ pub enum Error {
     NotFound,
     /// The block device failed or did not answer.
     Io,
+    /// A submitted write may have changed the medium. Reconcile the
+    /// affected sectors before retrying.
+    WriteUncertain,
     BadHandle,
     NoChild,
     Again,
@@ -194,6 +198,7 @@ impl Error {
             Self::Rights => ERROR_RIGHTS,
             Self::NotFound => ERROR_NOT_FOUND,
             Self::Io => ERROR_IO,
+            Self::WriteUncertain => ERROR_BLOCK_WRITE_UNCERTAIN,
             Self::BadHandle => ERROR_BAD_HANDLE,
             Self::NoChild => ERROR_NO_CHILD,
             Self::Again => ERROR_AGAIN,
@@ -217,6 +222,7 @@ impl Error {
             ERROR_RIGHTS => Self::Rights,
             ERROR_NOT_FOUND => Self::NotFound,
             ERROR_IO => Self::Io,
+            ERROR_BLOCK_WRITE_UNCERTAIN => Self::WriteUncertain,
             ERROR_BAD_HANDLE => Self::BadHandle,
             ERROR_NO_CHILD => Self::NoChild,
             ERROR_AGAIN => Self::Again,
@@ -337,6 +343,20 @@ impl Console {
         let raw = unsafe { syscall3(SYS_WRITE, self.0, bytes.as_ptr() as u64, length) };
         result(raw).map(|written| written as usize)
     }
+    /// Root init's one bounded write of an existing diagnostic record.
+    pub fn write_diagnostic(self, bytes: &[u8]) -> Result<usize, Error> {
+        let length = bytes.len().min(MAX_WRITE) as u64;
+        let raw = unsafe {
+            syscall3(
+                absd_abi::syscall::SYS_CONSOLE_DIAGNOSTIC,
+                self.0,
+                bytes.as_ptr() as u64,
+                length,
+            )
+        };
+        result(raw).map(|written| written as usize)
+    }
+
     /// Writes until the piece is complete, the sink writes short, or a call
     /// fails. A failure after progress returns that short count.
     pub fn write_count(self, mut bytes: &[u8]) -> Result<usize, Error> {
@@ -592,6 +612,17 @@ pub fn spawn_many_copy_raw(program: u64, records: u64, count: u64) -> Result<Chi
 pub struct WaitResult {
     pub pid: u64,
     pub outcome: Outcome,
+}
+
+/// Relative wait allowance through an absolute tick deadline. Reserve the
+/// scheduler's extra tick and refuse when zero would mean an untimed wait.
+pub fn timeout_before(deadline: u64) -> Result<u64, Error> {
+    let remaining = deadline.saturating_sub(time());
+    if remaining > 1 {
+        Ok(remaining - 1)
+    } else {
+        Err(Error::Timeout)
+    }
 }
 
 /// Blocks until `target` (or, for `None`, any child) terminates and reaps it.
@@ -864,11 +895,20 @@ impl Block {
 /// Private root-init-only physical presentation control. Other Console owners
 /// cannot change it. Kernel retention and userspace Console writes continue.
 pub fn set_console_presentation(console: Console, managed: bool) -> Result<(), Error> {
+    console_presentation(console, u64::from(managed))
+}
+
+/// Advance the foreground cut on init's physical presentation.
+pub fn set_console_foreground(console: Console, active: bool) -> Result<(), Error> {
+    console_presentation(console, 2 + u64::from(active))
+}
+
+fn console_presentation(console: Console, mode: u64) -> Result<(), Error> {
     result(unsafe {
         syscall3(
             absd_abi::syscall::SYS_CONSOLE_PRESENTATION,
             console.raw(),
-            u64::from(managed),
+            mode,
             0,
         )
     })
@@ -1030,7 +1070,7 @@ macro_rules! multi_entry {
 
 // Host-side test harnesses link std; these runtime shims exist only in the
 // freestanding build.
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "linked-runtime")))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     exit(101)
@@ -1038,12 +1078,12 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 
 // The host `core` archive references this unwinder symbol even with
 // `panic = abort`; a freestanding program has no unwinder.
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "linked-runtime")))]
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_eh_personality() {}
 
 // No libc: provide the byte helpers the compiler may call.
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "linked-runtime")))]
 #[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn memcpy(
@@ -1064,7 +1104,7 @@ pub unsafe extern "C" fn memcpy(
     destination
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "linked-runtime")))]
 #[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn memmove(
@@ -1088,7 +1128,7 @@ pub unsafe extern "C" fn memmove(
     destination
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "linked-runtime")))]
 #[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn memset(destination: *mut c_void, value: i32, count: usize) -> *mut c_void {
@@ -1102,7 +1142,7 @@ pub unsafe extern "C" fn memset(destination: *mut c_void, value: i32, count: usi
     destination
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "linked-runtime")))]
 #[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn memcmp(left: *const c_void, right: *const c_void, count: usize) -> i32 {
@@ -1118,7 +1158,7 @@ pub unsafe extern "C" fn memcmp(left: *const c_void, right: *const c_void, count
     0
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "linked-runtime")))]
 #[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn bcmp(left: *const c_void, right: *const c_void, count: usize) -> i32 {
@@ -1131,3 +1171,16 @@ pub fn fp_state_probe(seed: u64) -> bool {
 }
 
 pub mod fault_qualification;
+
+#[cfg(any(absd_transport, test))]
+pub mod ssh_bridge;
+#[cfg(any(absd_transport, test))]
+pub mod ssh_supervisor;
+
+#[cfg(test)]
+#[allow(dead_code)]
+mod logd_policy;
+#[cfg(test)]
+use absd_abi::program::restart_budget;
+#[cfg(test)]
+mod transport_tests;

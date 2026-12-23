@@ -2,8 +2,8 @@
 """Prepare/run one serial #143 OVMF sequence, regular-file disks only.
 
 Default is offline preparation, with exact QEMU argv saved to COMMANDS.json.
---execute requires the steward's independent apparatus review and host admission.
-This tool never runs QEMU on crow. A fresh --work is required for each attempt.
+This snapshot provides offline preparation only. Guest execution is disabled.
+Use an admitted guest host and a fresh --work for each attempt.
 """
 import argparse
 import ctypes
@@ -236,8 +236,8 @@ def prepare(args):
     if ',' in str(work) or ',' in str(artifact): raise layout.Refused('QEMU path contains comma')
     code, vars_source = pathlib.Path(args.ovmf_code).resolve(), pathlib.Path(args.ovmf_vars).resolve()
     if not code.is_file() or not vars_source.is_file(): raise layout.Refused('OVMF files missing')
-    if args.execute and socket.gethostname().split('.')[0] == 'crow':
-        raise layout.Refused('no ABSD QEMU on crow; steward must use an admitted guest host')
+    if args.execute:
+        raise layout.Refused("private guest execution unavailable in the source snapshot")
     version = qemu_version(args.qemu) if args.execute else None
     if args.execute:
         for path in ('/', str(work)):

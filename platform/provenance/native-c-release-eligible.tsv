@@ -1,9 +1,9 @@
 # Native C files eligible for publication in one release (scripts/native_c_release.py).
 # Generated from the pinned materials and the committed platform tree by explicit rules, never
 # from an image; a change is a reviewed diff. Source attachments must be in the release source bundle.
-release	absd-preview-4
+release	absd-preview-5
 kit-commit	0258024f24daaf34dca9aa38596095a4a0ac43c9
-source	absd-release-source	absd-preview-4-source.tar.gz	release	this release's assembled source archive, with the platform at the release commit and at 0258024f24daaf34dca9aa38596095a4a0ac43c9
+source	absd-release-source	absd-preview-5-source.tar.gz	release	this release's assembled source archive, with the platform at the release commit and at 0258024f24daaf34dca9aa38596095a4a0ac43c9
 source	self	-	self	the shipped text is its own source
 source	llvm-project	llvm-project-18.1.8.src.tar.xz	0b58557a6d32ceee97c8d533a59b9212d87e0fc4d2833924eb6c611247db2f2a	https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/llvm-project-18.1.8.src.tar.xz
 source	picolibc	picolibc-1.8.12.tar.xz	64e8c412e1c40fa6eb1a72d2b5cdbcbfe6ceca4cbea454edbad54557ffc747fa	https://github.com/picolibc/picolibc/releases/download/1.8.12/picolibc-1.8.12.tar.xz
@@ -24,10 +24,11 @@ source	crate:typenum-1.20.1	typenum-1.20.1.crate	b6f5e870be6c3b371b77fe0ee0bafb8
 source	crate:version_check-0.9.5	version_check-0.9.5.crate	0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a	https://static.crates.io/crates/version_check/version_check-0.9.5.crate
 #tree	role	files	sha256 of the listing (mode, path, sha256 per file) of the platform inside absd-release-source: kit = at kit-commit, release = at the release commit
 tree	kit	1900	d4d82d443a96fd8a6ac46520e9c4d4754bd0becffa6ca67a8e846ed72a1bbd91
-tree	release	2664	347bc5bd78739814ac7a851866a5ca33df110fdf49cc201a6fe2f3f808e3f42e
+tree	release	3037	0feb82d9e63896ef13f90eff3e951c955c8df0b33a52ace0bde9b085f0cbb5ea
 #path	sha256	component	sources	notices
 /bin/cc	98ce026508b39167d154371513fb82477a0ca018e9e7decaa15625157e88253e	ABSD native C first-party parts	absd-release-source	NOTICE
 /share/absd-clang/BUILT-FROM	c29e2bb258432ad046cec6381849dd1263885202e7edb54ed52e0a336db73c22	notice/record	self	BUILT-FROM
+/share/absd-clang/KIT-BUILT-FROM	63b0648998cf24589d9dd2a4d88d5f8fe2cf91863649d7c60fe276a2e357f714	notice/record	self	KIT-BUILT-FROM
 /share/absd-clang/NOTICE	922bce27ade78fc7490556e83e11d2fd97c86738c8e417df5860d01859ec5e12	notice/record	absd-release-source	NOTICE
 /share/absd-clang/absd-c.ld	b261c2e415f9a9d40753a9572da40c3a87f8b8c7ebe165f54a71417ec4090d7e	ABSD native C first-party parts	absd-release-source	NOTICE
 /share/absd-clang/bin/cc1-fe-o0	c1351d1fa33040055b36abf48ab262b26a22eff4f0e16d688a29d5ecce87402c	LLVM, Clang and LLD (relinked cc1-fe-o0, llc, lld)	llvm-project,absd-release-source,picolibc,rust-src,crate:block-buffer-0.10.4,crate:cfg-if-1.0.4,crate:cpufeatures-0.2.17,crate:crypto-common-0.1.7,crate:digest-0.10.7,crate:generic-array-0.14.7,crate:libc-0.2.189,crate:sha2-0.10.9,crate:typenum-1.20.1,crate:version_check-0.9.5,crate:getrandom-0.4.3,compiler-rt-dsc,compiler-rt-orig,compiler-rt-debian	NOTICE,notices/llvm/LICENSE.TXT,notices/clang/LICENSE.TXT,notices/lld/LICENSE.TXT,notices/libcxx/LICENSE.TXT,notices/libcxxabi/LICENSE.TXT,notices/llvm-support/NOTICES.txt,notices/llvm-support/LICENSE-BLAKE3,notices/picolibc/COPYING.picolibc,notices/picolibc/LABELS.txt,notices/picolibc/SOURCE-NOTICES.txt,notices/rust/COPYRIGHT-library.html,notices/rust/INDEX.txt,notices/rust/getrandom-0.4.3/LICENSE-MIT,notices/rust/getrandom-0.4.3/LICENSE-APACHE,notices/compiler-rt/COPYING.compiler-rt
@@ -201,7 +202,7 @@ tree	release	2664	347bc5bd78739814ac7a851866a5ca33df110fdf49cc201a6fe2f3f808e3f4
 /share/absd-clang/lib/clang/18/include/stdint.h	7ce5540d5fb6e8da9760928e76cbdd5ebef329d701ad598d30d8e6f9d5d78b34	Clang resource headers	llvm-project	NOTICE,notices/clang/LICENSE.TXT
 /share/absd-clang/lib/clang/18/include/stdnoreturn.h	8eb35f092aaf7aa8586313c465f134be93a7560c2370362ba549f3c9bc8b9b27	Clang resource headers	llvm-project	NOTICE,notices/clang/LICENSE.TXT
 /share/absd-clang/lib/crt0.o	105d0a8ae15def76cf0c3f004b3b2774d2e05659c47e8910fb5bbb18fb4deac6	ABSD native C first-party parts	absd-release-source	NOTICE
-/share/absd-clang/lib/libabs.a	fed0b93f5ba9d7ce355343fd39288a1247ea1217e33e8612bd24fd7af589a343	Rust core and alloc in libabs.a	rust-src,absd-release-source,crate:block-buffer-0.10.4,crate:cfg-if-1.0.4,crate:cpufeatures-0.2.17,crate:crypto-common-0.1.7,crate:digest-0.10.7,crate:generic-array-0.14.7,crate:libc-0.2.189,crate:sha2-0.10.9,crate:typenum-1.20.1,crate:version_check-0.9.5,crate:getrandom-0.4.3	NOTICE,notices/rust/COPYRIGHT-library.html,notices/rust/INDEX.txt,notices/rust/getrandom-0.4.3/LICENSE-MIT,notices/rust/getrandom-0.4.3/LICENSE-APACHE
+/share/absd-clang/lib/libabs.a	2866b969513585550dc55e9804c0c5c679ec6a0dc2052bc099fe7303503caa53	Rust core and alloc in libabs.a	rust-src,absd-release-source,crate:block-buffer-0.10.4,crate:cfg-if-1.0.4,crate:cpufeatures-0.2.17,crate:crypto-common-0.1.7,crate:digest-0.10.7,crate:generic-array-0.14.7,crate:libc-0.2.189,crate:sha2-0.10.9,crate:typenum-1.20.1,crate:version_check-0.9.5,crate:getrandom-0.4.3	NOTICE,notices/rust/COPYRIGHT-library.html,notices/rust/INDEX.txt,notices/rust/getrandom-0.4.3/LICENSE-MIT,notices/rust/getrandom-0.4.3/LICENSE-APACHE
 /share/absd-clang/lib/libabs_builtins.a	b68948d257a4537d0510826fb47f9fb0457372b5f9eb32124607b37326301efc	compiler_builtins with bundled libm (libabs_builtins.a)	rust-src,absd-release-source	NOTICE,notices/rust/COPYRIGHT-library.html,notices/rust/INDEX.txt
 /share/absd-clang/lib/libc.a	fddb955210d42fe07b81810b20fd9aa2c7e1d1315cef13b3e26387898efe8956	picolibc (native C share)	picolibc,absd-release-source	NOTICE,notices/picolibc/COPYING.picolibc,notices/picolibc/LABELS.txt,notices/picolibc/SOURCE-NOTICES.txt
 /share/absd-clang/lib/libclang_rt.builtins-x86_64.a	52f850cf79b9cda0b00b78aa2fed86bae6947e596cc7cafb52dba4fd88acb07d	LLVM compiler-rt builtins (Ubuntu libclang-rt-18-dev)	compiler-rt-dsc,compiler-rt-orig,compiler-rt-debian	NOTICE,notices/compiler-rt/COPYING.compiler-rt,notices/llvm/LICENSE.TXT

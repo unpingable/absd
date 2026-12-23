@@ -1,0 +1,332 @@
+{
+  "awk": {
+    "version": "20260426",
+    "url": "https://codeload.github.com/onetrueawk/awk/tar.gz/refs/tags/20260426",
+    "archive_sha256": "7ae5b9fc6a8149bc45ea0ba3ba434a69a16d1460d19f6d01b6f04cc885b8e02b",
+    "files": {
+      "LICENSE": "200230e6fbeee50b17faec485fe3018dac0d224e02ef5eda6ed65e4c809d933b",
+      "FIXES": "7a698e0161e40c5806b78824007738ce9df9aa6cc883957804ed68173e0edd87"
+    }
+  },
+  "crates": [
+    {
+      "crate": "base64-simd",
+      "version": "0.8.0",
+      "archive": "base64-simd-0.8.0.crate",
+      "archive_sha256": "339abbe78e73178762e23bea9dfd08e697eb3f3301cd4be981c0f78ba5859195",
+      "repository": "https://github.com/Nugine/simd",
+      "commit": "d74c030d9dc4f3cae02146d1f497ff62726ef09a",
+      "upstream_tar_sha256": "91d0c990576a82c9fc29a63a67b71c0423cdb9d0dcb62e4ff759813816eaf078",
+      "package_path": "crates/base64-simd",
+      "declared_license": "MIT",
+      "license_files": [
+        {
+          "path": "LICENSE",
+          "distributed_file": "upstream/Nugine/simd/d74c030d9dc4f3cae02146d1f497ff62726ef09a/LICENSE",
+          "bytes": 1062,
+          "sha256": "71674605ec4c087fe9eb534e3e4f9e26eb2e4aabcd76a29fd156c6a844d44b3d",
+          "git_blob": "2c7eabb59093ea117d73b20effdd0414f87b2af2"
+        }
+      ],
+      "byte_matches": {
+        "Cargo.toml.orig": {
+          "path": "crates/base64-simd/Cargo.toml",
+          "sha256": "ec2d42c2c4b7baaa2eb0796d7179424363f19d37c1e922fbfefe32791d39a651"
+        },
+        "README.md": {
+          "path": "crates/base64-simd/README.md",
+          "sha256": "91d9a53a1902838f528aa622db9852c57ae6c0663cb7e5a4524b0334366ab0b5"
+        },
+        "src/alsw.rs": {
+          "path": "crates/base64-simd/src/alsw.rs",
+          "sha256": "62ab06238b2908d02b44d105cba5534735635c0febb091f5027780bf35bc79a6"
+        },
+        "src/ascii.rs": {
+          "path": "crates/base64-simd/src/ascii.rs",
+          "sha256": "337e45ba7b3739b5a4828fe02da4849d9863f480147743cd7bcb1ac26b21c7fc"
+        },
+        "src/check.rs": {
+          "path": "crates/base64-simd/src/check.rs",
+          "sha256": "f352c55b2dabca8d5160720b7fe0d243c8260b94056ad1275ca81677d4b3a5c3"
+        },
+        "src/decode.rs": {
+          "path": "crates/base64-simd/src/decode.rs",
+          "sha256": "84204d074be35b3db815626b2a75725370b3307320c23fb4509d0c304646e47b"
+        },
+        "src/encode.rs": {
+          "path": "crates/base64-simd/src/encode.rs",
+          "sha256": "6219e46ce7b8b1bb72a81b7b087cddd2b15cd80989aa4bf7ddb97c840bbe434f"
+        },
+        "src/error.rs": {
+          "path": "crates/base64-simd/src/error.rs",
+          "sha256": "65dccc70d0fc66f475a7eb202a705b79e81427fe59dd84e0f02ab25d1a8b5490"
+        },
+        "src/forgiving.rs": {
+          "path": "crates/base64-simd/src/forgiving.rs",
+          "sha256": "d0dce26872cc3a5cac1b89aab690f3d88d93f0ef9cc6330d6005a0d0d71ac7d0"
+        },
+        "src/heap.rs": {
+          "path": "crates/base64-simd/src/heap.rs",
+          "sha256": "e0006ceb6f7a7e8fdac63a2f382e90f344165ac2a355687fb1ae674c8cf15e67"
+        },
+        "src/lib.rs": {
+          "path": "crates/base64-simd/src/lib.rs",
+          "sha256": "fe34a6b7025180a9b9fcd875cf1aa8851d5008fd40dbf098e40e4a7e5c5e8df1"
+        },
+        "src/multiversion.rs": {
+          "path": "crates/base64-simd/src/multiversion.rs",
+          "sha256": "f04793b9b161321f077820e01a847fa8d352fde7d776dc31a4ffb358421005fc"
+        },
+        "tests/it.rs": {
+          "path": "crates/base64-simd/tests/it.rs",
+          "sha256": "f0275ec4c33b5f43cc5d64d2bb9bf7650e5fed4bb91dcd609d7d1f820af39859"
+        }
+      },
+      "cargo_metadata": {
+        ".cargo_vcs_info.json": "b371389063321859f1fe9ea823e089d4a47be7a6d52304a36624f08a1a4d4c48",
+        "Cargo.toml": "aa103a538f3fea026b646611ce892957a30d452eda6bef15a892f12c3a67f749"
+      }
+    },
+    {
+      "crate": "fluent-langneg",
+      "version": "0.13.1",
+      "archive": "fluent-langneg-0.13.1.crate",
+      "archive_sha256": "7eebbe59450baee8282d71676f3bfed5689aeab00b27545e83e5f14b1195e8b0",
+      "repository": "https://github.com/projectfluent/fluent-langneg-rs",
+      "commit": "7fdc590466ea63ca2367ac10fb1b881fe561f1a8",
+      "upstream_tar_sha256": "6aeabb1648625bcd42275642f1a4a194302de9af239f29386258ff4d2eb77ab3",
+      "package_path": "",
+      "declared_license": "Apache-2.0 OR MIT",
+      "license_files": [
+        {
+          "path": "LICENSE-MIT",
+          "distributed_file": "upstream/projectfluent/fluent-langneg-rs/7fdc590466ea63ca2367ac10fb1b881fe561f1a8/LICENSE-MIT",
+          "bytes": 1053,
+          "sha256": "016fcc02048817d628b04b140c54db290fd9d29a5e8a55b77871194e810716ac",
+          "git_blob": "00ec7a238dcd2fb765a6abc64ae43d80f0514140"
+        },
+        {
+          "path": "LICENSE-APACHE",
+          "distributed_file": "upstream/projectfluent/fluent-langneg-rs/7fdc590466ea63ca2367ac10fb1b881fe561f1a8/LICENSE-APACHE",
+          "bytes": 11357,
+          "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
+          "git_blob": "8dada3edaf50dbc082c9a125058f25def75e625a"
+        }
+      ],
+      "byte_matches": {
+        "Cargo.toml.orig": {
+          "path": "Cargo.toml",
+          "sha256": "259f89a8d41e9c905c80edffe2e904b073d89e675f561d918424df67618a12c7"
+        },
+        "README.md": {
+          "path": "README.md",
+          "sha256": "a4f17c795725dcb84cdf1e327a61306e82aaa2ca1908c9ea95c0fbe9d53216fd"
+        },
+        "benches/negotiate.rs": {
+          "path": "benches/negotiate.rs",
+          "sha256": "f14c49d75413fb4b248f8f586c046340d61f0682eb0860db326f1f415e1bceb9"
+        },
+        "src/accepted_languages.rs": {
+          "path": "src/accepted_languages.rs",
+          "sha256": "74fe73bb8c3f36d3b8b85bfdc55731c234c20e92245b0f89eb1e8b68af47c17c"
+        },
+        "src/lib.rs": {
+          "path": "src/lib.rs",
+          "sha256": "529e3c9810688c3a5d216c977b968a775f83a85c2da90d669f2cfc5eb6c71361"
+        },
+        "src/negotiate/likely_subtags.rs": {
+          "path": "src/negotiate/likely_subtags.rs",
+          "sha256": "44531e2bbf3a2155771f197f863dffdce403d3e8dd0e1d4f36f7178e52e5a3a3"
+        },
+        "src/negotiate/mod.rs": {
+          "path": "src/negotiate/mod.rs",
+          "sha256": "e8aa5ecf08b866d83c957230586cb9c03880473406d7cca28cadf9e883310a15"
+        }
+      },
+      "cargo_metadata": {
+        ".cargo_vcs_info.json": "fb990f6cb3fce781aa344a021c02ee55c301a8f699a7ab2ad32aa7596dc60ea6",
+        "Cargo.lock": "a3c08dfa593f9c3deb4c178f056aa8830c301509feb42b81ced95cf0042435d0",
+        "Cargo.toml": "30592b2881518521cd996a2a6e332ddf9d8d22f2def90df65ead10afa65e9ed8"
+      }
+    },
+    {
+      "crate": "intl_pluralrules",
+      "version": "7.0.2",
+      "archive": "intl_pluralrules-7.0.2.crate",
+      "archive_sha256": "078ea7b7c29a2b4df841a7f6ac8775ff6074020c6776d48491ce2268e068f972",
+      "repository": "https://github.com/zbraniecki/pluralrules",
+      "commit": "d0715d5b7cca72e228d6e6c4de154bd30dfdd06a",
+      "upstream_tar_sha256": "3bae6f33b807841191383261b7615323a3969e713118d09a5525b368503186c1",
+      "package_path": "intl_pluralrules",
+      "declared_license": "Apache-2.0/MIT",
+      "license_files": [
+        {
+          "path": "intl_pluralrules/LICENSE-MIT",
+          "distributed_file": "upstream/zbraniecki/pluralrules/d0715d5b7cca72e228d6e6c4de154bd30dfdd06a/intl_pluralrules/LICENSE-MIT",
+          "bytes": 1023,
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+          "git_blob": "31aa79387f27e730e33d871925e152e35e428031"
+        },
+        {
+          "path": "intl_pluralrules/LICENSE-APACHE",
+          "distributed_file": "upstream/zbraniecki/pluralrules/d0715d5b7cca72e228d6e6c4de154bd30dfdd06a/intl_pluralrules/LICENSE-APACHE",
+          "bytes": 9723,
+          "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+          "git_blob": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d"
+        }
+      ],
+      "byte_matches": {
+        "Cargo.toml.orig": {
+          "path": "intl_pluralrules/Cargo.toml",
+          "sha256": "e361470b666d4609c301b2c45e8822c36623684b6bbbd490186fc45ebfb7f360"
+        },
+        "README.md": {
+          "path": "intl_pluralrules/README.md",
+          "sha256": "7516007e35aa847bf81b8b94f45181f532bdc0aad3e389efd14691fa3aace3f0"
+        },
+        "benches/pluralrules.rs": {
+          "path": "intl_pluralrules/benches/pluralrules.rs",
+          "sha256": "9c80009fa94a8dbf31bdba489f320d92a40f482c37149030fbba53cd62b5435f"
+        },
+        "src/lib.rs": {
+          "path": "intl_pluralrules/src/lib.rs",
+          "sha256": "054fd83f1e8b42ef7866ec681c59617952cad48f578ca338e945d2a99178ea7d"
+        },
+        "src/operands.rs": {
+          "path": "intl_pluralrules/src/operands.rs",
+          "sha256": "68d920f66ed67f361b3b0387844dbb8db57fad660f84cfcb361d8f4f5157832a"
+        },
+        "src/rules.rs": {
+          "path": "intl_pluralrules/src/rules.rs",
+          "sha256": "7b3f0c12e0722401efbdb54873e8545f943bf4a34cba9f894ead9dc955112aaf"
+        }
+      },
+      "cargo_metadata": {
+        ".cargo_vcs_info.json": "eccc6457f87a5ddb8d614a21dfacd1aa68f66113f6a15a619df111699de1f1b0",
+        "Cargo.toml": "595634ece6249e274c389db766170aa88f78df41e8887d333a7cac8dad6b0bed"
+      }
+    },
+    {
+      "crate": "vsimd",
+      "version": "0.8.0",
+      "archive": "vsimd-0.8.0.crate",
+      "archive_sha256": "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64",
+      "repository": "https://github.com/Nugine/simd",
+      "commit": "d74c030d9dc4f3cae02146d1f497ff62726ef09a",
+      "upstream_tar_sha256": "91d0c990576a82c9fc29a63a67b71c0423cdb9d0dcb62e4ff759813816eaf078",
+      "package_path": "crates/vsimd",
+      "declared_license": "MIT",
+      "license_files": [
+        {
+          "path": "LICENSE",
+          "distributed_file": "upstream/Nugine/simd/d74c030d9dc4f3cae02146d1f497ff62726ef09a/LICENSE",
+          "bytes": 1062,
+          "sha256": "71674605ec4c087fe9eb534e3e4f9e26eb2e4aabcd76a29fd156c6a844d44b3d",
+          "git_blob": "2c7eabb59093ea117d73b20effdd0414f87b2af2"
+        }
+      ],
+      "byte_matches": {
+        "Cargo.toml.orig": {
+          "path": "crates/vsimd/Cargo.toml",
+          "sha256": "cc626a72f9f89509460429bc40702d4b1d65118392790dea3e2cbf852884843d"
+        },
+        "README.md": {
+          "path": "crates/vsimd/README.md",
+          "sha256": "f0accc1732bf72b4635825e7d55e37b3bfe46c56d3d933bdd88b68787666fba9"
+        },
+        "src/algorithm.rs": {
+          "path": "crates/vsimd/src/algorithm.rs",
+          "sha256": "2a8a5770374d659ab31646cf5a8c4f99097aa6b5cbe7126cf38441a3b40875cf"
+        },
+        "src/alsw.rs": {
+          "path": "crates/vsimd/src/alsw.rs",
+          "sha256": "0160b74a177404e7c548224ade7b0a1112754aac7665672a3d16710a08f2747f"
+        },
+        "src/ascii.rs": {
+          "path": "crates/vsimd/src/ascii.rs",
+          "sha256": "7708ebdd107c38fcbd9bf348183d8d48ffd14f129b9d4517cbae5f8d42aa9659"
+        },
+        "src/bswap.rs": {
+          "path": "crates/vsimd/src/bswap.rs",
+          "sha256": "85c552322138ff0d83591f364c4365b1128a7b379ce78a271a34b58d60d6233b"
+        },
+        "src/hex.rs": {
+          "path": "crates/vsimd/src/hex.rs",
+          "sha256": "491f82beee3bcd7c9ff1ef7188202350fe7dea0877a7d8d311927614a6a7352d"
+        },
+        "src/isa.rs": {
+          "path": "crates/vsimd/src/isa.rs",
+          "sha256": "efbadc9e885fe0908477d6f747f759c97adb9723559fecccea4f3688fa6d6320"
+        },
+        "src/lib.rs": {
+          "path": "crates/vsimd/src/lib.rs",
+          "sha256": "057139c222f0eef7ba11c94920a04fc2c1bb29b6bc1f9114896d92e39fa65ab2"
+        },
+        "src/macros.rs": {
+          "path": "crates/vsimd/src/macros.rs",
+          "sha256": "d170db6c42df45aae2a6976b7390bf3eb46a42c571e46978f60e0bcab3bbdeb0"
+        },
+        "src/mask.rs": {
+          "path": "crates/vsimd/src/mask.rs",
+          "sha256": "699b434c2dcdd8d50d6e42222676903c204822c60b5645015151ac4e81b4a93f"
+        },
+        "src/native.rs": {
+          "path": "crates/vsimd/src/native.rs",
+          "sha256": "c50ddcbd3f63b593bcd310f0666ccb1744f535a9d2be305f2cd5d2df85eeaebb"
+        },
+        "src/pod.rs": {
+          "path": "crates/vsimd/src/pod.rs",
+          "sha256": "77c4c2568f35e9dcaced149162583f0189d85e4bebe31dd366e8b05f153b503f"
+        },
+        "src/scalable.rs": {
+          "path": "crates/vsimd/src/scalable.rs",
+          "sha256": "a1da70460b1562eec9585c73df9ab967b8b846b2c040bcd98420cec297a386eb"
+        },
+        "src/simd128.rs": {
+          "path": "crates/vsimd/src/simd128.rs",
+          "sha256": "b6ca237963d50eb6be66d24514b7c15aefa3245d6d543ccb934dbbe3a5cd6f80"
+        },
+        "src/simd256.rs": {
+          "path": "crates/vsimd/src/simd256.rs",
+          "sha256": "31e9e9f19bdeef950cf5ca7a3ad170d8224a35cb1b640a4a87af91983d94410b"
+        },
+        "src/simd64.rs": {
+          "path": "crates/vsimd/src/simd64.rs",
+          "sha256": "b14c4ba221956e1363477d08705bd9bf16922ebb1c3edc107474b57f27670e66"
+        },
+        "src/simulation.rs": {
+          "path": "crates/vsimd/src/simulation.rs",
+          "sha256": "a92cc1d04e60548db2dcee3da0f7510d31eca0bbab32600fb99e26182e63324f"
+        },
+        "src/table.rs": {
+          "path": "crates/vsimd/src/table.rs",
+          "sha256": "7a8a10c4257f8bb9a84b3d4d89084af951598533909dafe7db48c9550e2922be"
+        },
+        "src/tools.rs": {
+          "path": "crates/vsimd/src/tools.rs",
+          "sha256": "1801cf64cadd609d55775aa347bc2cd4e1438af657b34c5994d9ecad17394392"
+        },
+        "src/unified.rs": {
+          "path": "crates/vsimd/src/unified.rs",
+          "sha256": "d7ab4b9be03caa699afb392b8b780a7a050fa0bac44fe00422352472abb29033"
+        },
+        "src/unstable.rs": {
+          "path": "crates/vsimd/src/unstable.rs",
+          "sha256": "3c80b04787a10aa34892e81be23d423a3294bfe4720eac2cfac594c433a2b677"
+        },
+        "src/vector.rs": {
+          "path": "crates/vsimd/src/vector.rs",
+          "sha256": "a8271700ffe607d49e42e5eab74afe1f558d762d318c266ac268e4739ab42690"
+        },
+        "tests/it.rs": {
+          "path": "crates/vsimd/tests/it.rs",
+          "sha256": "425dbe8289dcc82237446fc4f106e0959e8dfccd7bf4e0e5eeae018a136adc10"
+        }
+      },
+      "cargo_metadata": {
+        ".cargo_vcs_info.json": "b6a479e65704d09745d31e0d86d23ca44ba673b01ddd0da81cc8ba619a92b2aa",
+        "Cargo.toml": "7a3defd1f3b642bc229a518351f3feb23a69ddaf0349414562edbeeca40d60ad"
+      }
+    }
+  ]
+}

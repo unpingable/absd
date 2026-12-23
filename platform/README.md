@@ -1,25 +1,40 @@
 # ABSD experimental Rust `std` target
 
-## Platform 14 recovery limit (2026-10-18)
+## Install and use the local operator image
 
-**Writable crash-resume is unsupported in this line.** An unclean shutdown
-leaves the disk fenced against writable file-server restart and ordinary host
-updates. There is no automatic fence clearing. A checked clean shutdown permits
-a writable restart. The host filesystem reader can extract data read-only;
-this is distinct from permission to resume writes or a qualified restore.
+This first-use route was witnessed only in QEMU. Physical hardware is
+unqualified.
 
-“Crash = replace the machine” describes the current limitation, not a qualified
-replacement-and-restore procedure. P14f can be accepted only with these limits;
-it does not satisfy the original writable crash-recovery guarantee. The
-original recovery test failure remains evidence. The bounded read-only tests
-and their limits are described in [Writable entry](docs/WRITABLE-ENTRY.md).
-Platform 15 adds the one supported way back to writable service on the same
-image: the explicit, recorded operator act `release.py recover`
-(absd-coord #63; WRITABLE-ENTRY.md "Operator-authorized resume",
-OPERATOR-RUNBOOK.md 9a), bound to one committed state of one file, consumed
-once by the next serving boot, with its limits disclosed there. Nothing is
-automatic.
+Start with the [guided installer](docs/NATIVE-INSTALLER.md#install-from-the-boot-menu)
+and choose an eligible disk. On [`--local-setup` media](docs/NATIVE-INSTALLER.md#local-setup-media),
+set a local password. Confirm the erase after checking the disk's identity.
+After installation, remove the media and start from the disk. The installed
+system brings eligible CPUs online automatically and requests an IPv4 address
+through DHCP by default.
+Remote sign-in (SSH) is off on a fresh local setup.
 
+Sign in at the [local console](docs/LOCAL-CONSOLE.md). Type `help` for
+everyday commands, including `network` to check the connection and `exit`
+to sign out. File changes save automatically. Run `sync -v` to make sure your
+changes are on disk. It prints the commit number and the line “Saved to disk.”
+Use `man software` for a first program and local package installation.
+On images with [cc(1)](man/cc.1), try `cc hello.c -o hello && ./hello`
+in the directory containing your source file. Use `graphical mwm`
+at the local console for the [desktop](docs/MWM.md).
+
+After a power cut, follow the
+[recovery prompt](docs/NATIVE-INSTALLER.md#recovering-after-an-interrupted-boot)
+if ABSD offers one. The local `recover` command resumes only from a
+validated commit. Unsynced work may be lost. If ABSD cannot establish
+that earlier writes have stopped, it blocks writes. Preserve the disk,
+do not format it, and follow the [inspection instructions](docs/NATIVE-INSTALLER.md#inspecting-a-disk-after-an-interrupted-boot).
+Use `shutdown` to turn off a running system.
+
+For host-managed images, see the separate
+[operator runbook](docs/OPERATOR-RUNBOOK.md) and
+[writable entry rules](docs/WRITABLE-ENTRY.md). The following build and
+engineering references describe multiple configurations. Follow the
+installation guide for your media.
 
 ## Source pair and where to start
 
@@ -43,7 +58,8 @@ is an ABI-compatible build default, updated when the ABI changes; it is not the
 current accepted-pair locator. For qualification or reproduction set
 `ABSD_KERNEL_COMMIT` to the exact full kernel commit from your pair.
 
-A newcomer starts at "Building from a fresh clone" below, then afterboot(8)
+To build and run a host-managed operator image, start at "Building from a
+fresh clone" below, then afterboot(8)
 ([man/afterboot.8](man/afterboot.8)) for the operator image, and
 [docs/OPERATOR-RUNBOOK.md](docs/OPERATOR-RUNBOOK.md) for releases. The
 private native C development image (resident `cc`) is described in the
@@ -73,7 +89,7 @@ exists and how far each part is qualified (classes as in the kernel's
   manual pages, the operator image. `check-all.sh` hashes 57 artifacts and
   ends `ABSD RUST STD MATRIX OK programs=56`.
 - **Experimental configurations (QEMU, UP, IDE for served boots):** `net`,
-  `fsd` and `served` kernel boots; `absd-net` (smoltcp 0.14, static IPv4)
+  `fsd` and `served` kernel boots; `absd-net` (historical smoltcp 0.14 configuration, static IPv4)
   over the e1000 frame driver; sshd on sunset; operation with the link down
   at boot or lost later (`LINK DOWN BOOT OK`, `NETWORK LINK OK`).
 - **Demonstrated by test only:** the served recovery budget (three resets,
@@ -243,16 +259,14 @@ dependencies are `ninja-build=1.11.1-2`, `groff-base=1.23.0-3build2`,
 These package identities supplement the pinned compiler, library and renderer
 inputs; the host package list is not an image redistribution manifest.
 
-Lay the two repositories out side by side; build outputs that are not in
-either tree (`ckit-build/`, `picolibc/`, `cports-build/`, `upstream/`,
+Keep the source snapshot intact. Extract it in a fresh directory named
+`work/`, following the root README. Separate outputs (`ckit-build/`, `picolibc/`, `cports-build/`, `upstream/`,
 `userland-build/`, `venv/`, `absd-std-staged-*`, the disposable kernel
 clone) are created in the directory that holds them, here `work/`:
 
 ```sh
 cd work
-git clone <platform repository> absd-platform
-git clone <kernel repository> kernel     # or set ABSD_KERNEL_SOURCE
-cd absd-platform
+cd platform
 export ABSD_PROFILE=core                 # repeat in every new build shell, including another host
 scripts/fetch-crates.sh                  # the only step that needs network (besides Picolibc and sbase)
 scripts/prepare-and-build.sh             # the std target, commands, sshd, absd-fsd, manual
@@ -655,8 +669,17 @@ in `ABSD_KERNEL_RUN` (`check-all.sh` runs it against the kernel it pins).
 ## Networking: `absd-net`
 
 The kernel (main, `docs/NETWORK.md` there) moves whole Ethernet frames
-through a NIC handle and nothing more. `absd-net` (`net/`) is the protocol
-stack a program links: smoltcp 0.14.0 with `alloc`, `medium-ethernet`,
+through a NIC handle. By default `absd-net` (`net/`) exposes the shared
+network interfaces. Operator workers use `absd-netstack`. Run
+`scripts/test-worker-defaults.sh` to verify normal ABSD dependencies
+and staging pins after preparing the tree.
+
+### Historical reference stack
+
+Only `scripts/check-netstack-reference.py` reconstructs this comparison from
+commit `f0ef0eaf1af0ef832bf71134e77e68d45247ad3a`. The following API and
+patch notes describe that revision. Current builds have no smoltcp feature.
+It uses smoltcp 0.14.0 with `alloc`, `medium-ethernet`,
 `proto-ipv4`, `socket-tcp`, `socket-udp`, `socket-icmp`, and `auto-icmp-echo-reply`;
 static IPv4 only (no IPv6, DNS, DHCP, or fragment reassembly). It is
 `no_std + alloc` and usable from a `std` program. It is **not** behind
@@ -731,8 +754,10 @@ after 60 s of inbound silence — stalled transmit, passive idle, or a
 half-open backlog socket that is then re-listened), and a dead link's
 bounded wait cadence.
 
-`src/bin/netd_probe.rs` is the qualification workload and
-`scripts/run-net-matrix.sh` (`scripts/net-matrix.py`) its matrix, on the
+The qualification worker `src/bin/netd_probe.rs` uses `absd-netstack`.
+Only the frame test intercepts EtherType 0x88b5 for counter queries and
+termination. Its totals include those control frames. Run
+`scripts/run-net-matrix.sh` (`scripts/net-matrix.py`) with the
 kernel `check-all.sh` pins in `ABSD_KERNEL_RUN`.
 Step 1 plays raw frames over `-netdev dgram`: `ARP OK`, `IPV4 OK` (a
 correct reply header; ten malformed or misaddressed packets unanswered
@@ -752,10 +777,10 @@ socket left, heap pages unchanged since connection 20). Step 3 boots with
 the kernel's `nic-ring-fault` injection (`DEAD NIC OK`): the device
 disables itself at the first poll and two seconds of poll/wait then make
 one pass per 5..=20 ms (neither a spin nor a stall), every pass a counted
-link error, with `Stack::disabled()` reporting it. All four boots end
+link error, with `Link::disabled()` reporting it. All four boots end
 with `DURABLE status=0 frames=0 processes=0 cells=0 pipes=0`.
 
-Inputs: smoltcp and its dependencies come from the local Cargo registry
+Reference engine inputs only. smoltcp and its dependencies come from the local Cargo registry
 cache, pinned by `Cargo.lock` (whose SHA-256 `verify-inputs.sh` pins);
 Cargo checks each archive against these checksums:
 
@@ -776,9 +801,11 @@ but never builds here (the `defmt` feature is off).
 
 smoltcp itself is not taken from the registry directly: `scripts/stage-smoltcp.sh`
 (run by `stage-utils.sh` and `stage-ssh.sh`) checks the archive above and
-applies `patches/smoltcp-0.14-absd-isn.patch` into `.staged-smoltcp/`, which
+applies `patches/smoltcp-0.14-absd-tcp-isn.patch` and
+`patches/smoltcp-0.14-absd-ipv4.patch` into `.staged-smoltcp/`, which
 the root, `ssh/`, `tls/` and `quic/` workspaces reach by `[patch.crates-io]`
-(so their locks carry no smoltcp checksum). The patch makes every TCP initial
+(so their locks carry no smoltcp checksum). The IPv4 patch supports ARP for
+exact routed next hops and more-specific routes. The ISN patch makes every TCP initial
 sequence number RFC 6528's 4-microsecond clock plus SipHash-2-4 of the
 connection tuple under a per-stack 128-bit key that `absd-net` draws from
 `Link::fill_entropy` (RDRAND); without entropy a stack refuses to open, and a
@@ -1474,7 +1501,7 @@ file server's filesystem. The file server creates it when it is absent
 (or, built as `absd-fsd-regenerate.elf`, replaces it): 32 bytes from
 RDRAND (`getrandom`), written to `host_ed25519_seed.new` create-new,
 synced, and renamed over the seed (`FSD HOST KEY GENERATED|PRESENT`).
-sshd reads it once at start through its control channel, whose mounts are
+the served owner reloads it at each SSH start through its control channel, whose mounts are
 `/ssh`, `/bin`, and `/etc` read-only and `/var/log` read-write with read-only
 journal and collector-health carve-outs, and keeps the key in memory.
 It prints the key's fingerprint and public key in plain text on the console
@@ -1701,11 +1728,11 @@ stops listening; the stack answers a SYN with a reset). The serial log:
 `SSH SHUTDOWN REQUESTED`, `SSH SHUTDOWN GRACE OVER` (only if something
 had to be ended), `SSH SHUTDOWN COMPLETE`, `FSD STOPPED`, `FILE SERVER
 OUTCOME ... status=0`, `SERVED SHUTDOWN action=halt ... drained=true`,
-`DURABLE WORKLOAD OK`, `ABSD BOOT OK`; under QEMU status 3. With
-`acpi-poweroff` on the boot line (the operator image's default,
-scripts/operator_image.py `OPERATOR_OPTIONS`) the orderly end instead prints
-`ACPI POWEROFF ARMED` at boot and `ACPI S5 POWEROFF ...` last, and QEMU exits
-0 without the debug-exit device; a non-zero end still halts. A restart adds
+`DURABLE WORKLOAD OK`, `ABSD BOOT OK`. A served boot with a valid
+non-reduced FADT, supported PM1 I/O and strict `_S5` normally powers off.
+The operator image's `acpi-poweroff` also allows tolerant sleep types.
+Look for `ACPI POWEROFF ARMED` at boot and `ACPI S5 POWEROFF ...` last
+with QEMU exit 0. A manual halt uses debug exit 3 where enabled. A restart adds
 `MACHINE RESTART ARMED pid=1` and `MACHINE RESTART`, and the same image
 boots again when QEMU may reboot (`ABSD_QEMU_REBOOT=allow` to the
 kernel's `durable-boot.sh`); with `ABSD_QEMU_REBOOT=exit` QEMU exits 0
@@ -1820,10 +1847,10 @@ Qualified on QEMU's e1000 by `scripts/run-link-matrix.sh` only; no
 physical NIC is qualified for this rule until the record's §10 (c)
 observation on the named machine.
 
-Halt under QEMU is the debug-exit device; on hardware the CPU halts
-(`cli; hlt`, `ABSD HALT code=0` on the screen) and the machine stays
-powered: the default hardware boot lines (scripts/install_disk.py) carry no
-`acpi-poweroff`, and ACPI S5 is not tested on physical hardware. Restart is the 0xcf9 reset register,
+Installed systems attempt S5 after an orderly shutdown when supported.
+Use `no-poweroff` for manual halt. If the machine stays on, wait for
+`It is now safe to switch off the computer.` on serial or the display.
+Physical S5 remains unverified. Restart is the 0xcf9 reset register,
 then the keyboard controller, then a triple fault; none is tested on
 physical hardware.
 
@@ -2008,6 +2035,9 @@ users or modes, revocation beyond releasing a slot, and a second server.
 
 ## Commands under /bin
 
+The [native operator package workflow](docs/NATIVE-PACKAGES.md) documents
+`pkg(1)`, its unsigned local trust boundary, tracked execution, and recovery.
+
 The commands an SSH session finds under `/bin` are for looking after the
 system from a shell, and each one does only what the mechanisms under it
 really provide. Two kinds are installed:
@@ -2128,7 +2158,10 @@ What each native command means here:
   status names the source, sample age, staleness, generation and last attempt.
   Authenticated shell `clock status`, `clock set UNIX_SECONDS` and `clock sync`
   ask the existing time owner for a bounded operation. Only that owner holds
-  clock write authority. Synchronization is disabled unless `/etc/time.conf`
+  clock write authority. If the local datagram queue fills, the time owner
+  paces retries of that packet at 100 ms within the existing attempt deadline.
+  Reported RTT begins at local queue admission and includes subsequent neighbor resolution.
+  Synchronization is disabled unless `/etc/time.conf`
   selects a peer; its results remain unauthenticated estimates. `uptime` reads
   the separate boot tick counter and identity; civil corrections change neither.
 - `sysinfo` prints five lines, each a live answer at the moment it was
@@ -2304,7 +2337,9 @@ preparation failures also identify the boot and step before image mutation.
 - `OUT/absd-operator.iso`: the kernel at the pinned commit
   (`ABSD_KERNEL_RUN`), init, `absd-fsd`, and `sshd` as a `net fsd served`
   durable boot.
-- `OUT/absd-operator.img`, 128 MiB by default, or 512 MiB / 2 GiB with `--disk-profile 512m|2g` (each with room to stage a successor release of the same composition; `scripts/operator_image.py` `IMAGE_BYTES`): `/bin` (every native command, `absd-sh`,
+- `OUT/absd-operator.img` is 256 MiB by default. Use `--disk-profile 128m|256m|512m|2g`
+  to select a fresh disk size with enough room for the payload and a successor
+  release. The disk holds `/bin` (every native command, `absd-sh`,
   and the ports: seven from uutils, ripgrep, and the sbase and Toybox C ports
   in `operator_image.py` `PORTS`), `/share/man`, `/etc/network.conf` and
   `/etc/sshd.conf` (`operator/etc/`, or the files of `--etc DIR`), and
@@ -2318,14 +2353,15 @@ preparation failures also identify the boot and step before image mutation.
   SHA-256.
 - With `ABSD_NATIVE_C_TOOLCHAIN` set at build time, the private native C
   development composition adds `/bin/cc`, `/share/absd-clang` and cc(1); it
-  needs `--disk-profile 512m` or `2g` and more guest RAM than the launcher
+  needs `--disk-profile 2g` and more guest RAM than the launcher
   default. OPERATOR-RUNBOOK.md section 2 ("Private native C development
   image") is the procedure; it is not publishable (#121 HOLD).
 - `--reconfigure --etc DIR [--authorized-keys KEYS] OUT` replaces those files
   on the halted machine's image whole, one commit each (importer step 4:
   `PATH.new` written, synced, checked, renamed over `PATH`), keeping
-  everything else. It is the only way `/etc` changes: sessions see it
-  read-only, so no session can lock the operator out.
+  everything else. Sessions see `/etc` as read-only. On a running enrolled
+  system, [config(8)](man/config.8)
+  manages the selected configuration.
 
 `boot-operator.sh OUT [PORT]` runs QEMU (RDRAND CPU, the ISO, the disk on
 IDE, e1000 on user networking with 127.0.0.1:PORT forwarded to the address
@@ -2340,8 +2376,8 @@ WRITABLE-ENTRY.md) and refuses with status 7 when it refuses, starts QEMU
 in the background, records the launch for a pending authorization, and
 classifies the records when QEMU exits.
 
-**Writable recovery after an unclean stop.** A served machine that stopped
-uncleanly is refused on its next boot (`RECOVERY WRITABLE REFUSED
+**Host-managed image recovery after an unclean stop.** A machine launched by
+`boot-operator.sh` that stopped uncleanly is refused on its next boot (`RECOVERY WRITABLE REFUSED
 reason=storage_fence previous=failed fence=none`, status 7, zero writes).
 `python3 -I scripts/release.py recover --target OUT --attest-sole-instance
 --accept-committed-state --reason TEXT` writes one authorization record for
@@ -2353,12 +2389,12 @@ qualification matrix (`scripts/storage-fence-resume-matrix.py`,
 `scripts/test_storage_fence_resume.py` for the host side).
 
 **Configuration** (`ssh/src/etc.rs`, host-tested). sshd reads
-`/etc/network.conf` (`address`, `netmask`, optional `gateway`) and
-`/etc/sshd.conf` (`port`, `max-connections` 1-8, `login-grace-time`,
+`/etc/network.conf` (DHCP or a static address) and
+`/etc/sshd.conf` (`port`, `max-connections` 1–4, `login-grace-time`,
 `idle-timeout`, `max-auth-tries`) through its control channel at start:
-`keyword value` lines, `#` comments, each keyword once. A missing file is
-the built-in defaults (QEMU user networking; 22, 4, 30 s, 1800 s, 6). A
-malformed file (unknown keyword, duplicate, missing or extra value, out of
+`keyword value` lines, `#` comments, each keyword once. With no network
+configuration the worker requests DHCP. Missing SSH limits use the server
+defaults (22, 4, 30 s, 1800 s, 6). A malformed file (unknown keyword, duplicate, missing or extra value, out of
 range, an address that is not a host of its network or a gateway outside
 it, non-printable bytes, over 4 KiB) refuses remote service: sshd prints
 `SSH UNAVAILABLE` with the file, line, and reason and does not listen. When

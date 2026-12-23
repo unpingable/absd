@@ -14,7 +14,9 @@ use absd_user::linux_syscalls::{
     COPY_PIECE, Iovec, ServiceState, SupervisedMemory, end_request, linux_reply, next_request,
     signal_mask, writev,
 };
-use absd_user::{Error, MultiStart, Outcome, declared, foreign, frame_stats, wait_timeout};
+use absd_user::{
+    Error, MultiStart, Outcome, declared, foreign, frame_stats, time, timeout_before, wait_timeout,
+};
 
 absd_user::multi_entry!(main);
 
@@ -134,6 +136,7 @@ fn run_child(start: &MultiStart<'_>, random: [u8; 16]) -> Result<Outcome, Error>
     )?;
     let child = declared::commit(token)?;
     let _guard = absd_user::child_guard::ChildGuard::new(child);
+    let deadline = time().saturating_add(TICKS + 1);
     let initial_break = image.image_end;
     let mut current_break = initial_break;
     let mut next_anonymous = LOAD_BASE + 0x600000;
@@ -141,16 +144,16 @@ fn run_child(start: &MultiStart<'_>, random: [u8; 16]) -> Result<Outcome, Error>
     let mut service = ServiceState::new();
     let mut scratch = [0_u8; COPY_PIECE];
     loop {
-        let request = match next_request(child) {
+        let request = match next_request(child, deadline) {
             Ok(request) => request,
-            Err(Error::Timeout) => return wait_timeout(Some(child), TICKS),
+            Err(Error::Timeout) => return wait_timeout(Some(child), timeout_before(deadline)?),
             Err(error) => return Err(error),
         };
         if matches!(request.number, 60 | 231) {
             end_request(child, &request)?;
-            return wait_timeout(Some(child), TICKS);
+            return wait_timeout(Some(child), timeout_before(deadline)?);
         }
-        let mut memory = SupervisedMemory::new(child.raw(), request.request_id);
+        let mut memory = SupervisedMemory::new(child.raw(), request.request_id, deadline);
         let result = service.result(request.request_id, || {
             Ok(match request.number {
                 12 if request.args[0] == 0 => current_break,
@@ -273,7 +276,10 @@ fn run_child(start: &MultiStart<'_>, random: [u8; 16]) -> Result<Outcome, Error>
         })?;
         service.commit_reply(
             request.request_id,
-            || foreign::reply(child.raw(), &linux_reply(&request, result)),
+            || {
+                timeout_before(deadline)?;
+                foreign::reply(child.raw(), &linux_reply(&request, result))
+            },
             || {},
         )?;
     }

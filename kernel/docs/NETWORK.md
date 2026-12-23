@@ -1,5 +1,12 @@
 # Network interface
 
+Intel receive readiness: PCH and e1000 leave operational receive disabled
+until a receive request or a length-valid send. Carrier reporting samples
+STATUS without activating either path. PCH link-change acknowledgment and
+profile refresh belong to I/O. The information call still accumulates
+missed-packet counters and accounts for late transmit completions.
+Carrier alone does not guarantee that the first frame will be delivered.
+
 The operator opened networking for the SSH tranche (2026-09-26). The shape
 is the smallest one that gives a userspace process TCP: the kernel drives
 one NIC and moves whole Ethernet frames through a handle; the protocol
@@ -15,11 +22,35 @@ and every device-written field; a process only ever hands it bytes.
 
 ## Device
 
-`src/e1000.rs` drives one Intel 82540EM (QEMU `-device e1000`), found by
-PCI vendor and device (8086:100e) and claimed through `pci::claim` (below).
-It is probed only when the boot command line carries `net` (as an option,
-for example `durable=2 net`) or the mode word is `net-probe`; every other
-boot, and every physical ISO entry, leaves network devices untouched.
+The `net` option and `net-probe` mode ask for one network interface.
+On each boot the kernel uses the planner's PCI census. A candidate must
+have Ethernet class 02:00 and match the 82540EM, Intel PCH Ethernet or
+RTL8125 driver. Unsupported devices do not hide a supported one. An empty,
+incomplete, unsupported or ambiguous census leaves networking unavailable
+and prints the reason. Discovery order does not break ties. An installed system's boot (`dma-contain=storage`, or a serial-selected
+installed disk without a remapper) uses one of several eligible
+ports. Prefer a ready port with link. Break ties by lowest PCI address
+(bus, device, function), including when no link is detected. The displayed
+rank describes this boot only. Adding hardware or firmware renumbering can
+change the default. It does not establish a persistent device preference. See
+[Installed boot](hardware/PORTABLE-INSTALL.md#installed-boot).
+
+When several families are present, use one of `net-82540`, `net-i219`
+or `net-rtl8125` beside `net` or `net-probe`. For example, `net net-82540`
+requests the 82540EM driver. These words select a family, leaving the
+function choice to its binding policy. Conflicting requests refuse.
+`NIC SELECT` reports whether the choice came from discovery or a request.
+Check the subsequent probe report for the actual controller and link.
+The driver's binding checks still apply. Discovery cannot grant uncontained
+DMA, replace a named function, or retry another family on refusal. Automatic
+containment includes the discovered RTL8125 when the planner admits it,
+both during console planning and after firmware quiescence. Discovery
+selects at boot only. Reboot to reassess a changed PCI population.
+
+### Intel 82540EM
+
+`src/e1000.rs` drives one Intel 82540EM (PCI 8086:100e, QEMU
+`-device e1000`) claimed through `pci::claim`.
 
 - Reset (`CTRL.RST`, bounded wait), all interrupts masked (`IMC`, PCI
   INTx disabled), MAC from receive address 0 (refused by name,
@@ -69,9 +100,10 @@ packet (no frame spans descriptors), has no error bit set, and its length
 is 14..=1514. Anything else is counted in `rx_refused`, recycled, and never
 reaches a process (QEMU hands the driver 1515..1518-byte frames, which it
 accepts without long-packet mode: `NIC RX REFUSED length=1518`). A receive
-or transmit head register outside its ring disables the NIC: receive and
-transmit are turned off, `NIC DISABLED reason=...` is printed once, and
-every later send and receive returns `ERROR_IO`. The heads are read on
+or transmit head register outside its ring sets the software disabled latch,
+and every later send and receive returns `ERROR_IO`. The one-time
+`NIC DISABLED` report names that latch, says whether the authority let the
+driver request the RX/TX stops, and records the BME readback. The heads are read on
 every `nic_send` and `nic_receive` call and before any receive descriptor
 is consumed. The scheduler pass that watches an empty ring for a blocked
 receiver looks at the next descriptor on every pass but, while the ring
@@ -84,8 +116,8 @@ caller. `scripts/test-e1000-handoff.py` counts these reads against the
 driver.
 
 A send's bound that expires with the link up (`STATUS.LU` set) is a
-device outcome and disables the NIC the same way (`NIC DISABLED
-reason=tx-timeout`). A bound that expires with the link down is a link
+driver timeout and disables the NIC the same way (`NIC DISABLED
+reason=tx-timeout`). The descriptor's transmission outcome is unknown. A bound that expires with the link down is a link
 outcome (the service-lifecycle record's §10): `nic_send` returns `-100`
 (`ERROR_NO_CARRIER`), `tx_errors` counts it once, the NIC is not
 disabled, and the descriptor stays the device's (`src/e1000_ring.rs`
@@ -103,6 +135,39 @@ present throughout: one bound later on a link that stays up, later on
 one that keeps dropping, and not at all if nothing more is sent (the one
 held slot stays the device's). A held descriptor is never rewritten or reclaimed without its
 done bit; a NIC disabled while one is held abandons it for the boot.
+
+On exit, a bad ring head or a transmit timeout, the driver checks the
+PCI identity, BAR and memory decoding, disables RX and TX, masks interrupts
+and reads STATUS to flush the writes. It then checks both enables once.
+See the [Intel 8254x SDM](https://www.intel.com/content/dam/doc/manual/pci-pci-x-family-gbe-controllers-software-dev-manual.pdf)
+§13.4.2 (STATUS, 0x0008), §13.4.22 (RCTL.EN, 0x0100 bit 1) and §13.4.33
+(TCTL.EN, 0x0400 bit 1). None confirms that outstanding DMA has drained.
+
+With both enables off, the stop authority permits an otherwise successful
+terminal exit (including S5 when armed) in two cases.
+
+- Without enforcement, bus mastering must read back clear and custody
+  must still be unenforced.
+- With an enforced stop token, the IOMMU block must still hold after the
+  readback. The domain stays blocked. Bus mastering may remain on because
+  clearing it under enforcement requires confirmed idle. The current
+  e1000 driver has no domain admission path. Merely exposing an IOMMU to
+  the guest does not establish enforcement.
+
+Both cases report `DMA drain unconfirmed`. The unenforced result is
+`stop-unconfirmed`. A blocked domain reports `blocked-unresolved`.
+The NIC stays disabled for the boot and its static buffers remain reserved.
+Storage selection, installation and firmware takeover retain their stronger
+checks. Missing readback, lost containment or another failed stop still
+prevents a clean exit.
+
+The final stop runs after filesystem finalization. On a served halt or
+restart request with a live 82540, init records `E1000 stop pending, DMA
+drain unconfirmed` in the worker lifecycle stream before finalization.
+On the next boot, look in `logs -b -1 -u sshd` while the journal is retained.
+This best-effort notice cannot establish that shutdown completed. The final
+readbacks and S5 result are console evidence.
+
 Carrier is read when the descriptor is posted, at each tick-paced poll
 of the bound (about 1 ms apart; not during the first microseconds of
 spinning), and at expiry; a loss seen at any of them makes the expiry a
@@ -118,7 +183,7 @@ holds descriptors without carrier is an open per-device obligation:
 no physical NIC is qualified for this rule until the record's §10 (c)
 observation on the named machine.
 
-The opt-in I219 backend (`net-i219`, docs/hardware/I219-NATIVE.md)
+The I219 backend (`net-i219`, docs/hardware/I219-NATIVE.md)
 applies the same rule through the same `TxSlots` (`src/i219_ring.rs`
 `I219Tx`, `send_step`): carrier is `STATUS.LU`, read at post, at each
 poll of its bound (at most 100 polls about 1 ms apart and 100 ticks), and
@@ -131,11 +196,11 @@ development evidence only: no I219 has been observed holding or
 completing a descriptor without carrier (§10 (c) on the Z2 is open), and
 the transmit-hold fixture is refused under `net-i219`.
 
-The opt-in RTL8125B backend (`net-rtl8125`, docs/RTL8125.md "Ring state")
-arms in the declared VM envelope (a KVM guest on q35, larry's VFIO
-launcher) or through the admitted AMD-Vi domain on Igner. Raw Ethernet
-exchange was **demonstrated in development** on Igner on 2026-11-07.
-See [Igner containment](hardware/IGNER-CONTAINMENT.md). An uncontained
+The RTL8125B backend (`net-rtl8125`, docs/RTL8125.md "Ring state")
+arms in the declared VM envelope (a KVM guest on q35, test host's VFIO
+launcher) or through the admitted AMD-Vi domain on the test machine. Raw Ethernet
+exchange was **demonstrated in development** on the test machine on 2026-11-07.
+See the archived hardware observations. An uncontained
 physical boot returns `NIC UNAVAILABLE Rtl8125(Uncontained(..))`.
 It sends through `TxSlots` too, with the same §10 outcomes: `0` only
 once the posted descriptor came back without TXERR
@@ -154,7 +219,7 @@ not rebuilt, so a receive overrun costs the NIC until reboot. Pause is not
 advertised, so a link partner's PAUSE frames do not stall transmission. The
 rings are 16 TX and 32 RX slots of 2048 bytes, pinned for the boot; a stop
 and fence are attempted at `exit_qemu`. Received lengths drop the 4-byte
-FCS. The larry-vfio development observations used a KVM guest, and the
+FCS. The a VFIO guest development observations used a KVM guest, and the
 transmit-hold fixture is refused under `net-rtl8125`. The probe marker
 prints the PCI vendor (`vendor=10ec device=8125`) and this ring geometry.
 

@@ -1,6 +1,7 @@
 //! Explicit FPU/MXCSR, RT and resource/lifecycle, SMP and machine-recovery and fuzz qualification init; no production supervisor.
 #![no_std]
 #![no_main]
+use absd_user::child_guard::wait_probe;
 use core::fmt::Write;
 #[path = "../test_init/console_retry.rs"]
 mod console_retry;
@@ -175,7 +176,7 @@ fn run_fpu_test(console: Console) -> Result<(), &'static str> {
     let looper = spawn_with(program::FPU_MXCSR, 0, 5).map_err(|_| "fpu dirty loop spawn")?;
     sleep(10);
     kill(looper).map_err(|_| "fpu dirty loop kill")?;
-    match wait(Some(looper)) {
+    match wait_probe(looper, 5_000) {
         Ok(Outcome::Killed) => {}
         _ => return Err("fpu dirty loop outcome"),
     }

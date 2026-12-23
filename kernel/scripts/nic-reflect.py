@@ -200,7 +200,8 @@ def main() -> int:
                 fail(f"a frame reached the wire while held ({early[14:24]!r})")
             qmp.set_link(True)
             if hold == "stuck":
-                wait_for(log_path, rb"NIC DISABLED reason=tx-timeout\n", deadline, qemu)
+                wait_for(log_path, rb"NIC DISABLED reason=tx-timeout latch=software-disabled "
+                         rb"rx-tx-stop=requested bme-readback=clear tx=outcome-unknown\n", deadline, qemu)
                 wait_for(log_path, rb"NIC PROBE TX STUCK DISABLED tx_errors=2\n", deadline, qemu)
                 stray = drain(1.5)
                 if stray is not None:

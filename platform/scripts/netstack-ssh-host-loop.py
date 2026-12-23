@@ -4,13 +4,13 @@ client connection carried by the ABSD-written TCP engine (#156 N2).
 
 The Linux sshd listens on one loopback port; netstack's `tcp_bridge`
 example listens on another and carries each connection across an
-in-memory Ethernet wire: a client engine (smoltcp reference by default)
+in-memory Ethernet wire: a native client
 dials the ABSD engine (`NativeStack`), which accepts and serves it through
 `absd_net::serve::Service` and relays to sshd. The matrix's ssh/sftp/scp
 clients connect to the bridge, so every SSH byte crosses ABSD TCP.
 
   netstack-ssh-host-loop.py --sshd SSHD --bridge TCP_BRIDGE [--work DIR]
-      [--client-engine smoltcp|absd] [--loss N --duplicate N --reorder N
+      [--client-engine absd] [--loss N --duplicate N --reorder N
       --corrupt N (per mille)] [--seed S] [matrix arguments]
 
 Prints the matrix's own lines, then the bridge's counter line, then
@@ -56,7 +56,7 @@ class BridgedLinuxTarget(matrix.LinuxTarget):
         finally:
             self.port = client_port
         if self.bridge_proc is None or self.bridge_proc.poll() is not None:
-            self.bridge_log = open(self.work / "bridge.log", "ab")
+            self.bridge_log = open(self.work / "bridge.log", "xb")
             self.bridge_proc = subprocess.Popen(
                 [str(self.bridge), "--listen", str(self.port), "--forward", str(self.sshd_port),
                  *self.bridge_args],
@@ -83,13 +83,15 @@ def main():
     ap.add_argument("--sshd", required=True)
     ap.add_argument("--bridge", required=True)
     ap.add_argument("--work")
-    ap.add_argument("--client-engine", default="smoltcp", choices=["smoltcp", "absd"])
+    ap.add_argument("--client-engine", default="absd", choices=["absd"])
     for name in ("loss", "duplicate", "reorder", "corrupt"):
         ap.add_argument(f"--{name}", type=int, default=0)
     ap.add_argument("--seed", type=int, default=0x01565EED)
     args = ap.parse_args()
     work = pathlib.Path(args.work or tempfile.mkdtemp(prefix="netstack-ssh-"))
     work.mkdir(parents=True, exist_ok=True)
+    if (work / "bridge.log").exists() or (work / "sshd.log").exists():
+        ap.error("use a fresh work directory for each bridge run")
     bridge_args = ["--client-engine", args.client_engine, "--seed", str(args.seed)]
     for name in ("loss", "duplicate", "reorder", "corrupt"):
         bridge_args += [f"--{name}", str(getattr(args, name))]
@@ -123,7 +125,8 @@ def main():
         accepted = int(re.search(r"server=TcpCounters \{[^}]*accepted: (\d+)", last).group(1))
         up = int(re.search(r"to_server_engine=(\d+)", last).group(1))
         down = int(re.search(r"from_sshd=(\d+)", last).group(1))
-        carried = accepted >= sshd_connections > 0 and up > 0 and down > 0
+        carried = (len(ready) == 1 and " server=absd-netstack client=absd " in ready[0]
+                   and accepted >= sshd_connections > 0 and up > 0 and down > 0)
         print(f"NETSTACK SSH CARRIED server_engine=absd-netstack accepted={accepted} "
               f"sshd_connections={sshd_connections} to_server_engine={up} from_sshd={down} "
               f"{'OK' if carried else 'FAILED'}")

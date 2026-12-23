@@ -14,6 +14,38 @@ m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 
 
+class DatagramRetirement(unittest.TestCase):
+    def test_reuse_checks_wire_and_count(self):
+        guest = bytes.fromhex('525400abcdef')
+
+        def frame(port, payload):
+            length = len(payload) + 8
+            pseudo = m.GUEST_IP + m.HOST_IP + m.struct.pack('!HH', 17, length)
+            header = m.struct.pack('!HHH', port, 7070, length)
+            check = m.checksum(pseudo + header + bytes(2) + payload)
+            udp = header + m.struct.pack('!H', check or 65535) + payload
+            return m.HOST_MAC + guest + bytes.fromhex('0800') + m.ipv4(
+                udp, 17, m.GUEST_IP, m.HOST_IP)
+
+        independent = frame(7003, b'independent')
+        successor = frame(7002, b'replacement')
+
+        def check(second, total, first=independent, arp_count=4):
+            replies = iter([first, successor, independent, second])
+            wire = types.SimpleNamespace(send=lambda _: None, receive=lambda *_: next(replies))
+            with patch.object(m, 'stats_query', side_effect=[(0, n) for n in (0, arp_count, 5, total)]):
+                m.verify_udp_reuse(wire, guest, None)
+
+        check(successor, 8)
+        for first, count in [(independent, 3), (None, 4), (frame(7002, b'retired'), 4), (successor, 4)]:
+            with self.assertRaises(SystemExit), patch.object(sys, 'stderr'):
+                check(successor, 8, first, count)
+        for second, total in [(frame(7002, b'retired'), 8), (independent, 8),
+                              (successor, 9), (successor[:-1], 8)]:
+            with self.assertRaises(SystemExit), patch.object(sys, 'stderr'):
+                check(second, total)
+
+
 class Retirement(unittest.TestCase):
     def sample(self, active=0, sockets=3, heap=9):
         return dict(echo_accepted=4, echo_finished=3, echo_reset=1,

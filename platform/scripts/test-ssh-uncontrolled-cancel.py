@@ -79,8 +79,10 @@ for variant in variants:
         assert code.count(variant[1]) == 1, name
         code = code.replace(variant[1], variant[2], 1)
     conn.write_text(code)
+    # 51ef7ac3e packages sshd. The library uses frontend/conn.rs
+    # (44cf2e91d), so it never sees the edits to src/conn.rs above.
     command = ["cargo", "+1.95.0", "test", "--offline", "--locked", "--release",
-               "--target", "x86_64-unknown-linux-gnu", "--target-dir", str(work / "target"),
+               "--target", "x86_64-unknown-linux-gnu", "--target-dir", str(work / "target" / name),
                "--bin", "sshd", "--", "--exact", "--test-threads=1"]
     command += [TESTS + variant[3]] if variant else [TESTS + t for t in PRODUCTION]
     run = subprocess.run(command, cwd=copy, env=env, capture_output=True, text=True, timeout=1800)

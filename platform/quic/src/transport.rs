@@ -257,7 +257,7 @@ impl<P: Pipe> NativeTransport<P> {
             3 => d::Error::InUse,
             4 if opcode == d::SEND => d::Error::Exhausted,
             5 => d::Error::Oversize,
-            6 if opcode == d::RECEIVE => d::Error::Again,
+            6 if matches!(opcode, d::SEND | d::RECEIVE) => d::Error::Again,
             7 if opcode == d::RECEIVE && count > d::MAX_DATAGRAM => {
                 d::Error::TooSmall { needed: count }
             }
@@ -361,7 +361,7 @@ impl<P: Pipe> NativeTransport<P> {
             3 => d::Error::InUse,
             4 if opcode == d::SEND => d::Error::Exhausted,
             5 => d::Error::Oversize,
-            6 if opcode == d::RECEIVE => d::Error::Again,
+            6 if matches!(opcode, d::SEND | d::RECEIVE) => d::Error::Again,
             7 if opcode == d::RECEIVE && count > ipv6::MAX_DATAGRAM => {
                 d::Error::TooSmall { needed: count }
             }
@@ -400,7 +400,7 @@ impl<P: Pipe> NativeTransport<P> {
                 self.metrics.send_bytes += bytes.len() as u64;
                 Ok(true)
             }
-            Err(Failure::Native(d::Error::Exhausted)) => {
+            Err(Failure::Native(d::Error::Exhausted | d::Error::Again)) => {
                 self.metrics.exhausted += 1;
                 Ok(false)
             }

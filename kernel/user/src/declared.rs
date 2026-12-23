@@ -87,6 +87,16 @@ pub fn mutate(
 }
 
 pub fn begin(begin: &Begin, regions: &[Region]) -> Result<u64, crate::Error> {
+    begin_with(begin, regions, |begin, records| unsafe {
+        crate::syscall3(SYS_SPAWN_DECLARED_BEGIN, begin, records, 0)
+    })
+}
+
+fn begin_with(
+    begin: &Begin,
+    regions: &[Region],
+    request: impl FnOnce(u64, u64) -> i64,
+) -> Result<u64, crate::Error> {
     if regions.len() > MAX_REGIONS + 1 {
         return Err(crate::Error::Invalid);
     }
@@ -96,14 +106,69 @@ pub fn begin(begin: &Begin, regions: &[Region]) -> Result<u64, crate::Error> {
         records[index * REGION_BYTES..(index + 1) * REGION_BYTES]
             .copy_from_slice(&region.to_bytes());
     }
-    crate::result(unsafe {
-        crate::syscall3(
-            SYS_SPAWN_DECLARED_BEGIN,
-            begin.as_ptr() as u64,
-            records.as_ptr() as u64,
-            0,
-        )
-    })
+    crate::result(request(begin.as_ptr() as u64, records.as_ptr() as u64))
+}
+
+/// An unpublished supervised image under the caller's current account.
+/// Dropping the token aborts any stage still retained by the kernel.
+pub struct AccountedImage(u64);
+
+impl AccountedImage {
+    pub fn probe() -> Result<(), crate::Error> {
+        use absd_abi::syscall::*;
+        let version =
+            unsafe { crate::syscall3(SYS_SPAWN_CONSTRUCT, 0, 0, SPAWN_CONSTRUCT_DECLARED_PROBE) };
+        if version == SPAWN_CONSTRUCT_DECLARED_V1 {
+            Ok(())
+        } else {
+            Err(crate::Error::NotImplemented)
+        }
+    }
+
+    pub fn begin(begin: &Begin, regions: &[Region]) -> Result<Self, crate::Error> {
+        use absd_abi::syscall::*;
+        begin_with(begin, regions, |begin, regions| {
+            let request = [begin.to_le(), regions.to_le()];
+            unsafe {
+                crate::syscall3(
+                    SYS_SPAWN_CONSTRUCT,
+                    request.as_ptr() as u64,
+                    SPAWN_CONSTRUCT_DECLARED | SPAWN_NO_FSD | SPAWN_NO_SPAWN,
+                    0,
+                )
+            }
+        })
+        .map(Self)
+    }
+
+    pub fn load(&mut self, request: &Load) -> Result<(), crate::Error> {
+        let request = request.to_bytes();
+        crate::result(unsafe {
+            crate::syscall3(
+                absd_abi::syscall::SYS_SPAWN_LOAD,
+                self.0,
+                request.as_ptr() as u64,
+                0,
+            )
+        })
+        .map(|_| ())
+    }
+
+    pub fn commit(&mut self) -> Result<crate::Child, crate::Error> {
+        let child = crate::result(unsafe {
+            crate::syscall3(absd_abi::syscall::SYS_SPAWN_COMMIT, self.0, 0, 0)
+        })?;
+        self.0 = 0;
+        Ok(crate::Child::from_raw(child))
+    }
+}
+
+impl Drop for AccountedImage {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe { crate::syscall3(absd_abi::syscall::SYS_SPAWN_ABORT, self.0, 0, 0) };
+        }
+    }
 }
 
 pub fn load(token: u64, request: &Load) -> Result<(), crate::Error> {

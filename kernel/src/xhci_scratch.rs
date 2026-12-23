@@ -8,26 +8,67 @@
 //! goes in Device Context Base Address Array entry 0, all before Run/Stop
 //! is set. The controller may read and write those pages whenever it runs.
 //!
-//! The driver keeps the buffers in one fixed static pool (no general DMA
-//! allocator exists or is added). The pool's states and edges are:
-//!
-//! ```text
-//!   Free --prepare--> Prepared --install--> Installed --reclaim(quiescent)--> Free
-//!                       |                      |
-//!                       +--abandon--> Free     +--quarantine--> Quarantined (for the boot)
-//! ```
-//!
-//! `Prepared` means ABSD has zeroed the pages and built the array but the
-//! controller has not been given DCBAAP; nothing outside ABSD can reach
-//! them, so `abandon` returns them at once. `Installed` means the controller
-//! may own them. `reclaim` returns them only when the controller is halted
-//! and either cannot master the bus or has been reset since it halted;
-//! otherwise the pages stay installed (the caller learns `Live`). If the
-//! controller never reached that state (it did not halt, or ownership was
-//! lost), the pool is quarantined: ABSD never writes those pages again in
-//! that boot and no further preparation is possible.
+//! Each DMA set includes a scratchpad pool. A prepared pool may be
+//! abandoned before install. An installed pool is returned only with a
+//! set-bound receipt from the stop authority. Without that receipt the
+//! whole DMA set stays retained for the boot.
 
-/// Pages in the static pool: the most scratchpad buffers the driver will
+use crate::stop_authority::Reclaim;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+/// One initial DMA set and at most 32 fresh successors per boot.
+pub const DMA_SETS: usize = 33;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Set(usize);
+
+impl Set {
+    pub fn index(self) -> usize {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SetError {
+    Budget,
+    Allocation,
+}
+
+/// Monotonic reservations shared by all controller starts in the boot.
+pub struct SetBudget(AtomicUsize);
+
+impl SetBudget {
+    pub const fn new() -> Self {
+        Self(AtomicUsize::new(0))
+    }
+
+    /// The caller serializes reservations, including backing selection.
+    /// Readers may observe the budget concurrently.
+    pub fn reserve<T>(&self, backing: impl FnOnce(Set) -> Option<T>) -> Result<(Set, T), SetError> {
+        let next = self.0.load(Ordering::Acquire);
+        if next == DMA_SETS {
+            return Err(SetError::Budget);
+        }
+        let id = Set(next);
+        let backing = backing(id).ok_or(SetError::Allocation)?;
+        self.0
+            .compare_exchange(next, next + 1, Ordering::AcqRel, Ordering::Acquire)
+            .expect("xHCI set reservations are serialized");
+        Ok((id, backing))
+    }
+
+    pub fn remaining(&self) -> usize {
+        DMA_SETS - self.0.load(Ordering::Acquire)
+    }
+}
+
+impl Default for SetBudget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Pages in a set's pool: the most scratchpad buffers the driver will
 /// provide. A controller asking for more is refused by name.
 pub const POOL_PAGES: usize = 64;
 /// The only scratchpad buffer size this driver provides.
@@ -87,30 +128,10 @@ pub enum PoolError {
     Exhausted { required: u32, limit: u32 },
     /// The transition is not defined from this state.
     State(PoolState),
-    /// Reclaim refused: the controller may still use the pages.
-    Live(Quiescence),
+    /// There is no enforced receipt for this set.
+    NotSettled,
     /// The pool was quarantined earlier in this boot.
     Quarantined,
-}
-
-/// What the driver observed of the controller when asking to reclaim.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Quiescence {
-    /// USBSTS.HCHalted read set.
-    pub halted: bool,
-    /// The PCI command register's Bus Master Enable read set.
-    pub bus_master: bool,
-    /// HCRST completed (USBCMD.HCRST and USBSTS.CNR read clear) after the
-    /// controller halted.
-    pub reset: bool,
-}
-
-impl Quiescence {
-    /// The controller cannot be using the scratchpads: halted, and either
-    /// off the bus or reset since it halted.
-    pub fn quiescent(self) -> bool {
-        self.halted && (!self.bus_master || self.reset)
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -181,16 +202,24 @@ impl Pool {
         }
     }
 
-    /// Installed -> Free, only when the controller is quiescent. Free stays
-    /// Free (nothing was installed).
-    pub fn reclaim(&mut self, seen: Quiescence) -> Result<(), PoolError> {
+    /// Installed -> Free with an enforced receipt for the exact DMA set.
+    /// A controller with no scratchpads still needs that receipt before
+    /// reusing the other pages of the set.
+    pub fn reclaim(
+        &mut self,
+        receipt: Option<Reclaim>,
+        requester: u16,
+        set: u64,
+    ) -> Result<(), PoolError> {
+        if !receipt.is_some_and(|receipt| receipt.releases(requester, set)) {
+            return Err(PoolError::NotSettled);
+        }
         match self.state {
             PoolState::Free => Ok(()),
-            PoolState::Installed { .. } if seen.quiescent() => {
+            PoolState::Installed { .. } => {
                 self.state = PoolState::Free;
                 Ok(())
             }
-            PoolState::Installed { .. } => Err(PoolError::Live(seen)),
             PoolState::Quarantined { .. } => Err(PoolError::Quarantined),
             state => Err(PoolError::State(state)),
         }
@@ -288,16 +317,147 @@ mod tests {
         );
     }
 
-    const QUIET_OFF_BUS: Quiescence = Quiescence {
-        halted: true,
-        bus_master: false,
-        reset: false,
-    };
-    const QUIET_RESET: Quiescence = Quiescence {
-        halted: true,
-        bus_master: true,
-        reset: true,
-    };
+    use crate::stop_authority::{Custody, Path, Settled, authorize};
+
+    fn stop(custody: Custody, requester: u16, set: u64) -> Option<Reclaim> {
+        authorize(Path::XhciShutdown, requester, custody)
+            .unwrap()
+            .for_set(set)
+            .finish(true, true, custody)
+            .1
+    }
+
+    fn enforced(requester: u16, set: u64) -> Option<Reclaim> {
+        stop(
+            Custody::Enforced(Settled {
+                unit_usable: true,
+                exposed: true,
+                dte_blocked: true,
+            }),
+            requester,
+            set,
+        )
+    }
+
+    #[test]
+    fn device_reported_stop_cannot_release_a_pool() {
+        let mut pool = Pool::new(8);
+        pool.prepare(2).unwrap();
+        pool.install().unwrap();
+        let receipt = stop(Custody::Unenforced, 1, 0x1000);
+        assert_eq!(pool.reclaim(receipt, 1, 0x1000), Err(PoolError::NotSettled));
+        assert_eq!(pool.state(), PoolState::Installed { pages: 2 });
+        assert!(!pool.writable());
+    }
+
+    #[test]
+    fn dma_set_budget_exhausts_without_revisiting_any_set() {
+        let budget = SetBudget::new();
+        for index in 0..DMA_SETS {
+            assert_eq!(
+                budget.reserve(|_| Some(())).map(|(id, ())| id.index()),
+                Ok(index)
+            );
+            assert_eq!(budget.remaining(), DMA_SETS - index - 1);
+        }
+        for _ in 0..2 {
+            assert_eq!(
+                budget.reserve::<()>(|_| panic!("exhaustion must skip backing selection")),
+                Err(SetError::Budget)
+            );
+        }
+    }
+
+    extern crate std;
+    use crate::memory::{Frame, FrameAllocator, FrameOwner, FrameState};
+    use std::boxed::Box;
+
+    const RUN_BASE: u64 = 0x10_0000;
+    const RUN_PAGES: usize = crate::xhci_grant::MAX_PAGES;
+    const RUN_BYTES: u64 = RUN_PAGES as u64 * PAGE_BYTES;
+
+    fn reserve_run(
+        budget: &SetBudget,
+        frames: &mut FrameAllocator,
+    ) -> Result<(Set, Frame), SetError> {
+        budget.reserve(|id| {
+            if id.index() == 0 {
+                return Some(Frame(0));
+            }
+            frames.allocate_contiguous_below(RUN_PAGES, FrameOwner::Kernel, 1 << 30)
+        })
+    }
+
+    #[test]
+    fn failed_backing_does_not_charge_before_success() {
+        let mut frames = Box::new(FrameAllocator::new());
+        let budget = SetBudget::new();
+        assert_eq!(reserve_run(&budget, &mut frames), Ok((Set(0), Frame(0))));
+        let remaining = budget.remaining();
+        // The entire multi-slot run must fit, even if a smaller set would.
+        let pages = crate::xhci_grant::MAX_PAGES;
+        frames.add_usable(RUN_BASE, RUN_BASE + (pages - 1) as u64 * PAGE_BYTES);
+
+        assert_eq!(reserve_run(&budget, &mut frames), Err(SetError::Allocation));
+        assert_eq!(
+            budget.remaining(),
+            remaining,
+            "failed allocation spent a ticket"
+        );
+        assert_eq!(frames.free_frames(), pages - 1);
+        assert_eq!(frames.allocated_frames(), 0);
+        frames.add_usable(RUN_BASE + RUN_BYTES - PAGE_BYTES, RUN_BASE + RUN_BYTES);
+        assert_eq!(
+            reserve_run(&budget, &mut frames),
+            Ok((Set(1), Frame(RUN_BASE)))
+        );
+        assert_eq!(
+            budget.remaining(),
+            remaining - 1,
+            "successful set must cost one ticket"
+        );
+    }
+
+    #[test]
+    fn thirty_three_backing_failures_do_not_exhaust_the_budget() {
+        let mut frames = Box::new(FrameAllocator::new());
+        let budget = SetBudget::new();
+        reserve_run(&budget, &mut frames).unwrap();
+        for attempt in 1..=DMA_SETS {
+            assert_eq!(
+                reserve_run(&budget, &mut frames),
+                Err(SetError::Allocation),
+                "allocation refusal {attempt} must still reach the allocator"
+            );
+        }
+        assert_eq!(budget.remaining(), DMA_SETS - 1);
+        frames.add_usable(RUN_BASE, RUN_BASE + RUN_BYTES);
+        assert!(reserve_run(&budget, &mut frames).is_ok());
+    }
+
+    #[test]
+    fn retired_run_stays_owned_when_an_unrelated_caller_allocates() {
+        let mut frames = Box::new(FrameAllocator::new());
+        let budget = SetBudget::new();
+        frames.add_usable(RUN_BASE, RUN_BASE + RUN_BYTES + PAGE_BYTES);
+        reserve_run(&budget, &mut frames).unwrap();
+        let (_, retired) = reserve_run(&budget, &mut frames).unwrap();
+        let mut pool = Pool::new(POOL_PAGES as u32);
+        pool.prepare(1).unwrap();
+        pool.install().unwrap();
+        pool.quarantine();
+        assert_eq!(pool.state(), PoolState::Quarantined { pages: 1 });
+
+        let unrelated = frames.allocate(FrameOwner::UserPage(7)).unwrap();
+        assert_eq!(unrelated, Frame(RUN_BASE + RUN_BYTES));
+        for offset in (0..RUN_BYTES).step_by(PAGE_BYTES as usize) {
+            assert_eq!(
+                frames.state(Frame(retired.start_address() + offset)),
+                FrameState::Allocated(FrameOwner::Kernel)
+            );
+        }
+        assert_eq!(frames.allocate(FrameOwner::UserPage(7)), None);
+    }
 
     #[test]
     fn pool_lifecycle_follows_its_edges() {
@@ -308,14 +468,14 @@ mod tests {
         pool.install().unwrap();
         assert!(!pool.writable());
         assert_eq!(pool.state(), PoolState::Installed { pages: 3 });
-        pool.reclaim(QUIET_RESET).unwrap();
+        pool.reclaim(enforced(1, 0x1000), 1, 0x1000).unwrap();
         assert_eq!(pool.state(), PoolState::Free);
         pool.prepare(64).unwrap();
         pool.abandon().unwrap();
         assert_eq!(pool.state(), PoolState::Free);
         pool.prepare(1).unwrap();
         pool.install().unwrap();
-        pool.reclaim(QUIET_OFF_BUS).unwrap();
+        pool.reclaim(enforced(1, 0x1000), 1, 0x1000).unwrap();
         assert_eq!(pool.installs(), 2);
     }
 
@@ -341,37 +501,15 @@ mod tests {
     }
 
     #[test]
-    fn reclaim_while_the_controller_may_run_is_refused() {
+    fn reclaim_for_another_requester_or_set_is_refused() {
         let mut pool = Pool::new(8);
         pool.prepare(2).unwrap();
         pool.install().unwrap();
-        for seen in [
-            // Running, on the bus.
-            Quiescence {
-                halted: false,
-                bus_master: true,
-                reset: false,
-            },
-            // Off the bus but never seen to halt.
-            Quiescence {
-                halted: false,
-                bus_master: false,
-                reset: false,
-            },
-            // Halted, still on the bus, not reset: its pages may hold state
-            // it would use on Run/Stop.
-            Quiescence {
-                halted: true,
-                bus_master: true,
-                reset: false,
-            },
-        ] {
-            assert_eq!(pool.reclaim(seen), Err(PoolError::Live(seen)));
+        for receipt in [enforced(2, 0x1000), enforced(1, 0x2000)] {
+            assert_eq!(pool.reclaim(receipt, 1, 0x1000), Err(PoolError::NotSettled));
             assert_eq!(pool.state(), PoolState::Installed { pages: 2 });
             assert!(!pool.writable());
         }
-        // Prepared pages cannot be "reclaimed" and Installed cannot be
-        // abandoned or re-prepared.
         assert!(pool.abandon().is_err());
         assert!(pool.prepare(2).is_err());
     }
@@ -383,7 +521,10 @@ mod tests {
         pool.install().unwrap();
         pool.quarantine();
         assert_eq!(pool.state(), PoolState::Quarantined { pages: 2 });
-        assert_eq!(pool.reclaim(QUIET_OFF_BUS), Err(PoolError::Quarantined));
+        assert_eq!(
+            pool.reclaim(enforced(1, 0x1000), 1, 0x1000),
+            Err(PoolError::Quarantined)
+        );
         assert_eq!(pool.prepare(1), Err(PoolError::Quarantined));
         assert!(!pool.writable());
         // Quarantine of pages never installed changes nothing.

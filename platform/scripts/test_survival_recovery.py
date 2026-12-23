@@ -66,13 +66,32 @@ class StorageFence(unittest.TestCase):
 
 
 class Plans(unittest.TestCase):
+    def test_recovery_binds_platform_transport_only_on_the_service_boot(self):
+        target = sr.RecoveryTarget.__new__(sr.RecoveryTarget)
+        target.root = pathlib.Path("/platform")
+        target.sshd_elf = pathlib.Path("/controls/sshd-controls.elf")
+        target.fsd_elf = target.root / "absd-fsd.elf"
+        target.kernel = pathlib.Path("/kernel")
+        target.work = pathlib.Path("/work")
+        with unittest.mock.patch.object(pathlib.Path, "write_bytes"), \
+                unittest.mock.patch.object(sr.served.subprocess, "run") as run:
+            for target.component in ("sshd", "fsd"):
+                target.sshd_iso()
+                args = run.call_args.args[0]
+                self.assertIn("EXTERNAL_USER_ELF=/controls/sshd-controls.elf", args)
+                self.assertEqual([a for a in args if a.startswith("SSH_TRANSPORT_ELF=")],
+                                 ["SSH_TRANSPORT_ELF=/platform/ssh-transport.elf"])
+            target.iso(1, target.root / "fixture-import.elf")
+            self.assertFalse(any(a.startswith("SSH_TRANSPORT_ELF=") and a.split("=", 1)[1]
+                                 for a in run.call_args.args[0]))
+
     def test_target_without_fault_builds_the_exit_iso(self):
         # survival-pre-ready.py subclasses RecoveryTarget and never sets
         # `fault`; it must get the exit option, the behaviour before --fault.
         seen = {}
 
         class Probe(sr.RecoveryTarget):
-            def iso(self, step, worker, input_bytes=b"", options="", server=""):
+            def iso(self, step, worker, input_bytes=b"", options="", server="", *, transport=None):
                 seen["options"] = options
                 return "iso"
         target = Probe.__new__(Probe)

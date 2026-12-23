@@ -50,7 +50,7 @@ pub(super) unsafe fn finish(stats: &RuntimeStats, allocated: usize, table: &Proc
         // invalid numbers; the state-machine spike pins every remaining
         // refusal class (docs/HOSTILE-USERSPACE.md).
         if stats.init_status != Some(0)
-            || allocated != stats.frame_baseline
+            || allocated != stats.reclamation_frame_target()
             || table.occupied_count() != 0
             || !object_tables_empty()
             || stats.faults != 46

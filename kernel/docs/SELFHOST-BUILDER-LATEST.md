@@ -79,11 +79,8 @@ builder workloads, not an ordinary-suite acceptance or complete U6. Bootstrap
 std, compiler, tools, host-built runner and GRUB remain declared seeds. RC2,
 latest/main refs and accepted source were not changed.
 
-Evidence: archived-occurrence
-Native evidence: latest-sdk-products-11, latest-sdk-consumer-products-13,
-claude-native-platform-review-01 and codex-runtime-buildscript-review-04 in
-the same Native05 directory. The new runner has no per-exit peak telemetry;
-no new compiler heap peak is claimed from these runs.
+The runner lacks per-exit peak telemetry. These observations do not
+establish a new compiler heap peak.
 
 ## Full current kernel build profile
 

@@ -1,6 +1,8 @@
 #!/bin/sh
-# The served-boot matrix (scripts/served-matrix.py): a `net fsd served` boot
-# that outlives the qualification deadline, the operator's orderly shutdown
+# SSH-image-only served-boot matrix (scripts/served-matrix.py): every
+# interactive check is driven through host /usr/bin/ssh. The no-SSH ordinary
+# operator oracle is separate. This boot outlives the qualification deadline,
+# the operator's orderly shutdown
 # and reboot over SSH with the host's /usr/bin/ssh, the machine-ending
 # right, and a served boot whose NIC link is down from power-on (QMP
 # set_link) serving once the link returns. Needs a kernel with the served

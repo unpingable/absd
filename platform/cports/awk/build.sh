@@ -23,5 +23,6 @@ done
 cmp "$out/repro/round1.sha256" "$out/repro/round2.sha256"
 cmp "$out/target-1/notices/awk.LICENSE" "$out/target-2/notices/awk.LICENSE"
 cp "$out/target-2/target/awk" "$out/absd/awk"
+cp "$out/target-2/target/awk.map" "$out/absd/awk.map"
 cp "$out/target-2/target/awk.toolchain" "$out/absd/awk.toolchain"
 cp "$out/target-2/notices/awk.LICENSE" "$out/notices/awk.LICENSE"

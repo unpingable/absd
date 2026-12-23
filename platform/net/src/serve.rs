@@ -1,10 +1,5 @@
 //! The TCP serving surface a NIC holder uses (listen, accept, byte I/O,
-//! close), as a trait over plain bytes so the service code above it runs
-//! on either engine: [`crate::Stack`] (smoltcp, the default) or the
-//! ABSD-written engine (`absd_netstack::adapter::NativeStack`, #156 N2).
-//!
-//! The semantics are `Stack`'s, documented on its inherent methods; each
-//! implementation is held to them by the same host tests. Handles are
+//! close). The native engine implements these calls on plain bytes. Handles are
 //! opaque, generation-checked values of the implementation: a spent handle
 //! never names a later connection or listener.
 
@@ -68,75 +63,37 @@ pub trait Service {
     }
 }
 
-#[cfg(feature = "smoltcp")]
-impl<L: crate::Link> Service for crate::Stack<L> {
-    type Listener = crate::Listener;
-    type Connection = crate::Connection;
+/// A configured DHCP lease and the resolver learned with it.
+#[cfg(feature = "dhcpv4")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DhcpLease {
+    pub config: Config,
+    pub resolver: Option<crate::Ipv4Address>,
+}
 
-    fn poll(&mut self) -> bool {
-        crate::Stack::poll(self)
-    }
-    fn wait(&mut self, max_ms: u64) {
-        crate::Stack::wait(self, max_ms)
-    }
-    fn wait_inputs(&mut self, inputs: &[u64], max_ms: u64) -> u64 {
-        crate::Stack::wait_inputs(self, inputs, max_ms)
-    }
-    fn listen(&mut self, port: u16, backlog: usize) -> Result<Self::Listener, NetError> {
-        crate::Stack::listen(self, port, backlog)
-    }
-    fn unlisten(&mut self, listener: Self::Listener) -> Result<(), NetError> {
-        crate::Stack::unlisten(self, listener)
-    }
-    fn accept(&mut self, listener: Self::Listener) -> Option<Self::Connection> {
-        crate::Stack::accept(self, listener)
-    }
-    fn state(&mut self, connection: Self::Connection) -> Result<TcpState, NetError> {
-        crate::Stack::state(self, connection)
-    }
-    fn remote(&mut self, connection: Self::Connection) -> Result<Option<([u8; 4], u16)>, NetError> {
-        Ok(crate::Stack::remote(self, connection)?.map(|(ip, port)| (ip.octets(), port)))
-    }
-    fn recv(&mut self, connection: Self::Connection, buffer: &mut [u8]) -> Result<usize, NetError> {
-        crate::Stack::recv(self, connection, buffer)
-    }
-    fn send(&mut self, connection: Self::Connection, bytes: &[u8]) -> Result<usize, NetError> {
-        crate::Stack::send(self, connection, bytes)
-    }
-    fn send_room(&mut self, connection: Self::Connection) -> Result<usize, NetError> {
-        crate::Stack::send_room(self, connection)
-    }
-    fn send_queue(&mut self, connection: Self::Connection) -> Result<usize, NetError> {
-        crate::Stack::send_queue(self, connection)
-    }
-    fn may_recv(&mut self, connection: Self::Connection) -> Result<bool, NetError> {
-        crate::Stack::may_recv(self, connection)
-    }
-    fn disable_nagle(&mut self, connection: Self::Connection) -> Result<(), NetError> {
-        crate::Stack::disable_nagle(self, connection)
-    }
-    fn disable_transport_timeout(&mut self, connection: Self::Connection) -> Result<(), NetError> {
-        crate::Stack::disable_transport_timeout(self, connection)
-    }
-    fn close_with_timeout(
-        &mut self,
-        connection: Self::Connection,
-        timeout_ms: u64,
-    ) -> Result<(), NetError> {
-        crate::Stack::close_with_timeout(self, connection, timeout_ms)
-    }
-    fn close(&mut self, connection: Self::Connection) -> Result<(), NetError> {
-        crate::Stack::close(self, connection)
-    }
-    fn abort(&mut self, connection: Self::Connection) -> Result<(), NetError> {
-        crate::Stack::abort(self, connection)
-    }
-    fn closing_count(&self) -> usize {
-        crate::Stack::closing_count(self)
-    }
-    fn tcp_transport(&self, local_port: u16, peer: [u8; 4], port: u16) -> Option<TcpTransport> {
-        crate::Stack::tcp_transport(self, local_port, peer, port)
-    }
+/// Where the installed IPv4 binding came from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Ipv4Source {
+    Static,
+    Dhcp,
+    Unconfigured,
+}
+
+/// The IPv4 binding in force, as its one owner (the engine) holds it. The
+/// worker derives everything that depends on the network from this value at
+/// the moment of use: the resolver of a policy that says `resolver dhcp`,
+/// the generation application grants are fenced on, the listener's address
+/// and its own report. It keeps no copy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Ipv4Binding {
+    /// The address comes from DHCP (bound or not) rather than configuration.
+    pub dhcp: bool,
+    /// The installed address; `None` while DHCP holds no lease.
+    pub ipv4: Option<Ipv4State>,
+    /// The resolver learned with the lease in force.
+    pub resolver: Option<[u8; 4]>,
+    /// Advances on every change of the three above, and on nothing else.
+    pub generation: u64,
 }
 
 /// Installed IPv4 binding for the supported single-address/default-route profile.
@@ -147,10 +104,28 @@ pub struct Ipv4State {
     pub gateway: Option<[u8; 4]>,
 }
 
+/// One fixed ICMP echo for an admitted local command. The owner supplies
+/// the scope id. A client cannot supply packet bytes or select another id.
+#[derive(Clone, Copy, Debug)]
+pub enum LocalEcho {
+    Start { id: u64, peer: [u8; 4], until: u64 },
+    Observe(u64),
+    Cancel(u64),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EchoStatus {
+    Pending,
+    Reply(u64),
+    NoReply,
+    Unavailable,
+}
+
 /// What a NIC holder observes and configures beside serving: its link, its
-/// IPv4 interface, its socket census. sshd's watch and configuration code
-/// use only this (`NetWatch` is generic over it).
+/// IPv4 interface, its socket census. The served watch and configuration
+/// code use only this (`NetWatch` is generic over it).
 pub trait Host {
+    fn local_echo(&mut self, _: LocalEcho) -> EchoStatus { EchoStatus::Unavailable }
     /// The link's monotonic clock.
     fn now_ms(&self) -> u64;
     /// One `nic_info` reading; `None` when refused.
@@ -161,7 +136,7 @@ pub trait Host {
     fn link_errors(&self) -> u64;
     fn tx_held(&self) -> bool;
     fn no_carrier(&self) -> u64;
-    /// The static IPv4 configuration in force.
+    /// The current static or DHCP-learned IPv4 configuration.
     fn config(&self) -> Config;
     /// Read back installed state, or None when it cannot be established.
     fn effective_ipv4(&self) -> Option<Ipv4State> {
@@ -179,79 +154,33 @@ pub trait Host {
     fn configuration_busy(&self) -> bool;
     /// Replaces the IPv4 configuration once everything is retired.
     fn reconfigure_ipv4(&mut self, config: Config) -> Result<(), NetError>;
-}
-
-#[cfg(feature = "smoltcp")]
-impl<L: crate::Link> Host for crate::Stack<L> {
-    #[inline(always)]
-    fn now_ms(&self) -> u64 {
-        self.link().now_ms()
+    /// Starts DHCP without blocking the owner's local services. Engines that
+    /// do not support DHCP refuse without changing state.
+    fn enable_dhcp(&mut self) -> Result<(), NetError> {
+        Err(NetError::Config)
     }
-    #[inline(always)]
-    fn read_link(&self) -> Option<LinkReading> {
-        crate::Stack::read_link(self)
+    /// The current lease and resolver, when one is configured.
+    #[cfg(feature = "dhcpv4")]
+    fn dhcp_lease(&self) -> Option<DhcpLease> {
+        None
     }
-    #[inline(always)]
-    fn link_errors(&self) -> u64 {
-        self.stats().link_errors
+    /// The binding in force. An engine with static configuration only
+    /// reports what it reads back, at generation 0.
+    fn ipv4_binding(&self) -> Ipv4Binding {
+        Ipv4Binding { dhcp: false, ipv4: self.effective_ipv4(), resolver: None, generation: 0 }
     }
-    #[inline(always)]
-    fn tx_held(&self) -> bool {
-        self.stats().tx_held
+    /// The address the listener on `port` is bound to; `None` while it is
+    /// parked for want of one (or there is no such listener).
+    fn listener_address(&self, port: u16) -> Option<[u8; 4]> {
+        let _ = port;
+        self.effective_ipv4().map(|ipv4| ipv4.address)
     }
-    #[inline(always)]
-    fn no_carrier(&self) -> u64 {
-        self.stats().no_carrier
-    }
-    #[inline(always)]
-    fn config(&self) -> Config {
-        crate::Stack::config(self)
-    }
-    fn receive_burst(&self) -> (crate::NicBackend, usize) {
-        (self.link().backend(), self.port.rx_burst)
-    }
-    fn effective_ipv4(&self) -> Option<Ipv4State> {
-        use smoltcp::wire::{IpAddress, IpCidr};
-        let mut addresses = self
-            .iface
-            .ip_addrs()
-            .iter()
-            .filter_map(|address| match address {
-                IpCidr::Ipv4(address) => Some(address),
-                IpCidr::Ipv6(_) => None,
-            });
-        let address = addresses.next()?;
-        if addresses.next().is_some() {
-            return None;
+    /// Whether this binding is static, DHCP-learned, or absent.
+    fn ipv4_source(&self) -> Ipv4Source {
+        if self.effective_ipv4().is_some() {
+            Ipv4Source::Static
+        } else {
+            Ipv4Source::Unconfigured
         }
-        let gateway = match self
-            .iface
-            .routes()
-            .get_default_ipv4_route()
-            .filter(|route| route.expires_at.is_none_or(|expiry| self.now() <= expiry))
-            .map(|route| route.via_router)
-        {
-            Some(IpAddress::Ipv4(router)) => Some(router.octets()),
-            Some(IpAddress::Ipv6(_)) => return None,
-            None => None,
-        };
-        Some(Ipv4State {
-            address: address.address().octets(),
-            prefix: address.prefix_len(),
-            gateway,
-        })
-    }
-
-    #[inline(always)]
-    fn socket_count(&self) -> usize {
-        crate::Stack::socket_count(self)
-    }
-    #[inline(always)]
-    fn configuration_busy(&self) -> bool {
-        crate::Stack::configuration_busy(self)
-    }
-    #[inline(always)]
-    fn reconfigure_ipv4(&mut self, config: Config) -> Result<(), NetError> {
-        crate::Stack::reconfigure_ipv4(self, config)
     }
 }

@@ -96,7 +96,10 @@ pub(super) fn run_one_fixture() {
     if !crate::kernel_lock::active() {
         fail_closed();
     }
-    crate::kernel_lock::acquire(crate::kernel_lock::FIXTURE_AP);
+    crate::kernel_lock::acquire_until(
+        crate::kernel_lock::FIXTURE_AP,
+        COMMAND_DEADLINE.load(Ordering::Relaxed),
+    );
     let callback =
         unsafe { (*core::ptr::addr_of!(CLAIM_FIXTURE)).expect("AP claim callback missing") };
     let Some(lease) = (unsafe { callback() }) else {
@@ -151,7 +154,10 @@ pub(super) fn run_bsp_stop_fixture() {
     if !crate::kernel_lock::active() {
         fail_closed();
     }
-    crate::kernel_lock::acquire(crate::kernel_lock::FIXTURE_AP);
+    crate::kernel_lock::acquire_until(
+        crate::kernel_lock::FIXTURE_AP,
+        COMMAND_DEADLINE.load(Ordering::Relaxed),
+    );
     let token = StopToken {
         slot: BSP_STOP_SLOT.load(Ordering::Acquire) as usize,
         pid: BSP_STOP_PID.load(Ordering::Acquire),

@@ -1,38 +1,39 @@
-# Licensing
+# Source license and acknowledgements
 
-ABSD's own source (the kernel, the platform, the utilities in `absd-utils`
-and the tools and tests written for them) is licensed under the **Apache
-License, Version 2.0**. The text is in `LICENSE`, and in
-`LICENSES/Apache-2.0.txt` in the kernel and platform components.
+One developer directed AI coding agents that wrote much of ABSD.
+The project distributes its own source under the [Apache License,
+Version 2.0](LICENSE). The license grant covers rights the project
+holds in that work. Commit metadata alone does not identify its authors.
 
-`absd-utils` is first-party ABSD source under that licence, by the
-project owner's decision of 2026-10-10 that first-party ABSD source is
-Apache-2.0. Its directory here carries no licence file of its own. It has
-no dependencies, and its files were written for ABSD.
+Third-party code retains its own terms. See the [component inventory](THIRD-PARTY.md)
+and [supplemental notices](NOTICES/README.md). The Intel I219 driver
+adapts code from FreeBSD. Its [Intel notice](platform/provenance/kernel-notices/i219-intel-BSD-3-Clause.NOTICE)
+includes the copyright, conditions and disclaimer.
 
-Not everything in this tree is ABSD's own:
+## Root certificate data
 
-- Third-party files carried in the tree keep their own licences. They are
-  listed in `THIRD-PARTY.md`, which is generated from the `provenance.toml`
-  record in the kernel and platform components (the per-file record of what
-  applies to what); licence texts are in each of those components'
-  `LICENSES/` directory or beside the files.
-- Libraries downloaded at build time keep theirs. The kernel and platform
-  components list them per built image under `provenance/inventory/`.
-- The licence notices and corresponding source for the bytes of the binary
-  kit are separate downloads of the release, listed with their digests in
-  its checksum files. `BINARY-NOTICES-STATUS.md` names them.
+The root store data comes from the Common CA Database (CCADB) and is used under CDLA-Permissive-2.0 and the CCADB Data Usage Terms. Its use implies no endorsement by the CCADB or its contributors.
 
-The guest C toolchain carries its LLVM, Picolibc, Rust and crate
-notices under `/share/absd-clang/notices/`. The release includes their
-corresponding sources and the [native toolchain build route](README.md#build-the-guest-c-toolchain-from-extracted-sources).
+Read the [data license](platform/LICENSES/CDLA-Permissive-2.0.txt) and
+[attribution](CCADB-ATTRIBUTION.txt) with the root store.
 
-The boot images the build produces also contain GRUB (GPL-3.0-or-later) and a
-font from the host's GRUB package. The source tree does not carry them; a
-built image does, and redistributing an image carries GRUB's obligations.
+## Picolibc
 
-Files written for ABSD carry no licence header and no copyright line yet;
-`provenance.toml` and `REUSE.toml` in the kernel and platform components are
-the record. ABSD was written largely by AI coding agents directed by one
-developer. What copyright subsists in such code is an open legal question,
-and the licence grant does not settle it.
+This product includes software developed at Cygnus Support, Inc.
+
+This product includes software developed by the University of California, Berkeley.
+
+This product includes software developed by the University of California, Berkeley and its contributors
+
+## LLVM regular expressions
+
+This software includes regular-expression code written by Henry Spencer
+(Copyright 1992, 1993, 1994 Henry Spencer), derived from software contributed
+to Berkeley by Henry Spencer. It is an altered version: OpenBSD libc/regex as
+adapted by the LLVM project.
+
+These credits acknowledge the developers and contributors. They do
+not imply endorsement of ABSD. Keep the notices and corresponding
+sources for a binary distribution together with its exact build.
+
+Keep the [source notice attachment](SOURCE-NOTICES.md) with this snapshot.

@@ -2,7 +2,7 @@
 
 use crate::conn::Command;
 
-const ART: &str = include_str!("../motd.txt");
+const ART: &str = include_str!("../../served-core/motd.txt");
 
 /// Only an interactive shell gets a banner. An exec remains quiet even if
 /// it has a PTY or happens to run a shell. A backend without an installed

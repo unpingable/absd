@@ -25,19 +25,23 @@ pub const ARP_REPLY: u16 = 2;
 
 /// Partial one's-complement sum of `bytes` (RFC 1071), big-endian words,
 /// an odd trailing byte padded with zero.
-pub fn sum(mut acc: u32, bytes: &[u8]) -> u32 {
-    let mut chunks = bytes.chunks_exact(2);
-    for pair in &mut chunks {
-        acc += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
-        // Fold early so a 64 KiB input cannot overflow the accumulator.
-        if acc > 0xffff_0000 {
-            acc = (acc & 0xffff) + (acc >> 16);
-        }
+pub fn sum(acc: u32, bytes: &[u8]) -> u32 {
+    let mut acc = u64::from(acc);
+    let mut chunks = bytes.chunks_exact(4);
+    for word in &mut chunks {
+        acc += u64::from(u32::from_be_bytes([word[0], word[1], word[2], word[3]]));
     }
-    if let [last] = chunks.remainder() {
-        acc += u32::from(*last) << 8;
+    let mut remainder = chunks.remainder().chunks_exact(2);
+    for pair in &mut remainder {
+        acc += u64::from(u16::from_be_bytes([pair[0], pair[1]]));
     }
-    acc
+    if let [last] = remainder.remainder() {
+        acc += u64::from(*last) << 8;
+    }
+    while acc > u64::from(u32::MAX) {
+        acc = (acc & 0xffff_ffff) + (acc >> 32);
+    }
+    acc as u32
 }
 
 /// Folds a partial sum and complements it: the value to store.
@@ -399,6 +403,8 @@ pub struct Tcp<'a> {
     pub window: u16,
     /// The MSS option, honoured only on a SYN (RFC 9293 3.7.1).
     pub mss: Option<u16>,
+    /// The window-scale option, honoured only on a SYN (RFC 7323 2.2).
+    pub window_scale: Option<u8>,
     pub payload: &'a [u8],
 }
 
@@ -431,6 +437,7 @@ pub(crate) fn parse_tcp_in(bytes: &[u8], pseudo: u32) -> Result<Tcp<'_>, Drop> {
         return Err(Drop::TcpMalformed);
     }
     let mut mss = None;
+    let mut window_scale = None;
     let mut options = &bytes[TCP_HEADER..offset];
     while let Some(&kind) = options.first() {
         match kind {
@@ -448,6 +455,13 @@ pub(crate) fn parse_tcp_in(bytes: &[u8], pseudo: u32) -> Result<Tcp<'_>, Drop> {
                     if flags & TCP_SYN != 0 {
                         mss = Some(word(options, 2));
                     }
+                } else if kind == 3 {
+                    if length != 3 {
+                        return Err(Drop::TcpMalformed);
+                    }
+                    if flags & TCP_SYN != 0 {
+                        window_scale = Some(options[2]);
+                    }
                 }
                 options = &options[length..];
             }
@@ -461,13 +475,19 @@ pub(crate) fn parse_tcp_in(bytes: &[u8], pseudo: u32) -> Result<Tcp<'_>, Drop> {
         flags,
         window: word(bytes, 14),
         mss,
+        window_scale,
         payload: &bytes[offset..],
     })
 }
 
 /// Bytes `write_tcp` needs for a segment.
 pub fn tcp_length(mss: Option<u16>, payload: usize) -> usize {
-    TCP_HEADER + if mss.is_some() { TCP_MSS_OPTION } else { 0 } + payload
+    tcp_length_with_scale(mss, None, payload)
+}
+
+fn tcp_length_with_scale(mss: Option<u16>, window_scale: Option<u8>, payload: usize) -> usize {
+    TCP_HEADER + if mss.is_some() { TCP_MSS_OPTION } else { 0 }
+        + if window_scale.is_some() { 4 } else { 0 } + payload
 }
 
 /// Writes a TCP header (with the MSS option when given), the payload and
@@ -486,13 +506,31 @@ pub fn write_tcp(
     mss: Option<u16>,
     payload: &[u8],
 ) {
-    let pseudo = pseudo_header(source, destination, PROTOCOL_TCP, tcp_length(mss, payload.len()));
-    write_tcp_in(out, pseudo, source_port, destination_port, seq, ack, flags, window, mss, payload);
+    write_tcp_scaled(out, source, destination, source_port, destination_port, seq, ack, flags, window, mss, None, payload);
 }
 
-/// `write_tcp` under a caller's pseudo-header sum for this length.
+/// `write_tcp` with an optional RFC 7323 window-scale option.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn write_tcp_in(
+pub fn write_tcp_scaled(
+    out: &mut [u8],
+    source: [u8; 4],
+    destination: [u8; 4],
+    source_port: u16,
+    destination_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    mss: Option<u16>,
+    window_scale: Option<u8>,
+    payload: &[u8],
+) {
+    let pseudo = pseudo_header(source, destination, PROTOCOL_TCP, tcp_length_with_scale(mss, window_scale, payload.len()));
+    write_tcp_scaled_in(out, pseudo, source_port, destination_port, seq, ack, flags, window, mss, window_scale, payload);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_tcp_scaled_in(
     out: &mut [u8],
     pseudo: u32,
     source_port: u16,
@@ -502,9 +540,10 @@ pub(crate) fn write_tcp_in(
     flags: u8,
     window: u16,
     mss: Option<u16>,
+    window_scale: Option<u8>,
     payload: &[u8],
 ) {
-    let length = tcp_length(mss, payload.len());
+    let length = tcp_length_with_scale(mss, window_scale, payload.len());
     let header = length - payload.len();
     let tcp = &mut out[..length];
     tcp[0..2].copy_from_slice(&source_port.to_be_bytes());
@@ -519,6 +558,13 @@ pub(crate) fn write_tcp_in(
         tcp[20] = 2;
         tcp[21] = 4;
         tcp[22..24].copy_from_slice(&mss.to_be_bytes());
+    }
+    if let Some(scale) = window_scale {
+        let at = length - payload.len() - 4;
+        tcp[at] = 3;
+        tcp[at + 1] = 3;
+        tcp[at + 2] = scale;
+        tcp[at + 3] = 1;
     }
     tcp[header..].copy_from_slice(payload);
     let check = finish(sum(pseudo, tcp));

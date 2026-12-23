@@ -5,18 +5,20 @@ Boots an ISO under QEMU with an HMP monitor socket, waits for a serial
 marker, waits for the single vCPU to be halted with interrupts disabled,
 pauses/confirms the VM, captures one preserved frame, and requires it to be exactly
 what the serial stream implies: the host replays the serial bytes through
-its own model of the console (8x13 cells, deferred wrap, a ring of rows
-with a blank row kept ahead of the cursor, failure colours from the first
+its own model of the console (8x13 cells, deferred horizontal wrap, rows
+scrolling upward, failure colours from the first
 `ABSD PANIC:` or `KERNEL FAULT vector=` line, and serial-only `RECORD `
 lines left out), renders every cell with
 glyphs read straight from the X11 PCF font, and compares every pixel. The
 kernel's own rasterizer is not used.
 
+    # The ISO must select console-diag.
     framebuffer-check.py --iso ISO --serial LOG --screen OUT.ppm \
         --until MARKER [--halt-code N] [--firmware OVMF.fd] [--timeout S]
 """
 
 import argparse
+from collections import deque
 import hashlib
 import json
 import importlib.util
@@ -37,6 +39,8 @@ spec.loader.exec_module(font)
 
 NORMAL = (0xE0E0E0, 0x102040)
 FAULT = (0xFFFFFF, 0xA00000)
+MAX_COLUMNS = 512
+MAX_ROWS = 256
 FAULT_LINES = (b"ABSD PANIC: ", b"KERNEL FAULT vector=")
 # Lines the kernel writes to serial only (serial::record_only).
 RECORD_LINE = b"RECORD "
@@ -90,30 +94,24 @@ def read_ppm(path):
 
 def model(stream, columns, rows, halt_code):
     """Final text grid: {(column, row): (byte or None, (fg, bg))}."""
-    grid = {}
-    extent = [0] * rows
+    grid = deque(({} for _ in range(rows)), maxlen=rows)
     column = row = 0
     colors = NORMAL
-
-    def clear(target):
-        for cell in range(extent[target]):
-            grid[(cell, target)] = (None, colors)
-        extent[target] = 0
 
     def newline():
         nonlocal column, row
         column = 0
-        row = (row + 1) % rows
-        clear(row)
-        clear((row + 1) % rows)
+        if row + 1 < rows:
+            row += 1
+        else:
+            grid.append(dict.fromkeys(range(columns), (None, colors)))
 
     def draw(byte):
         nonlocal column
         if column == columns:
             newline()
-        grid[(column, row)] = (byte if 0x20 <= byte <= 0x7E else ord("?"), colors)
+        grid[row][column] = (byte if 0x20 <= byte <= 0x7E else ord("?"), colors)
         column += 1
-        extent[row] = max(extent[row], column)
 
     if halt_code is not None:
         stream = stream + b"\0HALT"
@@ -123,7 +121,10 @@ def model(stream, columns, rows, halt_code):
         if stream[index:] == b"\0HALT":
             if halt_code != 0:
                 colors = FAULT
-            for byte in f"ABSD HALT code={halt_code}\n".encode():
+            terminal = f"ABSD HALT code={halt_code}\n".encode()
+            if halt_code != 0:
+                terminal += b"The system stopped after an error. Restart the computer.\n"
+            for byte in terminal:
                 if byte == 0x0A:
                     newline()
                 else:
@@ -149,7 +150,7 @@ def model(stream, columns, rows, halt_code):
         else:
             draw(byte)
         index += 1
-    return grid
+    return {(col, row): cell for row, line in enumerate(grid) for col, cell in line.items()}
 
 
 def check(screen, serial, halt_code):
@@ -164,7 +165,11 @@ def check(screen, serial, halt_code):
     # The grid comes from the screen size alone, never from the kernel's
     # report, so a console claiming a smaller grid cannot shrink the check.
     expected_scale = 2 if width >= 1600 else 1
-    expected = (width // (8 * expected_scale), min(height // (13 * expected_scale), 256), expected_scale)
+    expected = (
+        min(width // (8 * expected_scale), MAX_COLUMNS),
+        min(height // (13 * expected_scale), MAX_ROWS),
+        expected_scale,
+    )
     if (columns, rows, scale) != expected:
         return False, f"console reports columns={columns} rows={rows} scale={scale}, screen implies {expected}"
     glyphs = font.glyphs()

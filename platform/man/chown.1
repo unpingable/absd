@@ -48,23 +48,16 @@ for an example.
 SSH and enrolled local sessions share one operator identity.
 There is no command to transfer custody of a file or its grants to
 another account, and there are no per-file ownership fields to change.
-.Sh PLANNED
-Under absd-coord issue #261,
-.Ql access show
-and
-.Ql access run
-are planned to inspect an effective FSD view and start a program with a
-narrower view.
-They are planned, not currently available, and are not a
-.Nm
-equivalent.
-.Pp
-Multiple human principals, distinct accounts, and custody or transfer of
-grants remain future work under absd-coord issue #233.
-No Unix owner/group emulation or implicit file
-.Nm
-equivalent is promised.
+.Sh FILE ACCESS
+Use
+.Ic access show
+to inspect the current file view.
+Use
+.Ic access run
+to start a program with a narrower view.
+Neither command transfers ownership.
 .Sh SEE ALSO
+.Xr access 1 ,
 .Xr chmod 1 ,
 .Xr df 1 ,
 .Xr ls 1 ,

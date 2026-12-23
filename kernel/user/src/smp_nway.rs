@@ -203,7 +203,7 @@ fn nway_pipe_fault(target: usize) -> Result<(), &'static str> {
     let fault = spawn(176 + target as u64, 0)?;
     require(
         matches!(
-            wait(Some(fault)).map_err(|_| "N-way fault fence")?,
+            absd_user::child_guard::wait_probe(fault, 5_000).map_err(|_| "N-way fault fence or cleanup")?,
             Outcome::Faulted { vector: 14, .. }
         ),
         "N-way fault outcome",

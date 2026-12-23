@@ -145,7 +145,10 @@ def sample(listener, work, mode, records, served="leaf"):
                         raise RuntimeError("request incomplete or oversized")
                     request.extend(more)
                 records.append(("REQUEST", bytes(request)))
-                if mode == "redirect":
+                if mode in {"location", "location-abrupt"}:
+                    tls.sendall(b"HTTP/1.1 302 Found\r\nContent-Security-Policy: " + b"a" * 4205 +
+                                b"\r\nLocation: https://elsewhere.example/\r\nContent-Length: 0\r\n\r\n")
+                elif mode == "redirect":
                     tls.sendall(b"HTTP/1.1 302 Found\r\nLocation: https://elsewhere.example/\r\nContent-Length: 0\r\n\r\n")
                 elif mode == "oversize":
                     tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 4194305\r\n\r\n")
@@ -157,7 +160,7 @@ def sample(listener, work, mode, records, served="leaf"):
                         time.sleep(0.04)
                     if mode != "short":
                         tls.sendall(payload[73:])
-                if mode in {"abrupt", "short"}:
+                if mode in {"abrupt", "short", "location-abrupt"}:
                     with socket.socket(fileno=tls.detach()):
                         pass
                 else:
@@ -241,7 +244,7 @@ def occurrence(binary, work, mode, roots=False, stated=None):
         print(f"PASS {label}{mode} bytes={len(payload)} sha256={sha256(payload).hexdigest()} clean_close=yes")
     else:
         assert not observed.exists()
-        if mode == "flush-failure":
+        if mode in {"flush-failure", "location"}:
             assert ("CLEAN", True) in records, records
         print(f"PASS {label}{mode} http_requests={len(requests)}")
 
@@ -280,7 +283,7 @@ def main():
         # one two weeks ahead; "sntp-ahead" is an unauthenticated estimate two
         # weeks ahead, which the client ignores in favour of the RTC.
         for mode in ("good", "manual", "sntp-ahead", "wrong-name", "wrong-root", "future",
-                     "future-rtc", "redirect", "oversize",
+                     "future-rtc", "redirect", "location", "location-abrupt", "oversize",
                      "abrupt", "short", "expired-grant", "link", "cancel", "rebind",
                      "long", "long-default", "long-grant-expiry", "flush-failure"):
             occurrence(args.test_binary.resolve(), work, mode)
@@ -292,7 +295,7 @@ def main():
         facts = chain_pki(work / "chain")
         chain_unit(args.test_binary.resolve(), facts)
         for mode in ("good", "manual", "long", "wrong-name", "wrong-root", "future", "future-rtc",
-                     "no-intermediate", "not-a-ca", "self-signed", "redirect", "short", "abrupt"):
+                     "no-intermediate", "not-a-ca", "self-signed", "redirect", "location", "location-abrupt", "short", "abrupt"):
             occurrence(args.test_binary.resolve(), work / "chain", mode, roots=True)
         for stated in ("other-mode", "old-issuer"):
             occurrence(args.test_binary.resolve(), work / "chain", "good", roots=True, stated=stated)

@@ -22,6 +22,30 @@ def check_builder_refusals():
         assert 'builder_heap::refused' in prefix, 'map refusal bypasses builder telemetry: ' + prefix[-160:]
     print(f'BUILDER REFUSAL TELEMETRY OK paths={len(returns)}')
 
+def section(source, begin, end):
+    start = source.index(begin)
+    return source[start:source.index(end, start)]
+
+
+def check_block_request_accounting(work):
+    """Compile the actual request path with device effects stubbed."""
+    block = (ROOT / "src/block.rs").read_text()
+    syscalls = (ROOT / "src/syscalls.rs").read_text()
+    production = "\n".join((
+        section(block, "#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub enum BlockError", "pub enum DriverRefusal"),
+        section(block, "pub fn read_limit(", "/// Once per boot:"),
+        section(block, "/// Completion interrupts", "/// Let an ATA interrupt"),
+        section(block, "pub fn read_transfer_sectors(", "pub fn sector_count_for("),
+        section(block, "fn read_sectors_for_guarded(", "/// Reads consecutive sectors"),
+        section(syscalls, "fn block_error(", "\n}\n") + "\n}\n",
+    ))
+    fixture = (ROOT / "scripts/fixtures/block-request-accounting.rs").read_text()
+    source = work / "block-request-accounting.rs"
+    binary = work / "block-request-accounting"
+    source.write_text(production + fixture)
+    subprocess.run(["rustc", "--edition=2024", "--test", "-Adead_code", source, "-o", binary], check=True)
+    subprocess.run([binary], check=True)
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--work', type=Path)
@@ -33,6 +57,7 @@ def main():
             subprocess.run([sys.executable, __file__, '--work', str(Path(d)/'proof'), '--serial', str(a.serial), '--profile', str(a.profile)], check=True)
         return
     a.work.mkdir(parents=True, exist_ok=False)
+    check_block_request_accounting(a.work)
     consumers=subprocess.run([sys.executable, str(ROOT/'scripts/test-capacity-selftests.py'), '--work', str(a.work/'consumers')], capture_output=True, text=True)
     (a.work/'consumers.log').write_text(consumers.stdout+consumers.stderr)
     if consumers.returncode:

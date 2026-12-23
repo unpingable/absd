@@ -17,8 +17,11 @@ use crate::release::{BOUND, HIDDEN, hidden};
 
 /// The control channel is always channel 0; client slots follow.
 pub const CONTROL: usize = 0;
-/// Subtree no session binding may include: the host key lives there.
-pub const RESERVED: &[u8] = b"/ssh";
+/// Subtrees no session binding may include, in every build: `/ssh` (the
+/// host key, keys and an SSH image's local login) and the account
+/// namespace of an image without SSH (`accounts::DIR`). Neither build may
+/// hand a session the other layout's credentials after an upgrade.
+pub const RESERVED: [&[u8]; 5] = [b"/ssh", crate::accounts::DIR, crate::personal_history::DIR, crate::personal_history::INITIAL, crate::repair::KEY];
 /// A read-write mount point below this is scratch: emptied when bound,
 /// removed when released, and swept whole before the server first serves
 /// (`sweep_scratch`), so nothing a session of an earlier boot left there
@@ -155,6 +158,7 @@ struct Open {
     /// Opened under a read-write mount.
     writable: bool,
     wrote: bool,
+    needs_capture: bool,
 }
 
 struct Channel {
@@ -251,7 +255,8 @@ enum Durability {
 }
 
 fn logger_path(path:&[u8])->bool {
-    within(path,crate::journal::DIR) || [b"/var/log/journal-health".as_slice(),b"/var/log/sshd".as_slice(),b"/var/log/sshd.0".as_slice()].contains(&path)
+    let service = [crate::journal::WORKER_LOG,crate::journal::WORKER_LOG_ROTATED];
+    within(path,crate::journal::DIR) || [b"/var/log/journal-health".as_slice()].contains(&path) || service.contains(&path)
 }
 
 impl Channel {
@@ -299,8 +304,30 @@ impl Channel {
         };
         parent.iter().chain(child).all(|m| {
             access(child, &m.path) <= access(parent, &m.path)
+        }) && child.iter().all(|mount| {
+            mount.permits_replacement(&mount.path)
+                || parent.iter().any(|cover| !cover.permits_replacement(&cover.path)
+                    && within(&mount.path, &cover.path))
+        }) && Self::narrows_replacement(parent, child)
+    }
+    /// A replacement grant is separate from ordinary write access. A
+    /// child may inherit the same exact name or narrow an ordinary parent
+    /// grant that could already rename that entry.
+    fn narrows_replacement(parent: &[Mount], child: &[Mount]) -> bool {
+        child.iter().filter(|mount| mount.permits_replacement(&mount.path)).all(|mount| {
+            let path = &mount.path;
+            !proto::mount_ancestor(parent, path)
+                && Self::covering(parent, path).is_some_and(|cover| {
+                    cover.permits_replacement(path) || (cover.writable && cover.path != *path)
+                })
         })
     }
+
+    fn read_only_mounts(mounts: &[Mount]) -> Vec<Mount> {
+        mounts.iter().filter(|mount| !mount.permits_replacement(&mount.path))
+            .map(|mount| Mount::new(&mount.path, false)).collect()
+    }
+
     /// `path` is a strict ancestor of a mount point: a directory the
     /// client may look at but sees only the way down to its mounts in.
     fn ancestor(&self, path: &[u8]) -> bool {
@@ -379,6 +406,7 @@ fn reply(result: Result<i64, i64>) -> proto::UnstampedFrame {
 }
 
 pub struct Server<D: Device> {
+    sessions: generation::Sessions,
     pub fs: Fs<D>,
     pub config: crate::config::Store,
     channels: Vec<Channel>,
@@ -469,6 +497,7 @@ impl<D: Device> Server<D> {
         }
         Self {
             fs,
+            sessions: generation::Sessions::default(),
             config: crate::config::Store::default(),
             channels,
             resets: Vec::new(),
@@ -637,7 +666,11 @@ impl<D: Device> Server<D> {
     pub fn lease_mounts(&self,channel:usize,source:Option<Reservation>,policy:&Policy)->Result<Vec<Mount>,i64> {
         if !self.lease_mode{return Err(status::UNSUPPORTED);}
         if let Policy::Root(asked)=policy {
-            if channel!=CONTROL || source.is_some() || !Self::valid_session_mounts(asked){return Err(status::DENIED);}
+            if channel != CONTROL || source.is_some() || !Self::valid_session_mounts(asked)
+                || asked.iter().any(|mount| mount.permits_replacement(&mount.path))
+            {
+                return Err(status::DENIED);
+            }
             let mut mounts=asked.clone();
             if !self.maintenance{mounts.retain(|m|m.path!=crate::maintenance::DIR);}
             return Ok(mounts);
@@ -649,10 +682,12 @@ impl<D: Device> Server<D> {
     fn narrow_lease_mounts(parent:&[Mount],policy:&Policy)->Result<Vec<Mount>,i64> {
         match policy {
             Policy::Same=>Ok(parent.to_vec()),
-            Policy::ReadOnly=>Ok(parent.iter().map(|m|Mount::new(&m.path,false)).collect()),
+            Policy::ReadOnly=>Ok(Channel::read_only_mounts(parent)),
             Policy::Mounts(asked)=>{
                 if !Self::valid_session_mounts(asked){return Err(status::INVALID);}
-                if !Channel::narrows(parent,asked){return Err(status::DENIED);}
+                if !Channel::narrows(parent,asked) {
+                    return Err(status::DENIED);
+                }
                 Ok(asked.clone())
             },
             Policy::Root(_)=>Err(status::DENIED),
@@ -683,6 +718,9 @@ impl<D: Device> Server<D> {
             if source_ref!=source || constructor!=target.words()[0] || parent_target.words()[3..]!=target.words()[3..]
                 || !Channel::narrows(&self.channels[parent].mounts,&mounts) {return Err(status::DENIED);}
         } else {
+            if mounts.iter().any(|mount| mount.permits_replacement(&mount.path)) {
+                return Err(status::DENIED);
+            }
             let scratch=Self::scratch_paths(&mounts);
             if self.channels.iter().any(|other|matches!(other.role,Role::Lease{root:true,..})
                 && Self::scratch_paths(&other.mounts).iter().any(|old|scratch.iter().any(|new|within(old,new)||within(new,old)))) {
@@ -1056,6 +1094,7 @@ impl<D: Device> Server<D> {
             self.channels[channel].draining = false;
             // Released: its holder is gone and never reads a held reply.
             self.drop_held(channel);
+            self.drained(channel);
             self.settled = self.settled.saturating_add(1);
             return true;
         }
@@ -1099,7 +1138,7 @@ impl<D: Device> Server<D> {
             Routed::Held => return None,
         }
         let durability = self.durability(channel, body);
-        let deferred = body.first() != Some(&op::CONFIG);
+        let deferred = !matches!(body.first(), Some(&op::CONFIG | &op::PASSWD | &op::VERSIONS | &op::RECOVERY_LOGIN));
         self.fs.take_shortfall();
         if deferred {
             self.defer = true;
@@ -1305,6 +1344,7 @@ impl<D: Device> Server<D> {
     /// Held replies whose cycle has completed, ready to send, and lease
     /// reserve answers the registry released.
     pub fn take_released(&mut self) -> Vec<Released> {
+        self.advance_releases();
         let completed = self.fs.cycles_completed();
         let sequence = self.fs.sequence();
         let mut released = core::mem::take(&mut self.external);
@@ -1368,12 +1408,10 @@ impl<D: Device> Server<D> {
         let opens = core::mem::take(&mut self.channels[channel].opens);
         let mut wrote = false;
         for open in opens.values() {
-            let _ = self.fs.close(open.fs);
+            if self.fs.close(open.fs).is_err() { self.failed_close(channel); }
             wrote |= open.wrote;
         }
-        if wrote {
-            let _ = self.sync();
-        }
+        if wrote && self.sync().is_err() { self.failed_close(channel); }
         opens.len()
     }
 
@@ -1421,6 +1459,29 @@ impl<D: Device> Server<D> {
         };
         if self.lease_mode && matches!(code,op::BIND|op::RELEASE|op::DERIVE|op::UNDERIVE|op::HELPER|op::ATTACH|op::DETACH){return reply(Err(status::UNSUPPORTED));}
         match code {
+            op::RECOVERY_LOGIN => {
+                if channel != CONTROL || self.channels[channel].mount_for(crate::write_guard::LOCAL_PATH).is_none() {
+                    return reply(Err(status::DENIED));
+                }
+                reply(crate::repair::enroll(&mut self.fs,reader.rest()).map(|()|0).map_err(errno))
+            }
+            op::PASSWD => {
+                if channel != CONTROL || self.channels[channel].mount_for(crate::write_guard::LOCAL_PATH).is_none() {
+                    return reply(Err(status::DENIED));
+                }
+                let result = crate::write_guard::replace_local(&mut self.fs, reader.rest());
+                match result {
+                    // The comparison and these filesystem refusals stop before
+                    // the replacing rename can publish. A poisoned mount can
+                    // never attest that the refusal was clean.
+                    Err(error @ (Error::Denied | Error::ReadOnlyFs | Error::NoSpace | Error::Exists))
+                        if self.fs.stat(crate::write_guard::LOCAL_PATH).is_ok() =>
+                    {
+                        Frame::reply(errno(error)).bytes(proto::PASSWD_REFUSED).finish_unstamped()
+                    }
+                    other => reply(other.map(|()| 0).map_err(errno)),
+                }
+            }
             op::CONFIG if channel!=CONTROL => reply(Err(status::DENIED)),
             op::CONFIG => {
                 let blocked=self.config_open_generations();
@@ -1514,6 +1575,50 @@ impl<D: Device> Server<D> {
             op::FSTAT | op::STAT => self.stat(channel, code, &mut reader),
             op::READ_DIR => self.read_dir(channel, &mut reader),
             op::CANONICAL => self.canonical(channel, &mut reader),
+            op::VERSIONS => {
+                use crate::personal_history::{HOME, Outcome, STAGED, request};
+                let caller = &self.channels[channel];
+                if !matches!(caller.role, Role::Lease { .. } | Role::Session { .. } | Role::Spare { .. })
+                    || !caller.mount_for(HOME).is_some_and(|m| m.writable && m.path == HOME)
+                    || caller.mounts.iter().any(|m| m.path != HOME && within(&m.path, HOME))
+                    || route::covering(&caller.routes, HOME).is_some()
+                    || route::below(&caller.routes, HOME)
+                {
+                    return reply(Err(status::DENIED));
+                }
+                match request(&mut self.fs, reader.rest()) {
+                    Err(e) => reply(Err(errno(e))),
+                    Ok(Outcome::Reply(data)) => Frame::reply(0).bytes(&data).finish_unstamped(),
+                    Ok(Outcome::Publish(prepared, data)) => {
+                        match self.effect(channel, |fs| prepared.publish(fs)) {
+                            Err(e) => reply(Err(e)),
+                            Ok(()) => Frame::reply(0).bytes(&data).finish_unstamped(),
+                        }
+                    }
+                    Ok(Outcome::Repair(path)) => {
+                        match self.effect(channel, |fs| fs.rename(STAGED, &path, false)) {
+                            Err(e) => reply(Err(e)),
+                            Ok(()) => Frame::reply(0).bytes(b"Repaired saved contents. Current file unchanged.\n").finish_unstamped(),
+                        }
+                    }
+                    Ok(Outcome::Restore(path)) => {
+                        match self.effect(channel, |fs| fs.rename(STAGED, &path, false)) {
+                            Err(e) => reply(Err(e)),
+                            Ok(()) => Frame::reply(0).bytes(b"Restored. Earlier versions remain available.\n").finish_unstamped(),
+                        }
+                    }
+                }
+            }
+            op::FILE_USERS => match self.file_users(channel, &mut reader) {
+                Ok(rows) => {
+                    let mut result = Frame::reply(0);
+                    for (pid, count) in rows {
+                        result = result.u64(pid).u64(count);
+                    }
+                    result.finish_unstamped()
+                }
+                Err(code) => reply(Err(code)),
+            },
             op::EFFECTS if !reader.0.is_empty() => reply(Err(status::INVALID)),
             op::EFFECTS => match &self.effects {
                 Some(ledger) => Frame::reply(0).bytes(&ledger.listing(self.fs.sequence())).finish_unstamped(),
@@ -1539,6 +1644,23 @@ impl<D: Device> Server<D> {
             .copied()
             .ok_or(status::BAD_HANDLE)?;
         Ok((handle, open))
+    }
+
+    // Commit the preimage before effect_on samples its cycle ticket.
+    // No request can interleave name resolution and the following effect.
+    fn remember(&mut self, path: &[u8]) -> Result<(), i64> {
+        let result = crate::personal_history::capture(&mut self.fs, path);
+        self.observe_effects();
+        result.map_err(errno)
+    }
+
+    fn remember_open(&mut self, open: Open) -> Result<(), i64> {
+        if open.needs_capture
+            && let Some(path) = self.fs.linked_path(open.fs).map_err(errno)?
+        {
+            self.remember(&path)?;
+        }
+        Ok(())
     }
 
     fn simple(
@@ -1574,8 +1696,12 @@ impl<D: Device> Server<D> {
                 if !open.writable {
                     return Err(status::DENIED);
                 }
+                if !data.is_empty() {
+                    self.remember_open(open)?;
+                }
                 let written = self.effect_on(channel, Some(open.fs), |fs| fs.write_at(open.fs, offset, data))?;
                 self.wrote(channel, handle, now);
+                if written != 0 { self.captured(channel, handle); }
                 Ok(written as i64)
             }
             op::SET_LEN => {
@@ -1584,8 +1710,11 @@ impl<D: Device> Server<D> {
                 if !open.writable {
                     return Err(status::DENIED);
                 }
+                let changed = self.fs.fstat(open.fs).map_err(errno)?.size != length;
+                if changed { self.remember_open(open)?; }
                 self.effect_on(channel, Some(open.fs), |fs| fs.set_len(open.fs, length))?;
                 self.wrote(channel, handle, now);
+                if changed { self.captured(channel, handle); }
                 Ok(0)
             }
             op::SYNC => {
@@ -1623,6 +1752,7 @@ impl<D: Device> Server<D> {
                     target.writable_namespace(&path)?;
                 }
                 let path = self.physical(&path);
+                if code == op::UNLINK { self.remember(&path)?; }
                 self.effect(channel, |fs| match code {
                     op::MKDIR => fs.mkdir(&path),
                     op::RMDIR => fs.rmdir(&path),
@@ -1638,9 +1768,24 @@ impl<D: Device> Server<D> {
                 let to = Self::path(reader)?;
                 let target = &self.channels[channel];
                 target.writable_namespace(&from)?;
-                target.writable_namespace(&to)?;
+                let replace_file = target.mount_for(&to).is_some_and(|mount| mount.permits_replacement(&to));
+                if replace_file {
+                    if target.ancestor(&to) || noreplace {
+                        return Err(status::DENIED);
+                    }
+                } else {
+                    target.writable_namespace(&to)?;
+                }
                 let (from, to) = (self.physical(&from), self.physical(&to));
-                self.effect(channel, |fs| fs.rename(&from, &to, noreplace))?;
+                if !noreplace && from != to && self.fs.stat(&from).is_ok_and(|a| a.kind == Kind::File) {
+                    self.remember(&to)?;
+                }
+                self.effect(channel, |fs| {
+                    if replace_file && (fs.stat(&from)?.kind != Kind::File || fs.stat(&to)?.kind != Kind::File) {
+                        return Err(Error::Invalid);
+                    }
+                    fs.rename(&from, &to, noreplace)
+                })?;
                 Ok(0)
             }
             op::LOCK => {
@@ -1656,6 +1801,12 @@ impl<D: Device> Server<D> {
                 Ok(0)
             }
             _ => Err(status::UNSUPPORTED),
+        }
+    }
+
+    fn captured(&mut self, channel: usize, handle: u64) {
+        if let Some(open) = self.channels[channel].opens.get_mut(&handle) {
+            open.needs_capture = false;
         }
     }
 
@@ -1695,6 +1846,7 @@ impl<D: Device> Server<D> {
         // the session's end and the idle bound commit it. Truncating a file
         // that is already empty changes nothing and is not a write.
         let shortened = flags.truncate && self.fs.stat(&physical).is_ok_and(|attr| attr.size > 0);
+        if shortened && !flags.create_new { self.remember(&physical)?; }
         let fs = if flags.create || flags.create_new || flags.truncate {
             self.last_effect = None;
             let fs = self.effect(channel, |fs| fs.open(&physical, flags))?;
@@ -1717,6 +1869,7 @@ impl<D: Device> Server<D> {
                 fs,
                 writable,
                 wrote: false,
+                needs_capture: flags.write && !shortened,
             },
         );
         if shortened {
@@ -1744,6 +1897,40 @@ impl<D: Device> Server<D> {
         }
     }
 
+    // Resolve the caller's name inside its own view in the same dispatch
+    // as the handle sample. A replacement at that path is a different file.
+    fn file_users(&self, channel: usize, reader: &mut Reader) -> Result<BTreeMap<u64, u64>, i64> {
+        let path = Self::path(reader)?;
+        let caller = &self.channels[channel];
+        if !matches!(caller.role, Role::Lease { .. } | Role::Session { .. } | Role::Spare { .. }) {
+            return Err(status::DENIED);
+        }
+        if caller.mount_for(&path).is_none() {
+            return Err(status::NOT_FOUND);
+        }
+        if route::covering(&caller.routes, &path).is_some() {
+            return Err(status::UNSUPPORTED);
+        }
+        let file = self.fs.stat(&self.physical(&path)).map_err(errno)?;
+        if file.kind != Kind::File {
+            return Err(status::INVALID);
+        }
+        let mut counts = BTreeMap::new();
+        for (index, owner) in self.channels.iter().enumerate() {
+            for open in owner.opens.values() {
+                let attr = self.fs.fstat(open.fs).map_err(errno)?;
+                if (attr.fs_id, attr.serial) == (file.fs_id, file.serial) {
+                    let pid = self.lease_authority(index).map_or(0, |a| a.pid);
+                    *counts.entry(pid).or_insert(0) += 1;
+                }
+            }
+        }
+        if counts.len() > (proto::MAX_BODY - 8) / 16 {
+            return Err(status::TOO_MANY);
+        }
+        Ok(counts)
+    }
+
     fn stat(&mut self, channel: usize, code: u8, reader: &mut Reader) -> proto::UnstampedFrame {
         let result = if code == op::FSTAT {
             self.open_of(channel, reader)
@@ -1765,7 +1952,14 @@ impl<D: Device> Server<D> {
     fn read_dir(&mut self, channel: usize, reader: &mut Reader) -> proto::UnstampedFrame {
         let result = Self::path(reader).and_then(|path| {
             let target = &self.channels[channel];
-            let whole = target.mount_for(&path).is_some();
+            let cover = target.mount_for(&path);
+            if cover.is_some_and(|mount| mount.permits_replacement(&path))
+                && !target.mounts.iter().any(|mount| !mount.permits_replacement(&mount.path)
+                    && within(&path, &mount.path))
+            {
+                return Err(status::DENIED);
+            }
+            let whole = cover.is_some();
             if !whole && !target.ancestor(&path) {
                 return Err(status::NOT_FOUND);
             }
@@ -2190,9 +2384,9 @@ impl<D: Device> Server<D> {
             && mounts.iter().enumerate().all(|(index, m)| {
                 normalize(&m.path).as_deref() == Some(&m.path[..])
                     && m.path != b"/"
-                    && !(m.writable && (within(&m.path, crate::log::DIR) || within(crate::log::DIR, &m.path)))
-                    && !within(&m.path, RESERVED)
-                    && !within(RESERVED, &m.path)
+                    && !((m.writable || m.permits_replacement(&m.path))
+                        && (within(&m.path, crate::log::DIR) || within(crate::log::DIR, &m.path)))
+                    && RESERVED.iter().all(|root| !within(&m.path, root) && !within(root, &m.path))
                     && !within(&m.path, recovery::DIR)
                     && !within(recovery::DIR, &m.path)
                     && !within(&m.path, recovery::STAGING)
@@ -2244,7 +2438,10 @@ impl<D: Device> Server<D> {
             spares.push(spare);
         }
         let mut mounts = reader.mounts().ok_or(status::INVALID)?;
-        if !reader.0.is_empty() || !Self::valid_session_mounts(&mounts) {
+        let start = self.bind_start(reader.rest())?;
+        if !Self::valid_session_mounts(&mounts)
+            || mounts.iter().any(|mount| mount.permits_replacement(&mount.path))
+        {
             return Err(status::INVALID);
         }
         // sshd asks for the report directory in every boot; it exists only
@@ -2263,7 +2460,7 @@ impl<D: Device> Server<D> {
                 return Err(status::BUSY);
             }
             for &channel in core::iter::once(&slot).chain(&spares) {
-                if self.channels[channel].role != Role::Unbound {
+                if self.channels[channel].role != Role::Unbound || self.unfinished_release(channel) {
                     return Err(status::BUSY);
                 }
                 let Some(state) = pipes(channel) else {
@@ -2351,6 +2548,7 @@ impl<D: Device> Server<D> {
                 self.settled = self.settled.saturating_add(1);
             }
         }
+        self.register_binding(slot, &spares, start);
         self.events.push(Event::Bound {
             slot,
             spares,
@@ -2377,6 +2575,9 @@ impl<D: Device> Server<D> {
 
     fn release(&mut self, reader: &mut Reader) -> Result<i64, i64> {
         let slot = self.slot_index(reader.u8().ok_or(status::INVALID)?)?;
+        let tag = reader.rest();
+        if self.seal_withdrew(slot,tag){return Ok(0);}
+        self.check_release(slot,tag)?;
         let Role::Session { spares, .. } = self.channels[slot].role.clone() else {
             return Err(status::INVALID);
         };
@@ -2424,6 +2625,7 @@ impl<D: Device> Server<D> {
                 Err(error) => return Err(errno(error)),
             }
         }
+        self.released_binding(slot);
         self.events.push(Event::Released {
             slot,
             closed,
@@ -2455,7 +2657,7 @@ impl<D: Device> Server<D> {
         let parent = &self.channels[channel].mounts;
         let mounts: Vec<Mount> = match how {
             derive::SAME => parent.clone(),
-            derive::READ_ONLY => parent.iter().map(|m| Mount::new(&m.path, false)).collect(),
+            derive::READ_ONLY => Channel::read_only_mounts(parent),
             derive::LIST => {
                 let asked = reader.mounts().ok_or(status::INVALID)?;
                 if !Self::valid_session_mounts(&asked) {
@@ -2463,7 +2665,11 @@ impl<D: Device> Server<D> {
                 }
                 // Compare effective longest-prefix authority, not individual
                 // entries: an outer writable mount cannot erase a carve-out.
-                if !Channel::narrows(parent, &asked) {
+                // Legacy routed paths resolve by subtree prefix. Exact
+                // replacement grants are available only to accounted leases.
+                if asked.iter().any(|mount| mount.permits_replacement(&mount.path))
+                    || !Channel::narrows(parent, &asked)
+                {
                     return Err(status::DENIED);
                 }
                 asked
@@ -2617,3 +2823,5 @@ mod authority_tests {
         assert!(server.parked(CONTROL), "CONTROL keeps the BIND's own held reply");
     }
 }
+
+mod generation;

@@ -92,25 +92,40 @@ impl State {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot(pub [Vec<u8>; COMPONENTS.len()]);
 impl Snapshot {
-    /// The required components, every optional one absent.
+    /// The required components in declaration order, every optional one absent.
     pub fn required(files: [Vec<u8>; REQUIRED]) -> Self {
+        let mut all: [Vec<u8>; COMPONENTS.len()] = core::array::from_fn(|_| Vec::new());
+        let mut files = files.into_iter();
+        for (index, component) in COMPONENTS.iter().enumerate() {
+            if !component.optional {
+                all[index] = files.next().expect("one file per required component");
+            }
+        }
+        assert!(files.next().is_none());
+        Self(all)
+    }
+    /// An SSH-enabled snapshot in the established four-entry form, with the
+    /// optional application-network component absent.
+    pub fn ssh(files: [Vec<u8>; 4]) -> Self {
         let mut all: [Vec<u8>; COMPONENTS.len()] = core::array::from_fn(|_| Vec::new());
         for (slot, file) in all.iter_mut().zip(files) {
             *slot = file;
         }
         Self(all)
     }
-    /// Optional entries a canonical encoding carries: up to the last
-    /// nonempty optional component, none when all are absent.
+    /// Entries a canonical encoding carries: through the last required
+    /// component or the last nonempty optional component, whichever is later.
     fn optional_entries(&self) -> usize {
-        self.0[REQUIRED..].iter().rposition(|file| !file.is_empty()).map_or(0, |last| last + 1)
+        let required = COMPONENTS.iter().rposition(|component| !component.optional).map_or(0, |last| last + 1 - REQUIRED);
+        let optional = self.0[REQUIRED..].iter().rposition(|file| !file.is_empty()).map_or(0, |last| last + 1);
+        required.max(optional)
     }
-    /// A snapshot is the last field of every message that carries one. The
-    /// required components come first, each with a length. Optional entries
-    /// follow only while one of them is nonempty, so a snapshot with every
-    /// optional component absent is byte-for-byte the four-entry form, and a
-    /// four-entry snapshot decodes with them absent. A final empty optional
-    /// entry is refused: each snapshot has one encoding.
+    /// A snapshot is the last field of every message that carries one. Every
+    /// entry has a length. The established four entries always appear; a
+    /// trailing optional entry follows only while it is nonempty. Thus a
+    /// snapshot with SSH and net-access absent is byte-for-byte the four-entry
+    /// form, with empty SSH entries. A final empty optional entry is refused:
+    /// each snapshot has one encoding.
     pub fn decode(r: &mut Reader) -> Result<Self, Error> {
         let mut files: [Vec<u8>; COMPONENTS.len()] = core::array::from_fn(|_| Vec::new());
         let entry = |r: &mut Reader| -> Result<Vec<u8>, Error> {

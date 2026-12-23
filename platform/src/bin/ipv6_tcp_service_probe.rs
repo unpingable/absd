@@ -1,8 +1,11 @@
 #![feature(restricted_std)]
 //! The NIC owner delegates explicit same-peer IPv6 UDP and TCP grants to DNS.
 //! This diagnostic uses existing pipes/spawn/NIC calls, without an ABI change.
+use absd_netstack::adapter::NativeStack as Stack;
+use absd_net::ipv6::Service as _;
+use absd_net::ipv6::stream::Service as _;
 use absd_net::{
-    Config, NicLink, Stack,
+    Config, NicLink,
     ipv6::{
         self as v6,
         channel::KernelPipe,
@@ -55,7 +58,7 @@ fn pipe() -> Result<(Handle, Handle), String> {
 fn run() -> Result<(), String> {
     absd_runtime::link_anchor();
     let link = NicLink::from_startup().map_err(|e| format!("NIC {e:?}"))?;
-    let mut stack = Stack::open(link, Config::qemu_user()).map_err(|e| format!("stack {e:?}"))?;
+    let mut stack = Stack::open_net(link, Config::qemu_user()).map_err(|e| format!("stack {e:?}"))?;
     // fd00:ab5d::15/64 and fd00:ab5d::2 are fixture-owned static addresses.
     let mut local = [0; 16];
     local[..4].copy_from_slice(&[0xfd, 0, 0xab, 0x5d]);
@@ -69,6 +72,21 @@ fn run() -> Result<(), String> {
             scope: 1,
         })
         .map_err(|e| format!("IPv6 config {e:?}"))?;
+    // Do not hand the child a tentative or duplicate source address.
+    use absd_netstack::engine::{AddressState, DAD_MS};
+    let start = absd_runtime::boot_millis();
+    loop {
+        stack.poll();
+        match stack.engine().ipv6_state() {
+            Some(AddressState::Preferred) => break,
+            Some(AddressState::Tentative)
+                if absd_runtime::boot_millis().saturating_sub(start) < DAD_MS + 1000 =>
+            {
+                stack.wait(1);
+            }
+            state => return Err(format!("IPv6 address unavailable {state:?}")),
+        }
+    }
     let peer = v6::Address {
         ip: peer_ip,
         port: 42020,
@@ -212,7 +230,10 @@ fn run_child(
                     stack.wait(1);
                 }
                 stack.ipv6_stream_fence();
-                if stack.socket_count() != 0 {
+                if stack.ipv6_stream_count() != 0
+                    || stack.ipv6_endpoint_count() != 0
+                    || stack.engine().tcp6().is_none_or(|tcp| tcp.live_count() != 0)
+                {
                     return Err("paired socket residue".into());
                 }
                 println!("IPV6 TCP LOCAL RETIRE sockets=0 closing-bounded=1");

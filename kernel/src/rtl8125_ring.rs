@@ -37,7 +37,7 @@ pub const FCS: usize = 4;
 /// ISR bits that mean the receive ring can no longer be trusted to be in
 /// step with the chip (review F2; runs x1-x5 of the corrective log).
 /// What ends the NIC for the boot, whatever the ring holds. Descriptor-unavailable
-/// alone does not: on larry-vfio the chip raised it with free slots and every frame
+/// alone does not: on VFIO the chip raised it with free slots and every frame
 /// intact. It does when no slot is left: see [`Nic::take`].
 pub const ISR_RX_TROUBLE: u32 = ISR_RX_FIFO_OFLOW | ISR_SYSTEM_ERR;
 /// Polls in a row that may see descriptor-unavailable with no frame to show for
@@ -73,6 +73,7 @@ pub trait Port {
     /// TXSTART.
     fn doorbell(&mut self);
     fn isr(&mut self) -> u32;
+    fn open_filter(&mut self) -> Result<(), rtl8125::Error>;
     /// Writes `bits` to ISR (write one to clear).
     fn ack_isr(&mut self, bits: u32);
     /// Carrier from the PHY's BMSR (`rtl8125::cable_link`).
@@ -141,6 +142,8 @@ pub enum Fault {
     DeviceGone,
     /// A PHY read failed in another way (timeout).
     PhyRead(rtl8125::Error),
+    /// Unable to open the receive filter at first frame I/O.
+    RxFilter(rtl8125::Error),
     /// Receive trouble (ISR bits kept): descriptor unavailable, FIFO
     /// overflow or system error. RX is dead for the boot, visibly.
     RxTrouble(u32),
@@ -289,6 +292,8 @@ pub struct Nic {
     rx_next: usize,
     tx: TxSlots,
     fault: Option<Fault>,
+    before_open: Option<u32>,
+    rx_stop: Option<&'static str>,
     /// Polls in a row with descriptor-unavailable and no frame.
     rx_stall: u32,
     /// Slots handed back since the last ISR read.
@@ -318,6 +323,8 @@ impl Nic {
             refills_since_isr: 0,
             tx: TxSlots::new(),
             fault: None,
+            before_open: None,
+            rx_stop: None,
             collisions: 0,
         }
     }
@@ -369,6 +376,61 @@ impl Nic {
         Ok(isr)
     }
 
+    /// Once per live ring. Observe pending status without acknowledging it.
+    /// An open failure is terminal and cannot be retried on this ring.
+    fn begin_frame_io(&mut self, port: &mut impl Port) -> Result<(), Fault> {
+        if let Some(fault) = self.fault {
+            return Err(fault);
+        }
+        if self.before_open.is_none() {
+            let pending = self.isr(port)?;
+            self.before_open = Some(pending);
+            if pending & ISR_RX_TROUBLE != 0 {
+                return Err(self.trouble(pending, "fatal ISR before filter"));
+            }
+            if let Err(error) = port.open_filter() {
+                let fault = match error {
+                    rtl8125::Error::DeviceGone => Fault::DeviceGone,
+                    other => Fault::RxFilter(other),
+                };
+                self.disable(fault);
+                return Err(fault);
+            }
+        }
+        Ok(())
+    }
+
+    /// Private NIC observation v1 extension. Pure read of the first stop,
+    /// independent of the log and of subsequent containment notifications.
+    pub fn describe_stop(&self, record: &mut [u8; 256]) {
+        let Some(fault) = self.fault else { return };
+        struct Text<'a>(&'a mut [u8], usize);
+        impl core::fmt::Write for Text<'_> {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                let end = self.1 + s.len();
+                self.0
+                    .get_mut(self.1..end)
+                    .ok_or(core::fmt::Error)?
+                    .copy_from_slice(s.as_bytes());
+                self.1 = end;
+                Ok(())
+            }
+        }
+        use core::fmt::Write;
+        let mut buf = [0; 100];
+        let mut text = Text(&mut buf, 0);
+        if write!(text, "{fault:?} {}", self.rx_stop.unwrap_or("")).is_err() {
+            return;
+        }
+        if let Some(isr) = self.before_open
+            && write!(text, " pre-open ISR={isr:#x}").is_err()
+        {
+            return;
+        }
+        record[156..].copy_from_slice(&buf);
+        record[152..156].copy_from_slice(b"WHY1");
+    }
+
     /// Receive trouble: a FIFO overflow or a stall past [`RX_STALL_LIMIT`] is
     /// counted as missed, since nothing shows otherwise (it gives no count), and
     /// the NIC is disabled. Nothing in either ring is touched: the frames
@@ -377,7 +439,10 @@ impl Nic {
     /// could still land on a re-offered descriptor and pass as a current
     /// frame (re-review 1). The device stops the chip, fences bus mastering
     /// and keeps the memory quarantined.
-    fn trouble(&mut self, isr: u32) -> Fault {
+    fn trouble(&mut self, isr: u32, reason: &'static str) -> Fault {
+        if self.fault.is_none() {
+            self.rx_stop = Some(reason);
+        }
         if isr & (ISR_RX_DESC_UNAVAIL | ISR_RX_FIFO_OFLOW) != 0 {
             self.info.rx_missed += 1;
         }
@@ -394,9 +459,7 @@ impl Nic {
         port: &mut impl Port,
         deliver: impl FnOnce(&[u8]) -> bool,
     ) -> Result<Take, Fault> {
-        if let Some(fault) = self.fault {
-            return Err(fault);
-        }
+        self.begin_frame_io(port)?;
         for _ in 0..RX_SLOTS {
             let slot = self.rx_next;
             let cmdsts = port.rx_cmdsts(slot);
@@ -406,13 +469,13 @@ impl Nic {
             port.fence();
             let isr = self.isr(port)?;
             if isr & ISR_RX_TROUBLE != 0 {
-                return Err(self.trouble(isr));
+                return Err(self.trouble(isr, "fatal ISR"));
             }
             let refills = core::mem::take(&mut self.refills_since_isr);
             let unavailable = isr & ISR_RX_DESC_UNAVAIL != 0;
             if unavailable {
                 // The bit alone does not say the ring ran out: the chip raises it
-                // with slots free. No slot left does, and past that point larry
+                // with slots free. No slot left does, and past that point test host
                 // showed frames out of order, so that stays terminal. A slot handed
                 // back since the last ISR read may have come after the chip ran out,
                 // so it does not count as free.
@@ -425,13 +488,13 @@ impl Nic {
                 let after = self.isr(port)?;
                 port.fence();
                 if after & ISR_RX_TROUBLE != 0 {
-                    return Err(self.trouble(after));
+                    return Err(self.trouble(after, "fatal ISR after ack"));
                 }
                 let free = (0..RX_SLOTS)
                     .filter(|&at| port.rx_cmdsts(at) & rtl8125::OWN != 0)
                     .count() as u32;
                 if free <= refills && !cfg!(absd_mutant_rtl8125_exhaustion_ignored) {
-                    return Err(self.trouble(isr));
+                    return Err(self.trouble(isr, "no proven free RX slot"));
                 }
             } else {
                 self.rx_stall = 0;
@@ -443,7 +506,7 @@ impl Nic {
                         if self.rx_stall >= RX_STALL_LIMIT
                             && !cfg!(absd_mutant_rtl8125_stall_unbounded)
                         {
-                            return Err(self.trouble(isr));
+                            return Err(self.trouble(isr, "RX descriptor stall"));
                         }
                     }
                     return Ok(Take::Empty);
@@ -496,6 +559,9 @@ impl Nic {
         let Ok(carrier) = self.carrier(port) else {
             return Send::Disabled;
         };
+        if carrier && self.begin_frame_io(port).is_err() {
+            return Send::Disabled;
+        }
         let mut counters = TxCounters {
             frames: self.info.tx_frames,
             errors: self.info.tx_errors,
@@ -556,12 +622,9 @@ impl Nic {
         }
     }
 
-    /// `nic_info`: a late done bit of a held descriptor is counted first;
-    /// link is reported only from a successful BMSR read.
-    pub fn info(&mut self, port: &mut impl Port) -> NicInfo {
-        let mut out = self.info;
-        out.flags = 0;
-        if self.fault.is_none() {
+    /// Check ownership without waiting for a PHY transaction at exit.
+    pub fn reap_held(&mut self, port: &mut impl Port) {
+        if self.fault.is_none() && self.tx.held().is_some() {
             let mut counters = TxCounters {
                 frames: self.info.tx_frames,
                 errors: self.info.tx_errors,
@@ -584,6 +647,16 @@ impl Nic {
             if let Some(fault) = fault {
                 self.disable(fault);
             }
+        }
+    }
+
+    /// `nic_info`: a late done bit of a held descriptor is counted first;
+    /// link is reported only from a successful BMSR read.
+    pub fn info(&mut self, port: &mut impl Port) -> NicInfo {
+        let mut out = self.info;
+        out.flags = 0;
+        if self.fault.is_none() {
+            self.reap_held(port);
             if let Ok(true) = self.carrier(port) {
                 out.flags |= crate::nic::NIC_FLAG_LINK_UP;
             }
@@ -694,7 +767,7 @@ impl<P: Port> TxPort for Tx<'_, P> {
 #[cfg(test)]
 pub(crate) mod model {
     //! A model of the chip's ring behaviour, including the defects the
-    //! review and the corrective experiments observed on larry.
+    //! review and the corrective experiments observed on a test host.
     extern crate std;
     use super::*;
     pub use crate::rtl8125::OWN;
@@ -743,6 +816,8 @@ pub(crate) mod model {
         pub clock_stops_after: Option<u32>,
         /// The link drops once this many delays have run.
         pub link_down_after_delays: Option<u32>,
+        pub opens: u32,
+        pub refuse_open: bool,
         pub isr_reads: u32,
         pub arrive_before_ack: bool,
         pub isr_before_ack: u32,
@@ -772,6 +847,8 @@ pub(crate) mod model {
                 delays: 0,
                 clock_stops_after: None,
                 link_down_after_delays: None,
+                opens: 0,
+                refuse_open: false,
                 isr_reads: 0,
                 arrive_before_ack: false,
                 isr_before_ack: 0,
@@ -791,7 +868,7 @@ pub(crate) mod model {
             f
         }
 
-        /// The chip receives one frame from the wire, as larry's 8125B was
+        /// The chip receives one frame from the wire, as the observed 8125B was
         /// seen to: into the descriptor at its head if offered, writing the
         /// frame to that descriptor's address, then writing the descriptor
         /// back with the address quadword cleared. With no offered
@@ -906,6 +983,14 @@ pub(crate) mod model {
         fn doorbell(&mut self) {
             self.doorbells += 1;
             self.transmit();
+        }
+        fn open_filter(&mut self) -> Result<(), rtl8125::Error> {
+            self.opens += 1;
+            if self.refuse_open {
+                Err(rtl8125::Error::RxFilterMismatch)
+            } else {
+                Ok(())
+            }
         }
         fn isr(&mut self) -> u32 {
             self.isr_reads += 1;
@@ -1052,6 +1137,69 @@ mod tests {
         );
     }
 
+    #[test]
+    fn filter_opens_only_once_on_frame_io_and_never_after_failure() {
+        let (mut nic, mut chip) = armed();
+        nic.info(&mut chip);
+        assert_eq!(nic.send(&mut chip, 0, |_| true), Send::Length);
+        chip.link = false;
+        assert_eq!(nic.send(&mut chip, 60, |_| true), Send::NoCarrier);
+        assert_eq!(chip.opens, 0);
+        chip.link = true;
+        assert_eq!(nic.send(&mut chip, 60, |_| true), Send::Sent);
+        assert_eq!(chip.opens, 1);
+        assert_eq!(nic.take(&mut chip, |_| true), Ok(Take::Empty));
+        assert_eq!(chip.opens, 1);
+
+        let (mut nic, mut chip) = armed();
+        chip.refuse_open = true;
+        let fault = Fault::RxFilter(rtl8125::Error::RxFilterMismatch);
+        assert_eq!(nic.take(&mut chip, |_| panic!()), Err(fault));
+        chip.refuse_open = false;
+        assert_eq!(nic.send(&mut chip, 60, |_| panic!()), Send::Disabled);
+        assert_eq!(nic.take(&mut chip, |_| panic!()), Err(fault));
+        assert_eq!((chip.opens, chip.doorbells), (1, 0));
+    }
+
+    /// Same accepted traffic, only the first consumer service point moves.
+    /// The model raises overflow on the first arrival without an offered slot.
+    #[test]
+    fn first_drain_boundary() {
+        let count = RX_SLOTS as u32 + 1;
+        for first in [0, 1, count - 1, count] {
+            let (mut nic, mut chip) = armed();
+            // Hold admission constant across schedules, as on AI.
+            nic.begin_frame_io(&mut chip).unwrap();
+            let mut got = Vec::new();
+            for n in 0..count {
+                if n == first {
+                    got.extend(drain(&mut nic, &mut chip));
+                }
+                chip.wire.push_back(Chip::frame(n, 100));
+                chip.arrive_all();
+            }
+            if first == 0 || first == count {
+                let mut copied = false;
+                let result = nic.take(&mut chip, |_| {
+                    copied = true;
+                    true
+                });
+                assert_eq!(
+                    result,
+                    Err(Fault::RxTrouble(
+                        1 | ISR_RX_FIFO_OFLOW | ISR_RX_DESC_UNAVAIL
+                    ))
+                );
+                assert!(!copied);
+                assert_eq!((nic.info.rx_frames, nic.info.rx_missed), (0, 1));
+            } else {
+                got.extend(drain(&mut nic, &mut chip));
+                assert!(got.iter().map(|f| seq(f)).eq(0..count));
+                assert_eq!((nic.info.rx_missed, nic.fault()), (0, None));
+            }
+        }
+    }
+
     /// F2 / re-review 1: an overrun raises descriptor-unavailable and FIFO
     /// overflow. Nothing in the ring is delivered, the episode is counted,
     /// the NIC is disabled visibly, and no descriptor is touched afterwards.
@@ -1069,6 +1217,15 @@ mod tests {
         let isr = 1 | ISR_RX_DESC_UNAVAIL | ISR_RX_FIFO_OFLOW;
         assert_eq!(nic.take(&mut chip, |_| true), Err(Fault::RxTrouble(isr)));
         assert_eq!(nic.fault(), Some(Fault::RxTrouble(isr)));
+        let mut record = [0; 256];
+        nic.disable(Fault::ContainmentLost);
+        nic.describe_stop(&mut record);
+        assert_eq!(&record[152..156], b"WHY1");
+        assert!(
+            core::str::from_utf8(&record[156..])
+                .unwrap()
+                .contains("fatal ISR before filter")
+        );
         assert_eq!((nic.info.rx_frames, nic.info.rx_missed), (0, 1));
         assert_eq!(chip.rx.map(|d| (d.cmdsts, d.address)), rx_before);
         assert_eq!(chip.tx.map(|d| (d.cmdsts, d.address)), tx_before);
@@ -1080,7 +1237,7 @@ mod tests {
         assert_eq!(chip.rx.map(|d| (d.cmdsts, d.address)), rx_before);
     }
 
-    /// Descriptor-unavailable alone is not loss: on larry-vfio the chip raised it
+    /// Descriptor-unavailable alone is not loss: on VFIO the chip raised it
     /// with free slots left and every frame intact (lane rtl8125-rx-diag). The
     /// frames waiting are delivered, in order, and the NIC stays up.
     #[test]
@@ -1132,6 +1289,25 @@ mod tests {
             }
         }
         assert_eq!(polls, RX_STALL_LIMIT);
+        nic.disable(Fault::ContainmentLost);
+        let mut record = crate::observation::nic_record(
+            3,
+            true,
+            Some((0x219, [2, 0, 0, 0x12, 0x34, 0x56])),
+            Some(nic.info(&mut chip)),
+            900,
+            901,
+        );
+        nic.describe_stop(&mut record);
+        let golden = include_str!("../tests/fixtures/observation-nic-stall-v1.hex").trim();
+        assert_eq!(golden.len(), record.len() * 2);
+        for (i, byte) in record.iter().enumerate() {
+            assert_eq!(
+                *byte,
+                u8::from_str_radix(&golden[i * 2..i * 2 + 2], 16).unwrap(),
+                "byte {i}"
+            );
+        }
         assert_eq!(nic.fault(), Some(Fault::RxTrouble(ISR_RX_DESC_UNAVAIL)));
         assert_eq!(nic.info.rx_missed, 1);
     }
@@ -1151,7 +1327,7 @@ mod tests {
         assert_eq!(nic.fault(), None);
     }
 
-    /// Larry, overloaded past the ring with only this bit set: frames came back
+    /// test host, overloaded past the ring with only this bit set: frames came back
     /// out of order. So the bit does not mark real exhaustion; the ring does. With
     /// no slot left for the chip it stops, as for any overflow, and what is waiting
     /// is not delivered.
@@ -1173,6 +1349,15 @@ mod tests {
         );
         assert_eq!(delivered, 0);
         assert_eq!(nic.info.rx_missed, 1);
+        let mut record = [0; 256];
+        nic.disable(Fault::ContainmentLost);
+        nic.describe_stop(&mut record);
+        assert_eq!(&record[152..156], b"WHY1");
+        assert!(
+            core::str::from_utf8(&record[156..])
+                .unwrap()
+                .contains("no proven free RX slot")
+        );
     }
 
     /// The chip can run out just as the driver refills: one slot then looks free
@@ -1485,6 +1670,21 @@ mod tests {
     }
 
     #[test]
+    fn exit_polls_held_tx_without_posting_or_waiting_for_carrier() {
+        let (mut nic, mut chip) = armed();
+        chip.tx_stuck = true;
+        chip.link_down_after_delays = Some(chip.delays + 1);
+        assert_eq!(nic.send(&mut chip, 60, |_| true), Send::NoCarrier);
+        let before = (chip.delays, chip.doorbells);
+        nic.reap_held(&mut chip);
+        assert_eq!(nic.held(), Some(0));
+        chip.tx[0].cmdsts = 0;
+        nic.reap_held(&mut chip);
+        assert_eq!(nic.held(), None);
+        assert_eq!((chip.delays, chip.doorbells), before);
+    }
+
+    #[test]
     fn without_carrier_a_send_is_a_link_outcome_and_holds_the_descriptor() {
         let (mut nic, mut chip) = armed();
         chip.link = false;
@@ -1578,6 +1778,26 @@ mod tests {
         assert_eq!(Custody::Kernel.release(true, true), Custody::Kernel);
         assert!(Custody::Kernel.writable());
         assert_eq!(armed.arm(), None);
+    }
+
+    #[test]
+    fn rtl8125_device_reported_stop_clears_tracking_but_keeps_rings_quarantined() {
+        use crate::stop_authority::{self, Custody as StopCustody, Outcome, Path};
+
+        let cust = StopCustody::Unenforced;
+        let (outcome, reclaim) = stop_authority::authorize(Path::Rtl8125Fault, 0, cust)
+            .unwrap()
+            .finish(true, true, cust);
+        assert_eq!(outcome, Outcome::StoppedDeviceReported);
+        assert!(outcome.device_stopped());
+        assert!(reclaim.is_none());
+        let rings = Custody::Kernel
+            .arm()
+            .unwrap()
+            .release(outcome.device_stopped(), true);
+        assert_eq!(rings, Custody::Quarantined);
+        assert!(!rings.writable());
+        assert_eq!(rings.arm(), None);
     }
 
     /// Re-review 2: only offered descriptors the chip handed back are read.

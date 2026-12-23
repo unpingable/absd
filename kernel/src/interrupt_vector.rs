@@ -1,5 +1,7 @@
 //! x86 interrupt-vector reservations shared by BSP and AP IDTs.
 pub const PIT: u8 = 0x20;
+/// IRQ1, unmasked only by a successful `ps2-keyboard` bring-up.
+pub const PS2_KEYBOARD: u8 = 0x21;
 pub const SERIAL: u8 = 0x24;
 pub const PIC_SPURIOUS_MASTER: u8 = 0x27;
 pub const BLOCK: u8 = 0x2e;
@@ -17,6 +19,7 @@ pub const APIC_SPURIOUS: u8 = 0xff;
 const _: () = {
     let vectors = [
         PIT,
+        PS2_KEYBOARD,
         SERIAL,
         PIC_SPURIOUS_MASTER,
         BLOCK,

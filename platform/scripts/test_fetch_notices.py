@@ -1,7 +1,9 @@
 """https-fetch notice selection on the document fixtures; no build."""
 import importlib.util
 import json
+import os
 from pathlib import Path
+import shutil
 import sys
 import unittest
 
@@ -26,7 +28,7 @@ class FetchNotices(unittest.TestCase):
         r.write('tls/Cargo.toml', (r.root/'tls/Cargo.toml').read_text()
                 + '[[bin]]\nname="https_fetch"\npath="src/bin/https_fetch.rs"\n')
         r.write('tls/src/bin/https_fetch.rs', 'fn main() {}\n')
-        r.write('.gitignore', '.staged-sysroot/\n/https-fetch.elf\n')
+        r.write('.gitignore', '.staged-smoltcp/\n.staged-sysroot/\n/https-fetch.elf\n')
         r.commit('fetch fixture inputs')
         self.binary = r.root/'https-fetch.elf'
         self.binary.write_bytes(PAYLOAD)
@@ -130,6 +132,81 @@ class FetchNotices(unittest.TestCase):
         with self.assertRaisesRegex(pv.Problem, 'fetch patched ring stage'):
             self.select()
 
+    def test_compiler_registry_uses_the_build_cargo_home_with_a_second_copy(self):
+        cargo_home = Path(self.doc.temp.name) / 'build-cargo-home'
+        registry = cargo_home / 'registry/src/registry'
+        registry.mkdir(parents=True)
+        source = registry / 'liba-1.0.0'
+        shutil.copytree(self.repo.registry / source.name, source)
+        self.build['explicit_environment']['CARGO_HOME'] = str(cargo_home)
+        dep = self.deps / 'liba-0123456789abcdef.d'
+        dep.write_text(f'{dep}: {source / "src/lib.rs"}\n')
+        self.bind()
+        binding = self.select()
+        row = next(row for row in binding['target_compiled_crates'] if row['component'] == 'liba')
+        self.assertEqual(row['source'], str(source))
+        self.assertEqual(row['dep_info'], [dep.name])
+
+    def test_fetch_requires_the_verified_getrandom_compiler_overlay(self):
+        r = self.repo
+        version = '0.2.17'
+        package = 'getrandom-' + version
+        cargo_home = Path(self.doc.temp.name) / 'cargo-home'
+        registry = cargo_home / 'registry/src/fixture'
+        registry.mkdir(parents=True)
+        source = registry / package
+        r.crate('getrandom', version, 'MIT')
+        shutil.move(r.registry / package, source)
+        sys_source = source / 'src/lib.rs'
+        sys_source.parent.mkdir()
+        sys_source.write_text('if #[cfg(any(target_os = "haiku", target_os = "redox", '
+                              'target_os = "nto", target_os = "aix"))] {\n')
+        adapter_path = Path(__file__).with_name('rustc-getrandom.py')
+        adapter = adapter_path.read_text().replace(
+            '50dbe3913bc42b354bfedd773b54540d569215cc4615140f549fd6be7266f24d',
+            digest(sys_source.read_bytes()))
+        r.write('scripts/rustc-getrandom.py', adapter)
+        spec = importlib.util.spec_from_file_location('test_getrandom_adapter',
+                                                       r.root / 'scripts/rustc-getrandom.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        selector, selection, bridge = module.adapted(source, version, False)
+        overlay = self.deps / '.absd-getrandom' / module.overlay_name(source, version, selection, bridge)
+        shutil.copytree(source, overlay)
+        (overlay / selector).write_bytes(selection)
+        bridge_path = overlay / selector.with_name('absd_entropy.rs')
+        bridge_path.write_text(bridge)
+        dep = self.deps / 'getrandom-0123456789abcdef.d'
+        dep.write_text(f'{dep}: {overlay / selector} {bridge_path}\n')
+        manifest = r.root / 'tls/Cargo.toml'
+        r.write('tls/Cargo.toml', manifest.read_text().replace('liba="1"', 'liba="1"\ngetrandom="=0.2.17"'))
+        r.write('tls/Cargo.lock', document.lock([
+            ('doc', '0.1.0', ['liba', 'getrandom'], False), ('liba', '1.0.0', ['libinner'], True),
+            ('libinner', '1.0.0', [], True), ('getrandom', version, [], True)]))
+        r.commit('fixture with adapted entropy dependency')
+        self.build.update(source_revision=r.git('rev-parse', 'HEAD').strip(),
+                          source_tree=r.git('rev-parse', 'HEAD^{tree}').strip(),
+                          cargo_lock_sha256=digest((r.root / 'tls/Cargo.lock').read_bytes()))
+        self.build['explicit_environment']['CARGO_HOME'] = str(cargo_home)
+        self.lines[0] = 'platform ' + self.build['source_revision']
+        self.bind()
+        os.environ['CARGO_HOME'] = str(cargo_home)
+        binding = self.select()
+        self.assertIn(package, binding['target_compiled_registry_packages'])
+        row = next(row for row in binding['target_compiled_crates'] if row['component'] == 'getrandom')
+        self.assertEqual(row['dep_info'], [dep.name])
+
+        bridge_path.write_text(bridge + '// tampered\n')
+        with self.assertRaisesRegex(pv.Problem, 'edited ABSD getrandom overlay'):
+            self.select()
+        bridge_path.write_text(bridge)
+        misplaced = self.deps.parent / overlay.parent.name / overlay.name
+        shutil.copytree(overlay, misplaced)
+        dep.write_text(f'{dep}: {misplaced / selector}\n')
+        self.bind()
+        with self.assertRaisesRegex(pv.Problem, 'getrandom overlay source path differs'):
+            self.select()
+
     def test_proc_macro_declaration_names_the_currently_pinned_staged_std(self):
         # 695d88eef moved the staged std and left this pin behind, which
         # refused every real document or fetch notice run.
@@ -178,48 +255,27 @@ class FetchNotices(unittest.TestCase):
         other = [text('liba-extra 1.0.0'), text('liba 1.0.1')]
         self.assertEqual(pv.fetch_missing_texts(other, other, [('liba', '1.0.0')]), ([], sorted(other)))
 
-    def smoltcp_tree(self):
-        """A registry source, the pinned patch and the stage they make."""
-        root = Path(self.doc.temp.name)/'smoltcp-case'
-        upstream = root/'registry/smoltcp-0.14.0'
-        (upstream/'src').mkdir(parents=True)
-        (upstream/'Cargo.toml').write_text('[package]\nname="smoltcp"\nversion="0.14.0"\n')
-        (upstream/'src/lib.rs').write_text('pub fn isn() -> u32 { 0 }\n')
-        (upstream/'.cargo-ok').write_text('')
-        patch = ('--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n'
-                 '-pub fn isn() -> u32 { 0 }\n+pub fn isn() -> u32 { 1 }\n')
-        tree = root/'platform'
-        for name in ('patches', 'scripts', 'tls/tree', '.staged-smoltcp/smoltcp/src'):
-            (tree/name).mkdir(parents=True)
-        (tree/'patches/smoltcp-0.14-absd-isn.patch').write_text(patch)
-        (tree/'scripts/stage-smoltcp.sh').write_text('patch_expected=' + digest(patch.encode()) + '\n')
-        stage = tree/'.staged-smoltcp/smoltcp'
-        (stage/'Cargo.toml').write_text((upstream/'Cargo.toml').read_text())
-        (stage/'src/lib.rs').write_text('pub fn isn() -> u32 { 1 }\n')
-        (tree/'tls/Cargo.toml').write_text('[patch.crates-io]\nsmoltcp = { path = "tree/smoltcp" }\n')
-        (tree/'tls/tree/smoltcp').symlink_to('../../.staged-smoltcp/smoltcp')
-        return tree, stage, [root/'registry']
+    def test_unused_retired_stage_needs_no_registry_or_patch(self):
+        stage = self.repo.root/'.staged-smoltcp/smoltcp/src'
+        stage.mkdir(parents=True)
+        (stage/'lib.rs').write_text('obsolete')
+        self.assertEqual(self.select()['target_compiled_registry_packages'],
+                         ['liba-1.0.0', 'libinner-1.0.0'])
 
-    def test_staged_smoltcp_counts_only_as_the_pinned_source_with_the_pinned_patch(self):
-        tree, stage, registry = self.smoltcp_tree()
-        self.assertEqual(pv.document_smoltcp_stage(tree, registry), stage)
-        self.assertEqual(pv.document_smoltcp_source_markers(tree, stage), [str(stage) + '/', 'tree/smoltcp/'])
-        self.assertIsNone(pv.document_smoltcp_stage(self.repo.root, registry))
-        (stage/'src/extra.rs').write_text('// not in the archive\n')
-        with self.assertRaisesRegex(pv.Problem, 'differs from its pinned registry source'):
-            pv.document_smoltcp_stage(tree, registry)
-        (stage/'src/extra.rs').unlink()
-        (stage/'src/lib.rs').write_text('pub fn isn() -> u32 { 0 }\n')
-        with self.assertRaisesRegex(pv.Problem, 'differs from its pinned registry source'):
-            pv.document_smoltcp_stage(tree, registry)
-        (stage/'src/lib.rs').write_text('pub fn isn() -> u32 { 1 }\n')
-        with self.assertRaisesRegex(pv.Problem, 'not expanded'):
-            pv.document_smoltcp_stage(tree, [])
-        (tree/'scripts/stage-smoltcp.sh').write_text('patch_expected=' + '0' * 64 + '\n')
-        with self.assertRaisesRegex(pv.Problem, 'patch differs from its pin'):
-            pv.document_smoltcp_stage(tree, registry)
-        (tree/'tls/tree/smoltcp').unlink()
-        self.assertEqual(pv.document_smoltcp_source_markers(tree, stage), [str(stage) + '/'])
+    def test_retired_source_in_bound_dep_info_refuses_even_without_stage(self):
+        dep = self.deps/'https_fetch-0123456789abcdef.d'
+        original = dep.read_text()
+        for marker in ('tree/smoltcp', '../tree/smoltcp', '/absd/.staged-smoltcp/smoltcp',
+                       '/cargo/registry/src/index/smoltcp-0.14.0'):
+            with self.subTest(marker=marker):
+                dep.write_text(original + '\napp: ' + marker + '/src/lib.rs\n')
+                self.bind()
+                with self.assertRaisesRegex(pv.Problem, 'retired smoltcp'):
+                    self.select()
+
+    def test_output_path_and_similar_crate_are_not_retired_inputs(self):
+        self.assertEqual(pv.document_dep_sources('tree/smoltcp/output: tree/smoltcp_tools/src/lib.rs'),
+                         'tree/smoltcp_tools/src/lib.rs')
 
     def tree_crate(self, name='net'):
         root = self.repo.root

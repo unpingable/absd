@@ -14,7 +14,7 @@
 //!   applies the policy, keeps per-scope totals, per-principal quotas, a
 //!   system capacity and fences, and asks an [`Engine`] to mint the actual
 //!   exact-peer stream grant. The engine is the only part that touches the
-//!   protocol stack: smoltcp today, the ABSD engine (#156) later.
+//!   protocol stack: the ABSD engine (#156).
 //!
 //! Everything a granted connection does afterwards is an existing stream v1
 //! frame (`stream::Session::request`), carried inside a [`STREAM`] request;
@@ -61,6 +61,8 @@ pub const HELLO: u8 = 5;
 /// [`Refusal::Malformed`], and a requester must take any refusal or
 /// undecodable reply as "no trust stated" and stop.
 pub const TRUST: u8 = 6;
+/// One IPv4 address to begin, empty payload to observe. Never raw packets.
+pub const LOCAL_ECHO: u8 = 7;
 /// Version of the [`Trust`] statement. A different layout takes a new number.
 pub const TRUST_STATEMENT: u8 = 1;
 pub const HEADER: usize = 12;
@@ -320,7 +322,7 @@ pub fn trust_reply(payload: &[u8], stated: Option<Trust>) -> Vec<u8> {
 }
 
 mod policy;
-pub use policy::{Context, Policy, PolicyError, QEMU_USER_RESOLVER, interactive_default, is_interactive_default, never, normalize_name, parse_ipv4, restricted};
+pub use policy::{Context, Policy, PolicyError, QEMU_USER_RESOLVER, interactive_default, interactive_default_dhcp, is_interactive_default, never, normalize_name, parse_ipv4, restricted};
 mod broker;
 pub use broker::{Broker, Engine, GrantObservation, Limits, Outcome, Principal, Scope as ScopeKey};
 pub mod http;
@@ -439,6 +441,23 @@ impl<P: Pipe> Client<P> {
             return Err(Error::Refused(refusal, body.first().copied().unwrap_or(0)));
         }
         Ok((answer, body.to_vec()))
+    }
+
+    pub fn local_echo(&mut self, ip: [u8; 4]) -> Result<Option<u64>, Error> {
+        let header = Header { op: LOCAL_ECHO, status: 0, slot: 0, generation: 0 };
+        for turn in 0..=120 {
+            let (h, body) = self.call(header, if turn == 0 { &ip } else { &[] }, CALL_MS)?;
+            if h.op != LOCAL_ECHO || h.slot != 0 || h.generation != 0 {
+                return Err(Error::Channel(-22));
+            }
+            match body.as_slice() {
+                [0] => (self.pause)(25),
+                [1, ms @ ..] if ms.len() == 8 => return Ok(Some(u64::from_be_bytes(ms.try_into().unwrap()))),
+                [2] => return Ok(None),
+                _ => return Err(Error::Channel(-22)),
+            }
+        }
+        Err(Error::Channel(-110))
     }
 
     pub fn resolve(&mut self, name: &str) -> Result<Vec<[u8; 4]>, Error> {

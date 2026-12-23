@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 
 
-CLEANUP = 'NVME PROBE CLEANUP csts=00000001 reset=requested stop=confirmed dma=off'
+CLEANUP = 'NVME PROBE CLEANUP csts=00000001 reset=requested stop=device-reported bme-readback=clear'
 WITHDRAWN = 'NVME CONTROLLER WITHDRAWN reason=first-read'
 FAILED = 'BLOCK DEVICE FAILED: Device'
 
@@ -43,8 +43,8 @@ def judge(log, status):
 def controls(log):
     negatives = {
         'missing cleanup': log.replace(CLEANUP + '\n', ''),
-        'DMA still enabled': log.replace('stop=confirmed dma=off', 'stop=confirmed dma=on'),
-        'stop unconfirmed': log.replace('stop=confirmed dma=off', 'stop=unconfirmed dma=off'),
+        'DMA still enabled': log.replace('stop=device-reported bme-readback=clear', 'stop=device-reported bme-readback=on'),
+        'stop unconfirmed': log.replace('stop=device-reported bme-readback=clear', 'stop=unconfirmed bme-readback=clear'),
         'not withdrawn': log.replace(WITHDRAWN + '\n', ''),
         'cleanup after refusal': log.replace(CLEANUP + '\n', '').replace(FAILED, FAILED + '\n' + CLEANUP),
         'ATA fallback': log + '\nBLOCK BACKEND ata access=read-only\n',
@@ -123,7 +123,7 @@ def main():
                             'image_sha256_before_after': digest, 'unchanged': True,
                             'command': command, 'blkdebug_configuration': config.read_text()})
     (build / 'nvme-first-read-result.json').write_text(json.dumps(records, indent=2) + '\n')
-    print('NVME FIRST READ OK cases=2 controls=8 stop=confirmed dma=off withdrawn=true images=unchanged')
+    print('NVME FIRST READ OK cases=2 controls=8 stop=device-reported bme-readback=clear withdrawn=true images=unchanged')
 
 
 if __name__ == '__main__':

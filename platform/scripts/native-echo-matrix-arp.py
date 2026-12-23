@@ -134,13 +134,56 @@ def packet_records(path):
     return data, rows
 
 
+# The kernel's e1000 exit stop (kernel src/e1000.rs `shutdown`, through the one
+# stop authority, kernel 4acc5d10): a NIC still enabled at exit_qemu is stopped,
+# and with no enforcement (dev-vm) the 82540's stop is never confirmed. The log
+# then holds exactly this consecutive pair, after ABSD BOOT OK when the boot
+# succeeded (a failed boot exits the same way). It is removed
+# before the NIC DISABLED check, so every other NIC DISABLED still fails.
+_EXIT_BDF = rb"[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]"
+_EXIT_PAIR = re.compile(
+    rb"(?m)^DMA STOP pci=(" + _EXIT_BDF + rb") path=e1000-exit outcome=stop-unconfirmed "
+    rb"bme=clear r4=attempted-unconfirmed step=device-stop\n"
+    rb"NIC DISABLED reason=exit latch=software-disabled rx-tx-stop=requested bme-readback=clear\n")
+_EXIT_CONTROLLER = re.compile(rb"(?m)^NIC CONTROLLER pci=(" + _EXIT_BDF + rb") ")
+# Output that belongs to the case, never to teardown after the pair.
+_EXIT_CASE = re.compile(rb"(?m)^(NIC |NET |NETWORK |DURABLE |ABSD BOOT |init: |EXTERNAL |.*WORKLOAD )")
+
+
+def _exit_stop_body(raw, require_boot):
+    """`raw` without the one e1000 exit stop pair. The stop names the boot's
+    one NIC CONTROLLER function, follows the case outcome (ABSD BOOT OK, or
+    a failed workload when `require_boot` is false) and only non-case output,
+    such as a later device's own exit stop, follows it."""
+    found = list(_EXIT_PAIR.finditer(raw))
+    if len(found) != 1 or raw.count(b"path=e1000-exit") != 1 or raw.count(b"NIC DISABLED reason=exit") != 1:
+        return None, "e1000 exit stop pair, once and consecutive"
+    pair = found[0]
+    if _EXIT_CONTROLLER.findall(raw) != [pair.group(1)]:
+        return None, "exit stop names the boot's one NIC CONTROLLER function"
+    outcomes = [m.start() for m in re.finditer(rb"(?m)^ABSD BOOT OK$", raw)]
+    if not outcomes and not require_boot:
+        outcomes = [m.start() for m in re.finditer(rb"(?m)^\S+ WORKLOAD FAILED$", raw)]
+    if not outcomes or outcomes[-1] > pair.start():
+        return None, "exit stop after the case outcome"
+    if _EXIT_CASE.search(raw, pair.end()):
+        return None, "no case output after the exit stop"
+    return raw[:pair.start()] + raw[pair.end():], None
+
+
+def _without_exit_stop(raw):
+    body, reason = _exit_stop_body(raw, False)
+    _oracle_require((body is not None), lambda: (reason))
+    return body
+
 def native_output(raw, exit_status):
     _oracle_require((exit_status == 3), lambda: (f"QEMU exit {exit_status}"))
     for needed in (b"DURABLE status=0 frames=0 processes=0 cells=0 pipes=0 ",
                    b"\nDURABLE WORKLOAD OK\n", b"\nABSD BOOT OK\n", b"\nNETWORK LINK OK "):
         _oracle_require((needed in raw), lambda: (f"serial lacks {needed!r}"))
+    body = _without_exit_stop(raw)
     for bad in (b"PANIC", b"KERNEL FAULT", b"init: FAILED", b"NIC DISABLED"):
-        _oracle_require((bad not in raw), lambda: (f"serial contains {bad!r}"))
+        _oracle_require((bad not in body), lambda: (f"serial contains {bad!r}"))
     output = bytearray()
     chunks = list(CHUNK.finditer(raw))
     _oracle_require((len(chunks) == raw.count(b"EXTERNAL OUTPUT CHUNK")), lambda: ("malformed output frame"))
@@ -273,7 +316,9 @@ def run(args, work):
         tree = work / "iso-tree/boot/grub"
         tree.mkdir(parents=True)
         (tree.parent / "absd-kernel").write_bytes(buffers["kernel"])
-        boot_config = b'insmod all_video\nset timeout=0\nmenuentry "ABSD Echo" {\n multiboot2 /boot/absd-kernel durable=1 net nvme-write=absd\n boot\n}\n'
+        # dev-vm: since C7 the kernel's bind planner binds QEMU's e1000 and disk
+        # only on a VM boot that names it (kernel GENERIC-X86.md, owner 12-04).
+        boot_config = b'insmod all_video\nset timeout=0\nmenuentry "ABSD Echo" {\n multiboot2 /boot/absd-kernel durable=1 net nvme-write=absd dev-vm\n boot\n}\n'
         (tree / "grub.cfg").write_bytes(boot_config)
         iso, disk = work / "native-echo.iso", work / "native-echo.img"
         bounds[iso], bounds[disk] = 128 * 1024 * 1024, 2 * 1024 * 1024

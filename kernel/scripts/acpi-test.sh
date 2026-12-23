@@ -3,6 +3,9 @@ boot_iso_tool=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/boot_iso.py
 # ACPI consumption qualification on QEMU q35 under TCG
 # (docs/x86-acpi-20261015/RESULT.md). Boots the `acpi-test` mode, which
 # reads and reports the tables right after HEAP OK and ends the boot.
+#   - MADT with hot-add placeholders (-smp 4,maxcpus=8) and with a gap in
+#     the APIC IDs (two sockets of three cores) is reported, not refused
+#     (reader regression only; the base kernel prints the same lines).
 #   - MADT at -smp 1, 2 and 4 must report exactly that many CPUs, an IOAPIC
 #     and interrupt source overrides; FADT reset register and \_S5 found.
 #   - Table location at -m 128M, 512M, 2G and 3G (above the first GiB from
@@ -76,7 +79,7 @@ boot() {
 	dir=$out/$name-iso
 	mkdir -p "$dir/boot/grub"
 	cp "$boot_kernel" "$dir/boot/absd-kernel"
-	printf '%s\n' 'set timeout=0' 'menuentry "ABSD acpi" {' "  multiboot2 /boot/absd-kernel $cmdline" '  boot' '}' > "$dir/boot/grub/grub.cfg"
+	printf '%s\n' 'set timeout=0' 'menuentry "ABSD acpi" {' "  multiboot2 /boot/absd-kernel $cmdline dev-vm" '  boot' '}' > "$dir/boot/grub/grub.cfg"
 	build_iso "$out/$name.iso" "$dir"
 	log=$out/$name.serial.log
 	status=0
@@ -121,6 +124,40 @@ topology smp2-3g 2
 grep -q '^ACPI LOCATION .* above-first-gib=yes mmio-slots=0 scratch-pages=2 scratch-remaps=[1-9][0-9]* access-refusals=0$' $out/smp2-3g.serial.log || die "3G: tables expected in the window"
 boot smp4-6g acpi-test 3 -smp 4 -m 6G
 topology smp4-6g 4
+
+# MADT as found (docs/modern-smp/MADT-AS-FOUND.md): hot-add placeholder
+# entries and non-contiguous APIC IDs are read and reported, never refused.
+# These boots end before any AP is started; they exercise the reader only.
+# Regression coverage, not evidence for the as-found start path: every line
+# they check is printed by the kernel before that change as well.
+as_found() {
+	name=$1; cpus=$2; placeholders=$3; log=$out/$name.serial.log
+	grep -qx 'ACPI OK' "$log" || die "$name: no ACPI OK"
+	n=$(grep -c '^ACPI MADT CPU kind=xapic uid=[0-9]* apic=[0-9]* enabled=1 ' "$log")
+	[ "$n" -eq "$cpus" ] || die "$name: $n enabled CPU lines, expected $cpus"
+	awk -v cpus="$cpus" -v placeholders="$placeholders" '
+	/^ACPI MADT cpus=[0-9]+ online-capable=[0-9]+ disabled=[0-9]+ / {
+		split($3, enabled, "="); split($4, capable, "="); split($5, disabled, "=");
+		seen++; ok = enabled[2] == cpus && capable[2] + disabled[2] == placeholders;
+	}
+	END { exit !(seen == 1 && ok) }
+	' "$log" || die "$name: MADT summary is not $cpus enabled CPUs and $placeholders placeholders"
+	if grep -q 'REFUSED' "$log"; then die "$name: unexpected refusal"; fi
+}
+# QEMU lists the four absent CPUs as disabled or online-capable entries,
+# depending on its version.
+boot madt-hotplug acpi-test 3 -smp 4,maxcpus=8 -m 512M
+as_found madt-hotplug 4 4
+# Two sockets of three cores: APIC IDs 0,1,2,4,5,6 (ID 3 does not exist).
+boot madt-sparse acpi-test 3 -smp 6,sockets=2,cores=3,threads=1 -m 512M
+as_found madt-sparse 6 0
+for id in 0 1 2 4 5 6; do
+	grep -q "^ACPI MADT CPU kind=xapic uid=[0-9]* apic=$id enabled=1 " $out/madt-sparse.serial.log \
+		|| die "madt-sparse: APIC ID $id not listed"
+done
+if grep -q '^ACPI MADT CPU kind=[a-z0-9]* uid=[0-9]* apic=3 ' $out/madt-sparse.serial.log; then
+	die "madt-sparse: APIC ID 3 listed; the topology did not produce a gap"
+fi
 
 # Cross-check against the kernel-only AP bring-up's assumption (2 CPUs,
 # APIC IDs 0 and 1). The boot ends before any AP is started.

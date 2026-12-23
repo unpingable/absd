@@ -227,7 +227,7 @@ fault delivery):
 - that the kernel copy primitives refuse shared pages;
 - that the handle rules confine authority as stated.
 
-Established in development on larry with QEMU 10.2.1/KVM at `a57e7217`:
+Established in development on a test host with QEMU 10.2.1/KVM at `a57e7217`:
 the three-process and creator-exit fixtures pass, including per-holder
 revocation, stale-handle behavior, the expected user fault, init reaping and
 zero terminal accounting. These are x86-64 virtual-machine results, not native

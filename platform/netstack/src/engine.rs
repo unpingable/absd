@@ -7,14 +7,19 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::arp;
-use crate::tcp::{self, ListenHandle, TcpError, TcpHandle};
 use crate::route::{Ipv4Config, RouteError};
 use crate::secret::Secret;
+use crate::tcp::{self, ListenHandle, TcpError, TcpHandle};
 use crate::wire::{self, Arp, Ipv4};
 use crate::{Counters, Drop, Limits, MAX_DATAGRAM, bump};
 
+
+mod local_echo;
 mod v6;
-pub use v6::{AddressState, DAD_MS, Ipv6Config, Ipv6Error, MAX_DATAGRAM6, Report6, Route6, same_prefix, usable_address};
+pub use v6::{
+    AddressState, DAD_MS, Ipv6Config, Ipv6Error, MAX_DATAGRAM6, Report6, Route6, same_prefix,
+    usable_address,
+};
 
 /// What happened to one received frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,7 +57,8 @@ pub enum UdpError {
     /// The handle names a closed or reused endpoint.
     Stale,
     Oversize,
-    /// Nothing queued.
+    PathMtu { maximum: usize },
+    /// Nothing queued, or neighbor resolution temporarily has no room.
     Again,
     /// The next datagram is larger than the buffer; it stays queued.
     TooSmall {
@@ -87,13 +93,38 @@ struct Endpoint {
     sent: [Option<([u8; QUOTE], u64)>; SENT_MEMORY],
     next_sent: usize,
     feedback: Option<(IcmpReport, u64)>,
+    // Per-generation payload limit and exclusive expiry. No route-wide cache.
+    ceiling: Option<(usize, u64)>,
+}
+
+// Keep endpoint identity until the frame leaves the engine. The generation
+// allocator is shared across IPv4 and IPv6, including the common TX queue.
+#[derive(Debug)]
+struct QueuedFrame {
+    bytes: Vec<u8>,
+    udp: Option<UdpHandle>,
+}
+
+impl AsMut<[u8]> for QueuedFrame {
+    fn as_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+}
+
+impl From<Vec<u8>> for QueuedFrame {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self { bytes, udp: None }
+    }
 }
 
 pub struct Engine {
+    flight: Option<local_echo::Flight>,
+    completed_echo: Option<(u64, absd_net::serve::EchoStatus)>,
     config: Ipv4Config,
+    routes: absd_net::dhcp::routes::Routes,
     limits: Limits,
-    arp: arp::Cache,
-    tx: VecDeque<Vec<u8>>,
+    arp: arp::Cache<[u8; 4], QueuedFrame>,
+    tx: VecDeque<QueuedFrame>,
     endpoints: Vec<Option<Endpoint>>,
     next_generation: u64,
     identification: u16,
@@ -104,6 +135,7 @@ pub struct Engine {
     clock_ms: u64,
     counters: Counters,
     tcp: tcp::Table,
+    refused_v4: (u64, Option<absd_net::stream::server::PeerRefusal>),
     tcp_out: Vec<tcp::Out>,
     v6: Option<v6::V6>,
     /// The construction secrets, for the IPv6 TCP table's own key.
@@ -121,13 +153,47 @@ impl Engine {
         now_ms: u64,
     ) -> Result<Self, crate::ConfigError> {
         config.validate()?;
+        Self::build(config, limits, secret, now_ms)
+    }
+
+    pub(crate) fn unbound(
+        mac: [u8; 6],
+        limits: Limits,
+        secret: Secret,
+        now_ms: u64,
+    ) -> Result<Self, crate::ConfigError> {
+        if mac[0] & 1 != 0 || mac == [0; 6] {
+            return Err(crate::ConfigError::Mac);
+        }
+        Self::build(
+            Ipv4Config {
+                mac,
+                address: [0; 4],
+                prefix_len: 32,
+                gateway: None,
+            },
+            limits,
+            secret,
+            now_ms,
+        )
+    }
+
+    fn build(
+        config: Ipv4Config,
+        limits: Limits,
+        secret: Secret,
+        now_ms: u64,
+    ) -> Result<Self, crate::ConfigError> {
         if !limits.valid() {
             return Err(crate::ConfigError::Limits);
         }
         let mut endpoints = Vec::with_capacity(limits.udp_endpoints);
         endpoints.resize_with(limits.udp_endpoints, || None);
         Ok(Self {
+            flight: None,
+            completed_echo: None,
             config,
+            routes: Default::default(),
             limits,
             arp: arp::Cache::new(limits),
             tx: VecDeque::with_capacity(limits.tx_queue),
@@ -140,6 +206,7 @@ impl Engine {
             clock_ms: now_ms,
             counters: Counters::default(),
             tcp: tcp::Table::new(limits, secret.tcp4, now_ms),
+            refused_v4: (0, None),
             tcp_out: Vec::new(),
             v6: None,
             secret,
@@ -156,6 +223,10 @@ impl Engine {
 
     pub fn counters(&self) -> Counters {
         self.counters
+    }
+
+    pub(crate) fn queue_echo6(&mut self, peer: [u8; 16], packet: &[u8; 40], now: u64) -> Result<(), Drop> {
+        self.send_ip6(peer, crate::wire6::NEXT_ICMPV6, packet, now, true, None)
     }
 
     pub fn arp_entries(&self) -> usize {
@@ -177,21 +248,29 @@ impl Engine {
 
     /// The next frame for the link, oldest first.
     pub fn transmit(&mut self) -> Option<Vec<u8>> {
-        let frame = self.tx.pop_front()?;
+        let frame = self.tx.pop_front()?.bytes;
         bump(&mut self.counters.tx_frames);
         Some(frame)
     }
 
     /// When `tick` next has work (an ARP retry), if ever.
     pub fn poll_at(&self) -> Option<u64> {
-        [self.arp.poll_at(), self.tcp.poll_at(), self.v6.as_ref().and_then(|v6| v6.poll_at())]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.arp.poll_at(),
+            self.tcp.poll_at(),
+            self.v6.as_ref().and_then(|v6| v6.poll_at()),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Runs due timers: ARP retries and abandonment, entry expiry.
     pub fn tick(&mut self, now_ms: u64) {
+        self.tick_drained(now_ms, Some(now_ms));
+    }
+
+    pub(crate) fn tick_drained(&mut self, now_ms: u64, drained_at: Option<u64>) {
         self.clock(now_ms);
         let tick = self.arp.tick(now_ms);
         self.counters.arp_abandoned = self
@@ -201,7 +280,7 @@ impl Engine {
         for ip in tick.retries {
             self.request(ip);
         }
-        self.tick6(now_ms);
+        self.tick6(now_ms, drained_at);
         self.tcp.timers(now_ms);
         self.tcp_output(now_ms);
     }
@@ -210,12 +289,17 @@ impl Engine {
     /// frame are dropped; endpoints keep their state (the adapter fences
     /// them under the datagram contract).
     pub fn link_down(&mut self) {
-        let dropped = self.arp.flush() + self.tx.len() + self.v6.as_mut().map_or(0, |v6| v6.link_down());
+        self.flight = None;
+        self.completed_echo = None;
+        let dropped =
+            self.arp.flush() + self.tx.len() + self.v6.as_mut().map_or(0, |v6| v6.link_down());
         self.tx.clear();
         self.counters.arp_abandoned = self.counters.arp_abandoned.saturating_add(dropped as u64);
         bump(&mut self.counters.link_flushes);
         for endpoint in self.endpoints.iter_mut().flatten() {
             endpoint.feedback = None;
+            endpoint.sent.fill(None);
+            endpoint.ceiling = None;
         }
     }
 
@@ -244,7 +328,10 @@ impl Engine {
         }
         let ethernet = wire::parse_ethernet(frame)?;
         if ethernet.ethertype == crate::wire6::ETHERTYPE_IPV6 {
-            if wire::group_mac(ethernet.source) || ethernet.source == [0; 6] || ethernet.source == self.config.mac {
+            if wire::group_mac(ethernet.source)
+                || ethernet.source == [0; 6]
+                || ethernet.source == self.config.mac
+            {
                 return Err(Drop::LinkSource);
             }
             return self.ipv6_in(&ethernet, now_ms);
@@ -285,16 +372,20 @@ impl Engine {
         // address is answered, which tells the prober it is taken.
         if arp.sender_ip == [0; 4] {
             if for_us && arp.operation == wire::ARP_REQUEST {
-                self.counters.last_conflict = Some(arp.sender_mac);
                 self.reply_arp(&arp);
                 return Ok(Disposition::Replied);
             }
             return Err(Drop::ArpNotForUs);
         }
-        if !self.config.on_link(arp.sender_ip) || !self.config.plausible_source(arp.sender_ip) {
+        let gateway = self.config.gateway == Some(arp.sender_ip)
+            || self.routes.entries().iter().any(|r| r.via == arp.sender_ip);
+        if !(self.config.on_link(arp.sender_ip) || gateway)
+            || !self.config.plausible_source(arp.sender_ip)
+        {
             return Err(Drop::ArpSender);
         }
-        let known = self.arp.incomplete(arp.sender_ip)
+        let resolving = self.arp.incomplete(arp.sender_ip);
+        let known = resolving
             || self.arp.lookup(arp.sender_ip, now_ms, false).is_some();
         let request = arp.operation == wire::ARP_REQUEST;
         // Create only for a request naming us (RFC 826 "am I the target");
@@ -317,6 +408,11 @@ impl Engine {
         }
         if for_us && request {
             self.reply_arp(&arp);
+        }
+        if resolving && !self.arp.incomplete(arp.sender_ip) && self.tcp.neighbor_ready(arp.sender_ip) {
+            self.tcp_output(now_ms);
+        }
+        if for_us && request {
             return Ok(Disposition::Replied);
         }
         if known {
@@ -370,6 +466,21 @@ impl Engine {
         }
     }
 
+    pub(crate) fn probe_neighbor(&mut self, ip: [u8; 4], now: u64, until: u64) -> bool {
+        if now < self.clock_ms || self.route(ip) != Ok(crate::NextHop::OnLink(ip))
+            || !self.tx.is_empty() || self.limits.tx_queue == 0
+            || !self.arp.probe_once(ip, now, until)
+        {
+            return false;
+        }
+        self.request(ip);
+        true
+    }
+
+    pub(crate) fn neighbor_matches(&mut self, ip: [u8; 4], mac: [u8; 6], now: u64) -> bool {
+        now >= self.clock_ms && self.arp.lookup(ip, now, false) == Some(mac)
+    }
+
     fn request(&mut self, ip: [u8; 4]) {
         let request = Arp {
             operation: wire::ARP_REQUEST,
@@ -386,12 +497,12 @@ impl Engine {
         }
     }
 
-    fn queue(&mut self, frame: Vec<u8>) -> Result<(), Drop> {
+    fn queue(&mut self, frame: impl Into<QueuedFrame>) -> Result<(), Drop> {
         if self.tx.len() >= self.limits.tx_queue {
             self.count(Drop::TxQueueFull);
             return Err(Drop::TxQueueFull);
         }
-        self.tx.push_back(frame);
+        self.tx.push_back(frame.into());
         Ok(())
     }
 
@@ -415,7 +526,7 @@ impl Engine {
         match ip.protocol {
             wire::PROTOCOL_ICMP => self.icmp_in(&ip, unicast, now_ms),
             wire::PROTOCOL_UDP => self.udp_in(&ip, unicast, now_ms),
-            wire::PROTOCOL_TCP => self.tcp_in(&ip, unicast, now_ms),
+            wire::PROTOCOL_TCP => self.tcp_in(&ip, unicast, now_ms, wire::ETHERNET_HEADER + payload.len()),
             _ => {
                 if unicast {
                     self.icmp_error(&ip, 3, 2, now_ms);
@@ -434,10 +545,11 @@ impl Engine {
             (8, 0) => {
                 let mut body = vec![0; wire::ICMP_HEADER + icmp.body.len()];
                 wire::write_icmp(&mut body, 0, 0, icmp.rest, icmp.body);
-                self.send_ip(ip.source, wire::PROTOCOL_ICMP, &body, now_ms, false)?;
+                self.send_ip(ip.source, wire::PROTOCOL_ICMP, &body, now_ms, false, None)?;
                 bump(&mut self.counters.echo_replies);
                 Ok(Disposition::Replied)
             }
+            (0, 0) if self.flight.as_mut().is_some_and(|f| f.receive(ip, now_ms)) => Ok(Disposition::Consumed),
             (0, _) => Err(Drop::IcmpUnsolicited),
             (3, 4) => {
                 let mtu = u16::from_be_bytes([icmp.rest[2], icmp.rest[3]]);
@@ -525,7 +637,19 @@ impl Engine {
             });
             if let Some(record) = matched {
                 *record = None;
-                endpoint.feedback.get_or_insert((report, now_ms));
+                if let IcmpReport::FragmentationNeeded { mtu } = report
+                    && mtu != 0
+                {
+                    // Never extend the episode or infer a larger limit from ICMP.
+                    let maximum = mtu as usize - QUOTE;
+                    endpoint.ceiling = match endpoint.ceiling {
+                        Some((old, until)) if now_ms < until => Some((old.min(maximum), until)),
+                        _ => now_ms.checked_add(absd_net::icmp::CEILING_MS).map(|until| (maximum, until)),
+                    };
+                }
+                if endpoint.feedback.is_none_or(|(_, at)| now_ms.saturating_sub(at) > window) {
+                    endpoint.feedback = Some((report, now_ms));
+                }
                 bump(&mut self.counters.icmp_feedback);
                 return Ok(Disposition::Consumed);
             }
@@ -597,7 +721,7 @@ impl Engine {
         quote.extend_from_slice(&ip.payload[..quoted]);
         wire::write_icmp(&mut body, kind, code, [0; 4], &quote);
         if self
-            .send_ip(ip.source, wire::PROTOCOL_ICMP, &body, now_ms, false)
+            .send_ip(ip.source, wire::PROTOCOL_ICMP, &body, now_ms, false, None)
             .is_ok()
         {
             bump(&mut self.counters.icmp_errors);
@@ -609,6 +733,12 @@ impl Engine {
     /// inbound traffic (echo reply, ICMP error) is sent only to a cached
     /// address and otherwise dropped, so strangers cannot fill the ARP
     /// table or hold queue at the endpoints' expense.
+    /// Only the diagnostic owners construct this fixed packet.
+    pub(crate) fn queue_echo(&mut self, peer: [u8; 4], packet: &[u8; 40], now: u64) -> Result<(), Drop> {
+        self.clock(now);
+        self.send_ip(peer, wire::PROTOCOL_ICMP, packet, now, true, None)
+    }
+
     fn send_ip(
         &mut self,
         destination: [u8; 4],
@@ -616,10 +746,10 @@ impl Engine {
         payload: &[u8],
         now_ms: u64,
         own: bool,
+        udp: Option<UdpHandle>,
     ) -> Result<(), Drop> {
         let hop = self
-            .config
-            .next_hop(destination)
+            .route(destination)
             .map_err(|_| Drop::Ipv4Destination)?
             .address();
         let mut frame = vec![0; wire::ETHERNET_HEADER + wire::IPV4_HEADER + payload.len()];
@@ -636,10 +766,10 @@ impl Engine {
         frame[wire::ETHERNET_HEADER + wire::IPV4_HEADER..].copy_from_slice(payload);
         if let Some(mac) = self.arp.lookup(hop, now_ms, own) {
             frame[..6].copy_from_slice(&mac);
-            self.queue(frame)?;
+            self.queue(QueuedFrame { bytes: frame, udp })?;
         } else if !own {
             return Err(Drop::ReplyUnresolved);
-        } else if self.arp.hold(hop, frame, now_ms)? {
+        } else if self.arp.hold(hop, QueuedFrame { bytes: frame, udp }, now_ms)? {
             self.request(hop);
         }
         self.identification = identification.wrapping_add(1);
@@ -651,6 +781,7 @@ impl Engine {
     /// in the reference engine; frames that never left are never matched.
     pub fn submitted(&mut self, frame: &[u8], now_ms: u64) {
         self.clock(now_ms);
+        if let Some(f) = &mut self.flight { f.submit(frame, now_ms); }
         if frame.get(12..14) == Some(&[0x86, 0xdd]) {
             self.submitted6(frame, now_ms);
             return;
@@ -683,9 +814,11 @@ impl Engine {
     /// error limiter restarts from now.
     fn clock(&mut self, now_ms: u64) {
         if now_ms < self.clock_ms {
+            self.expire_echo(now_ms);
             for endpoint in self.endpoints.iter_mut().flatten() {
                 endpoint.sent = [None; SENT_MEMORY];
                 endpoint.feedback = None;
+                endpoint.ceiling = None;
             }
             let dropped = self.arp.flush() + self.v6.as_mut().map_or(0, |v6| v6.rewind(now_ms));
             self.counters.arp_abandoned =
@@ -712,7 +845,7 @@ impl Engine {
         peer: [u8; 4],
         peer_port: u16,
     ) -> Result<UdpHandle, UdpError> {
-        if !self.config.admit_peer(local_port, peer, peer_port) {
+        if local_port < 1024 || peer_port == 0 || self.route(peer).is_err() {
             return Err(UdpError::Denied);
         }
         if self
@@ -739,6 +872,7 @@ impl Engine {
             sent: [None; SENT_MEMORY],
             next_sent: 0,
             feedback: None,
+            ceiling: None,
         });
         Ok(UdpHandle { slot, generation })
     }
@@ -751,9 +885,17 @@ impl Engine {
         payload: &[u8],
         now_ms: u64,
     ) -> Result<(), UdpError> {
-        let endpoint = self.endpoint(handle)?;
+        // Invalid handles and oversized calls must not advance or rewind time.
+        self.endpoint(handle)?;
         if payload.len() > MAX_DATAGRAM {
             return Err(UdpError::Oversize);
+        }
+        self.clock(now_ms);
+        let endpoint = self.endpoint(handle)?;
+        if let Some((maximum, until)) = endpoint.ceiling
+            && now_ms < until && payload.len() > maximum
+        {
+            return Err(UdpError::PathMtu { maximum });
         }
         let (peer, peer_port, local_port) =
             (endpoint.peer, endpoint.peer_port, endpoint.local_port);
@@ -766,9 +908,13 @@ impl Engine {
             peer_port,
             payload,
         );
-        self.clock(now_ms);
-        self.send_ip(peer, wire::PROTOCOL_UDP, &segment, now_ms, true)
-            .map_err(|_| UdpError::Exhausted)?;
+        self.send_ip(peer, wire::PROTOCOL_UDP, &segment, now_ms, true, Some(handle))
+            .map_err(|reason| match reason {
+                // No packet was accepted. Another sender may be waiting
+                // for the same neighbor, so let the caller pace a retry.
+                Drop::ArpQueueFull => UdpError::Again,
+                _ => UdpError::Exhausted,
+            })?;
         bump(&mut self.counters.udp_sent);
         Ok(())
     }
@@ -809,6 +955,8 @@ impl Engine {
     /// Discards the endpoint and its queue; the handle is spent.
     pub fn udp_close(&mut self, handle: UdpHandle) -> Result<(), UdpError> {
         self.endpoint(handle)?;
+        self.arp.retain_frames(|frame| frame.udp != Some(handle));
+        self.tx.retain(|frame| frame.udp != Some(handle));
         self.endpoints[handle.slot] = None;
         Ok(())
     }
@@ -819,12 +967,61 @@ impl Engine {
 
     /// Whether `route` can reach `destination` (exposed for diagnostics).
     pub fn route(&self, destination: [u8; 4]) -> Result<crate::NextHop, RouteError> {
-        self.config.next_hop(destination)
+        if self.config.address == [0; 4] {
+            return Err(RouteError::NoRoute);
+        }
+        let connected = self.config.next_hop(destination);
+        if connected != Err(RouteError::Unroutable)
+            && let Some(route) = self.routes.best(destination)
+            && (!self.config.on_link(destination) || route.prefix > self.config.prefix_len)
+        {
+            return Ok(if route.via == destination {
+                crate::NextHop::OnLink(destination)
+            } else {
+                crate::NextHop::Gateway(route.via)
+            });
+        }
+        connected
+    }
+
+    pub(crate) fn install_ipv4(
+        &mut self,
+        config: Ipv4Config,
+        routes: absd_net::dhcp::routes::Routes,
+    ) -> Result<(), crate::ConfigError> {
+        config.validate()?;
+        if self.config == config && self.routes == routes {
+            return Ok(());
+        }
+        self.link_down();
+        self.config = config;
+        self.routes = routes;
+        Ok(())
+    }
+
+    pub(crate) fn retire_tcp(&mut self) {
+        self.tcp_out.clear();
+        self.tcp.retire_connections();
+        self.tx.clear();
+    }
+
+    pub(crate) fn withdraw(&mut self) {
+        self.link_down();
+        self.routes = Default::default();
+        self.config.address = [0; 4];
+        self.config.prefix_len = 32;
+        self.config.gateway = None;
     }
 
     // ---- TCP ----------------------------------------------------------------
 
-    fn tcp_in(&mut self, ip: &Ipv4<'_>, unicast: bool, now_ms: u64) -> Result<Disposition, Drop> {
+    /// Count and last checksum-validated IPv4 peer refusal in this engine.
+    /// This is an observation, never authority for the next connection.
+    pub fn tcp4_peer_refusals(&self) -> (u64, Option<absd_net::stream::server::PeerRefusal>) {
+        self.refused_v4
+    }
+
+    fn tcp_in(&mut self, ip: &Ipv4<'_>, unicast: bool, now_ms: u64, frame_bytes: usize) -> Result<Disposition, Drop> {
         let segment = wire::parse_tcp(ip)?;
         if !unicast {
             return Err(Drop::TcpBroadcast);
@@ -839,10 +1036,26 @@ impl Engine {
                 flags: segment.flags,
                 window: segment.window,
                 mss: segment.mss,
+                window_scale: segment.window_scale,
                 payload: segment.payload,
             },
             now_ms,
         );
+        // Observe the actual decision, before any subsequent port reuse.
+        if matches!(delivered, Err(Drop::TcpPeerFilter))
+            && let Some((ip_expected, port)) = self.tcp.reserved_peer(segment.destination_port)
+        {
+            use absd_net::{datagram::Address, stream::server::PeerRefusal};
+            bump(&mut self.refused_v4.0);
+            self.refused_v4.1 = Some(PeerRefusal {
+                source: Address { ip: ip.source, port: segment.source_port },
+                destination: Address { ip: ip.destination, port: segment.destination_port },
+                expected_peer: Address { ip: ip_expected, port },
+                tcp_flags: segment.flags,
+                tcp_sequence: segment.seq,
+                frame_bytes,
+            });
+        }
         self.tcp_output(now_ms);
         match delivered? {
             true => {
@@ -859,8 +1072,9 @@ impl Engine {
         let mut out = core::mem::take(&mut self.tcp_out);
         self.tcp.output(now_ms, room, &mut out);
         for segment in out.drain(..) {
-            let mut bytes = vec![0; wire::tcp_length(segment.mss, segment.payload.len())];
-            wire::write_tcp(
+            let options = if segment.window_scale.is_some() { 4 } else { 0 };
+            let mut bytes = vec![0; wire::tcp_length(segment.mss, segment.payload.len()) + options];
+            wire::write_tcp_scaled(
                 &mut bytes,
                 self.config.address,
                 segment.peer,
@@ -871,16 +1085,30 @@ impl Engine {
                 segment.flags,
                 segment.window,
                 segment.mss,
+                segment.window_scale,
                 &segment.payload,
             );
-            // A frame refused here is lost like one lost on the wire; the
-            // retransmission timer recovers it.
-            let _ = self.send_ip(segment.peer, wire::PROTOCOL_TCP, &bytes, now_ms, segment.own);
+            // Let an active open retry on resolution when the next hop
+            // already has a full queue. Other losses use normal TCP timers.
+            let result = self.send_ip(
+                segment.peer,
+                wire::PROTOCOL_TCP,
+                &bytes,
+                now_ms,
+                segment.own,
+                None,
+            );
+            if result == Err(Drop::ArpQueueFull) && segment.flags == wire::TCP_SYN
+                && let Ok(hop) = self.route(segment.peer)
+                && self.arp.incomplete(hop.address())
+            {
+                self.tcp.syn_blocked(&segment, hop.address());
+            }
         }
         self.tcp_out = out;
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, absd_reference_tests))]
     pub(crate) fn tcp_set_dupacks_for_test(&mut self, handle: TcpHandle, n: u32) {
         self.tcp.set_dupacks_for_test(handle, n)
     }
@@ -916,7 +1144,7 @@ impl Engine {
         peer_port: u16,
         now_ms: u64,
     ) -> Result<TcpHandle, TcpError> {
-        if self.config.next_hop(peer).is_err() {
+        if self.route(peer).is_err() {
             return Err(TcpError::Invalid);
         }
         self.clock(now_ms);
@@ -976,7 +1204,12 @@ impl Engine {
     }
 
     /// Reserves `port` for one exact peer (inbound stream grants).
-    pub fn tcp_reserve(&mut self, port: u16, peer: [u8; 4], peer_port: u16) -> Result<tcp::ReservationHandle, TcpError> {
+    pub fn tcp_reserve(
+        &mut self,
+        port: u16,
+        peer: [u8; 4],
+        peer_port: u16,
+    ) -> Result<tcp::ReservationHandle, TcpError> {
         self.tcp.reserve(port, peer, peer_port)
     }
 
@@ -1000,5 +1233,9 @@ impl Engine {
         ms: Option<u64>,
     ) -> Result<(), TcpError> {
         self.tcp.set_idle_timeout(handle, ms)
+    }
+
+    pub fn tcp_set_user_timeout(&mut self, handle: TcpHandle, ms: Option<u64>) -> Result<(), TcpError> {
+        self.tcp.set_user_timeout(handle, ms)
     }
 }

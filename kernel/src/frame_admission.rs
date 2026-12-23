@@ -66,7 +66,10 @@ mod boot_tests {
         assert_eq!(boot_minimum_bytes(0, 0, u64::MAX), None);
     }
 }
-use crate::{object::PipeId, program::ServedReadyProbe};
+use crate::{
+    object::PipeId,
+    program::{ServedReadyProbe, TransportReplacement},
+};
 
 pub const MIN_SERVED_RAM_BYTES: u64 = 268435456;
 
@@ -75,7 +78,10 @@ pub struct BootstrapAdmission {
     stream: Option<PipeId>,
     bound: bool,
     closed: bool,
+    /// The designated init has exited; nothing it held survives.
+    retired: bool,
     probe: ServedReadyProbe,
+    replacement: TransportReplacement,
 }
 impl Default for BootstrapAdmission {
     fn default() -> Self {
@@ -89,7 +95,9 @@ impl BootstrapAdmission {
             stream: None,
             bound: false,
             closed: false,
+            retired: false,
             probe: ServedReadyProbe::new(),
+            replacement: TransportReplacement::new(),
         }
     }
     pub fn designate(&mut self, pid: u64) {
@@ -98,6 +106,52 @@ impl BootstrapAdmission {
     }
     pub fn allowed(&self, pid: u64, granted: bool) -> bool {
         cfg!(absd_mutant_frame_authority) || (granted && self.init == Some(pid) && !self.closed)
+    }
+    /// Whether `pid` may present a reserved-spawn request at all: bootstrap
+    /// admission, or an outstanding exact transport replacement grant. This
+    /// precedes every argument and caller-memory observation.
+    pub fn may_request(&self, pid: u64, granted: bool) -> bool {
+        self.allowed(pid, granted) || self.replacement_holder(pid) && self.replacement.pending()
+    }
+    /// Whether this reserved spawn is admitted: during bootstrap any, after
+    /// it only the granted replacement of a settled, reaped served transport.
+    pub fn spawn_allowed(&self, pid: u64, granted: bool, program: u64, frames: u64) -> bool {
+        self.allowed(pid, granted)
+            || self.replacement_holder(pid) && self.replacement.permits(program, frames)
+    }
+    /// The publication gate, in the publishing kernel turn, for a child
+    /// holding `reserved` frames (`None`: no reservation). A declared-image
+    /// construction carries its own authority; any other reservation needs
+    /// the same admission as [`Self::spawn_allowed`], so a granted transport
+    /// replacement can also be published.
+    pub fn publish_allowed(
+        &self,
+        pid: u64,
+        granted: bool,
+        declared: bool,
+        program: u64,
+        reserved: Option<u64>,
+    ) -> bool {
+        match reserved {
+            Some(frames) if !declared => self.spawn_allowed(pid, granted, program, frames),
+            _ => true,
+        }
+    }
+    /// A reserved construction by `parent` was published as `child`.
+    pub fn constructed(&mut self, parent: u64, child: u64, program: u64, frames: u64) {
+        if self.replacement_holder(parent) {
+            self.replacement.constructed(program, child, frames);
+        }
+    }
+    /// `parent`'s exact wait consumed `child`; `released` is whether the
+    /// kernel had already retired the child's frame reservation.
+    pub fn reaped(&mut self, parent: u64, child: u64, released: bool) {
+        if self.replacement_holder(parent) {
+            self.replacement.reaped(child, released);
+        }
+    }
+    fn replacement_holder(&self, pid: u64) -> bool {
+        self.init == Some(pid) && !self.retired
     }
     /// PipeId includes its incarnation. Keeping it never grants pipe rights or
     /// changes EOF, and a recycled slot cannot match this identity.
@@ -122,7 +176,9 @@ impl BootstrapAdmission {
     pub fn retire(&mut self, pid: u64) {
         if self.init == Some(pid) {
             self.closed = true;
+            self.retired = true;
             self.stream = None;
+            self.replacement.clear();
         }
     }
 }
@@ -134,8 +190,10 @@ mod tests {
     use super::*;
     use crate::{elf, layout};
     const READY: &[u8] = b"SSH LISTENING port=22 authorized_keys=1 preauth_per_source=2\n";
+    /// Irreversible except exact replacement of a settled, reaped served
+    /// transport (see `replacement_tests`): no other admission reopens.
     #[test]
-    fn ready_is_bound_incremental_and_irreversible() {
+    fn ready_is_bound_incremental_and_irreversible_except_exact_transport_replacement() {
         let mut gate = BootstrapAdmission::new();
         let pipe = PipeId::for_tests(1);
         gate.designate(42);
@@ -160,6 +218,23 @@ mod tests {
         assert!(!gate.allowed(42, true));
         gate.bind(42, PipeId::for_tests(2));
         assert!(!gate.allowed(42, true));
+    }
+    #[test]
+    fn closed_gate_admits_no_request_without_a_replacement_grant() {
+        use crate::program::{EXTERNAL_WORKLOAD, SSH_TRANSPORT};
+        let mut gate = BootstrapAdmission::new();
+        let pipe = PipeId::for_tests(1);
+        gate.designate(42);
+        gate.bind(42, pipe);
+        assert!(gate.delivered(42, pipe, READY));
+        for program in [SSH_TRANSPORT, EXTERNAL_WORKLOAD, 0] {
+            assert!(!gate.spawn_allowed(42, true, program, 1));
+        }
+        assert!(!gate.may_request(42, true));
+        assert_eq!(
+            read_request(gate.may_request(42, false), 0, 0, |_| panic!("read")),
+            Err(-1)
+        );
     }
     #[test]
     fn reused_pipe_and_overflow_cannot_close_or_rebind_generation() {
@@ -595,5 +670,214 @@ mod e24_headroom_tests {
             -1
         );
         assert_eq!(f.reservation(1), None);
+    }
+}
+
+#[cfg(test)]
+mod replacement_tests {
+    //! R16: exact replacement of a settled, reaped served transport is the
+    //! only admission after the bootstrap gate closes.
+    use super::*;
+    use crate::program::{EXTERNAL_WORKLOAD, SSH_TRANSPORT};
+    const READY: &[u8] = b"LOCAL READY boot=00112233445566778899aabbccddeeff enrolled=1\n";
+    const FRAMES: u64 = 9355;
+    const LOGD: u64 = crate::program::EXTERNAL_READER;
+
+    /// Init 1 constructs the transport (pid 3) during bootstrap, then reads
+    /// the worker's ready record: the gate is closed.
+    fn closed_with_live_transport() -> BootstrapAdmission {
+        let mut gate = BootstrapAdmission::new();
+        let pipe = PipeId::for_tests(1);
+        gate.designate(1);
+        assert!(gate.spawn_allowed(1, true, SSH_TRANSPORT, FRAMES));
+        gate.constructed(1, 3, SSH_TRANSPORT, FRAMES);
+        gate.bind(1, pipe);
+        assert!(gate.delivered(1, pipe, READY));
+        assert!(!gate.allowed(1, true));
+        gate
+    }
+
+    #[test]
+    fn spawn_ready_reap_then_replacement_admitted() {
+        let mut gate = closed_with_live_transport();
+        assert!(!gate.may_request(1, false));
+        assert!(!gate.spawn_allowed(1, false, SSH_TRANSPORT, FRAMES));
+        gate.reaped(1, 3, true);
+        assert!(gate.may_request(1, false));
+        assert!(gate.spawn_allowed(1, false, SSH_TRANSPORT, FRAMES));
+        assert!(gate.spawn_allowed(1, false, SSH_TRANSPORT, 1));
+        gate.constructed(1, 7, SSH_TRANSPORT, FRAMES);
+        // Each successor is itself replaceable once settled: the bounded
+        // automatic restart can run its whole budget.
+        gate.reaped(1, 7, true);
+        assert!(gate.spawn_allowed(1, false, SSH_TRANSPORT, FRAMES));
+    }
+
+    #[test]
+    fn replacement_before_the_reap_is_settled_is_refused() {
+        let mut gate = closed_with_live_transport();
+        // Reservation not yet retired: the reap is not settled.
+        gate.reaped(1, 3, false);
+        assert!(!gate.may_request(1, false));
+        assert!(!gate.spawn_allowed(1, false, SSH_TRANSPORT, FRAMES));
+        // Another child, or another parent's wait, settles nothing.
+        gate.reaped(1, 4, true);
+        gate.reaped(2, 3, true);
+        assert!(!gate.spawn_allowed(1, false, SSH_TRANSPORT, FRAMES));
+        gate.reaped(1, 3, true);
+        assert!(gate.spawn_allowed(1, false, SSH_TRANSPORT, FRAMES));
+    }
+
+    /// The publication gate applies the same rule as the request: a granted
+    /// replacement publishes; nothing else reserved does after closure.
+    #[test]
+    fn granted_replacement_passes_the_publication_gate() {
+        let mut gate = closed_with_live_transport();
+        assert!(!gate.publish_allowed(1, false, false, SSH_TRANSPORT, Some(FRAMES)));
+        gate.reaped(1, 3, true);
+        assert!(gate.publish_allowed(1, false, false, SSH_TRANSPORT, Some(FRAMES)));
+        assert!(!gate.publish_allowed(1, false, false, SSH_TRANSPORT, Some(FRAMES + 1)));
+        assert!(!gate.publish_allowed(1, false, false, EXTERNAL_WORKLOAD, Some(1)));
+        assert!(!gate.publish_allowed(2, false, false, SSH_TRANSPORT, Some(FRAMES)));
+        // Unreserved and declared-image children are not this gate's.
+        assert!(gate.publish_allowed(1, false, false, EXTERNAL_WORKLOAD, None));
+        assert!(gate.publish_allowed(1, false, true, EXTERNAL_WORKLOAD, Some(1)));
+        gate.constructed(1, 7, SSH_TRANSPORT, FRAMES);
+        assert!(!gate.publish_allowed(1, false, false, SSH_TRANSPORT, Some(FRAMES)));
+    }
+
+    /// Reserved logd and worker constructions during bootstrap never
+    /// displace the live transport, and reaping them grants nothing.
+    #[test]
+    fn other_reserved_constructions_do_not_displace_the_transport() {
+        let larger = FRAMES * 2;
+        let mut gate = BootstrapAdmission::new();
+        let pipe = PipeId::for_tests(1);
+        gate.designate(1);
+        gate.constructed(1, 3, SSH_TRANSPORT, FRAMES);
+        gate.constructed(1, 5, EXTERNAL_WORKLOAD, larger);
+        gate.constructed(1, 6, LOGD, larger);
+        gate.bind(1, pipe);
+        assert!(gate.delivered(1, pipe, READY));
+        gate.reaped(1, 5, true);
+        gate.reaped(1, 6, true);
+        assert!(!gate.may_request(1, false));
+        assert!(!gate.spawn_allowed(1, false, SSH_TRANSPORT, 1));
+        gate.reaped(1, 3, true);
+        assert!(gate.spawn_allowed(1, false, SSH_TRANSPORT, FRAMES));
+        assert!(!gate.spawn_allowed(1, false, SSH_TRANSPORT, FRAMES + 1));
+        assert!(!gate.spawn_allowed(1, false, SSH_TRANSPORT, larger));
+    }
+
+    /// Only the designated init records a construction (L14).
+    #[test]
+    fn another_parents_construction_does_not_displace_the_transport() {
+        let mut gate = closed_with_live_transport();
+        gate.constructed(2, 9, SSH_TRANSPORT, FRAMES);
+        gate.reaped(1, 9, true);
+        gate.reaped(2, 9, true);
+        assert!(!gate.may_request(1, false));
+        gate.reaped(1, 3, true);
+        assert!(gate.spawn_allowed(1, false, SSH_TRANSPORT, FRAMES));
+    }
+
+    /// Retirement closes the rule for good, whatever arrives later (L9).
+    #[test]
+    fn nothing_reopens_after_the_holder_retires() {
+        let mut gate = closed_with_live_transport();
+        gate.retire(1);
+        gate.reaped(1, 3, true);
+        gate.constructed(1, 7, SSH_TRANSPORT, FRAMES);
+        gate.reaped(1, 7, true);
+        assert!(!gate.may_request(1, false));
+        assert!(!gate.spawn_allowed(1, false, SSH_TRANSPORT, FRAMES));
+    }
+
+    #[test]
+    fn replacement_of_a_different_program_is_refused() {
+        let mut gate = closed_with_live_transport();
+        gate.reaped(1, 3, true);
+        for program in [EXTERNAL_WORKLOAD, LOGD, SSH_TRANSPORT + 1, 0] {
+            assert!(!gate.spawn_allowed(1, false, program, FRAMES), "{program}");
+        }
+    }
+
+    #[test]
+    fn replacement_larger_than_the_reaped_reservation_is_refused() {
+        let mut gate = closed_with_live_transport();
+        gate.reaped(1, 3, true);
+        assert!(!gate.spawn_allowed(1, false, SSH_TRANSPORT, FRAMES + 1));
+        assert!(!gate.spawn_allowed(1, false, SSH_TRANSPORT, 0));
+        assert!(gate.spawn_allowed(1, false, SSH_TRANSPORT, FRAMES));
+    }
+
+    #[test]
+    fn second_concurrent_replacement_is_refused() {
+        let mut gate = closed_with_live_transport();
+        gate.reaped(1, 3, true);
+        gate.constructed(1, 7, SSH_TRANSPORT, FRAMES - 10);
+        assert!(!gate.may_request(1, false));
+        assert!(!gate.spawn_allowed(1, false, SSH_TRANSPORT, FRAMES));
+        // The successor's own grant is bounded by what it was given.
+        gate.reaped(1, 7, true);
+        assert!(!gate.spawn_allowed(1, false, SSH_TRANSPORT, FRAMES));
+        assert!(gate.spawn_allowed(1, false, SSH_TRANSPORT, FRAMES - 10));
+    }
+
+    #[test]
+    fn non_transport_service_is_still_refused_after_closure() {
+        let mut gate = closed_with_live_transport();
+        // No grant: every request is refused before memory is read.
+        assert_eq!(
+            read_request(gate.may_request(1, true), 0, 0, |_| panic!("read")),
+            Err(-1)
+        );
+        gate.reaped(1, 3, true);
+        assert!(!gate.spawn_allowed(1, false, LOGD, 1));
+        assert!(!gate.spawn_allowed(1, false, EXTERNAL_WORKLOAD, 1));
+        // Self admission never reopens.
+        let mut frames = crate::memory::FrameAllocator::new();
+        frames.add_usable(4096, 9 * 4096);
+        assert_eq!(
+            admit_self(&mut frames, 1, gate.allowed(1, true), 4, 0, 0),
+            -1
+        );
+        // Only the designated init holds the grant, and not after it exits.
+        assert!(!gate.may_request(2, true) && !gate.spawn_allowed(2, true, SSH_TRANSPORT, FRAMES));
+        gate.retire(1);
+        assert!(
+            !gate.may_request(1, false) && !gate.spawn_allowed(1, false, SSH_TRANSPORT, FRAMES)
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "frame-admission-core")]
+    fn the_grant_is_backed_by_frames_the_reap_returned() {
+        use crate::memory::{FrameAllocator, FrameOwner};
+        // 16 frames: the transport reserves 12 and uses 5.
+        let mut f = FrameAllocator::new();
+        f.add_usable(4096, 17 * 4096);
+        let mut gate = BootstrapAdmission::new();
+        let pipe = PipeId::for_tests(1);
+        gate.designate(1);
+        f.admit(3, 12).unwrap();
+        gate.constructed(1, 3, SSH_TRANSPORT, 12);
+        let used: [_; 5] = core::array::from_fn(|_| f.allocate(FrameOwner::UserPage(3)).unwrap());
+        gate.bind(1, pipe);
+        assert!(gate.delivered(1, pipe, READY));
+        // Until the frames come back the successor cannot fit, and the
+        // kernel reports the reservation unreleased: no grant.
+        assert!(f.admit(7, 12).is_err());
+        gate.reaped(1, 3, f.reservation(3).is_none());
+        assert!(!gate.spawn_allowed(1, false, SSH_TRANSPORT, 12));
+        for frame in used {
+            f.free(frame, FrameOwner::UserPage(3)).unwrap();
+        }
+        f.retire_reservation(3).unwrap();
+        gate.reaped(1, 3, f.reservation(3).is_none());
+        assert!(gate.spawn_allowed(1, false, SSH_TRANSPORT, 12));
+        // The successor's reservation fits exactly in what was returned.
+        f.admit(7, 12).unwrap();
+        assert!(f.admission_accounting().consistent);
     }
 }

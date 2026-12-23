@@ -17,7 +17,7 @@ Cases (the numbers are the gate's):
      record altered on the disk, then selected
   5  failure before the selection switch: a partial stage, then select
   6  failure after selection before readiness: B selected, A's image booted;
-     B's cold successor is fenced without writes or image changes
+     A must refuse without changes. Charge B offline before its cold fence check
   7  B served but not accepted, clean halt, manual rollback to accepted A
   8  the previous release selected again: A boots and is accepted
   9  restore from a known-good backup: boot, readiness, content
@@ -58,6 +58,7 @@ import time
 
 here = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(here))
+from pre_ready_fixture import charge_before_ready
 import absd_fs  # noqa: E402
 
 
@@ -200,8 +201,12 @@ def switch_history_cases(wanted, from_base, A, B, kernel_a, kernel, key, port):
 
     if 6 in wanted:
         t, prepared = selected_b("case6")
+        clean = rel.sha256_file(t.image)
         mismatch, status, _ = boot_expect(t, t.release_iso(A.id), "case6", port,
                                           want_refusal="RELEASE REFUSED reason=release_mismatch", whole_line=True)
+        mismatch = mismatch and rel.sha256_file(t.image) == clean
+        if prepared and mismatch:
+            charge_before_ready(t.image, B.path)
         before = rel.sha256_file(t.image)
         fenced, successor_status, serial = boot_expect(
             t, t.release_iso(B.id), "case6-successor", port,

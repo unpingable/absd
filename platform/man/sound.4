@@ -1,0 +1,54 @@
+.Dd December 19, 2026
+.Dt SOUND 4
+.Os ABSD
+.Sh NAME
+.Nm sound
+.Nd foreground PCM output
+.Sh DESCRIPTION
+A program launched through
+.Ic graphical
+can submit signed 16-bit little-endian stereo PCM at 48 kHz after completing
+the foreground handshake through
+.Fn graphics::Session::connect .
+Each submission accepts up to 480 whole frames.
+The kernel bounds the device queue.
+The graphical controller retires audio when it withdraws the lease.
+A failure to settle the stream quarantines the device for the boot.
+.Pp
+Run
+.Ic why sound
+to inspect the grant policy and, from the local supervisor, device readiness.
+The default C kit exports
+.Fn absd_audio_available
+and
+.Fn absd_audio_submit
+through
+.In absd/audio.h .
+.Sh HARDWARE
+The x86-64 bootstrap processor supports QEMU VirtIO Sound
+.Pq Li 1af4:1059 .
+The Intel HD Audio candidate covers the AMD Ryzen analog controller
+.Pq Li 1022:15e3
+and the QEMU
+.Ic intel-hda
+fixture
+.Pq Li 8086:2668 .
+HDA requires a live ABSD-managed Intel VT-d or AMD-Vi domain.
+The guided installation uses a storage profile that does not accept
+.Cm hda-enable
+or explicit audio controller addresses.
+Do not add these settings to the installed boot entry.
+On a development boot with automatic device selection,
+.Cm hda-enable
+requests optional binding.
+A PCI scope or remapper refusal leaves HDA unbound and boot continues.
+An admitted HDA device has priority over a planner-selected VirtIO Sound device.
+Failure to initialize the selected device leaves PCM unavailable for the boot.
+Audio output through the CX20632 codec still needs an attended hardware test.
+.Pp
+If the candidate image includes the test program,
+.Ic graphical pcm-tone
+plays separate tones on the two channels.
+.Sh SEE ALSO
+.Xr sh 1 ,
+.Xr logs 1

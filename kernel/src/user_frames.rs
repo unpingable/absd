@@ -24,6 +24,8 @@ mod checked {
     /// Without a usable memory map nothing is taken for a device page.
     const ALL: [(u64, u64); 1] = [(0, u64::MAX)];
 
+    // Retire the temporary RAM map before the rest of kernel_main runs.
+    #[inline(never)]
     pub fn init(boot_info: &[u8]) {
         if let Some(ram) = RamMap::from_boot_info(boot_info) {
             unsafe { *core::ptr::addr_of_mut!(RAM) = ram };

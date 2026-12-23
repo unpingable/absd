@@ -61,7 +61,7 @@ pub struct Service {
     config: crate::etc::Time,
     poller: Poller,
     endpoint: Option<Endpoint>,
-    pending: Option<[u8; 48]>,
+    pending: Option<([u8; 48], u64)>,
     next: u64,
     link_up: bool,
     retry_on_carrier: bool,
@@ -256,7 +256,7 @@ impl Service {
         };
         match action {
             Action::None => {}
-            Action::Send(bytes) => self.pending = Some(bytes),
+            Action::Send(bytes) => self.pending = Some((bytes, now)),
             Action::Failed(error) => {
                 let code = match error {
                     absd_net::sntp::Error::Timeout | absd_net::sntp::Error::Late => -110,
@@ -273,7 +273,12 @@ impl Service {
                     // turn the acquisition retry into a one-packet/s loop.
                     Retry::Interval
                 };
-                self.fail(stack, now, code, &format!("{error:?}"), retry);
+                let reason = if self.pending.is_some() {
+                    format!("{error:?} with local datagram still pending")
+                } else {
+                    format!("{error:?}")
+                };
+                self.fail(stack, now, code, &reason, retry);
                 return;
             }
             Action::Accepted { claim, rtt_ms } => {
@@ -324,7 +329,10 @@ impl Service {
                 return;
             }
         }
-        if let Some(packet) = self.pending {
+        if let Some((packet, earliest)) = self.pending {
+            if now < earliest {
+                return;
+            }
             match stack.datagram_send(
                 self.endpoint.unwrap(),
                 Address {
@@ -333,8 +341,16 @@ impl Service {
                 },
                 &packet,
             ) {
-                Ok(()) => self.pending = None,
-                Err(datagram::Error::Again) => {}
+                Ok(()) => {
+                    self.poller.admitted();
+                    self.pending = None;
+                }
+                // Unresolved neighbors can fill a bounded datagram queue.
+                // Pace retries inside the existing attempt. Poller::step
+                // above still expires or replaces the packet on schedule.
+                Err(datagram::Error::Again | datagram::Error::Exhausted) => {
+                    self.pending = Some((packet, now.saturating_add(100)));
+                }
                 Err(e) => {
                     self.fail(stack, now, -5, &format!("send {e:?}"), Retry::Interval);
                 }

@@ -21,6 +21,9 @@ spawn here ("cannot run commands here: process accounting is not enabled
 "(killed N)"). A name with '/' is used as given; otherwise PATH (unset
 meaning /bin) gives the first regular file.
 
+Supported shebang scripts go through /bin/sh with the script path and
+arguments as separate operands before any construction.
+
 Preserved: option parsing, -i, -u, NAME=value assignment through putenv, and
 printing the environment when no command is given.
 
@@ -41,7 +44,7 @@ printing the environment when no command is given.
 -	int savederrno;
 +	struct absd_spawn_request q = { 0 };
 +	struct absd_spawn_result r;
-+	char path[4096];
++	struct absd_spawn_program program;
 +	const char *name;
 +	int e;
  
@@ -61,17 +64,17 @@ printing the environment when no command is given.
 -		weprintf("execvp %s:", *argv);
 -		_exit(126 + (savederrno == ENOENT));
 +		name = *argv;
-+		if ((e = absd_spawn_search(name, path, sizeof(path)))) {
++		if ((e = absd_spawn_resolve(name, &program))) {
 +			weprintf("%s: %s\n", name,
-+			         e == ENOENT ? "not found" : strerror(e));
++			         absd_spawn_resolve_reason(e));
 +			return e == ENOENT ? 127 : 126;
 +		}
-+		argv[0] = path;
-+		q.path = path;
++		argv[0] = program.path;
++		q.path = program.path;
 +		q.argv = (const char *const *)argv;
 +		q.argc = argc;
 +		q.crash_record = absd_spawn_crash_follow;
-+		r = absd_spawn_run(&q);
++		r = absd_spawn_program_run(&program, q);
 +		e = r.error_number ? r.error_number : r.cleanup_error;
 +		if (r.unaccounted) {
 +			weprintf("%s: cannot run commands here: %s\n", name,

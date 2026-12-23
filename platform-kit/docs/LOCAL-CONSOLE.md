@@ -4,7 +4,7 @@ The operator image built with kernel `ABSD_LOCAL_CONSOLE=1` serves local login
 through the same shell, line discipline, process control and filesystem bindings
 as SSH. It needs neither a NIC nor MWM. Init alone reads physical Console input;
 children receive private pipes and never a physical keyboard capability. The
-physical Igner display/keyboard path still requires an observed hardware run.
+physical display/keyboard path still requires an observed hardware run.
 
 ## Enrollment and rights
 
@@ -135,7 +135,7 @@ kernel/platform pair; no live transfer or downgrade compatibility is claimed.
 Host tests cover routing, editing, EOF, interruption dispatch, authentication,
 exhaustion/backoff, logout, shell death and bounded history. Actual foreground
 interrupt/cleanup and no-NIC/dead-FSD observations must be checked on the
-composed operator image. Serial-QEMU success does not establish Igner usability.
+composed operator image. Serial-QEMU success does not establish the test machine usability.
 
 The served profile reserves six FSD session channels for the two local shells
 (three channels each). Four SSH shells use twelve separate channels; remote

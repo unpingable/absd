@@ -17,6 +17,20 @@
 use absd_fsd::{log::Generation, recovery::HEALTH_PROJECTION};
 use absd_runtime::fsd;
 use std::path::Path;
+// The worker's name in this image selection (fsd/src/journal.rs WORKER_NAME):
+// the stock image's worker is `sshd`, a no-SSH image's is `served`.
+#[cfg(not(feature = "no-ssh"))]
+macro_rules! worker {
+    () => {
+        "sshd"
+    };
+}
+#[cfg(feature = "no-ssh")]
+macro_rules! worker {
+    () => {
+        "served"
+    };
+}
 
 #[path = "../health_observation.rs"]
 mod observation;
@@ -129,7 +143,12 @@ fn main() {
     };
     println!("recovery: {recovery}");
 
-    for (name, path) in [("network", "/etc/network.conf"), ("sshd", "/etc/sshd.conf")] {
+    #[cfg(not(feature = "no-ssh"))]
+    let configs = [("network", "/etc/network.conf"), ("sshd", "/etc/sshd.conf")];
+    // A no-SSH image has no remote-transport file to report.
+    #[cfg(feature = "no-ssh")]
+    let configs = [("network", "/etc/network.conf")];
+    for (name, path) in configs {
         match std::fs::metadata(path) {
             Ok(_) => println!("config: {name} from {path}"),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -143,7 +162,7 @@ fn main() {
     }
 
     let mut logs = Vec::new();
-    for name in ["fsd", "fsd.0", "sshd", "sshd.0"] {
+    for name in ["fsd", "fsd.0", worker!(), concat!(worker!(), ".0")] {
         let path = format!("/var/log/{name}");
         match std::fs::metadata(&path) {
             Ok(meta) => logs.push(format!("{name} {} bytes", meta.len())),

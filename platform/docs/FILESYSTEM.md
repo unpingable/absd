@@ -200,7 +200,14 @@ a child, MOUNTS listing a routed mount, or the runtime's knowledge of `-110`.
 ## On-disk layout
 
 Layout version 3 gives the second half of the device to one filesystem
-region. Inside it:
+region. The default 256 MiB operator image has a 128 MiB filesystem region.
+Existing images retain the geometry written for their own device size.
+For a 128 MiB image, use an ordinary backup and `release.py restore --clone
+--disk-profile 256m` to grow a copy. See the
+[operator runbook](OPERATOR-RUNBOOK.md#restore-as-a-second-machine-clone)
+for the command and identity check.
+
+The filesystem region contains:
 
 | Sectors | Content |
 | --- | --- |
@@ -349,8 +356,12 @@ detaches the target in the same commit.
 
 ## Identity
 
-An object is `(filesystem id, serial)`. The id is random at format; serials
-come from a persisted counter and are never reused, whatever storage a new
+Within a filesystem history an object is `(filesystem id, serial)`.
+The formatter takes an ID from its caller. A portable installer copies
+a formatted system image, so independent installs from one image can
+share the ID and allocate the same serials to different files. Keep
+the installation or mount context when comparing objects across disks.
+Serials come from a persisted counter and are never reused, whatever storage a new
 object lands on. Link count is 1 while named and 0 once unlinked but open.
 AG's platform seam reports these as `dev`, `ino`, and `nlink`. ABSD has no
 owners: `uid` and `gid` are 0 for every object, and the only permission is

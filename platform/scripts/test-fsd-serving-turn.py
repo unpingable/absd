@@ -25,9 +25,11 @@ wait_start = source.index('        if !progress {', end)
 wait = source[wait_start:source.index('\n    }\n}\n', wait_start) + 1]
 assert wait.count('readiness::drain_wait(') == 1 and wait.rstrip().endswith('}')
 template = (ROOT / 'tests/fixtures/fsd_serving_turn.rs.in').read_text()
+# bff311c96 routes the turn's diagnostics through the shared line writer.
+stderr_line = ROOT / 'src/stderr_line.rs'
 binding = {
     'scope': __doc__ + '; actual Server/Registry/Inbox/Device, simulated physical pipes, ticks and authenticated kernel observations; excludes boot, shutdown and native scheduling',
-    'source_sha256': {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest() for path in [ROOT / 'ssh/src/fsd_server.rs', ROOT / 'tests/fixtures/fsd_serving_turn.rs.in', ROOT / 'fsd/tests/common/mod.rs', Path(__file__)]},
+    'source_sha256': {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest() for path in [ROOT / 'ssh/src/fsd_server.rs', ROOT / 'tests/fixtures/fsd_serving_turn.rs.in', ROOT / 'fsd/tests/common/mod.rs', stderr_line, Path(__file__)]},
     'turn_sha256': hashlib.sha256(turn.encode()).hexdigest(),
     'wait_sha256': hashlib.sha256(wait.encode()).hexdigest(),
 }
@@ -166,6 +168,7 @@ for name, body, *expect in variants:
     case = a.work / name
     (case / 'src').mkdir(parents=True, exist_ok=True)
     fixture = template.replace('@IO@', io).replace('@TURN@', body).replace('@WAIT@', waits.get(name, wait)).replace('@COMMON@', str(ROOT / 'fsd/tests/common/mod.rs'))
+    fixture += f'\n#[path = {json.dumps(str(stderr_line))}] mod stderr_line;\n'
     (case / 'src/lib.rs').write_text(fixture)
     deps = ''.join(name + '={path=' + json.dumps(str(ROOT / path)) + '}\n' for name, path in [('absd-fs', 'fs'), ('absd-fsd', 'fsd')])
     (case / 'Cargo.toml').write_text('[package]\nname="fsd-serving-turn-proof"\nversion="0.1.0"\nedition="2024"\n[workspace]\n[dependencies]\n' + deps + '[profile.dev]\ndebug=0\n')

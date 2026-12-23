@@ -43,6 +43,28 @@ def list_text(release, rows, sources):
     return '\n'.join(lines) + '\n'
 
 
+class AttendedSetup(unittest.TestCase):
+    def test_authority_is_explicit_and_source_bound(self):
+        import native_installer, operator_image
+        root = HERE.parent
+        release = "example"
+        stock = audit.authorized_files(root, release, {}, b"list")
+        attended = audit.authorized_files(root, release, {}, b"list", attended=True)
+        notice = "/releases/example/share/ports/awk.LICENSE"
+        self.assertEqual(stock[notice], sha((root / operator_image.AWK_NOTICE).read_bytes()))
+        self.assertEqual(stock["/ssh/authorized_keys"], sha(b""))
+        self.assertNotIn("/ssh/local-login", stock)
+        expected = dict(stock)
+        for path, data in native_installer.SETUP_FILES.items():
+            expected[path] = sha(data)
+        expected["/etc/net-access.conf"] = sha((root / "docs/PRIVATE-LAN.conf").read_bytes())
+        expected["/etc/time.conf"] = sha(b"enabled no\n")
+        self.assertEqual(attended, expected)
+        for path in ("/ssh/local-login", "/ssh/authorized_keys", "/etc/network.conf",
+                     "/etc/hostname", "/etc/net-access.conf", "/etc/time.conf", notice):
+            self.assertNotIn(attended[path], (None, sha(b"unexpected")))
+
+
 class Fixture:
     """A platform root holding a list for PAYLOAD and a bundle holding its sources."""
 
@@ -415,9 +437,14 @@ class Files(unittest.TestCase):
         members = mock.Mock(check=lambda root, archives: 0, Mismatch=ValueError,
                             PREFIX='/share/absd-clang/lib/', ARCHIVES=('libc.a', 'libm.a'), TABLE='table')
         self.patches = [mock.patch.object(native_c, 'PINS', self.pins),
-                        mock.patch.object(native_c, '_members_module', lambda: members)]
+                        mock.patch.object(native_c, '_members_module', lambda: members),
+                        mock.patch.object(native_c, 'current_kit_receipt', return_value=b'validated receipt\n')]
         for p in self.patches:
             p.start()
+        self.notice = '/share/absd-clang/notices/picolibc/SOURCE-NOTICES.txt'
+        source = native_c.NOTICE_FILES[self.notice.removeprefix(ncr.SHARE)]
+        self.notice_source = root / source
+        self.notice_source.write_bytes((HERE.parent / source).read_bytes())
         private = dict(native_c.files(root, root))
         self.assertEqual(private[ncr.PRIVATE], ncr.PRIVATE_TEXT)
         self.base = {p: d for p, d in private.items() if p != ncr.PRIVATE}
@@ -428,6 +455,15 @@ class Files(unittest.TestCase):
         for p in self.patches:
             p.stop()
         self.directory.cleanup()
+
+    def test_release_eligible_selection_requires_the_current_receipt(self):
+        release = 'absd-preview-4'
+        payload = {path: data for path, data in self.base.items() if path != native_c.CURRENT_KIT_RECEIPT}
+        rows = {path: (sha(data), ['src'], ['NOTICE']) for path, data in payload.items()}
+        record = list_text(release, rows, {'src': ('src.tar', 'd' * 64)})
+        (self.root / ncr.LIST).write_text(record)
+        payload[ncr.ELIGIBLE] = ncr.marker(record.encode(), release)
+        self.assertFalse(ncr.selected_digests(self.root, list(payload.items()), release))
 
     def test_listed_release_gets_the_eligible_marker_and_no_private_marker(self):
         files = dict(native_c.files(self.root, self.root, release='absd-preview-4'))
@@ -442,6 +478,77 @@ class Files(unittest.TestCase):
         files = dict(native_c.files(self.root, self.root, release='absd-preview-4'))
         self.assertIn(ncr.PRIVATE, files)
         self.assertNotIn(ncr.ELIGIBLE, files)
+
+    def image(self, release='absd-preview-4', extra=(), enabled=True, **kwargs):
+        import operator_image as oi
+        policy = oi.optional_packages.base_policy(HERE.parent)
+        with mock.patch.object(oi, 'ROOT', self.root), \
+                mock.patch.object(oi.optional_packages, 'base_policy', return_value=policy), \
+                mock.patch.object(oi.optional_packages, 'declarations', return_value=[]), \
+                mock.patch.object(oi, 'command_names', return_value=[]), mock.patch.object(oi, 'PORTS', []), \
+                mock.patch.object(oi, 'RUST_PORTS', []), mock.patch.object(oi, 'c_ports_installed', return_value={}), \
+                mock.patch.object(oi.ssh_absd, 'manual', return_value=list(extra)), \
+                mock.patch.object(oi.manual_coverage, 'check'), \
+                mock.patch.object(oi, 'private_kit_digests', return_value={}), \
+                mock.patch.object(native_c, 'current_kit_receipt', return_value=b'validated receipt\n'), \
+                mock.patch.dict(os.environ, {'ABSD_NATIVE_C_TOOLCHAIN': str(self.root) if enabled else '',
+                                             'ABSD_CKIT_BUILD': str(self.root), 'ABSD_HTTPS_DOCUMENT': '0'}):
+            return dict(oi.system_files(self.root, release_id=release, **kwargs))
+
+    def test_eligible_picolibc_notice(self):
+        files = self.image()
+        self.assertEqual(files[self.notice], self.base[self.notice])
+        self.assertIn(ncr.ELIGIBLE, files)
+
+    def test_notice_needs_active_release(self):
+        import operator_image as oi
+        eligible = self.image()
+        self.assertIn(ncr.ELIGIBLE, eligible)
+        # Copying even the complete payload and marker outside the loader grants nothing.
+        with self.assertRaisesRegex(oi.Failed, 'SOURCE-NOTICES.txt: .*BSD-2-Clause-Views'):
+            self.image(enabled=False, extra=eligible.items())
+        for release in (None, 'dev'):
+            with self.subTest(release=release), self.assertRaisesRegex(oi.Failed, 'SOURCE-NOTICES.txt: .*BSD-2-Clause-Views'):
+                self.image(release)
+
+    def test_unlisted_native_sibling(self):
+        import operator_image as oi
+        with self.assertRaisesRegex(oi.Failed, '/share/absd-clang/extra: .*BSD-2-Clause-Views'):
+            self.image(extra=[('/share/absd-clang/extra', self.base[self.notice])])
+
+    def test_ordinary_file_still_checked(self):
+        import operator_image as oi
+        with self.assertRaisesRegex(oi.Failed, '/share/ordinary: .*BSD-2-Clause-Views'):
+            self.image(extra=[('/share/ordinary', self.base[self.notice])])
+
+    def test_changed_notice_loses_eligibility(self):
+        import operator_image as oi
+        self.assertIn(ncr.ELIGIBLE, self.image())
+        self.notice_source.write_bytes(self.base[self.notice] + b'changed\n')
+        with self.assertRaisesRegex(oi.Failed, 'SOURCE-NOTICES.txt: .*BSD-2-Clause-Views'):
+            self.image()
+
+    def test_readback_checks_digest_and_release_path(self):
+        import operator_image as oi
+        release = 'absd-preview-4'
+        readback = {'/previous': 'stale'}
+        logical = self.image(release, native_readback=readback)
+        self.assertEqual(readback, {oi.release_record.physical(p, release): sha(d) for p, d in self.base.items()})
+        expected = oi.release_record.release_layout(logical.items(), release)
+        disk = dict(expected)
+        path = oi.release_record.physical(self.notice, release)
+        with mock.patch.object(oi, 'tree', return_value=disk), mock.patch.object(oi, 'verify_import_paths'):
+            def verify():
+                return oi.verify(None, expected, base=True, native_digests=readback)
+            self.assertEqual(verify(), disk)
+            other = oi.release_record.physical(self.notice, 'other')
+            disk[other] = disk[path]
+            with self.assertRaisesRegex(oi.Failed, other + ': .*BSD-2-Clause-Views'):
+                verify()
+            del disk[other]
+            disk[path] += b'changed\n'
+            with self.assertRaisesRegex(oi.Failed, path + ': .*BSD-2-Clause-Views'):
+                verify()
 
     def test_operator_image_uses_the_layout_release_id_not_the_environment(self):
         import operator_image as oi
@@ -558,21 +665,69 @@ INPUTS = os.environ.get('ABSD_NATIVE_C_AUDIT_INPUTS')
 
 @unittest.skipUnless(INPUTS, 'set ABSD_NATIVE_C_AUDIT_INPUTS to check the committed list against the generator')
 class CommittedList(unittest.TestCase):
-    def test_committed_list_is_the_generated_list(self):
+    def test_changed_inputs_produce_a_new_review_candidate(self):
         values = dict(line.split('=', 1) for line in Path(INPUTS).read_text().splitlines() if '=' in line)
         root = HERE.parent
         committed = (root / ncr.LIST).read_text()
         release = ncr.parse(committed)[0]
-        self.assertEqual(ncr.generate(root, values['materials'], release), committed)
+        candidate = ncr.generate(root, values['materials'], release)
+        self.assertEqual(candidate, committed)
+        payload = dict(native_c.files(root, values['materials']))
+        del payload[ncr.PRIVATE]
+        self.assertEqual(ncr.eligibility(root, payload, release), [])
+        payload['/bin/cc'] += b'changed'
+        self.assertTrue(ncr.eligibility(root, payload, release))
 
-    def test_real_payload_is_eligible_for_the_listed_release_only(self):
+    def test_release_needs_its_own_record(self):
+        root = HERE.parent
+        materials = dict(line.split('=', 1) for line in Path(INPUTS).read_text().splitlines()
+                         if '=' in line)['materials']
+        release = ncr.parse((root / ncr.LIST).read_text())[0]
+        p4 = ncr.git(root, 'show', 'c8df1ee5cb27ada86cf8aab36eeeef3a80d4ea94:' + ncr.LIST)
+        self.assertEqual(ncr.parse(p4.decode())[0], 'absd-preview-4')
+        # Only substitute the record. Exercise the production loader, materials
+        # and marker selection in all three cases without rewriting the checkout.
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(native_c, '_release_module', return_value=ncr):
+            record = Path(tmp) / 'record.tsv'
+            with mock.patch.object(ncr, 'LIST', str(record)):
+                for case in ('absent', 'preview-4'):
+                    with self.subTest(case):
+                        if case == 'preview-4':
+                            record.write_bytes(p4)
+                        files = dict(native_c.files(root, materials, release=release))
+                        self.assertNotIn(ncr.ELIGIBLE, files.keys())
+                        self.assertEqual(files[ncr.PRIVATE], ncr.PRIVATE_TEXT)
+        files = dict(native_c.files(root, materials, release=release))
+        self.assertEqual(files[ncr.ELIGIBLE], ncr.marker(ncr.list_bytes(root), release))
+        self.assertNotIn(ncr.PRIVATE, files.keys())
+
+    def test_private_development_is_content_bound(self):
+        import operator_image as oi
         values = dict(line.split('=', 1) for line in Path(INPUTS).read_text().splitlines() if '=' in line)
         root = HERE.parent
-        release = ncr.parse((root / ncr.LIST).read_text())[0]
-        files = dict(native_c.files(root, values['materials'], release=release))
-        self.assertIn(ncr.ELIGIBLE, files)
-        self.assertNotIn(ncr.PRIVATE, files)
-        self.assertIn(ncr.PRIVATE, dict(native_c.files(root, values['materials'], release='dev')))
+        for release in ('dev', 'c10-c1', 'future-local'):
+            files = native_c.files(root, values['materials'], release=release)
+            self.assertEqual(ncr.selected_digests(root, files, release), {})
+            expected = {path: sha(data) for path, data in files if path != ncr.PRIVATE}
+            self.assertEqual(len(expected), 210)
+            self.assertEqual(oi.private_kit_digests(files[::-1]), expected)
+        payload = dict(files)
+        for key, data in [(ncr.PRIVATE, b'other'), (ncr.ELIGIBLE, b''),
+                          ('/bin/cc', b'changed'), ('/bin/extra', b'')]:
+            self.assertFalse(oi.private_kit_digests(list((payload | {key: data}).items())))
+        for key in (ncr.PRIVATE, '/bin/cc', native_c.CURRENT_KIT_RECEIPT):
+            self.assertFalse(oi.private_kit_digests([(p, b) for p, b in files if p != key]))
+        self.assertFalse(oi.private_kit_digests(files + [files[0]]))
+
+    def test_changed_payload_is_private_for_every_release(self):
+        values = dict(line.split('=', 1) for line in Path(INPUTS).read_text().splitlines() if '=' in line)
+        root = HERE.parent
+        for release in (ncr.parse((root / ncr.LIST).read_text())[0], 'dev'):
+            # Omission of the current receipt creates a genuinely changed payload.
+            with mock.patch.dict(os.environ, ABSD_CKIT_BUILD=''):
+                files = dict(native_c.files(root, values['materials'], release=release))
+            self.assertEqual(files[ncr.PRIVATE], ncr.PRIVATE_TEXT)
+            self.assertNotIn(ncr.ELIGIBLE, files)
 
 
 @unittest.skipUnless(INPUTS, 'set ABSD_NATIVE_C_AUDIT_INPUTS to drive the audit on a synthetic image tree')
@@ -598,6 +753,7 @@ class PublicationAudit(unittest.TestCase):
                 out[path] = f'build output {path}\n'.encode()
         out[f'{prefix}/release'] = release_record.record_text(release).encode()
         out['/absd/selected'] = release_record.selected_bytes(release)
+        out[prefix + '/share/ports/awk.LICENSE'] = (root / oi.AWK_NOTICE).read_bytes()
         out.update(oi.etc_files(root=root))
         out['/ssh/authorized_keys'] = b''
         out.update(storage_fence_state.fresh_files())
@@ -635,11 +791,14 @@ class PublicationAudit(unittest.TestCase):
     def p2(self, lines):
         return '\n'.join(l for l in lines if l.startswith('CHECK FAIL P2'))
 
-    def test_authorized_disk_with_complete_bundle_is_eligible(self):
-        lines = self.run_audit('absd-preview-4', bundle_why=[])
-        self.assertTrue(self.verdict(lines).startswith('#121 PUBLICATION: ELIGIBLE'), '\n'.join(lines))
+    def setUp(self):
+        self.release = ncr.parse(ncr.list_bytes(HERE.parent).decode())[0]
+
+    def test_changed_payload_is_not_eligible_with_a_complete_bundle(self):
+        lines = self.run_audit(self.release, bundle_why=[],
+                               plan_and_disk={f'/releases/{self.release}/bin/cc': b'changed'})
+        self.assertIn('NOT ELIGIBLE', self.verdict(lines), '\n'.join(lines))
         self.assertTrue(any(l.startswith('INSTALL-MANIFEST STOCK-PLAN.json sha256 ') for l in lines))
-        self.assertTrue(any(l.startswith('TRUST-BOUNDARY Names and native C bytes are authorized') for l in lines))
 
     def test_private_build_is_not_eligible(self):
         lines = self.run_audit('dev', bundle_why=[])
@@ -648,32 +807,32 @@ class PublicationAudit(unittest.TestCase):
 
     def test_steward_negative_controls(self):
         # Ruling 2026-12-09: each is NOT MET though the plan's digest is valid.
-        payload = self.disk('absd-preview-4')
-        llc = payload['/releases/absd-preview-4/share/absd-clang/bin/llc']
+        payload = self.disk(self.release)
+        llc = payload[f'/releases/{self.release}/share/absd-clang/bin/llc']
         cases = {
-            'renamed llc in plan and disk': (dict(plan_and_disk={'/releases/absd-preview-4/bin/llvm-tool': llc}),
+            'renamed llc in plan and disk': (dict(plan_and_disk={f'/releases/{self.release}/bin/llvm-tool': llc}),
                                              'not authorized by source'),
             'non-empty authorized_keys': (dict(plan_and_disk={'/ssh/authorized_keys': b'ssh-ed25519 AAAA k\n'}),
                                           'planned bytes differ from source: /ssh/authorized_keys'),
             'local-login present': (dict(plan_and_disk={'/ssh/local-login': b'x'}), 'not authorized by source'),
-            'off-list native C file': (dict(plan_and_disk={'/releases/absd-preview-4/share/absd-clang/lib/x.a': b'x'}),
+            'off-list native C file': (dict(plan_and_disk={f'/releases/{self.release}/share/absd-clang/lib/x.a': b'x'}),
                                        'off-list'),
             'file on the disk only': (dict(disk_only={'/home/x': b'x'}), 'on the disk, not in the plan'),
-            'file in the plan only': (dict(plan_only={'/releases/absd-preview-4/bin/ghost': b'x'}),
+            'file in the plan only': (dict(plan_only={f'/releases/{self.release}/bin/ghost': b'x'}),
                                       'not authorized by source'),
-            'authorized file missing': (dict(drop=['/releases/absd-preview-4/bin/absd-sh']),
+            'authorized file missing': (dict(drop=[f'/releases/{self.release}/bin/absd-sh']),
                                         'authorized but not planned'),
             'another release\'s plan': (dict(plan_release='dev'), 'unusable'),
             'no plan': (dict(manifest=False), 'unusable'),
         }
         for name, (kw, why) in cases.items():
             with self.subTest(name):
-                lines = self.run_audit('absd-preview-4', bundle_why=[], **kw)
+                lines = self.run_audit(self.release, bundle_why=[], **kw)
                 self.assertIn('NOT ELIGIBLE', self.verdict(lines))
                 self.assertIn(why, self.p2(lines))
 
     def test_missing_source_attachment_is_not_eligible(self):
-        lines = self.run_audit('absd-preview-4')          # the real check on an empty bundle
+        lines = self.run_audit(self.release)          # the real check on an empty bundle
         self.assertIn('NOT ELIGIBLE (failed P5)', self.verdict(lines))
 
 

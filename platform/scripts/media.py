@@ -137,7 +137,7 @@ LIMITS = [
 # Every external program this builder runs, with the package its file must
 # belong to. Programs are found on SYSTEM_PATH only (never the caller's
 # PATH) and run by absolute path; tool() refuses one another package owns.
-TOOL_PACKAGES = {"grub-mkstandalone": "grub-common", "grub-file": "grub-common", "sgdisk": "gdisk",
+TOOL_PACKAGES = {"grub-mkimage": "grub-common", "grub-mkstandalone": "grub-common", "grub-file": "grub-common", "sgdisk": "gdisk",
                  "mkfs.vfat": "dosfstools", "fsck.fat": "dosfstools", "mcopy": "mtools", "mmd": "mtools",
                  "xz": "xz-utils", "make": "make", "qemu-system-x86_64": "qemu-system-x86",
                  "dpkg-query": "dpkg", "git": "git", "grub-mkrescue": "grub-common", "xorriso": "xorriso",

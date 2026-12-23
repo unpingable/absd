@@ -1,0 +1,18 @@
+[package]
+name = "linux-personality"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = []
+session-pointer = []
+session-pcm = []
+
+[[bin]]
+name = "linux-personality"
+path = "main.rs"
+
+[dependencies]
+absd-abi = { path = "target/kernel/abi" }
+absd-user = { path = "target/kernel/user", features = ["linked-runtime"] }
+absd-runtime = { path = "target/runtime" }

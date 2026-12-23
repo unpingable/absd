@@ -18,10 +18,9 @@
 //! filtering, exclusive nonprivileged ports, 8 endpoints of 4 queued
 //! datagrams, generation-checked references, fence-on-link-failure with one
 //! preserved terminal reason, `TooSmall` without consuming, and the ICMP
-//! feedback codes are those of `Stack`. Differences, all toward refusal:
-//! wrong-source datagrams are discarded at ingress (they never occupy the
-//! grant's queue), and no path-MTU ceiling is learned (`PathMtu` is never
-//! returned; `FragmentationNeeded` is still reported).
+//! feedback codes and per-grant path MTU limits are those of `Stack`.
+//! Wrong-source datagrams are discarded at ingress and never occupy
+//! the grant's queue.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -30,14 +29,16 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use absd_net::datagram::{self, Address, Endpoint, Error, Grant, Service};
+use absd_net::dhcp::{managed, routes::Routes};
 use absd_net::{Link, LinkReading, NetError, serve};
 
 use crate::engine::{Engine, IcmpReport, UdpError, UdpHandle};
-use crate::tcp::{ListenHandle, State as TcpState, TcpError, TcpHandle};
 use crate::route::{ConfigError, Ipv4Config};
+use crate::tcp::{ListenHandle, State as TcpState, TcpError, TcpHandle};
 use crate::{Counters, Drop, Limits, Secret};
 
 const _: () = assert!(crate::MAX_DATAGRAM == datagram::MAX_DATAGRAM);
+
 const _: () = assert!(crate::FRAME_MAX == absd_net::FRAME_MAX);
 const _: () = assert!(Limits::standard().udp_endpoints == datagram::MAX_ENDPOINTS);
 const _: () = assert!(Limits::standard().udp_queue == datagram::QUEUE_PACKETS);
@@ -90,6 +91,14 @@ pub struct NativeStack<L: Link> {
     instance: u64,
     entries: Vec<Entry>,
     next_epoch: u64,
+    // The generic Host implementation must observe the managed link
+    // through the same interface as a concrete NativeStack. Read live
+    // state on demand, including a later change from static to DHCP.
+    dhcp_state: fn(&L) -> (bool, Option<[u8; 4]>),
+    binding_generation: u64,
+    install_previous: Option<serve::Ipv4Binding>,
+    suspended_ipv4: Option<serve::Ipv4State>,
+    static_candidate: core::cell::Cell<Option<Ipv4Config>>,
     stats: Stats,
     down: bool,
     streams: Streams,
@@ -136,9 +145,6 @@ impl<L: Link> NativeStack<L> {
         limits: Limits,
         secret: Secret,
     ) -> Result<Self, ConfigError> {
-        if limits.udp_endpoints > datagram::MAX_ENDPOINTS {
-            return Err(ConfigError::Limits);
-        }
         let engine = Engine::new(
             Ipv4Config {
                 mac: link.mac(),
@@ -150,6 +156,18 @@ impl<L: Link> NativeStack<L> {
             secret,
             link.now_ms(),
         )?;
+        Self::from_engine(link, engine, limits, secret)
+    }
+
+    fn from_engine(
+        link: L,
+        engine: Engine,
+        limits: Limits,
+        secret: Secret,
+    ) -> Result<Self, ConfigError> {
+        if limits.udp_endpoints > datagram::MAX_ENDPOINTS {
+            return Err(ConfigError::Limits);
+        }
         let instance = INSTANCE
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| ConfigError::Limits)?;
@@ -160,6 +178,11 @@ impl<L: Link> NativeStack<L> {
             instance,
             entries: Vec::new(),
             next_epoch: 1,
+            dhcp_state: |_| (false, None),
+            binding_generation: 0,
+            install_previous: None,
+            suspended_ipv4: None,
+            static_candidate: core::cell::Cell::new(None),
             stats: Stats::default(),
             down: false,
             streams: Streams::new()?,
@@ -173,11 +196,43 @@ impl<L: Link> NativeStack<L> {
         &self.link
     }
 
+    pub(crate) fn queue_echo6(&mut self, peer: [u8; 16], packet: &[u8; 40], now: u64) -> bool {
+        self.engine.queue_echo6(peer, packet, now).is_ok()
+    }
+
+    pub(crate) fn queue_echo(&mut self, peer: [u8; 4], packet: &[u8; 40], now: u64) -> bool {
+        self.engine.queue_echo(peer, packet, now).is_ok()
+    }
+
+    pub(crate) fn cancel_pending_echo(&mut self) {
+        // This stack belongs exclusively to a single echo invocation.
+        self.engine.link_down();
+    }
+
+    /// One on-link ARP request before opening any service. On failure the
+    /// caller discards this startup stack. Submission may have taken effect.
+    pub fn prepare_neighbor(&mut self, ip: [u8; 4], until: u64) -> bool {
+        let now = self.link.now_ms();
+        if link_error(self.link.read()).is_some()
+            || serve::Host::configuration_busy(self)
+            || serve::Host::socket_count(self) != 0
+            || !self.engine.probe_neighbor(ip, now, until)
+        {
+            return false;
+        }
+        self.flush_last_submission().is_some_and(|at| at >= now && at < until)
+    }
+
+    /// Neighbor cache data is a delivery hint and grants no authority.
+    pub fn neighbor_matches(&mut self, ip: [u8; 4], mac: [u8; 6]) -> bool {
+        self.engine.neighbor_matches(ip, mac, self.link.now_ms())
+    }
+
     pub fn engine(&self) -> &Engine {
         &self.engine
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, absd_reference_tests))]
     pub(crate) fn engine_for_tests(&mut self) -> &mut Engine {
         &mut self.engine
     }
@@ -200,8 +255,21 @@ impl<L: Link> NativeStack<L> {
             .count()
     }
 
+    /// A service can finish after releasing grants, UDP endpoints, TCP
+    /// listeners and live streams. TCP time-wait and link state may remain.
+    pub fn service_resources_idle(&self) -> bool {
+        !self.active()
+            && self.engine.udp_open_count() == 0
+            && self.engine.udp6_open_count() == 0
+            && self.engine.tcp().live_count() == 0
+            && self.engine.tcp().listener_count() == 0
+            && self.engine.tcp6().is_none_or(|tcp| {
+                tcp.live_count() == 0 && tcp.listener_count() == 0
+            })
+    }
+
     fn active(&self) -> bool {
-        self.entries.iter().any(|entry| entry.handle.is_some())
+        self.engine.echo_busy() || self.entries.iter().any(|entry| entry.handle.is_some())
             || self.streams.active()
             || self.v6.active()
             || self.streams6.active()
@@ -210,6 +278,7 @@ impl<L: Link> NativeStack<L> {
     /// Every failed link send or receive comes here; it also invalidates
     /// IPv6 feedback correlation, as the reference.
     fn count_link_error(&mut self, code: i64) {
+        self.engine.interrupt_dad();
         self.stats.link_errors = self.stats.link_errors.saturating_add(1);
         self.stats.last_error = code;
         self.engine.ipv6_lost();
@@ -227,15 +296,26 @@ impl<L: Link> NativeStack<L> {
     }
 
     fn flush(&mut self) {
-        while let Some(frame) = self.engine.transmit() {
+        let _ = self.flush_last_submission();
+    }
+
+    fn flush_last_submission(&mut self) -> Option<u64> {
+        let mut last = None;
+        loop {
+            if self.engine.echo_busy() {
+                self.engine.expire_echo(self.link.now_ms());
+            }
+            let Some(frame) = self.engine.transmit() else { break };
             match self.link.send(&frame) {
                 Ok(()) => {
                     let now = self.link.now_ms();
+                    last = Some(now);
                     self.engine.submitted(&frame, now);
                     self.stats.tx_frames = self.stats.tx_frames.saturating_add(1);
                     self.stats.tx_held = false;
                 }
                 Err(code) => {
+                    last = None;
                     self.count_link_error(code);
                     self.stats.tx_held = code == absd_net::NIC_NO_CARRIER;
                     if self.stats.tx_held {
@@ -244,6 +324,7 @@ impl<L: Link> NativeStack<L> {
                 }
             }
         }
+        last
     }
 
     /// Reads the link once; a failure fences every endpoint with its
@@ -255,6 +336,7 @@ impl<L: Link> NativeStack<L> {
                 Ok(())
             }
             Some(error) => {
+                self.engine.interrupt_dad();
                 self.fence_reason(Some(error));
                 self.stream_fence();
                 if !self.down {
@@ -267,9 +349,42 @@ impl<L: Link> NativeStack<L> {
         }
     }
 
+    // A ring access can disable a previously healthy device. Observe
+    // again before returning to the owner, even if no frame arrived.
+    fn check_datagram_link(&mut self) {
+        self.observe_dad_link();
+        if self.v6.active() {
+            let _ = self.live6();
+        } else if self.entries.iter().any(|entry| entry.handle.is_some()) {
+            let _ = self.live();
+        }
+    }
+
+    // A descriptor can be accepted with no carrier. A known interruption
+    // invalidates the observation interval even with no open endpoints.
+    fn observe_dad_link(&mut self) -> bool {
+        if self.engine.ipv6_state() != Some(crate::AddressState::Tentative) {
+            return false;
+        }
+        let reading = self.link.read();
+        if link_error(reading).is_some() {
+            self.engine.interrupt_dad();
+            return false;
+        }
+        if let Some(r) = reading
+            && self.v6.dad_missed != r.rx_missed
+        {
+            self.v6.dad_missed = r.rx_missed;
+            self.engine.interrupt_dad();
+            return false;
+        }
+        true
+    }
+
     /// Frames in (bounded), timers, frames out. Returns whether any frame
     /// was received.
     pub fn poll(&mut self) -> bool {
+        self.observe_dad_link();
         if self.v6.active() {
             let _ = self.live6();
         } else if self.active() {
@@ -277,20 +392,34 @@ impl<L: Link> NativeStack<L> {
         }
         let now = self.link.now_ms();
         let mut received = false;
+        let mut drained = false;
         for _ in 0..RX_BUDGET {
-            match self.link.receive(&mut self.rx, 0) {
+            let received_frame = self.link.receive(&mut self.rx, 0);
+            match received_frame {
                 Ok(Some(length)) => {
                     self.ingest(length, now);
                     received = true;
                 }
-                Ok(None) => break,
+                Ok(None) => {
+                    drained = true;
+                    break;
+                }
                 Err(code) => {
                     self.count_link_error(code);
                     break;
                 }
             }
         }
-        self.engine.tick(self.link.now_ms());
+        if self.observe_dad_link() && self.engine.retry_dad(self.link.now_ms()) {
+            let started = self.link.now_ms();
+            let submitted = self.flush_last_submission();
+            if self.observe_dad_link() {
+                self.engine.rearm_dad(started, submitted);
+            }
+        }
+        // A full batch may leave a conflict queued. Only advance DAD
+        // through the time sampled before an observed empty receive.
+        self.engine.tick_drained(self.link.now_ms(), drained.then_some(now));
         if self.streams.active() {
             self.stream_maintain();
         }
@@ -298,7 +427,18 @@ impl<L: Link> NativeStack<L> {
             self.stream6_maintain();
         }
         self.flush();
+        self.check_datagram_link();
         received
+    }
+
+    fn wait_bound(&self, max_ms: u64) -> u64 {
+        let now = self.link.now_ms();
+        let limit = max_ms.min(absd_net::MAX_WAIT_MS);
+        let delay = self
+            .engine
+            .poll_at()
+            .map_or(limit, |at| at.saturating_sub(now));
+        delay.clamp(1, limit)
     }
 
     /// Blocks for a frame or the next engine timer, at most `max_ms` and
@@ -308,14 +448,9 @@ impl<L: Link> NativeStack<L> {
         if max_ms == 0 {
             return;
         }
+        self.check_datagram_link();
         self.flush();
-        let now = self.link.now_ms();
-        let limit = max_ms.min(absd_net::MAX_WAIT_MS);
-        let delay = self
-            .engine
-            .poll_at()
-            .map_or(limit, |at| at.saturating_sub(now));
-        let bound = delay.clamp(1, limit);
+        let bound = self.wait_bound(max_ms);
         match self.link.receive(&mut self.rx, bound) {
             Ok(Some(length)) => {
                 let now = self.link.now_ms();
@@ -328,6 +463,7 @@ impl<L: Link> NativeStack<L> {
                 self.link.pause(bound);
             }
         }
+        self.check_datagram_link();
     }
 
     fn entry(&self, endpoint: Endpoint) -> Result<&Entry, Error> {
@@ -473,7 +609,9 @@ impl<L: Link> Service for NativeStack<L> {
         self.engine
             .udp_send(handle, bytes, now)
             .map_err(|error| match error {
+                UdpError::Again => Error::Again,
                 UdpError::Oversize => Error::Oversize,
+                UdpError::PathMtu { maximum } => Error::PathMtu { maximum },
                 UdpError::Stale => Error::Stale,
                 _ => Error::Exhausted,
             })
@@ -596,6 +734,49 @@ impl<L: Link> serve::Service for NativeStack<L> {
     fn wait(&mut self, max_ms: u64) {
         NativeStack::wait(self, max_ms)
     }
+    #[cfg(target_os = "absd")]
+    fn wait_inputs(&mut self, inputs: &[u64], max_ms: u64) -> u64 {
+        if max_ms == 0 {
+            return 0;
+        }
+        let bound = self.wait_bound(max_ms);
+        let mut handles = Vec::with_capacity(absd_runtime::WAIT_READABLE_MAX);
+        if let Some(nic) = self.link.readiness_handle() {
+            handles.push(nic);
+        }
+        handles.extend_from_slice(inputs);
+        handles.truncate(absd_runtime::WAIT_READABLE_MAX);
+        if handles.is_empty() {
+            self.wait(max_ms);
+            return 0;
+        }
+        self.check_datagram_link();
+        let result = absd_runtime::wait_readable(&handles, bound);
+        let receive_failed = result.is_ok()
+            && match self.link.receive(&mut self.rx, 0) {
+                Ok(Some(length)) => {
+                    let now = self.link.now_ms();
+                    self.ingest(length, now);
+                    self.flush();
+                    false
+                }
+                Ok(None) => false,
+                Err(code) => {
+                    self.count_link_error(code);
+                    true
+                }
+            };
+        let legacy = match &result {
+            Ok(_) => receive_failed,
+            Err(-110) => false,
+            Err(_) => true,
+        };
+        if legacy {
+            self.wait(max_ms);
+        }
+        self.check_datagram_link();
+        result.unwrap_or(0)
+    }
     fn listen(&mut self, port: u16, backlog: usize) -> Result<ListenHandle, NetError> {
         self.engine.tcp_listen(port, backlog).map_err(net_error)
     }
@@ -649,9 +830,16 @@ impl<L: Link> serve::Service for NativeStack<L> {
     fn disable_transport_timeout(&mut self, connection: TcpHandle) -> Result<(), NetError> {
         self.engine
             .tcp_set_idle_timeout(connection, None)
+            .map_err(net_error)?;
+        self.engine
+            .tcp_set_user_timeout(connection, None)
             .map_err(net_error)
     }
-    fn close_with_timeout(&mut self, connection: TcpHandle, timeout_ms: u64) -> Result<(), NetError> {
+    fn close_with_timeout(
+        &mut self,
+        connection: TcpHandle,
+        timeout_ms: u64,
+    ) -> Result<(), NetError> {
         let now = self.link.now_ms();
         self.engine
             .tcp_close(connection, timeout_ms, now)
@@ -667,7 +855,12 @@ impl<L: Link> serve::Service for NativeStack<L> {
     fn closing_count(&self) -> usize {
         self.engine.tcp().closing_count()
     }
-    fn tcp_transport(&self, local_port: u16, peer: [u8; 4], port: u16) -> Option<serve::TcpTransport> {
+    fn tcp_transport(
+        &self,
+        local_port: u16,
+        peer: [u8; 4],
+        port: u16,
+    ) -> Option<serve::TcpTransport> {
         self.engine.tcp().transport(local_port, peer, port)
     }
 }
@@ -860,21 +1053,24 @@ impl<L: Link> NativeStack<L> {
                 }
                 if matches!(
                     state,
-                    TcpState::CloseWait | TcpState::Closing | TcpState::LastAck | TcpState::TimeWait
+                    TcpState::CloseWait
+                        | TcpState::Closing
+                        | TcpState::LastAck
+                        | TcpState::TimeWait
                 ) {
                     e.peer_finished = true;
                 }
                 if !e.connected && e.error.is_none() {
                     if state == TcpState::Closed {
                         e.error = Some(StreamError::Closed);
-                    } else if e
-                        .started
-                        .is_some_and(|start| now.saturating_sub(start) >= e.grant.connect_timeout_ms)
-                    {
+                    } else if e.started.is_some_and(|start| {
+                        now.saturating_sub(start) >= e.grant.connect_timeout_ms
+                    }) {
                         e.error = Some(StreamError::Timeout);
                     }
                 }
-                if e.connected && state == TcpState::Closed && !e.peer_finished && e.error.is_none() {
+                if e.connected && state == TcpState::Closed && !e.peer_finished && e.error.is_none()
+                {
                     e.error = Some(StreamError::Closed);
                 }
                 if e.error.is_some() {
@@ -920,26 +1116,17 @@ impl<L: Link> NativeStack<L> {
 
 impl<L: Link> st::Service for NativeStack<L> {
     fn stream_grant(&mut self, grant: StreamGrant) -> Result<StreamEndpoint, StreamError> {
-        let config = self.engine.config();
-        let ip = u32::from_be_bytes(grant.peer.ip);
-        let local = u32::from_be_bytes(config.address);
-        let mask = u32::MAX << (32 - config.prefix_len);
-        let subnet = local & mask;
         if grant.local_port < 1024
             || grant.peer.port == 0
-            || grant.peer.ip[0] == 0
-            || grant.peer.ip[0] == 127
-            || grant.peer.ip[0] >= 224
-            || ip == local
-            || ip == subnet
-            || ip == (subnet | !mask)
-            || (ip & mask != subnet && config.gateway.is_none())
+            || self.engine.route(grant.peer.ip).is_err()
             || !(100..=10_000).contains(&grant.connect_timeout_ms)
             || !(grant.connect_timeout_ms..=60_000).contains(&grant.lifetime_ms)
         {
             return Err(StreamError::Invalid);
         }
-        if self.streams.reserved(grant.local_port) || self.engine.tcp().port_in_use(grant.local_port) {
+        if self.streams.reserved(grant.local_port)
+            || self.engine.tcp().port_in_use(grant.local_port)
+        {
             return Err(StreamError::InUse);
         }
         let vacant = self
@@ -951,7 +1138,9 @@ impl<L: Link> st::Service for NativeStack<L> {
             return Err(StreamError::Exhausted);
         }
         let now = self.link.now_ms();
-        let expires = now.checked_add(grant.lifetime_ms).ok_or(StreamError::Invalid)?;
+        let expires = now
+            .checked_add(grant.lifetime_ms)
+            .ok_or(StreamError::Invalid)?;
         let epoch = self.streams.next_epoch;
         self.streams.next_epoch = epoch.checked_add(1).ok_or(StreamError::Exhausted)?;
         let entry = StreamEntry {
@@ -1012,7 +1201,11 @@ impl<L: Link> st::Service for NativeStack<L> {
         })
     }
 
-    fn stream_write(&mut self, endpoint: StreamEndpoint, bytes: &[u8]) -> Result<usize, StreamError> {
+    fn stream_write(
+        &mut self,
+        endpoint: StreamEndpoint,
+        bytes: &[u8],
+    ) -> Result<usize, StreamError> {
         let slot = self.stream_checked(endpoint)?;
         let e = &self.streams.entries[slot];
         if bytes.len() > st::MAX_IO {
@@ -1025,7 +1218,11 @@ impl<L: Link> st::Service for NativeStack<L> {
             return Err(StreamError::Again);
         }
         let handle = e.handle.ok_or(StreamError::Closed)?;
-        let state = self.engine.tcp().state(handle).map_err(|_| StreamError::Closed)?;
+        let state = self
+            .engine
+            .tcp()
+            .state(handle)
+            .map_err(|_| StreamError::Closed)?;
         if !matches!(state, TcpState::Established | TcpState::CloseWait) {
             return Err(StreamError::Closed);
         }
@@ -1040,7 +1237,11 @@ impl<L: Link> st::Service for NativeStack<L> {
         }
     }
 
-    fn stream_read(&mut self, endpoint: StreamEndpoint, bytes: &mut [u8]) -> Result<usize, StreamError> {
+    fn stream_read(
+        &mut self,
+        endpoint: StreamEndpoint,
+        bytes: &mut [u8],
+    ) -> Result<usize, StreamError> {
         let slot = self.stream_checked(endpoint)?;
         let e = &self.streams.entries[slot];
         if bytes.is_empty() || bytes.len() > st::MAX_IO {
@@ -1085,7 +1286,10 @@ impl<L: Link> st::Service for NativeStack<L> {
             return Err(StreamError::Invalid);
         }
         let port = e.grant.local_port;
-        let listener = self.engine.tcp_listen(port, 1).map_err(|_| StreamError::Invalid)?;
+        let listener = self
+            .engine
+            .tcp_listen(port, 1)
+            .map_err(|_| StreamError::Invalid)?;
         let now = self.link.now_ms();
         let e = &mut self.streams.entries[slot];
         e.listener = Some(listener);
@@ -1124,8 +1328,8 @@ impl<L: Link> st::Service for NativeStack<L> {
 // ---- Observation and configuration (absd_net::serve::Host) ---------------
 
 /// The TCP receive buffer `open_net` and `reconfigure_ipv4` give each
-/// connection: what was asked for, at most 65,535 bytes (no window
-/// scaling), and at most the NIC backend's receive burst in full segments
+/// connection: what was asked for, at most 65,535 bytes, with one-bit window
+/// scaling when the peer offers it, and at most the NIC backend's receive burst in full segments
 /// (`absd_net::NicBackend::rx_burst_frames`). The engine never advertises
 /// more window than the buffer has free, so this is what one connection's
 /// window can invite: eight segments on an admitted backend, one on the
@@ -1151,7 +1355,11 @@ impl<L: Link> NativeStack<L> {
     }
 
     /// `open_net` with explicit secrets (host tests).
-    pub fn open_net_with(link: L, config: absd_net::Config, secret: Secret) -> Result<Self, ConfigError> {
+    pub fn open_net_with(
+        link: L,
+        config: absd_net::Config,
+        secret: Secret,
+    ) -> Result<Self, ConfigError> {
         let limits = Limits {
             tcp_rx_buffer: net_rx_buffer(link.backend(), config.rx_buffer),
             tcp_tx_buffer: config.tx_buffer.min(1 << 20),
@@ -1170,7 +1378,191 @@ impl<L: Link> NativeStack<L> {
     }
 }
 
+impl<L: Link> NativeStack<managed::Managed<L>> {
+    pub fn open_managed(link: L, policy: Option<absd_net::Config>) -> Result<Self, ConfigError> {
+        Self::open_managed_with(link, policy, Secret::platform()?)
+    }
+
+    pub fn open_managed_with(
+        link: L,
+        policy: Option<absd_net::Config>,
+        secret: Secret,
+    ) -> Result<Self, ConfigError> {
+        let link = managed::Managed::new(link, policy.is_none());
+        let mut stack = if let Some(config) = policy {
+            Self::open_net_with(link, config, secret)?
+        } else {
+            let limits = Limits {
+                tcp_rx_buffer: net_rx_buffer(link.backend(), 64 * 1024),
+                tcp_tx_buffer: 64 * 1024,
+                ..Limits::standard()
+            };
+            let engine = Engine::unbound(link.mac(), limits, secret, link.now_ms())?;
+            Self::from_engine(link, engine, limits, secret)?
+        };
+        stack.dhcp_state = |link| (link.automatic(), link.resolver());
+        Ok(stack)
+    }
+
+    #[cfg(feature = "dhcpv4")]
+    pub fn dhcp_lease(&self) -> Option<serve::DhcpLease> {
+        serve::Host::dhcp_lease(self)
+    }
+
+    pub fn ipv4_binding(&self) -> serve::Ipv4Binding {
+        serve::Host::ipv4_binding(self)
+    }
+
+    fn note_binding_change(&mut self, previous: serve::Ipv4Binding) {
+        let current = self.ipv4_binding();
+        if (previous.dhcp, previous.ipv4, previous.resolver)
+            != (current.dhcp, current.ipv4, current.resolver)
+        {
+            self.binding_generation = previous.generation.saturating_add(1);
+        }
+    }
+}
+
+impl<L: Link> managed::Engine for NativeStack<managed::Managed<L>> {
+    type Device = L;
+    fn managed(&mut self) -> &mut managed::Managed<L> {
+        &mut self.link
+    }
+    fn refusal(&self) -> Option<managed::Refusal> {
+        self.link.refusal()
+    }
+    fn busy(&self) -> bool {
+        serve::Host::configuration_busy(self) || serve::Host::socket_count(self) != 0
+    }
+    fn validate_static(&self, config: absd_net::Config) -> Result<(), NetError> {
+        let candidate = Ipv4Config {
+            mac: self.link.mac(),
+            address: config.address.octets(),
+            prefix_len: config.prefix_len,
+            gateway: config.gateway.map(|gateway| gateway.octets()),
+        };
+        candidate.validate().map_err(|_| NetError::Config)?;
+        if config.rx_buffer == 0 || config.tx_buffer < usize::from(crate::tcp::DEFAULT_MSS) {
+            return Err(NetError::Config);
+        }
+        self.static_candidate.set(Some(candidate));
+        Ok(())
+    }
+    fn withdraw(&mut self) {
+        let previous = self.ipv4_binding();
+        if self
+            .link
+            .status()
+            .is_some_and(|status| matches!(status.phase, managed::Phase::LinkDown))
+        {
+            if self.suspended_ipv4.is_none() {
+                self.suspended_ipv4 = previous.ipv4;
+            }
+        } else {
+            self.suspended_ipv4 = None;
+            self.engine.retire_tcp();
+        }
+        self.engine.withdraw();
+        self.note_binding_change(previous);
+    }
+    fn binding_changed(&mut self) {
+        if let Some(previous) = self.install_previous.take() {
+            self.note_binding_change(previous);
+        }
+    }
+    fn current_binding(&self) -> serve::Ipv4Binding {
+        self.ipv4_binding()
+    }
+    fn addressing_changed(&mut self, previous: serve::Ipv4Binding) {
+        let current = self.ipv4_binding();
+        if (previous.dhcp, previous.ipv4, previous.resolver)
+            != (current.dhcp, current.ipv4, current.resolver)
+        {
+            self.binding_generation = previous.generation.saturating_add(1);
+        }
+    }
+    fn install(
+        &mut self,
+        config: absd_net::Config,
+        routes: Routes,
+        _resolver: Option<[u8; 4]>,
+    ) -> Result<(), NetError> {
+        let next = serve::Ipv4State {
+            address: config.address.octets(),
+            prefix: config.prefix_len,
+            gateway: config.gateway.map(|gateway| gateway.octets()),
+        };
+        let install_config = Ipv4Config {
+            mac: self.link.mac(),
+            address: next.address,
+            prefix_len: next.prefix,
+            gateway: next.gateway,
+        };
+        install_config.validate().map_err(|_| NetError::Config)?;
+        if config.rx_buffer == 0 || config.tx_buffer < usize::from(crate::tcp::DEFAULT_MSS) {
+            return Err(NetError::Config);
+        }
+        if self
+            .suspended_ipv4
+            .take()
+            .is_some_and(|previous| previous != next)
+        {
+            self.engine.retire_tcp();
+        }
+        let previous = self.ipv4_binding();
+        self.engine
+            .install_ipv4(install_config, routes)
+            .map_err(|_| NetError::Config)?;
+        self.install_previous = Some(previous);
+        Ok(())
+    }
+}
+
 impl<L: Link> serve::Host for NativeStack<L> {
+    fn local_echo(&mut self, op: serve::LocalEcho) -> serve::EchoStatus {
+        let mut random = [0; 36];
+        if !matches!(op, serve::LocalEcho::Cancel(_)) && self.live().is_err() {
+            return serve::EchoStatus::Unavailable;
+        }
+        if matches!(op, serve::LocalEcho::Start { .. }) && self.link.fill_entropy(&mut random).is_err() {
+            return serve::EchoStatus::Unavailable;
+        }
+        self.engine.local_echo(op, self.link.now_ms(), random)
+    }
+
+    fn ipv4_source(&self) -> serve::Ipv4Source {
+        let binding = serve::Host::ipv4_binding(self);
+        if binding.dhcp {
+            serve::Ipv4Source::Dhcp
+        } else if binding.ipv4.is_some() {
+            serve::Ipv4Source::Static
+        } else {
+            serve::Ipv4Source::Unconfigured
+        }
+    }
+
+    fn ipv4_binding(&self) -> serve::Ipv4Binding {
+        let (dhcp, resolver) = (self.dhcp_state)(&self.link);
+        serve::Ipv4Binding {
+            dhcp,
+            ipv4: serve::Host::effective_ipv4(self),
+            resolver,
+            generation: self.binding_generation,
+        }
+    }
+
+    #[cfg(feature = "dhcpv4")]
+    fn dhcp_lease(&self) -> Option<serve::DhcpLease> {
+        let binding = serve::Host::ipv4_binding(self);
+        if !binding.dhcp || binding.ipv4.is_none() {
+            return None;
+        }
+        Some(serve::DhcpLease {
+            config: serve::Host::config(self),
+            resolver: binding.resolver.map(absd_net::Ipv4Address::from),
+        })
+    }
+
     fn now_ms(&self) -> u64 {
         self.link.now_ms()
     }
@@ -1199,7 +1591,11 @@ impl<L: Link> serve::Host for NativeStack<L> {
         let limits = self.engine.limits();
         absd_net::Config {
             address: absd_net::Ipv4Address::from(config.address),
-            prefix_len: config.prefix_len,
+            prefix_len: if config.address == [0; 4] {
+                0
+            } else {
+                config.prefix_len
+            },
             gateway: config.gateway.map(absd_net::Ipv4Address::from),
             rx_buffer: limits.tcp_rx_buffer,
             tx_buffer: limits.tcp_tx_buffer,
@@ -1208,11 +1604,20 @@ impl<L: Link> serve::Host for NativeStack<L> {
     fn effective_ipv4(&self) -> Option<serve::Ipv4State> {
         // This is the active engine's route input, not sshd's requested snapshot.
         let config = self.engine.config();
+        if config.address == [0; 4] {
+            return None;
+        }
         Some(serve::Ipv4State {
             address: config.address,
             prefix: config.prefix_len,
             gateway: config.gateway,
         })
+    }
+    fn listener_address(&self, port: u16) -> Option<[u8; 4]> {
+        if !self.engine.tcp().has_listener(port) {
+            return None;
+        }
+        serve::Host::effective_ipv4(self).map(|ipv4| ipv4.address)
     }
     fn socket_count(&self) -> usize {
         self.engine.tcp().live_count() + self.engine.tcp().listener_count()
@@ -1227,7 +1632,8 @@ impl<L: Link> serve::Host for NativeStack<L> {
     fn reconfigure_ipv4(&mut self, config: absd_net::Config) -> Result<(), NetError> {
         // As the reference, which releases a socket at TIME-WAIT: only live
         // connections and listeners hold the configuration.
-        if serve::Host::configuration_busy(self) || self.engine.tcp().live_count() != 0
+        if serve::Host::configuration_busy(self)
+            || self.engine.tcp().live_count() != 0
             || self.engine.tcp().listener_count() != 0
         {
             return Err(NetError::InUse);
@@ -1239,12 +1645,12 @@ impl<L: Link> serve::Host for NativeStack<L> {
             ..self.engine.limits()
         };
         let engine = Engine::new(
-            Ipv4Config {
+            self.static_candidate.take().unwrap_or_else(|| Ipv4Config {
                 mac: self.link.mac(),
                 address: config.address.octets(),
                 prefix_len: config.prefix_len,
                 gateway: config.gateway.map(|g| g.octets()),
-            },
+            }),
             limits,
             // The same keys: TIME-WAIT reincarnation stays protected and
             // nothing weaker can be substituted here.
@@ -1253,13 +1659,20 @@ impl<L: Link> serve::Host for NativeStack<L> {
         )
         .map_err(|_| NetError::Config)?;
         // IPv6 is never configured here (`configuration_busy`).
+        let previous = serve::Host::effective_ipv4(self);
         self.engine = engine;
+        if previous != serve::Host::effective_ipv4(self) {
+            self.binding_generation = self.binding_generation.saturating_add(1);
+        }
         Ok(())
     }
 }
 
 impl<L: Link> st::server::Service for NativeStack<L> {
-    fn stream_server_grant(&mut self, grant: st::server::Grant) -> Result<StreamEndpoint, StreamError> {
+    fn stream_server_grant(
+        &mut self,
+        grant: st::server::Grant,
+    ) -> Result<StreamEndpoint, StreamError> {
         let config = self.engine.config();
         let mask = u32::MAX << (32 - config.prefix_len);
         if u32::from_be_bytes(grant.peer.ip) & mask != u32::from_be_bytes(config.address) & mask {
@@ -1275,9 +1688,9 @@ impl<L: Link> st::server::Service for NativeStack<L> {
             },
         )?;
         // The exact-peer filter, before any listener exists.
-        let Ok(reservation) = self
-            .engine
-            .tcp_reserve(grant.local_port, grant.peer.ip, grant.peer.port)
+        let Ok(reservation) =
+            self.engine
+                .tcp_reserve(grant.local_port, grant.peer.ip, grant.peer.port)
         else {
             self.streams.entries[endpoint.slot()].live = false;
             return Err(StreamError::Exhausted);
@@ -1294,22 +1707,27 @@ impl<L: Link> st::server::Service for NativeStack<L> {
         }
         let now = self.link.now_ms();
         let link_up = self.link.read().is_some_and(|r| r.link_up && !r.disabled);
-        let valid = self.streams.entries.get_mut(endpoint.slot()).is_some_and(|e| {
-            let valid = e.epoch == endpoint.epoch()
-                && e.inbound
-                && (e.live || terminal_ack)
-                && e.error.is_none()
-                && link_up
-                && now >= e.last_ms
-                && now < e.expires
-                && (e.accepted
-                    || e.started
-                        .is_none_or(|start| now.saturating_sub(start) < e.grant.connect_timeout_ms));
-            if valid {
-                e.last_ms = now;
-            }
-            valid
-        });
+        let valid = self
+            .streams
+            .entries
+            .get_mut(endpoint.slot())
+            .is_some_and(|e| {
+                let valid = e.epoch == endpoint.epoch()
+                    && e.inbound
+                    && (e.live || terminal_ack)
+                    && e.error.is_none()
+                    && link_up
+                    && now >= e.last_ms
+                    && now < e.expires
+                    && (e.accepted
+                        || e.started.is_none_or(|start| {
+                            now.saturating_sub(start) < e.grant.connect_timeout_ms
+                        }));
+                if valid {
+                    e.last_ms = now;
+                }
+                valid
+            });
         if !valid {
             st::server::Service::stream_server_discard(self, endpoint);
         }

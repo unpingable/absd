@@ -85,6 +85,7 @@ pub fn spawned(pid: u64, slot: usize, p: &absd_kernel::process::Process) {
     let clear = p.wait_kind == absd_kernel::process::WaitKind::None
         && p.wait_target == 0
         && p.wake_at.is_none()
+        && p.console_write_deadline.is_none()
         && p.wait_record == 0
         && p.wait_record_bytes == 0
         && p.wait_cell.is_none()

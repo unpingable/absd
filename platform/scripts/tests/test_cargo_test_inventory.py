@@ -2,8 +2,9 @@
 """Every Cargo package with tests is run by the gate (absd-coord #187).
 
 Enumerates the platform's Cargo packages that contain Rust tests and checks
-that each is exercised by a `cargo test` step in scripts/check-all.sh and,
-for the SSH packages (ssh/ and below), also in scripts/run-ssh-matrix.sh.
+that each is exercised by a `cargo test` step in scripts/check-all.sh or its
+served host driver. For the SSH packages (ssh/ and below), also checks
+scripts/run-ssh-matrix.sh.
 A package tested some other way, or deliberately not in the gate, is listed
 in EXCLUDED with its reason. Fails naming every package that no step runs.
 
@@ -42,6 +43,10 @@ EXCLUDED = {
         "its `cargo test` step is scripts/check-netstack.sh, a script check-all "
         "calls so the step stays a simple command",
         "scripts/check-netstack.sh"),
+    "linux-personality": (
+        "the device and DSP tests use a disposable Cargo test entry without "
+        "the native runtime's executable entry point",
+        "scripts/test-linux-personality.py"),
     "absd-native-tls-fixture": (
         "opt-in TLS fixture workspace that needs the external ring stage; "
         "not in check-all at base either (pre-existing gap)", None),
@@ -117,6 +122,8 @@ def problems(root):
     found = packages(root)
     check_all = (root / "scripts/check-all.sh").read_text()
     in_check_all = tested(root, "scripts/check-all.sh")
+    if '"$root/scripts/check-served-host.sh"' in map(str.strip, check_all.splitlines()):
+        in_check_all.update(tested(root, "scripts/check-served-host.sh"))
     in_matrix = tested(root, "scripts/run-ssh-matrix.sh")
     out = []
     for directory, name in sorted(found.items()):
@@ -126,7 +133,7 @@ def problems(root):
                 out.append(f"{name} ({directory}) is excluded as tested by {via}, which check-all.sh no longer runs")
             continue
         if name not in in_check_all:
-            out.append(f"{name} ({directory}) has tests that no `cargo test` step in scripts/check-all.sh runs")
+            out.append(f"{name} ({directory}) has tests that no `cargo test` step in scripts/check-all.sh or its host driver runs")
         if (directory == "ssh" or directory.startswith("ssh/")) and name not in in_matrix:
             out.append(f"{name} ({directory}) is an SSH package whose tests scripts/run-ssh-matrix.sh does not run")
     for name in sorted(set(EXCLUDED) - set(found.values())):

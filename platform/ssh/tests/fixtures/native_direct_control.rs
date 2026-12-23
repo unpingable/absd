@@ -8,6 +8,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 use crate::control::{self, Decoder, Frame as ControlFrame};
 use crate::keyboard_wire as wire;
+use absd_served_core::presentation::COMPONENT;
 
 const PIPE_WAIT_TICKS: u64 = 1;
 const ERROR_TIMEOUT: i64 = -110;

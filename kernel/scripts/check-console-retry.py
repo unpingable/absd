@@ -14,7 +14,7 @@ def fail(message):
     sys.exit(1)
 
 
-for marker in ("CONSOLE RETRY BEGIN", "CONSOLE RETRY OK writes=2 killed_waiting=1", "USERSPACE BOOTSTRAP OK", "ABSD BOOT OK"):
+for marker in ("CONSOLE RETRY BEGIN", "CONSOLE RETRY DEADLINE OK", "CONSOLE RETRY OK writes=2 killed_waiting=1", "USERSPACE BOOTSTRAP OK", "ABSD BOOT OK"):
     if lines.count(marker) != 1:
         fail(f"expected exactly one line {marker!r}, found {lines.count(marker)}")
 begin = lines.index("CONSOLE RETRY BEGIN")
@@ -25,7 +25,7 @@ for line, want in (("CONSOLE RETRY WRITE once", 1), ("CONSOLE RETRY TRANSFER onc
     got = section.count(line)
     if got != want:
         fail(f"{line!r}: {got} copies between BEGIN and OK, want {want}")
-for bad in ("PANIC", "KERNEL FAULT", "init: FAILED"):
+for bad in ("CONSOLE RETRY EXPIRED WRITE LEAK", "PANIC", "KERNEL FAULT", "init: FAILED"):
     if bad in log:
         fail(f"unexpected {bad!r}")
 print("console-retry: retried lines exactly once, killed waiter silent, suite OK")

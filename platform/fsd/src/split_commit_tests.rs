@@ -264,12 +264,12 @@ fn every_durability_reply_follows_its_covering_commit() {
     assert!(code == 0 && held && rig.covered(SESSION, true), "SYNC after a write commits the image");
     assert_eq!(rig.disk.recovered().stat(b"/home/operator/h").unwrap().size, 1);
     // The logger's LOGGER_BEGIN drops its written files durably.
-    let (log, _, _) = rig.call(LOGGER, Frame::request(op::OPEN).u32(RW | CREATE).bytes(b"/var/log/sshd").finish());
+    let (log, _, _) = rig.call(LOGGER, Frame::request(op::OPEN).u32(RW | CREATE).bytes(crate::journal::WORKER_LOG).finish());
     assert!(log > 0);
     let (count, _, _) = rig.call(LOGGER, Frame::request(op::WRITE_AT).u64(log as u64).u64(0).bytes(b"line\n").finish());
     assert_eq!(count, 5);
     check(&mut rig, "LOGGER_BEGIN", Frame::request(op::LOGGER_BEGIN).finish(), true,
-        &|fs: &mut Fs<Disk>| fs.stat(b"/var/log/sshd").unwrap().size == 5);
+        &|fs: &mut Fs<Disk>| fs.stat(crate::journal::WORKER_LOG).unwrap().size == 5);
     // RELEASE: the session's scratch removal is durable when it answers.
     rig.call(SESSION, path_op(op::MKDIR, b"/tmp/s1/scratch"));
     check(&mut rig, "RELEASE", Frame::request(op::RELEASE).u8(SESSION as u8).finish(), true,
@@ -385,7 +385,7 @@ fn held_entries_belong_to_their_channel_and_control_keeps_its_reply() {
     assert_eq!(status(rig.sent[&CONTROL].last().unwrap()), 0);
     assert!(rig.disk.recovered().stat(b"/home/operator/d").is_ok(), "the cycle still ran");
     // A retired logger's held entry is cleared.
-    let (log, _, _) = rig.call(LOGGER, Frame::request(op::OPEN).u32(RW | CREATE).bytes(b"/var/log/sshd").finish());
+    let (log, _, _) = rig.call(LOGGER, Frame::request(op::OPEN).u32(RW | CREATE).bytes(crate::journal::WORKER_LOG).finish());
     rig.call(LOGGER, Frame::request(op::WRITE_AT).u64(log as u64).u64(0).bytes(b"x").finish());
     assert_eq!(rig.serve(LOGGER, Frame::request(op::CLOSE).u64(log as u64).finish()), None);
     rig.server.retire_logger(LOGGER);
@@ -527,12 +527,12 @@ fn underive_drops_the_ended_spare_holders_held_reply() {
 #[test]
 fn logger_begin_that_drops_a_written_file_waits_for_its_flush() {
     let mut rig = Rig::new(|fs| {
-        let h = fs.open(b"/var/log/sshd", OpenFlags { write: true, create: true, ..Default::default() }).unwrap();
+        let h = fs.open(crate::journal::WORKER_LOG, OpenFlags { write: true, create: true, ..Default::default() }).unwrap();
         fs.write_at(h, 0, b"old!").unwrap();
         fs.close(h).unwrap();
     });
     rig.settle();
-    let (log, _, _) = rig.call(LOGGER, Frame::request(op::OPEN).u32(RW).bytes(b"/var/log/sshd").finish());
+    let (log, _, _) = rig.call(LOGGER, Frame::request(op::OPEN).u32(RW).bytes(crate::journal::WORKER_LOG).finish());
     assert!(log > 0);
     let (count, _, held) = rig.call(LOGGER, Frame::request(op::WRITE_AT).u64(log as u64).u64(0).bytes(b"new!").finish());
     assert_eq!((count, held), (4, false));

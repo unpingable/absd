@@ -497,7 +497,8 @@ int absd_spawn_fits(const char *path, const char *const *argv, size_t argc)
 const char *absd_spawn_reason(const struct absd_spawn_result *r)
 {
     if (r->unaccounted)
-        return "process accounting is not enabled (accounted FSD profile required)";
+        return "process accounting is not enabled (accounted FSD profile required); "
+               "run the command directly from the session shell";
     if (r->crash_unsupported)
         return "crash-record inheritance not supported by this kernel";
     switch (r->native_error) {
@@ -516,6 +517,7 @@ const char *absd_spawn_reason(const struct absd_spawn_result *r)
     case ABSD_SPAWN_RT_NOT_A_DIRECTORY:
         return "working directory is not a directory";
     case ABSD_SPAWN_RT_NOT_PERMITTED:
+        /* Keep the Rust std -2015 wording; test-spawn-consumers.py compares it. */
         return "this process has no spawn right: it was started without one (see process(7))";
     case ABSD_SPAWN_RT_SESSION_PROCESS_LIMIT:
         return "this session is at its limit of 8 processes, counting its shell (see process(7))";

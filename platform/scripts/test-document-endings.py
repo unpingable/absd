@@ -8,7 +8,7 @@ def item(source,marker):
  while depth:depth+=(source[end]=='{')-(source[end]=='}');end+=1
  return source[start:end]
 p=argparse.ArgumentParser(description=__doc__);p.add_argument('--work',type=Path,required=True);p.add_argument('--mutants',action='store_true');a=p.parse_args();a.work.mkdir(parents=True,exist_ok=True)
-path=ROOT/'ssh/src/document.rs';source=path.read_text();native=source[source.index('pub mod native'):];cancel=item(native,'            if cancel {').replace('use std::os::absd::process::ChildExt;','')
+path=ROOT/'served/src/document.rs';source=path.read_text();native=source[source.index('pub mod native'):];cancel=item(native,'            if cancel {').replace('use std::os::absd::process::ChildExt;','')
 completion_start=native.index('pub struct Completion');completion_decl=native[completion_start:native.index(';',completion_start)+1]
 fixture=ROOT/'tests/fixtures/document_endings.rs.in';code=fixture.read_text().replace('@CANCEL@',cancel).replace('@STATE@',item(native,'struct State')).replace('@COMPLETION@',completion_decl+'\n'+item(native,'impl Completion')).replace('@HANDOFF@',item(native,'pub fn take_cancelled('))
 (a.work/'SOURCE.json').write_text(json.dumps({'scope':__doc__,'sources':{str(f):hashlib.sha256(f.read_bytes()).hexdigest()for f in[path,fixture,Path(__file__)]},'cancel_sha256':hashlib.sha256(cancel.encode()).hexdigest()},indent=2)+'\n')

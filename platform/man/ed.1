@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd November 7, 2026
+.Dd December 9, 2026
 .Dt ED 1
 .Os ABSD
 .Sh NAME
@@ -19,9 +19,10 @@ built for ABSD with the C kit and one declared patch
 see
 .Xr sbase 7 .
 It is the base userland's editor.
-SSH and local terminal sessions use a canonical line discipline without raw mode.
+SSH and local terminal sessions start with a canonical line discipline;
+programs can change terminal input and output modes.
 SSH uses the client's advertised terminal type and window dimensions when supplied;
-local text uses TERM=dumb, with measured dimensions when available.
+local text uses TERM=absd-xterm with measured dimensions and TERM=dumb otherwise.
 Use
 .Xr terminal-size 1
 to inspect the current observation, including live SSH window changes.
@@ -34,9 +35,16 @@ reads commands a line at a time from standard input, so it works there,
 and as
 .Ql ed FILE < script .
 .Pp
-Editing commands, undo, reads, the
+Editing commands, undo, reads and the
 .Ql \&?
-convention and the exit status are upstream's.
+convention are upstream's.
+A nonexistent initial file operand starts an empty new buffer.
+It reports
+.Ql \&?
+on standard error and retains the reason for
+.Ic h ,
+but is not an error and does not set a failing exit status.
+Other file and command errors are sticky.
 Errors are
 .Ql \&? ,
 with the reason after
@@ -108,16 +116,23 @@ in
 .Pa /tmp/session-N
 it goes with the session).
 .It
-No shell escapes.
+Shell escapes.
 .Ic !cmd
-and
-.Ic w !cmd
-answer
-.Ql \&? ;
+runs
+.Ic /bin/sh -c
+with the command and waits.
+The child receives empty standard input so that it cannot consume subsequent
+editor commands.
+Supply a file with shell input redirection when the command needs input.
+This requires an accounted FSD session with spawn authority
+.Pq Xr process 7 .
+Use
 .Ic h
-shows
-.Ql shell commands are not supported on this system
-(no spawn right).
+or
+.Ic H
+to see a launch refusal or nonzero exit.
+A child supervision failure disables further shell escapes for this editor
+session. The buffer stays open for editing or saving.
 .Ic r !cmd
 was never special in sbase 0.1: it reads a file named
 .Pa !cmd .
@@ -128,16 +143,18 @@ first, as upstream.
 .El
 .Sh UNSUPPORTED ON ABSD
 .Bl -tag -width Ds
-.It Ic !cmd , Ic w !cmd
-.Ql \&? ;
-.Ic h :
-.Ql shell commands are not supported on this system ;
-nothing runs; status 1 at exit.
+.It Ic w !cmd
+The editor cannot pipe buffer lines to a child.
+Write the desired lines to a file, then use
+.Ic !cmd < file
+in an accounted session or run the command with that redirection directly
+from the shell.
 .It scratch file
 .Pa ./ed.XXXXXX
-(or
-.Ev TMPDIR ,
-never set on ABSD); not creatable at start-up: status 1,
+(in
+.Ev TMPDIR
+when set, typically the session's writable scratch directory);
+not creatable at start-up: status 1,
 .Ql ed: cannot create scratch file ./ed.XXXXXX (start ed in a writable directory): <strerror> .
 .It ^C, hang-up
 no handler (no signals): the process ends, the buffer is lost,
@@ -161,7 +178,9 @@ lines. Shell command history is disabled while the editor runs.
 Behaviour on ABSD is predicted until the guest qualification
 .Pq Xr sbase 7 .
 .Sh EXIT STATUS
-0, or 1 after any error, as upstream.
+0 on success, including writing and quitting a new file after the initial
+.Ql \&?
+diagnostic; 1 after any file or command error.
 .Sh EXAMPLES
 Write a file, in a terminal session:
 .Bd -literal -offset indent
@@ -199,6 +218,7 @@ $ printf '1s/0/1/\enw\enq\en' | ssh -p 2222 operator@127.0.0.1 \e
     'cd /home/operator && ed -s hello.c'
 .Ed
 .Sh SEE ALSO
+.Xr process 7 ,
 .Xr absd-sh 1 ,
 .Xr intro 1 ,
 .Xr sed 1 ,

@@ -62,7 +62,7 @@ fn declarations_are_distinct_and_never_contained() {
         .collect();
     assert_eq!(
         physical,
-        ["nvme", "xhci", "ahci-census", "ahci", "i219-spt"]
+        ["hda", "nvme", "xhci", "ahci-census", "ahci", "i219-spt"]
     );
     for owner in &physical {
         let declaration = DECLARATIONS.iter().find(|d| d.owner == *owner).unwrap();
@@ -77,7 +77,7 @@ fn declarations_are_distinct_and_never_contained() {
 const PCI: &str = "src/pci.rs";
 const DMA: &str = "src/dma.rs";
 /// Files with port-output code today (fixed ports: serial, debug exit,
-/// ATA, ACPI PM1, the 0xcf9 reset, PCI; and one computed port, below). A
+/// ATA, ACPI PM1, the 0xcf9 reset, PCI, i8042; and one computed port, below). A
 /// new one must be added here by hand, so it is seen in review.
 const PORT_OUTPUT_FILES: &[&str] = &[
     "src/acpi_boot.rs",
@@ -87,6 +87,9 @@ const PORT_OUTPUT_FILES: &[&str] = &[
     "src/cpu.rs",
     "src/main.rs",
     "src/pci.rs",
+    // The opt-in i8042 keyboard: fixed ports 0x60 and 0x64 behind its
+    // `Ports`, and the IRQ1 bit of the master PIC mask at 0x21.
+    "src/ps2_keyboard.rs",
     "src/serial.rs",
     // The udev experiment's trusted quiesce helper drives the function's
     // own I/O BAR (`Ports`). Its port is computed, not fixed: bounded by
@@ -312,10 +315,17 @@ fn every_former_enable_routes_through_arm_with_its_declaration() {
                 + text.matches("dma::arm_in_vm(").count()
         })
         .sum();
-    // One per declared driver, RTL8125's contained path, the fixture's
-    // re-arm probe (which the gate must refuse), and the #218 udev
-    // experiment's single arm.
-    assert_eq!(arms, 13, "one arm per declared driver");
+    // One per declared driver, RTL8125's contained path, the fixtures'
+    // re-arm probes after an injection (AMD-Vi's and VT-d's, which the gate
+    // must refuse), and the #218 udev experiment's single arm.
+    let hda = text("src/hda.rs");
+    let expose = hda
+        .find("contain::expose(Driver::Hda, function, &pages())")
+        .unwrap();
+    let admit = hda.find("contain::admit(Driver::Hda, function)").unwrap();
+    let arm = hda.find("dma::arm(function, &HDA)").unwrap();
+    assert!(expose < admit && admit < arm);
+    assert_eq!(arms, 15, "one arm per declared driver");
 }
 
 fn file(path: &str, text: &str) -> (String, String) {
@@ -431,6 +441,12 @@ fn rtl8125_arms_only_with_the_vm_envelope_token() {
         rtl8125_pci::KVM_SIGNATURE,
         rtl8125_pci::Q35_HOST_BRIDGE,
     );
+    // The same envelope on a boot line without `dev-vm` gives no token:
+    // the hypervisor bit authorizes nothing alone (review R2-B1).
+    assert_eq!(
+        rtl8125_pci::containment(&vm.without_dev_vm()),
+        Err(Uncontained::NoDevelopmentProfile)
+    );
     let token = rtl8125_pci::containment(&vm).unwrap();
     assert_eq!(admit(Profile::Recording, &RTL8125, Some(&token)), Ok(()));
     assert_eq!(
@@ -453,9 +469,14 @@ fn rtl8125_arms_only_with_the_vm_envelope_token() {
             declaration.owner
         );
         if !needs {
+            let expected = if declaration.owner == HDA.owner {
+                Err(Refusal::WitnessMissing)
+            } else {
+                Ok(())
+            };
             assert_eq!(
                 admit(Profile::Recording, declaration, None),
-                Ok(()),
+                expected,
                 "{}",
                 declaration.owner
             );
@@ -672,4 +693,19 @@ fn a_contained_declaration_with_a_live_domain_arms_only_when_enforced() {
         admit(Profile::Recording, &live, None),
         Err(Refusal::WitnessMissing)
     );
+}
+
+/// `contained=N` counts live domains only: a registration whose domain was
+/// released (revoked, or the unit failed) is not contained.
+#[test]
+fn contained_counts_only_live_domains() {
+    let mut registry: ContainRegistry<u16, 3> = ContainRegistry::EMPTY;
+    assert_eq!(registry.live(), 0);
+    assert!(registry.register(0x501, "ahci", 2));
+    assert!(registry.register(0x100, "rtl8125", 3));
+    assert_eq!(registry.live(), 2);
+    registry.release(0x100);
+    assert_eq!(registry.live(), 1);
+    registry.release_all();
+    assert_eq!(registry.live(), 0);
 }

@@ -1,7 +1,8 @@
 # Installing ABSD onto a GPT disk (absd-coord #123, step 5)
 
-For the software-only ABSD writer that reuses this layout and ESP builder,
-see [Native installer](NATIVE-INSTALLER.md).
+To choose and install onto a disk from the boot menu, use the
+[guided ABSD installer](NATIVE-INSTALLER.md#install-from-the-boot-menu).
+It reuses the layout and boot files described here.
 
 `scripts/install_disk.py` makes one disk that a machine's UEFI firmware
 boots and ABSD stores its data on. It is a host tool. In this slice it
@@ -11,7 +12,7 @@ path as far as the target check, and is then refused (see "Block devices").
 ```
 install_disk.py identity --target IMAGE
 install_disk.py install  --target IMAGE --kernel KERNEL.ELF --serial SERIAL --receipt NEW.json
-                         [--boot-options "durable=0 net fsd served"] [--kernel-sha256 HEX]
+                         [--boot-options "durable=0 net fsd served smp-operator=auto"] [--kernel-sha256 HEX]
                          [--manifest MANIFEST] [--confirm-disk TOKEN]
 install_disk.py verify   --target IMAGE [--receipt RECEIPT.json] [--outside-unchanged]
 ```
@@ -40,6 +41,10 @@ From the first change to the target until the success receipt is synced
 on disk, any failure is exit 3. That covers writing, read-back, building
 the receipt and writing it (see "Failures after the first write"). Exit 0
 is decided only once the success receipt has been written and synced.
+
+The builder checks the complete installed-system menu on the ESP readback.
+It binds the menu to the requested boot options, generated partition GUID
+and selected AHCI serial before opening the target for writes.
 
 ### Output is best effort; the exit status and the receipt are the record
 
@@ -133,16 +138,17 @@ BOOT/GRUB.CFG          one entry: multiboot2 /BOOT/KERNEL.ELF <options>
 INSTALL.JSON           the GUIDs, type, serial, kernel digest and kernel line
 ```
 
-`--boot-options` defaults to `durable=0 net fsd served`. That is the
-served boot the operator ISO's GRUB entry uses (media/vm-operator.toml),
-with its disk selection replaced by the installer's own, and without the
-operator ISO's `acpi-poweroff`: on hardware that word would also arm the
-fixed power button (kernel docs/POWER-BUTTON.md), whose physical behaviour
-is unproven, so an installed disk halts at an orderly shutdown and stays
-powered unless `acpi-poweroff` is passed explicitly. The kernel to
-pass is that ISO's `/boot/absd-kernel`: the served kernel, which embeds
-the file server and sshd. Pass its `MANIFEST` with `--manifest`, and its
-digest with `--kernel-sha256` to pin it. The installer sets the disk
+`--boot-options` defaults to `durable=0 net fsd served smp-operator=auto`. Use a
+served kernel built with `frame-admission-v0,smp-operator,low-region` and embedded
+file server and sshd. Each boot discovers processors up to the kernel
+limit. An unavailable automatic selection reports why it is running on
+one CPU. Omit the SMP word to keep a single CPU. After an orderly
+shutdown the kernel attempts S5 when the FADT, PM1 I/O and strict
+`_S5` walk permit it. `acpi-poweroff` also accepts the tolerant search.
+`no-poweroff` disables S5 and the fixed power button. If power stays on,
+wait for `It is now safe to switch off the computer.` before switching off.
+Pass the kernel's `MANIFEST` with
+`--manifest` and its digest with `--kernel-sha256` to pin it. The installer sets the disk
 options itself and refuses any of `block-partition=`, `ahci-write=`,
 `ahci-disk=`, `nvme-write=` or `nvme-disk=` in `--boot-options`.
 

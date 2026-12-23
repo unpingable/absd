@@ -14,7 +14,8 @@ import storage_fence_resume as resume
 import storage_fence_state as guard
 import test_storage_fence_resume as fixture
 
-DEFAULT = 128 << 20
+LEGACY = 128 << 20
+DEFAULT = 256 << 20
 MEDIUM = 512 << 20
 LARGE = 2 << 30
 
@@ -41,7 +42,7 @@ class GeometryResume(unittest.TestCase):
         # Baseline descriptor bytes and all FS geometry fields, captured at
         # d12c1a1b. Profile admission must not alter either existing format.
         for size, digest, expected in (
-                (DEFAULT, '5364faddcea7743f96724812f45f4e90c6d2717696ca3dd91e36c7933ab156c5',
+                (LEGACY, '5364faddcea7743f96724812f45f4e90c6d2717696ca3dd91e36c7933ab156c5',
                  dict(region_sectors=131072, half_sectors=257, data_first=528, data_blocks=16318)),
                 (LARGE, 'c7cbd911ed240dded483051e08350b728a48727f0e3032058edffa15576c8eb2',
                  dict(region_sectors=2097152, half_sectors=2177, data_first=4368, data_blocks=261598))):
@@ -49,7 +50,7 @@ class GeometryResume(unittest.TestCase):
                 self.assertEqual(hashlib.sha256(fixture.layout_sector()).hexdigest(), digest)
             self.assertEqual(absd_fs.geometry(size // 1024), expected)
         self.assertEqual(resume.DEVICE_SECTORS * 512, DEFAULT)
-        for size in (DEFAULT, MEDIUM, LARGE):
+        for size in (LEGACY, DEFAULT, MEDIUM, LARGE):
             with self.subTest(size=size), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / resume.IMAGE
                 self.sparse(path, size)
@@ -73,7 +74,7 @@ class GeometryResume(unittest.TestCase):
                 self.assertEqual(error.exception.reason, 'image_size')
 
     def test_large_actual_layout_filesystem_and_recovery_state_validate(self):
-        for size in (MEDIUM, LARGE):
+        for size in (DEFAULT, MEDIUM, LARGE):
             with self.subTest(size=size), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / resume.IMAGE
                 self.build(path, size)
@@ -99,11 +100,11 @@ class GeometryResume(unittest.TestCase):
                     resume.read_disk(path)
                 self.assertEqual(error.exception.reason, 'host_reader_refused')
 
-    def test_padded_default_descriptor_is_not_a_large_profile_disk(self):
-        for size in (MEDIUM, LARGE):
+    def test_padded_legacy_descriptor_is_not_a_large_profile_disk(self):
+        for size in (DEFAULT, MEDIUM, LARGE):
             with self.subTest(size=size), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / resume.IMAGE
-                self.build(path, DEFAULT)
+                self.build(path, LEGACY)
                 with path.open('r+b') as stream:
                     stream.truncate(size)
                 fd, identity = resume.open_image(path)
@@ -113,10 +114,10 @@ class GeometryResume(unittest.TestCase):
                     resume.read_disk(path)
 
     def test_size_change_does_not_revive_old_authorization(self):
-        for size in (MEDIUM, LARGE):
+        for size in (DEFAULT, MEDIUM, LARGE):
             with self.subTest(size=size), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / resume.IMAGE
-                self.sparse(path, DEFAULT)
+                self.sparse(path, LEGACY)
                 old = resume.identity_of(path)
                 with path.open('r+b') as stream:
                     stream.truncate(size)
@@ -137,7 +138,7 @@ class GeometryResume(unittest.TestCase):
                 self.assertEqual(decision.reason, 'recovery_image_changed (F)')
 
     def test_large_profile_preserves_file_identity_refusals(self):
-        for size in (MEDIUM, LARGE):
+        for size in (DEFAULT, MEDIUM, LARGE):
             with self.subTest(size=size), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / resume.IMAGE
                 self.sparse(path, size)

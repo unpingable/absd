@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd September 27, 2026
+.Dd December 13, 2026
 .Dt NETWORK.CONF 5
 .Os ABSD
 .Sh NAME
@@ -8,9 +8,7 @@
 .Sh SYNOPSIS
 .Pa /etc/network.conf
 .Sh DESCRIPTION
-The SSH server,
-.Nm sshd ,
-owns the machine's one network card
+The served worker owns the machine's one network card
 .Pq Xr e1000 4
 and its IPv4 stack.
 It reads
@@ -27,31 +25,137 @@ Each line is a keyword and one value, separated by spaces or tabs.
 Blank lines and lines whose first word begins with
 .Ql #
 are ignored.
-Each keyword may appear once:
+Fresh guided installs and stock operator images use automatic IPv4 (DHCP).
+On guided local setup media, type
+.Ic offline
+to turn networking off or
+.Ic net Ar IP/bits
+to set a static IPv4 address and prefix of 1 to 30 bits.
+For a route beyond the local network, then type
+.Ic gateway Ar ROUTER
+with your router's IPv4 address.
+Each successful
+.Ic net
+command clears the gateway.
+Use
+.Ic net dhcp
+to return to automatic setup.
+If the file is absent, the worker requests DHCP.
+An existing file or selected configuration keeps its policy on upgrade.
+On an image with SSH, the DHCP setting is
+.Bd -literal -offset indent
+mode dhcp
+.Ed
+On an image built without SSH, use
+.Ql address dhcp
+instead.
+.Pp
+The installed owner requests a fresh lease each boot.
+It accepts direct, on-link DHCPv4 servers, a usable address with a
+contiguous prefix of 1 to 30 bits, an optional on-link gateway and
+a finite lease of at least 60 seconds with ordered renewal and rebinding
+deadlines.
+Initial acquisition requires more than 11 seconds before T1 when the
+acknowledgment arrives, to allow three probes and two announcements.
+If the lease is too short, the client reports its duration in
+.Xr net-status 1
+and waits 60 seconds before trying again.
+The client uses the first router.
+Only a policy that specifies
+.Ql resolver dhcp
+uses the first DNS server in the lease.
+The lease never changes stored application grants or SSH keys.
+Relays, infinite leases and the static private filter are unsupported.
+Use static settings on such networks.
+DHCP does not authenticate the server.
+.Pp
+After checking for address conflicts, the owner can start the SSH listener
+if remote sign-in is enabled and keys are enrolled.
+It renews with the server at T1 and broadcasts at T2.
+A new direct server may renew the same address, mask and route at T2.
+An unchanged binding preserves connections.
+A changed binding needs fresh acquisition after retirement.
+Expiry, a matching negative reply, conflict or carrier loss retires remote
+sessions and routes. The client retries while the local console remains
+available. Orderly shutdown attempts one release for a live lease.
+Use
+.Xr net-status 1
+to inspect the latest sample.
+.Pp
+For static IPv4 omit
+.Cm mode
+and supply the following settings, each at most once.
 .Bl -tag -width "netmask mask"
 .It Cm address Ar a.b.c.d
-The machine's address.
-Required.
+The machine's static address.
+Required unless DHCP is selected.
 It must be a host address of its network (not the network or broadcast
 address, not 0, 127, or multicast).
+.It Cm address Ar dhcp
+Acquire the address, prefix, optional gateway and optional DNS resolver
+through DHCP. Do not combine this with
+.Cm netmask
+or
+.Cm gateway .
+Local console readiness and local applications do not wait for link or a lease.
 .It Cm netmask Ar a.b.c.d
-The network's mask, contiguous, 1 to 30 bits
+The static network's mask, contiguous, 1 to 30 bits
 .Pq for example Li 255.255.255.0 .
-Required.
+Supply either this mask or a prefix length.
+.It Cm prefix Ar bits
+The number of leading network bits, 1 to 30.
 .It Cm gateway Ar a.b.c.d
-The router for every other destination: another host of the same network.
-Optional; without it only the local network is reachable.
+The static router for every other destination: another host of the same network.
+Optional; without it only the local network is reachable. Forbidden with DHCP.
 .El
 .Pp
 Addresses are dotted decimal, four parts, no leading zeros.
-There is one interface, one address, and no DHCP, DNS, IPv6, or routes
-beyond the one gateway.
+The owner uses one IPv4 interface, one address and at most one gateway.
 .Pp
-Without the file
-.Nm sshd
-uses QEMU's user network: address 10.0.2.15, netmask 255.255.255.0,
-gateway 10.0.2.2, and says so on the console.
-The operator image installs the file with these same values.
+Static addresses are dotted decimal, four parts, no leading zeros.
+There is one interface and one IPv4 binding in force: the static address, or
+the DHCP lease held now, or none while DHCP holds no lease.
+There is one default gateway, whether static or learned.
+Everything that depends on the network follows that one binding:
+.Bl -bullet -compact
+.It
+A network listener is bound to the installed address, never to every
+address.
+With DHCP it is parked until a lease arrives, serves the leased address,
+moves with it if a renewal changes it, and is parked again if the lease
+expires.
+Connections accepted on an address no longer held are reset.
+.It
+An application-network policy that says
+.Ql resolver dhcp
+.Pq Xr net-access.conf 5
+uses the first DNS resolver of the lease in force, and has none while there
+is no lease.
+The stored policy is never rewritten; applying any configuration leaves
+this as it was.
+.It
+Network grants held by running commands end when the binding changes
+.Pq Ql APPNET FENCE reason=network .
+A renewal that changes nothing ends nothing.
+.El
+.Pp
+The worker prints the binding at startup and on every change:
+.Bd -literal -offset indent
+SERVED NET CONFIG source=dhcp state=bound address=10.0.2.15/24 gateway=10.0.2.2 resolver=10.0.2.3 listener=22@10.0.2.15 generation=2
+SERVED NET CONFIG source=dhcp state=unbound address=none gateway=none resolver=none listener=22@parked generation=3
+.Ed
+.Pp
+An empty file or one containing only comments and blank lines keeps
+networking off. Choosing
+.Cm offline
+in the installer writes such a file.
+With a local terminal the service reports
+.Ql Network off. Local console remains available.
+and offers local login.
+A partial configuration is an error.
+Use the enrolled local console or configure the address before boot.
+The server reports a static address and gateway at startup.
+A matching subnet alone does not select a resolver.
 .Sh PRIVATE QEMU FILTER
 On an isolated QEMU network, add
 .Pa network-filter.conf
@@ -110,21 +214,21 @@ Those counts refer to the SSH owner's Link boundary. Other boots or
 programs with raw NIC authority can bypass it. Use this profile only
 on the declared private QEMU network.
 .Sh DIAGNOSTICS
-At every start
+When starting with a configured address,
 .Nm sshd
 prints on the console, and writes to
 .Pa /var/log/sshd ,
 what it uses and where from:
 .Bd -literal -offset indent
-sshd: network 10.0.2.15/24 gateway 10.0.2.2 (/etc/network.conf)
+sshd: network 192.0.2.18/24 gateway 192.0.2.1 (/etc/network.conf)
 .Ed
 .Pp
 A file that breaks any rule above is refused: an unknown keyword, a
 keyword twice, a missing or extra value, a value that is not an address of
 the right kind, a gateway outside the network, a byte that is not
 printable ASCII (a carriage return included), or more than 4096 bytes.
-.Nm sshd
-does not start remote service, and the console says why.
+The served worker
+does not start network service, and the console says why.
 If a local terminal is available, the local console remains available for
 recovery; otherwise startup fails:
 .Bd -literal -offset indent

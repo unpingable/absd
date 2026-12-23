@@ -40,7 +40,8 @@ def item(source, marker):
 init = (ROOT / 'user/src/bin/init.rs').read_text()
 user = (ROOT / 'user/src/lib.rs').read_text()
 local = (ROOT / 'user/src/local_console.rs').read_text()
-source = '#[path='+json.dumps(str(ROOT / 'user/src/logd_policy.rs'))+'] mod logd_policy;\n' + '''use std::fmt::Write;
+source = '#[path=' + json.dumps(str(ROOT / 'abi/src/restart_budget.rs')) + '] mod restart_budget;\n'
+source += '#[path='+json.dumps(str(ROOT / 'user/src/logd_policy.rs'))+'] mod logd_policy;\n' + '''use std::fmt::Write;
 use std::sync::Mutex;
 const MAX_WRITE: usize = 256;
 static DISPLAY: Mutex<Vec<u8>> = Mutex::new(Vec::new());
@@ -52,6 +53,7 @@ static WRITE_FAULT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::n
 impl Console {
  fn raw(self) -> u64 { 9 }
  fn write_str(self, text: &str) -> Result<(), ()> { self.write_once(text.as_bytes()).map(|_| ()) }
+ fn write_diagnostic(self, bytes: &[u8]) -> Result<usize, ()> { self.write_once(bytes) }
  fn write_once(self, bytes: &[u8]) -> Result<usize, ()> {
   assert!(bytes.len() <= MAX_WRITE);
   let mode = WRITE_FAULT.load(std::sync::atomic::Ordering::Relaxed);
@@ -118,7 +120,7 @@ fn reset(owned: bool) {
  READ_FAULT.store(0, std::sync::atomic::Ordering::Relaxed); WRITE_FAULT.store(0, std::sync::atomic::Ordering::Relaxed); reset_arbiter(); DISPLAY.lock().unwrap().clear(); CAPTURE.lock().unwrap().clear();
  INPUT.lock().unwrap().clear(); local_console::set_owned(owned);
  NOW.store(100, std::sync::atomic::Ordering::Relaxed);
- let mut policy = logd_policy::Policy::new(); assert!(policy.begin(0)); policy.spawned();
+ let mut policy = logd_policy::Policy::new(); assert!(policy.begin(0)); policy.spawned(0);
  unsafe { LOGD_OUTPUT = 1; LOGD_COLLECT_PROBE = logd_policy::Collected::new();
           LOGD_POLICY = policy; LOGD_FAULT_AT = u64::MAX; LOGD_FAULT_INJECTED = false; }
 }

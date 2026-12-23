@@ -787,9 +787,10 @@ spare/lent fallback.
 
 Accounted construction still refuses already-materialized optional endpoint
 arms, network attachments that cannot attach to the accounted child,
-`native-pcm-delegate` playback, and a direct block-backed FSD view. The
-experimental playback path is not converted to accounted construction.
-These implementation controls and host tests do not qualify native make
+and a direct block-backed FSD view. Frontends can attach the graphical
+writer to an accounted child. See [foreground PCM playback](SOUND.md)
+for audio through that writer. These implementation controls and host tests
+do not qualify native make
 recipe execution; its native conditions and acceptance remain separate.
 
 Require `__absd_std_process_account_mode()` to return 1 for accounted work;

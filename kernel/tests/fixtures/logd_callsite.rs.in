@@ -2,6 +2,8 @@
 use std::fmt::Write;
 use std::sync::Mutex;
 extern crate self as absd_user;
+// This fixture ends at the first worker output read, before reap polling.
+mod transport { pub struct Watch; impl Watch {pub fn new()->Option<Self>{None}} }
 #[path = "@ROOT@/user/src/worker_console.rs"] mod worker_console;
 #[path = "@ROOT@/user/src/console_lines.rs"] mod console_lines;
 #[path = "@ROOT@/user/src/format_deadline.rs"] mod format_deadline;
@@ -14,7 +16,7 @@ const BATCH_WAIT_TICKS: u64 = 1_800_000;
 static TRACE:Mutex<Vec<&'static str>>=Mutex::new(Vec::new());
 static mut LOCAL:bool=false;
 #[derive(Clone,Copy)]struct Console;
-impl Console{fn write_once(self,b:&[u8])->Result<usize,()>{Ok(b.len())}}
+impl Console{fn write_diagnostic(self,b:&[u8])->Result<usize,()>{Ok(b.len())}}
 #[derive(Clone,Copy)]struct Pipe(u64);
 impl Pipe{
  fn create()->Result<Self,()>{Ok(Self(10))}fn raw(self)->u64{self.0}fn from_raw(n:u64)->Self{Self(n)}
@@ -26,13 +28,22 @@ impl Pipe{
 #[derive(Clone,Copy)]struct Outcome;
 #[derive(Clone,Copy)]struct SpawnHandleCopy;
 impl SpawnHandleCopy{fn new(_:u64,_:u64)->Self{Self}fn console(_:u64,_:u64)->Self{Self}fn execute_memory()->Self{Self}}
-struct CapturedStderr(u64);
+struct CapturedPipe(u64);
 mod program{pub const EXTERNAL_WORKLOAD:u64=30;}
 mod broker{pub fn enabled()->bool{false}}
 mod local_console{
  pub fn enabled()->bool{unsafe{super::LOCAL}}
  pub struct Terminal;
- impl Terminal{pub fn new()->Result<Self,&'static str>{Ok(Self)}pub fn new_with(_:impl FnOnce()->Result<super::Pipe,&'static str>)->Result<Self,&'static str>{Ok(Self)}pub fn writer(&self)->u64{17}pub fn spawned(&mut self){}}
+ impl Terminal {
+    pub fn new()->Result<Self,&'static str>{Ok(Self)}
+    pub fn new_with(_:impl FnOnce()->Result<super::Pipe,&'static str>)->Result<Self,&'static str>{Ok(Self)}
+    pub fn enable_graphics(&mut self, _: impl FnMut() -> Result<(u64, u64), &'static str>) -> Result<(), &'static str> {
+        Ok(())
+    }
+    pub fn graphics_grants(&self) -> [u64; 3] { [0; 3] }
+    pub fn writer(&self)->u64{17}
+    pub fn spawned(&mut self){}
+ }
 }
 struct Info{pid:u64}
 fn info(_:Option<Child>)->Result<Info,()>{Ok(Info{pid:3})}
@@ -40,11 +51,15 @@ fn served()->bool{true}fn fsd_boot()->bool{true}fn worker_nic()->u64{1}
 fn duplicate(n:u64,_:u64)->Result<u64,()>{Ok(n)}fn close(_:u64)->Result<(),()>{Ok(())}
 fn split_pipe(_:Console)->Result<(u64,u64),&'static str>{Ok((12,13))}
 fn service_pipe(_:Console,_:u64)->Result<Pipe,()>{Pipe::create()}
-fn spawn_worker_brokered(_:Console,_:u64,_:u64,_:&[SpawnHandleCopy],_:u64,_:u64,_:u64,_:bool)->Result<Child,&'static str>{TRACE.lock().unwrap().push("worker_spawn");Ok(Child(3))}
+fn spawn_worker_brokered(_:Console,_:u64,_:u64,_:&[SpawnHandleCopy],_:u64,_:u64,_:u64,_:[u64;3],_:bool)->Result<Child,&'static str>{TRACE.lock().unwrap().push("worker_spawn");Ok(Child(3))}
 fn spawn_many_copy(_:u64,_:&[SpawnHandleCopy])->Result<Child,()>{panic!("unexpected unrecorded worker")}
 fn service_record(_:Console,_:u64,_:u64,_:u64,_:&[u8]){}
 fn logd_bootstrap(_:Console){TRACE.lock().unwrap().push("logger_bootstrap")}
-fn external_abort(_:Child,_:Pipe,_:bool,_:Pipe){}
+fn external_abort_outcome(
+    _: Console, _: Child, _: Pipe, _: bool, _: Pipe, _: &mut CapturedPipe, _: Option<Outcome>,
+) -> Outcome {
+    panic!("unexpected abort before the first output read")
+}
 fn external_line(_:Console,_:&String)->Result<(),&'static str>{Ok(())}
 fn external_chunk(_:Console,_:usize,_:&[u8])->Result<(),&'static str>{panic!("unexpected publication before output read")}
 fn external_split_notice(_:Console,_:usize,_:worker_console::Split,_:usize,_:usize)->Result<(),&'static str>{panic!("unexpected split before output read")}
@@ -60,7 +75,7 @@ fn main(){
  std::panic::set_hook(Box::new(|_|{}));
  for local in [false,true]{
   TRACE.lock().unwrap().clear();unsafe{LOCAL=local;}
-  let end=std::panic::catch_unwind(||run_external_with(Console,false,30,&[],b"",Party::Worker(1)));
+  let end=std::panic::catch_unwind(||run_external_with(Console,false,30,&[],b"",Party::Worker(1),None));
   assert!(end.as_ref().err().is_some_and(|p|p.is::<AtOutputBoundary>()),"actual prefix did not reach output boundary");
   let trace=TRACE.lock().unwrap().clone();println!("local={local} actual_callsite_trace={trace:?}");
   assert_eq!(trace,["worker_spawn","logger_bootstrap","first_output_read"],"logger call missing or outside worker-spawn/output-read interval");

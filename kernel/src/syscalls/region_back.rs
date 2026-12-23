@@ -19,8 +19,8 @@ pub(crate) enum Error {
 /// address, at the lowest placement the plan accepts, and returns the start.
 ///
 /// Placement is decided from the plan's backing history alone, in a number of
-/// steps bounded by the extent table and not by the region's size; the
-/// codec bounds `pages`, so the whole call is bounded work. A refusal leaves
+/// steps bounded by the extent table and not by the region's size. Mapping
+/// work is proportional to the admitted range. A refusal leaves
 /// the plan, the mappings and the frame counts as they were.
 ///
 /// `fail_at` is the rollback fixture's injection: the map of that page index
@@ -57,6 +57,13 @@ pub(crate) unsafe fn back(
         Error::Invalid
     };
     pending.back(index, address, end).map_err(|_| refused)?;
+    // A range request cannot start a large walk with fewer data frames than
+    // pages. The later full preflight adds any required table frames.
+    if pages > absd_abi::declared_image::MAX_MUTATION_PAGES
+        && !frames.can_allocate_pages(FrameOwner::UserPage(owner), pages as usize)
+    {
+        return Err(Error::NoMemory);
+    }
     // Every page ever mapped in a Heap or Anonymous region is in its backing
     // history, so a run the plan accepts is unmapped; this walk confirms it
     // and prices the page tables the run still needs.
@@ -128,7 +135,7 @@ pub(crate) unsafe fn release(
         return Err(Error::Invalid);
     }
     for page in (address..end).step_by(PAGE as usize) {
-        if unsafe { vm::translate(space, page) }.is_none() {
+        if !unsafe { vm::owns_private_page(frames, space, owner, page) } {
             return Err(Error::Invalid);
         }
     }

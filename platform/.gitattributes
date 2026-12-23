@@ -1,2 +1,25 @@
 # The frozen upstream help output includes literal trailing spaces.
 compat/native-markdown/expected.txt whitespace=-blank-at-eol
+
+# Preserve upstream patch context exactly, including its whitespace.
+cports/sbase/dd-output-offset-overflow.patch whitespace=-trailing-space,-space-before-tab
+cports/sbase/sha1sum-check-listing.patch whitespace=-trailing-space,-space-before-tab
+# The DOS-0 oracle deliberately uses DOS CRLF line endings.
+compat/dosbox/fixtures/expected.txt whitespace=-blank-at-eol
+# Upstream patch context retains literal trailing spaces and tab indentation.
+compat/dosbox/patches/*.patch whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab
+# The verbatim SDL notice has one upstream blank line containing spaces.
+compat/dosbox/SDL-COPYING whitespace=-blank-at-eol
+LICENSES/LGPL-2.1-or-later.txt whitespace=-blank-at-eol
+
+# Preserve the FreeBSD files and their patch context verbatim.
+cports/absd-games/upstream/** whitespace=-trailing-space,-space-before-tab
+cports/absd-games/patches/** whitespace=-trailing-space,-space-before-tab
+
+# The inventory has nine TSV fields, including a final tab for an empty source.
+provenance/inventory/operator-image.tsv whitespace=-blank-at-eol
+# The legacy SSH oracle matches literal bytes, including spaces before arguments.
+scripts/legacy-ssh-lines.txt whitespace=-blank-at-eol
+
+# Preserve the pinned upstream Awk change history byte for byte.
+cports/awk/FIXES -text whitespace=-blank-at-eol

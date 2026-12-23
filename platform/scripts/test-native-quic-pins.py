@@ -17,9 +17,9 @@ class PinControls(unittest.TestCase):
 
     def test_real_declared_pins_and_path_patched_ring_agree(self):
         result = check.verify(*self.data)
-        self.assertEqual(len(result["checked_registry_packages"]), 48)
-        self.assertEqual(len(result["path_patched_packages"]), 2)
-        self.assertEqual(len(result["lock_only_registry_packages"]), 27)
+        self.assertEqual(len(result["checked_registry_packages"]), 42)
+        self.assertEqual(len(result["path_patched_packages"]), 1)
+        self.assertEqual(len(result["lock_only_registry_packages"]), 23)
 
     def test_changed_registry_checksum_refuses(self):
         self.data[0]["packages"][0]["archive_sha256"] = "0" * 64
@@ -49,15 +49,14 @@ class PinControls(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ring patches differ"):
             check.verify(*self.data)
 
-    def test_smoltcp_registry_substitution_refuses(self):
-        smoltcp = next(p for p in self.data[1]["package"] if p["name"] == "smoltcp")
-        smoltcp.update(source=check.REGISTRY, checksum="0" * 64)
-        with self.assertRaisesRegex(ValueError, "smoltcp must remain path patched"):
+    def test_smoltcp_reintroduction_refuses(self):
+        self.data[1]["package"].append({"name": "smoltcp", "version": "0.14.0"})
+        with self.assertRaisesRegex(ValueError, "obsolete QUIC dependency"):
             check.verify(*self.data)
 
-    def test_smoltcp_patch_mutation_refuses(self):
-        self.data[4][check.SMOLTCP_PATCH] = "0" * 64
-        with self.assertRaisesRegex(ValueError, "smoltcp patch differs"):
+    def test_unused_patch_refuses(self):
+        self.data[2]["patch"]["crates-io"]["smoltcp"] = {"path": "tree/smoltcp"}
+        with self.assertRaisesRegex(ValueError, "unexpected QUIC patch"):
             check.verify(*self.data)
 
     def test_ring_tls_archive_disagreement_refuses(self):

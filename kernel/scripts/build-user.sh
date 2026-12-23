@@ -26,6 +26,16 @@ case ${ABSD_USER_NATIVE_PCM:-0} in
     1) set -- --features native-pcm-experiment ;;
     *) echo "ABSD_USER_NATIVE_PCM must be 0 or 1" >&2; exit 2 ;;
 esac
+case ${ABSD_FOREGROUND_GRAPHICS:-0} in
+    0) ;;
+    1) set -- "$@" --features foreground-graphics ;;
+    *) echo "ABSD_FOREGROUND_GRAPHICS must be 0 or 1" >&2; exit 2 ;;
+esac
+case ${ABSD_USER_NO_SSH:-0} in
+    0) ;;
+    1) set -- "$@" --features no-ssh ;;
+    *) echo "ABSD_USER_NO_SSH must be 0 or 1" >&2; exit 2 ;;
+esac
 case ${ABSD_USER_MWM:-0} in
     0) ;;
     # The mwm-experiment kernel embeds the fault program in its catalog

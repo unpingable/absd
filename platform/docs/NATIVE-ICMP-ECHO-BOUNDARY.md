@@ -1,5 +1,11 @@
 # Native IPv4 Echo boundary fixture
 
+See the [current IPv4 diagnostic](NATIVE-ICMP-ECHO.md) for C10.
+
+## Historical reference implementation
+
+Use platform `b85d23fb0` for the earlier source layout and replay scripts.
+
 This opt-in source follow-up belongs to issue #34. The existing runtime
 consumers are `ping_once` and `echo_service_probe`. This fixture adds a
 pipe-only refusal child and a separate owner parent; their implementation

@@ -36,7 +36,7 @@ Evidence retained by the integration steward and the producing lanes:
 
 - `toolbox-53-20261105/image-MANIFEST` and `image-contents.json`: read-only
   image declaration and independent filesystem read; all 51 actual release
-  binaries match their declared hashes. Acquired over established Servo SSH.
+  binaries match their declared hashes. Acquired over established test host SSH.
 - `operability-148-20261104/operator-trial149-evidence/`: actual interactive,
   reconnect and restart SSH transcripts and final black-box findings.
 - `operability-148-20261104/offline-diagnostics01.json`: actual device-down

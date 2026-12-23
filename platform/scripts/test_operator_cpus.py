@@ -16,6 +16,17 @@ import operator_image
 import test_operator_boot_binding as grub_tests
 import operator_cpus
 import served_kernel
+import operator_boot_binding as ob
+from test_p2_boot_binding import iso as iso_image
+
+
+def built_iso(argv):
+    """The ISO the real recipe writes for these make arguments."""
+    word = lambda name: next(w.split('=', 1)[1] for w in argv if w.startswith(name + '='))
+    grub = ob.durable_grub(ob.durable_boot_line(int(word('DURABLE_STEP')), word('DURABLE_OPTIONS')))
+    if any(w.startswith('DURABLE_BATCH_INPUT=') for w in argv):
+        grub = grub.replace(b'  boot\n', b'  module2 /boot/batches.bin absd-import-batches\n  boot\n')
+    return iso_image(b'\x7fELF fixture kernel step ' + word('DURABLE_STEP').encode(), grub)
 
 
 class OperatorCpus(unittest.TestCase):
@@ -140,7 +151,7 @@ class OperatorCpus(unittest.TestCase):
                 ('4', 'net fsd served acpi-poweroff smp-operator=4', True),
                 ('6', 'net fsd served acpi-poweroff smp-operator=6', True),
                 # --no-acpi-poweroff: the halt-only line.
-                ('1', 'net fsd served', False), ('2', 'net fsd served smp-operator=2', False)):
+                ('1', 'net fsd served no-poweroff', False), ('2', 'net fsd served no-poweroff smp-operator=2', False)):
             with self.subTest(count=count, poweroff=poweroff), tempfile.TemporaryDirectory() as directory:
                 root = pathlib.Path(directory)
                 commands = []
@@ -150,7 +161,7 @@ class OperatorCpus(unittest.TestCase):
                     step = next(word.split('=', 1)[1] for word in argv if word.startswith('DURABLE_STEP='))
                     target = root / 'kernel/build/durable' / f'absd-durable-{step}.iso'
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(('iso for step ' + step).encode())
+                    target.write_bytes(built_iso(argv))
                     pathlib.Path(str(target) + '.kernel.debug').write_bytes(('full for step ' + step).encode())
                     pathlib.Path(str(target) + '.kernel.json').write_text('{"fixture": "CPU profile producer"}')
                     process = mock.MagicMock()
@@ -165,11 +176,13 @@ class OperatorCpus(unittest.TestCase):
                     stack.enter_context(mock.patch.dict(os.environ, {'ABSD_OPERATOR_CPUS': count}))
                     for owner, name, value in (
                             (operator_image, 'IMAGE_BYTES', 4096),
-                            (operator_image, 'system_files', lambda root, private_https_fetch_receipt=None, release_id=None: [('/bin/example', b'example')]),
-                            (operator_image, 'etc_files', lambda *args: []),
-                            (operator_image, 'verify', lambda *args: None),
+                            (operator_image, 'system_files', lambda root, private_https_fetch_receipt=None, release_id=None, ssh=True, native_readback=None: [('/bin/example', b'example')]),
+                            (operator_image, 'etc_files', lambda *args, **kwargs: []),
+                            (operator_image, 'verify', lambda *args, **kwargs: None),
                             (operator_image, 'check_successor_headroom', lambda *args: {'peak_extra_blocks': 1, 'free_blocks': 2}),
                             (operator_image, 'identity', lambda path: 'fixture-revision'),
+                            # A synthetic tree has no programs to read the selection from.
+                            (operator_image, 'check_selection', lambda root, ssh: (root / 'absd-served.elf', root / 'absd-fsd.elf', root / 'absd-logd.elf')),
                             (operator_image, '_import_boots', lambda *args: None),
                             (operator_image.storage_fence_host, 'mutation', lambda *args, **kwargs: contextlib.nullcontext()),
                             (operator_image.em, 'inspect_import_plan', lambda image, plan: ([], {})),
@@ -185,9 +198,11 @@ class OperatorCpus(unittest.TestCase):
                     self.assertNotIn('DURABLE_STEP=0', command)
                 final = commands[-1]
                 self.assertIn('DURABLE_STEP=0', final)
-                self.assertIn('DURABLE_OPTIONS=' + options, final)
+                expected = options + ' usb-keyboard'
+                self.assertEqual(expected, ob.operator_options(int(count), poweroff=poweroff))
+                self.assertIn('DURABLE_OPTIONS=' + expected, final)
                 self.assertEqual('--operator-smp' in final, count != '1')
-                self.assertEqual((root / 'out' / operator_image.ISO).read_bytes(), b'iso for step 0')
+                self.assertEqual((root / 'out' / operator_image.ISO).read_bytes(), built_iso(final))
                 self.assertEqual((root / 'out' / (operator_image.ISO + '.kernel.debug')).read_bytes(), b'full for step 0')
                 self.assertTrue((root / 'out/MANIFEST').is_file())
 
@@ -209,10 +224,10 @@ class OperatorCpus(unittest.TestCase):
     def test_real_make_feature_selection_and_no_override(self):
         with tempfile.TemporaryDirectory() as directory:
             pathlib.Path(directory, 'Makefile').write_text('durable-iso:\n\t@echo "$(EXTERNAL_KERNEL_FEATURES)"\n')
-            for flag, expected in (([], 'frame-admission-v0'), (['--operator-smp'], 'frame-admission-v0,smp-operator')):
+            for flag in ([], ['--operator-smp']):
                 run = subprocess.run([*served_kernel.kernel_make(release=True), *flag, '-e', '-C', directory, '--no-print-directory', 'durable-iso'], capture_output=True, text=True, env=dict(os.environ, EXTERNAL_KERNEL_FEATURES='other'))
                 self.assertEqual(run.returncode, 0, run.stderr)
-                self.assertEqual(run.stdout.strip(), expected)
+                self.assertEqual(run.stdout.strip(), 'frame-admission-v0,smp-operator,low-region')
             run = subprocess.run([*served_kernel.kernel_make(), '--operator-smp', 'EXTERNAL_KERNEL_FEATURES=other'], capture_output=True)
             self.assertNotEqual(run.returncode, 0)
 
@@ -221,6 +236,8 @@ class OperatorCpus(unittest.TestCase):
             process = run.return_value.__enter__.return_value
             process.stdout = io.BytesIO()
             process.wait.return_value = 0
+            durable = pathlib.Path(directory, 'build/durable');durable.mkdir(parents=True)
+            run.side_effect = lambda argv, **kw: (durable / ('absd-durable-' + next(w[13:] for w in argv if w.startswith('DURABLE_STEP=')) + '.iso')).write_bytes(built_iso(argv)) and run.return_value
             operator_image.kernel_iso(directory, 2, 'import', work=directory)
             self.assertNotIn('--operator-smp', run.call_args.args[0])
             operator_image.kernel_iso(directory, 0, 'sshd', options='net fsd served smp-operator=2', server='fsd', work=directory, operator_smp=True)

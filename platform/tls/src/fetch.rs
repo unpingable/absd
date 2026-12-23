@@ -405,6 +405,31 @@ impl Fetch<'_> {
         hooks: Hooks,
         sink: &mut dyn Write,
     ) -> Result<Report, Error> {
+        self.receive_response(pipe, start, timeout_ms, hooks, sink, false)
+    }
+
+    /// Only an authenticated, empty 302 is accepted. Its Location is
+    /// returned in report.document after all transport and time checks.
+    /// This operation never resolves or connects to the supplied Location.
+    pub fn receive_location<P: Pipe>(
+        &self,
+        pipe: P,
+        start: u64,
+        timeout_ms: u64,
+        hooks: Hooks,
+    ) -> Result<Report, Error> {
+        self.receive_response(pipe, start, timeout_ms, hooks, &mut std::io::sink(), true)
+    }
+
+    fn receive_response<P: Pipe>(
+        &self,
+        pipe: P,
+        start: u64,
+        timeout_ms: u64,
+        hooks: Hooks,
+        sink: &mut dyn Write,
+        location: bool,
+    ) -> Result<Report, Error> {
         self.trust
             .check(self.target, &self.time)
             .map_err(Error::Profile)?;
@@ -464,7 +489,8 @@ impl Fetch<'_> {
             },
             hooks,
             &document,
-            MAX_BODY,
+            if location { 0 } else { MAX_BODY },
+            location,
             sink,
         ))
     }

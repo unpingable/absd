@@ -102,10 +102,13 @@ class BoundaryArtifacts(unittest.TestCase):
             packets[0] = directional.ACTUAL_GUEST_ARP
             path.write_bytes(directional.capture(packets))
             self.assertEqual(matrix.inspect(path, result, directional=True)["reply"]["index"], 3)
+            with self.assertRaisesRegex(AssertionError, "native guest ARP"):
+                matrix.inspect(path, result, native_arp=True)
             # The former zero-target-hardware fixture is explicitly wrong for
             # the guest's pinned engine, while the Linux side remains zero.
             packets[0] = positive.frames()[0]
             path.write_bytes(directional.capture(packets))
+            self.assertEqual(matrix.inspect(path, result, native_arp=True)["reply"]["index"], 3)
             with self.assertRaisesRegex(AssertionError, "guest ARP"):
                 matrix.inspect(path, result, directional=True)
             packets = directional.frames()

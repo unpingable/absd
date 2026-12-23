@@ -37,6 +37,7 @@ struct Substitution {
     child_live: bool,
     info_result: i64,
     pipe_info_result: i64,
+    derive_result: i64,
     duplicates: usize,
     live_info: usize,
     closes: usize,
@@ -48,6 +49,7 @@ static SUBSTITUTION: Mutex<Substitution> = Mutex::new(Substitution {
     child_live: true,
     info_result: 0,
     pipe_info_result: 0,
+    derive_result: status::IO,
     duplicates: 0,
     live_info: 0,
     closes: 0,
@@ -124,7 +126,7 @@ fn read_within(handle: u64, bytes: &mut [u8], budget: u64) -> Result<usize, i64>
     assert_eq!(handle, OWN_REPLY);
     assert!(budget > 0 && budget <= 10);
     let version = LAST_VERSION.load(Ordering::Relaxed);
-    let mut reply=absd_fsd::proto::Frame::reply(if version { 0 } else { status::IO });
+    let mut reply=absd_fsd::proto::Frame::reply(if version { 0 } else { SUBSTITUTION.lock().unwrap().derive_result });
     if version { reply.0.extend(absd_fsd::version::encode(&absd_fsd::version::compiled())); }
     let reply=reply.finish_seq(VERSION_SEQ.load(std::sync::atomic::Ordering::Relaxed));
     bytes[..reply.len()].copy_from_slice(&reply);
@@ -313,4 +315,12 @@ fn parent_request_stays_refused_after_lent_holder_duplicate_exhaustion() {
     // Unknown reply-drain state must stop before DERIVE is issued.
     assert!(matches!(runtime_fsd::plan_child(), Err(status::IO)));
     assert_eq!(SUBSTITUTION.lock().unwrap().writes, 0);
+    {
+        let mut sample = SUBSTITUTION.lock().unwrap();
+        sample.pipe_info_result = 0;
+        sample.derive_result = status::DENIED;
+    }
+    runtime_fsd::set_default_child(runtime_fsd::ChildFs::Inherit);
+    let plan = runtime_fsd::plan_child().unwrap();
+    assert!(matches!(plan, runtime_fsd::Plan::Lend((OWN_REQUEST, OWN_REPLY))));
 }

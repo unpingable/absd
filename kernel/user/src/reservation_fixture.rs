@@ -1,5 +1,5 @@
 //! Private numbers and controls for this experiment, deliberately outside absd-abi.
-use absd_user::{Cell, Error, syscall3};
+use absd_user::{Cell, Error, syscall3, time};
 pub const ADMIT: u64 = 0x7ff0;
 pub const SPAWN: u64 = 0x7ff1;
 pub const QUERY: u64 = 0x7ff2;
@@ -13,15 +13,25 @@ pub fn set(cell: Cell, value: u64) -> Result<(), Error> {
     cell.transition(version, value).map(|_| ())
 }
 pub fn until(cell: Cell, expected: u64) -> Result<(), Error> {
+    let deadline = time().saturating_add(1_001);
     loop {
         let (version, value) = cell.read()?;
+        let remaining = deadline.saturating_sub(time());
+        if remaining == 0 {
+            return Err(Error::Timeout);
+        }
         if value & 0xffff == expected {
             return Ok(());
         }
         if value == 999 {
             return Err(Error::Invalid);
         }
-        cell.wait_change_timeout(version, 1000)?;
+        // The scheduler adds a tick to a relative wait. Zero would block
+        // indefinitely; refuse if the remaining window cannot fit a wait.
+        if remaining <= 1 {
+            return Err(Error::Timeout);
+        }
+        cell.wait_change_timeout(version, remaining - 1)?;
     }
 }
 pub fn touch(p: *mut u8, pages: usize) {

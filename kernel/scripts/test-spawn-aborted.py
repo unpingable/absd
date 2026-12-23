@@ -99,10 +99,10 @@ MUTANTS = [
     # binding-observe: the one writer follows each SPAWN ABORTED with that
     # child's SPAWN BINDING (its incarnation, since its pid may be reused).
     ('abort-record-without-binding', 'src/sched.rs',
-     r'(            reason,\n        \)\n        \.as_str\(\),\n    \);\n)    serial::log_only\(\s*absd_kernel::kernel_record::spawn_binding\([^;]*;\n',
+     r'(        serial::write\(record\.as_str\(\)\);\n    \}\n)    serial::log_only\(\s*absd_kernel::kernel_record::spawn_binding\([^;]*;\n',
      r'\1', 'structure'),
     ('abort-binding-from-another-entry', 'src/sched.rs',
-     r'(            reason,\n        \)\n        \.as_str\(\),\n    \);\n    serial::log_only\(\s*absd_kernel::kernel_record::spawn_binding\()process\.identity\(\)',
+     r'(        serial::write\(record\.as_str\(\)\);\n    \}\n    serial::log_only\(\s*absd_kernel::kernel_record::spawn_binding\()process\.identity\(\)',
      r'\1unsafe { table() }.entries[0].identity()', 'structure'),
     ('refusal-site-bypasses-record', 'src/sched.rs',
      r'table\.refuse_construction\(index, \|child\| write_spawn_aborted\(child, frames\.frames_owned_by\(pid as u32\), SpawnAbort::Abandoned\)\);',
@@ -191,8 +191,11 @@ def structure(tree):
     sched = (tree / 'src/sched.rs').read_text()
     assert sched.count('kernel_record::spawn_aborted(') == 1
     writer = item(sched, 'fn write_spawn_aborted(')
-    assert re.search(r'serial::write\(\s*absd_kernel::kernel_record::spawn_aborted\([^;]*;\n'
-                     r'    serial::log_only\(\s*absd_kernel::kernel_record::spawn_binding\('
+    assert re.search(r'let record = absd_kernel::kernel_record::spawn_aborted\([^;]*;\n'
+                     r'    if PROBING_QUOTA\.load\(core::sync::atomic::Ordering::Relaxed\) \{\n'
+                     r'        serial::record_only\(\|\| serial::write\(record\.as_str\(\)\)\);\n'
+                     r'    \} else \{\n        serial::write\(record\.as_str\(\)\);\n    \}\n    '
+                     r'serial::log_only\(\s*absd_kernel::kernel_record::spawn_binding\('
                      r'process\.identity\(\), process\.bound_root\(\)\)\s*\.as_str\(\),?\s*\);\n\}$', writer), \
         'SPAWN ABORTED is not followed at once by its own SPAWN BINDING'
     session = (tree / 'src/sched_session.rs').read_text()

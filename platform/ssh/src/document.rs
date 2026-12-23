@@ -365,6 +365,7 @@ pub mod native {
                         channel.revoke(stack);
                     }
                     active.protocol = None;
+                    if let Some(binding)=&active._binding {binding.permit.process_ended();}
                     active.state.borrow_mut().exit = Some(crate::absd::session_exit(status));
                     self.active = None;
                 }

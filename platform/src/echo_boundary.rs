@@ -1,14 +1,9 @@
 //! Private finite qualification helpers. No production Echo authority changes.
 #[cfg(test)]
-use crate::{
-    FRAME_MAX, Link, LinkReading, NicBackend,
-    echo::{self, Endpoint, Owner, Pipe},
-};
+use crate::echo::{self, Endpoint, Owner, Pipe};
+use absd_net::{FRAME_MAX, Link, LinkReading, NicBackend};
 #[cfg(not(test))]
-use absd_net::{
-    FRAME_MAX, Link, LinkReading, NicBackend,
-    echo::{self, Endpoint, Owner, Pipe},
-};
+use absd_netstack::echo::{self, Endpoint, Owner, Pipe};
 use std::{cell::Cell, rc::Rc, vec::Vec};
 
 // Used by the native probe binaries that include this file; the net host tests do not.

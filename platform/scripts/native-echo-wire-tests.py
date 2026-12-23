@@ -218,6 +218,19 @@ class WireControls(unittest.TestCase):
         with self.assertRaises(AssertionError):
             proof.inspect_peer(wrong, native, frames, 42, 99)
 
+    def test_native_arp_is_distinct_from_reference(self):
+        lines, frames = baseline()
+        with self.assertRaisesRegex(AssertionError, "guest ARP"):
+            proof.inspect_frames(frames, proof.native_output(serial(lines), 3), native_arp=True)
+        index, stamp, old = frames[0]
+        new = old[:32] + bytes(6) + old[38:]
+        frames[0] = index, stamp, new
+        lines[1] = lines[1].replace(old.hex(), new.hex())
+        obs = proof.native_output(serial(lines), 3)
+        proof.inspect_frames(frames, obs, native_arp=True)
+        with self.assertRaisesRegex(AssertionError, "guest ARP"):
+            proof.inspect_frames(frames, obs)
+
     def arp_submission(self, direction="tx", length=42):
         lines, frames = baseline()
         ordinal = 1

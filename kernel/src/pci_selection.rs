@@ -38,7 +38,7 @@ pub fn option<'a>(words: impl Iterator<Item = &'a [u8]>) -> Result<Option<Functi
     value.transpose()
 }
 
-fn parse(bytes: &[u8]) -> Option<Function> {
+pub(crate) fn parse(bytes: &[u8]) -> Option<Function> {
     fn hex(byte: u8) -> Option<u8> {
         match byte {
             b'0'..=b'9' => Some(byte - b'0'),

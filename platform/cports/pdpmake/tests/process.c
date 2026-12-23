@@ -215,7 +215,8 @@ int main(int argc, char **argv)
         assert(r.unaccounted == is("account0"));
         assert(!begun && !spawned && !finished);
         assert(!strcmp(r.reason, is("account0") ? "process accounting is not enabled "
-                       "(accounted FSD profile required)" : strerror(EIO)));
+                       "(accounted FSD profile required); "
+                       "run the command directly from the session shell" : strerror(EIO)));
     } else if (is("begin-refusal")) {
         assert(r.error_number == EPERM && begun == 1 && !spawned && !finished);
     } else {

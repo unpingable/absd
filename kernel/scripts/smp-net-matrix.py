@@ -130,7 +130,7 @@ class Producer:
                      "ABSD netd AP pressure")
         (grub_dir / "grub.cfg").write_text(
             f"set timeout=0\nmenuentry \"{menuentry}\" {{\n"
-            f"  multiboot2 /boot/absd-kernel durable={step} {mode_options}\n"
+            f"  multiboot2 /boot/absd-kernel durable={step} {mode_options} dev-vm\n"
             "  boot\n}\n"
         )
         iso = self.work / f"net-{step}.iso"
@@ -155,7 +155,8 @@ class Producer:
             if "error" in response:
                 raise RuntimeError(f"QMP {name} failed: {response['error']}")
 
-    def _start_qemu(self, iso, image, log_path, netdev):
+    def _start_qemu(self, iso, image, log_path, netdev, stopped_with_qmp=None):
+        require(stopped_with_qmp is None, "SMP pressure runner owns QMP and cannot stage link-down")
         log = Path(log_path)
         log.unlink(missing_ok=True)
         qmp_path = log.with_suffix(".qmp.sock")
@@ -263,7 +264,13 @@ class Producer:
             raise
 
     def _check_pressure(self, log_path):
-        lines = Path(log_path).read_text(errors="replace").splitlines()
+        # Apply the platform's exact exit-pair check to the raw log here
+        # too. Any earlier NIC disable remains visible to the pressure check.
+        body = self.matrix.without_exit_stop(Path(log_path).read_bytes())
+        lines = body.decode(errors="replace").splitlines()
+        boot = lines.index("ABSD BOOT OK")
+        require(not any(line.startswith(("SMP USER PRESSURE ", "SMP TIMER SUMMARY "))
+                        for line in lines[boot:]), "late SMP pressure evidence")
         require(not any(re.search(r"ABSD PANIC:|KERNEL FAULT|FAILED|NIC DISABLED", line)
                         for line in lines), f"network serial contains a failure record: {log_path}")
         pressure = [line for line in lines if line.startswith("SMP USER PRESSURE ")]
@@ -301,12 +308,13 @@ class Producer:
                 f"BSP pressure receipt rejected; see {output}: {result.stdout.strip()}")
         print(result.stdout.rstrip(), flush=True)
 
-    def _finish_boot(self, process, log_path, done_pattern):
+    def _finish_boot(self, process, log_path, done_pattern, **checks):
         receipt = self.qemu_receipts.get(process)
         finished = None
         usage = None
         try:
-            result = self.original_finish(process, log_path, done_pattern)
+            result = self.original_finish(process, log_path, done_pattern,
+                                          smp_pressure=not self.baseline_up, **checks)
             # Freeze QEMU child accounting before starting the Python receipt
             # checker. Its CPU time must not become reported QEMU CPU time.
             finished = time.monotonic()
@@ -356,8 +364,8 @@ class Producer:
 
     def run(self, phases):
         sys.argv = [str(self.platform_script), str(self.kernel), str(self.elf), str(self.work)]
-        if phases != {"frames", "tcp"}:
-            sys.argv += ["--only", ",".join(sorted(phases))]
+        # The platform also defaults to linkdown and fault injection.
+        sys.argv += ["--only", ",".join(sorted(phases))]
         self.matrix.main()
 
     def write_results(self, status, error=None):

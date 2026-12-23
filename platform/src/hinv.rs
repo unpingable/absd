@@ -250,26 +250,53 @@ fn fields<'a>(s: &'a str, keys: &[&str]) -> Option<Vec<&'a str>> {
         .collect()
 }
 /// Recognize only complete, pinned normal-boot producer formats, not arbitrary OK lines.
+/// The NVMe record's optional containment fields on a contain boot (kernel
+/// src/block.rs, nvme_contain::Containment::word) sit among the kernel's own
+/// fields, before the device-supplied serial and model: `containment=vt-d
+/// domain=N` or `containment=amd-vi domain=N` while a live domain holds the
+/// function, `containment=not-live` or `containment=none` otherwise. Device
+/// text cannot forge them; a malformed field refuses the record.
+fn nvme_containment<'a>(extra: &[&'a str]) -> Option<Option<&'a str>> {
+    match extra {
+        [] => Some(None),
+        [word] => {
+            let word = word.strip_prefix("containment=")?;
+            ["not-live", "none"].contains(&word).then_some(Some(word))
+        }
+        [word, domain] => {
+            let word = word.strip_prefix("containment=")?;
+            let domain = domain.strip_prefix("domain=")?;
+            (["vt-d", "amd-vi"].contains(&word)
+                && !domain.is_empty()
+                && domain.bytes().all(|b| b.is_ascii_digit())
+                && domain.parse::<u16>().is_ok())
+            .then_some(Some(word))
+        }
+        _ => None,
+    }
+}
+
 pub fn boot_fact(source: &[u8], bytes: &[u8]) -> Option<Fact> {
     let line = std::str::from_utf8(bytes).ok()?;
     if source == b"BLOCK"
-        && let Some(tail) = line.strip_prefix("BLOCK BACKEND ") {
-            let p: Vec<_> = tail.split(' ').collect();
-            if p.len() == 2
-                && ["nvme", "ahci", "ata", "ram", "virtio"].contains(&p[0])
-                && ["access=read-only", "access=read-write"].contains(&p[1])
-            {
-                return Some(fact(
-                    Class::Disk,
-                    format!(
-                        "selected {} backend, {} (boot observation; current state unknown)",
-                        p[0], p[1]
-                    ),
-                    "selected backend only; other disks, capacity and current operability unknown"
-                        .into(),
-                ));
-            }
+        && let Some(tail) = line.strip_prefix("BLOCK BACKEND ")
+    {
+        let p: Vec<_> = tail.split(' ').collect();
+        if p.len() == 2
+            && ["nvme", "ahci", "ata", "ram", "virtio"].contains(&p[0])
+            && ["access=read-only", "access=read-write"].contains(&p[1])
+        {
+            return Some(fact(
+                Class::Disk,
+                format!(
+                    "selected {} backend, {} (boot observation; current state unknown)",
+                    p[0], p[1]
+                ),
+                "selected backend only; other disks, capacity and current operability unknown"
+                    .into(),
+            ));
         }
+    }
     for (tag, keys) in [
         (
             "NVME",
@@ -286,7 +313,17 @@ pub fn boot_fact(source: &[u8], bytes: &[u8]) -> Option<Fact> {
         if serial.len() > 20 || model.len() > 40 || model.contains(" model=") {
             return None;
         }
-        let p = fields(head, &keys)?;
+        let words: Vec<_> = head.split(' ').collect();
+        let (head, extra) = words.split_at(keys.len().min(words.len()));
+        let containment = if tag == "NVME" {
+            nvme_containment(extra)?
+        } else if extra.is_empty() {
+            None
+        } else {
+            return None;
+        };
+        let head = head.join(" ");
+        let p = fields(&head, &keys)?;
         if !pci(p[0]) || !hex(p[1], 4) || !hex(p[2], 4) {
             return None;
         }
@@ -300,11 +337,14 @@ pub fn boot_fact(source: &[u8], bytes: &[u8]) -> Option<Fact> {
         return Some(fact(
             Class::Controller,
             format!(
-                "{tag} at PCI {} {}:{}; model \"{}\" (boot observation; current state unknown)",
+                "{tag} at PCI {} {}:{}; model \"{}\"{} (boot observation; current state unknown)",
                 p[0],
                 p[1],
                 p[2],
-                safe_text(model.as_bytes())
+                safe_text(model.as_bytes()),
+                containment
+                    .map(|word| format!("; DMA containment {word}"))
+                    .unwrap_or_default()
             ),
             "normal-boot selected controller record; initialization is not current operability"
                 .into(),

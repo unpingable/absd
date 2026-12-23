@@ -14,7 +14,7 @@ the real capture() with a scripted monitor and a simulated guest whose output is
 Usage: test-laptop-scrape-burst.py [--mutants]
 """
 import importlib.util
-import os
+import io
 from pathlib import Path
 import sys
 import tempfile
@@ -96,7 +96,7 @@ def run_capture(laptop, guest):
             elif text == "info status":
                 return "VM status: paused\n(qemu) "
             elif text.startswith("screendump "):
-                Path(text.split(" ", 1)[1]).write_bytes(b"P6\n")
+                Path(text.split(" ", 1)[1]).write_bytes(repr(guest.screen()).encode())
             return "(qemu) "
 
     screen = types.SimpleNamespace(rows=ROWS, columns=128, decode=lambda path: list(guest.screen()))
@@ -157,8 +157,8 @@ MUTANTS = {
     "quiet-regrows-slice": (lambda s: s.replace("    return min(max(max(rows // 2, 1) / max(peak, PEAK_FLOOR), SLICE_MIN), SLICE_MAX)",
                                                "    return min(max(max(rows // 2, 1) / max(peak, 1.0), SLICE_MIN), SLICE_MAX)", 1),
                             "test_bursts_at_boot_and_after_quiet_are_captured_whole"),
-    "start-transcript-empty": (lambda s: s.replace("            transcript = [order[0]]\n            best, k = order, 1\n",
-                                                  "            transcript = []\n            best, k = order, 0\n", 1),
+    "start-transcript-empty": (lambda s: s.replace("            transcript = [best[0]]\n            k = 1\n",
+                                                  "            transcript = []\n            k = 0\n", 1),
                                "test_flood_right_after_start_is_detected"),
     "old-halving-scheme": (lambda s: s.replace(
         "            peak = max(peak, scrolled / pace)\n            run = next_slice(peak, screen.rows)\n",
@@ -177,7 +177,7 @@ def run_tests(names=None):
     loader = unittest.TestLoader()
     suite = (unittest.TestSuite(loader.loadTestsFromName(f"Burst.{n}", sys.modules[__name__]) for n in names)
              if names else loader.loadTestsFromTestCase(Burst))
-    with open(os.devnull, "w") as sink:
+    with io.StringIO() as sink:
         return unittest.TextTestRunner(stream=sink, verbosity=0).run(suite)
 
 

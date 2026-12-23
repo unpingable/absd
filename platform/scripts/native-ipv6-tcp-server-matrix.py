@@ -174,7 +174,19 @@ def tcp_options(data):
         result[kind] = data[at + 2:at + size]; at += size
     return result
 
-def inspect_capture(data):
+def dad_solicitation(frame):
+    # Exact fixture address, no link-layer option, unspecified source.
+    dst = accounting.solicited(GUEST)
+    return (len(frame) == 78 and frame[:6] == b"\x33\x33" + dst[-4:]
+            and frame[6:14] == GUEST_MAC + b"\x86\xdd"
+            and frame[14] >> 4 == 6 and frame[18:22] == b"\0\x18\x3a\xff"
+            and frame[22:54] == bytes(16) + dst and frame[54:56] == b"\x87\0"
+            and frame[58:] == bytes(4) + GUEST
+            and accounting.checksum(frame[22:54] + struct.pack("!I3xB",24,58) + frame[54:]) == 0)
+
+
+def inspect_capture(data, *, native_stack=False):
+    dad_seen = False
     flows, census, wrong, nd = {"host":[],"guest":[]},[],[],[]
     timestamps=[];first_valid=None;wrong_sequences=set()
     for index,(timestamp,frame) in enumerate(records(data)):
@@ -187,6 +199,12 @@ def inspect_capture(data):
             sport,dport=struct.unpack("!HH",frame[54:58])
             if not outgoing and (sport,dport)==(42031,7005):profile["tcp"]=[7005,42031]
         item={"index":index+1,"frame":frame}
+        if native_stack and outgoing and not dad_seen:
+            _oracle_require(dad_solicitation(frame), lambda: "first guest frame must be DAD")
+            census.append({"index":index,"timestamp_us":timestamp,**digest(frame),
+                           "kind":"guest-dad","incoming":False,"filter_refused":False})
+            dad_seen = True
+            continue
         classified=accounting.classify(item,GUEST_MAC,HOST_MAC,profile)
         _oracle_require((classified["kind"] in ("peer-tcp","peer-nd","linux-mldv2")), lambda: ("unexplained frame"))
         row={"index":index,"timestamp_us":timestamp,**digest(frame),"kind":classified["kind"],
@@ -279,11 +297,24 @@ def inspect_capture(data):
             "application_bytes_each":3072,"segments":chunks,"fin":fin,"fin_ack":fin_ack,"census":census}
 
 
-def native_output(raw,status):
+NATIVE_START = "IPV6 TCP SERVER NATIVE dad=preferred tx_total=1\n"
+
+
+def native_output(raw,status, *, native_stack=False):
     _oracle_require((status==3), lambda: (f"QEMU exit {status}"))
     for needed in (b"DURABLE status=0 frames=0 processes=0 cells=0 pipes=0 ",b"\nDURABLE WORKLOAD OK\n",b"\nABSD BOOT OK\n",b"\nNETWORK LINK OK "):
         _oracle_require((needed in raw), lambda: (f"serial lacks {needed!r}"))
-    for bad in (b"PANIC",b"KERNEL FAULT",b"init: FAILED",b"NIC DISABLED",b"IPV6 TCP SERVER ERROR",b"IPV6 TCP SERVER ECHO ERROR"):
+    if native_stack:
+        # Development replay ends at workload completion. Require the exact
+        # observed terminal stop record, never count it as a confirmed drain.
+        shutdown = b"\nShutting down.\n"
+        stop = b"\nNIC DISABLED reason=exit latch=software-disabled rx-tx-stop=requested bme-readback=clear\n"
+        _oracle_require(raw.count(shutdown) == raw.count(stop) == raw.count(b"NIC DISABLED") == 1)
+        _oracle_require(raw.index(b"\nDURABLE WORKLOAD OK\n") < raw.index(shutdown) < raw.index(stop))
+        _oracle_require(b"\nDEVICE END storage=drained input=quiesced network=drain-unconfirmed\n" in raw[raw.index(stop):])
+    else:
+        _oracle_require(b"NIC DISABLED" not in raw)
+    for bad in (b"PANIC",b"KERNEL FAULT",b"init: FAILED",b"IPV6 TCP SERVER ERROR",b"IPV6 TCP SERVER ECHO ERROR"):
         _oracle_require((bad not in raw), lambda: (f"serial contains {bad!r}"))
     output=bytearray();offset=0
     chunks=list(boot.CHUNK.finditer(raw));_oracle_require((len(chunks)==raw.count(b"EXTERNAL OUTPUT CHUNK")), lambda: ("invalid chunk line"))
@@ -295,7 +326,10 @@ def native_output(raw,status):
     for byte in output:value=((value^byte)*0x01000193)&0xffffffff
     _oracle_require((len(end)==1 and int(end[0][0])==len(output) and end[0][1].decode()==f"{value:08x}"), lambda: ("output digest/end"))
     text=output.decode()
-    rows=[line for line in text.splitlines() if not line.startswith("IPV6 TCP SERVER NEG ")]
+    if native_stack:
+        _oracle_require(text.startswith(NATIVE_START), lambda: "missing native DAD record")
+    observed = text[len(NATIVE_START):] if native_stack else text
+    rows=[line for line in observed.splitlines() if not line.startswith("IPV6 TCP SERVER NEG ")]
     _oracle_require((len(rows)==7), lambda: ("exact owner/consumer record count"))
     before=re.fullmatch(r"IPV6 TCP SERVER CENSUS v=1 label=before processes=(\d+) handles=(\d+) pipes=(\d+) cells=(\d+) frames=(\d+)",rows[0]);_oracle_require((before))
     grant=re.fullmatch(r"IPV6 TCP SERVER GRANT v=1 local=\[fd00:ab5d::1\]:7005 peer=\[fd00:ab5d::2\]:42030 scope=1 mtu=1500 accept_ms=5000 lifetime_ms=10000 owner_start_ms=(\d+) owner_until_ms=(\d+) sockets=0",rows[1]);_oracle_require((grant))
@@ -317,7 +351,10 @@ def native_output(raw,status):
             "frames_observed_only":True,"pipe_read_bytes":int(reap[1]),"pipe_written_bytes":int(reap[2])}
 
 
-def boundary_observation(native):
+def boundary_observation(native, *, native_stack=False):
+    tx = "tx_total=1" if native_stack else "tx=0"
+    tx_field = "tx_total" if native_stack else "tx"
+    _oracle_require(native["stdout"].startswith(NATIVE_START) == native_stack)
     output=native["stdout"]
     rows=[line for line in output.splitlines() if line.startswith("IPV6 TCP SERVER NEG ")]
     _oracle_require((len(rows)==32), lambda: ("exact native boundary record count"))
@@ -331,9 +368,9 @@ def boundary_observation(native):
     ids=["local-port","peer-port","offlink","self","unspecified","multicast","scope-zero","scope-other","accept-low","accept-high","lifetime-short","lifetime-high"]
     for i,name in enumerate(ids):
         code=2 if i<8 else 1
-        _oracle_require((rows[2+i]==f"IPV6 TCP SERVER NEG GRANT v=1 case={name} code={code} sockets=0 tx=0"), lambda: ("constructor refusal/effect"))
-    _oracle_require((rows[14]=="IPV6 TCP SERVER NEG SLOTS v=1 reserved=8 duplicate=3 ninth=4 sockets=0 tx=0"))
-    _oracle_require((rows[15]=="IPV6 TCP SERVER NEG SLOTS RETIRED v=1 stale=8 fresh=8 sockets=0 tx=0"))
+        _oracle_require((rows[2+i]==f"IPV6 TCP SERVER NEG GRANT v=1 case={name} code={code} sockets=0 {tx}"), lambda: ("constructor refusal/effect"))
+    _oracle_require((rows[14]==f"IPV6 TCP SERVER NEG SLOTS v=1 reserved=8 duplicate=3 ninth=4 sockets=0 {tx}"))
+    _oracle_require((rows[15]==f"IPV6 TCP SERVER NEG SLOTS RETIRED v=1 stale=8 fresh=8 sockets=0 {tx}"))
     bootstrap="03fd00ab5d00000000000000000000000200000001a42e"
     _oracle_require((rows[16]==f"IPV6 TCP SERVER NEG BOOTSTRAP v=1 bytes=23 hex={bootstrap}"), lambda: ("separate actual peer bootstrap"))
     literals=(
@@ -348,22 +385,24 @@ def boundary_observation(native):
         ("peer-ip","001c03200006fd00ab5d00000000000000000000000300000001a42e0000","001c03200206fd00ab5d00000000000000000000000200000001a42e0000"))
     requests,replies=bytearray(),bytearray()
     for i,(name,request,reply) in enumerate(literals):
-        match=re.fullmatch(r"IPV6 TCP SERVER NEG API v=1 case="+name+r" request=([0-9a-f]+) reply=([0-9a-f]+) sockets=0 tx=0",rows[17+i]);_oracle_require((match))
+        match=re.fullmatch(r"IPV6 TCP SERVER NEG API v=1 case="+name+r" request=([0-9a-f]+) reply=([0-9a-f]+) sockets=0 "+tx,rows[17+i]);_oracle_require((match))
         _oracle_require((match.groups()==(request,reply)), lambda: ("actual literal request/reply differs"))
         requests.extend(bytes.fromhex(match[1]));replies.extend(bytes.fromhex(match[2]))
     listen="001c03200006fd00ab5d00000000000000000000000200000001a42e0000"
     listening="001d03200006fd00ab5d00000000000000000000000200000001a42e000100"
-    _oracle_require((rows[26]==f"IPV6 TCP SERVER NEG LISTEN v=1 request={listen} reply={listening} sockets=1 tx=0"))
+    _oracle_require((rows[26]==f"IPV6 TCP SERVER NEG LISTEN v=1 request={listen} reply={listening} sockets=1 {tx}"))
     requests.extend(bytes.fromhex(listen));replies.extend(bytes.fromhex(listening))
     prefix="IPV6 TCP SERVER NEG INTERRUPT v=1 "
     _oracle_require((rows[27].startswith(prefix)))
     fields=dict(part.split("=",1) for part in rows[27][len(prefix):].split())
-    keys={"child_handle","constructed_ms","grant_until_ms","partial_poll_ms","observed_ms","prefix","prefix_bytes","input_bytes","output_bytes","kill_ms","kill_return","reaped_ms","wait_kind","wait_status","eof_ms","retired_ms","channel_live","sockets","tx","fallback_fence"}
+    keys={"child_handle","constructed_ms","grant_until_ms","partial_poll_ms","observed_ms","prefix","prefix_bytes","input_bytes","output_bytes","kill_ms","kill_return","reaped_ms","wait_kind","wait_status","eof_ms","retired_ms","channel_live","sockets",tx_field,"fallback_fence"}
+    _oracle_require(len(rows[27][len(prefix):].split()) == len(keys))
     _oracle_require((set(fields)==keys and fields["prefix"]=="00"))
     event={k:number(v) for k,v in fields.items() if k!="prefix"}
     _oracle_require((event["child_handle"]>0 and event["prefix_bytes"]==1 and event["input_bytes"]==301 and event["output_bytes"]==301))
     _oracle_require((event["kill_return"]==0 and event["wait_kind"]==3 and event["wait_status"]==0))
-    _oracle_require((all(event[k]==0 for k in ("channel_live","sockets","tx","fallback_fence"))))
+    _oracle_require((all(event[k]==0 for k in ("channel_live","sockets","fallback_fence"))))
+    _oracle_require(event[tx_field] == int(native_stack))
     _oracle_require((whole_start<=event["constructed_ms"]<=event["partial_poll_ms"]<=event["observed_ms"]<=event["kill_ms"]<=event["reaped_ms"]<=event["eof_ms"]<=event["retired_ms"]))
     _oracle_require((event["grant_until_ms"]==event["constructed_ms"]+10000<=whole_end))
     _oracle_require((event["retired_ms"]<min(event["grant_until_ms"],event["partial_poll_ms"]+250)), lambda: ("deadline/fallback retirement cannot substitute for EOF"))
@@ -373,11 +412,20 @@ def boundary_observation(native):
     after=census(rows[30],"after");_oracle_require((after))
     before_values=list(map(number,before.groups()));after_values=list(map(number,after.groups()))
     _oracle_require((before_values[:4]==after_values[:4]), lambda: ("closed owned object census differs"))
-    _oracle_require((rows[31]=="IPV6 TCP SERVER NEG COMPLETE v=1 grants=12 api=9 slots=8 interrupted=1 objects_restored=1 sockets=0 tx=0"))
+    _oracle_require((rows[31]==f"IPV6 TCP SERVER NEG COMPLETE v=1 grants=12 api=9 slots=8 interrupted=1 objects_restored=1 sockets=0 {tx}"))
     positive=re.search(r"IPV6 TCP SERVER GRANT v=1 [^\n]*owner_start_ms=([0-9]+) owner_until_ms=([0-9]+) sockets=0\n",output);_oracle_require((positive))
     start,end=map(number,positive.groups());_oracle_require((event["retired_ms"]<=start and end==start+10000<=whole_end))
     _oracle_require((output.index(rows[31])<output.index("IPV6 TCP SERVER CENSUS v=1 label=before ")<positive.start()), lambda: ("fresh positive construction order"))
-    return {"schema":"absd-native-ipv6-tcp-server-boundary/1","bootstrap_bytes":23,"input_bytes":len(requests),"output_bytes":len(replies),"input":digest(bytes(requests)),"output":digest(bytes(replies)),"interruption":event,"census_before":before_values,"census_after":after_values,"frame_delta_observed":after_values[4]-before_values[4],"whole_start_ms":whole_start,"whole_until_ms":whole_end,"positive_start_ms":start,"positive_until_ms":end,"limits":"Typed API/constructor reservations and LISTEN partial-prefix exact child interruption only; frames observed, not full memory restoration or connected-data interruption."}
+    return {"schema":"absd-native-ipv6-tcp-server-boundary/2" if native_stack else "absd-native-ipv6-tcp-server-boundary/1","bootstrap_bytes":23,"input_bytes":len(requests),"output_bytes":len(replies),"input":digest(bytes(requests)),"output":digest(bytes(replies)),"interruption":event,"census_before":before_values,"census_after":after_values,"frame_delta_observed":after_values[4]-before_values[4],"whole_start_ms":whole_start,"whole_until_ms":whole_end,"positive_start_ms":start,"positive_until_ms":end,"limits":"Typed API/constructor reservations and LISTEN partial-prefix exact child interruption only; frames observed, not full memory restoration or connected-data interruption."}
+
+
+def replay_native_stack(raw, status, data, wrong, peer):
+    """Offline development observation only. The pinned historical run stays separate."""
+    native = native_output(raw, status, native_stack=True)
+    boundary = boundary_observation(native, native_stack=True)
+    capture = inspect_capture(data, native_stack=True)
+    peer_results(wrong, peer, capture)
+    return boundary, capture, {"dma_drain":"unconfirmed","scope":"workload only"}
 
 
 def peer_results(wrong,peer,capture):

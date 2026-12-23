@@ -912,6 +912,81 @@ fn bind_rechecks_keeper_after_directory_preparation() {
 }
 
 #[test]
+fn legacy_derivation_refuses_file_replacement_mounts() {
+    let mut h = Harness::new(&image());
+    assert_eq!(h.bind(1, &[3], &session_mounts(b"s1")), 0);
+    assert_eq!(h.write_file(1, b"/home/operator/target", b"old"), 0);
+    h.pipes = |_| Some(PipeState {
+        request_available: 0, request_writers: 2, reply_available: 0, reply_readers: 2,
+    });
+    let derive = Frame::request(op::DERIVE).u8(1).u8(derive::LIST).mounts(&[
+        Mount::replace_file(b"/home/operator/target"),
+        Mount::new(b"/tmp/s1", true),
+    ]).finish();
+    assert_eq!(h.status(1, derive), status::DENIED);
+    assert_eq!(h.read_all(3, b"/home/operator/target"), Err(status::DENIED));
+}
+
+#[test]
+fn accounted_replacement_uses_the_registered_lease_and_refuses_readonly_derivation() {
+    use crate::lease_request::Policy;
+
+    let disk = image();
+    let mut h = Harness { server: lease_server(&disk), pipes: quiet, now: 1 };
+    h.server.enable_lease_mode().unwrap();
+    let parent = lease_observation(0, 100, 11, 12, None);
+    let root_replacement = vec![Mount::replace_file(b"/var/log/journal/current")];
+    assert!(h.server.lease_mounts(CONTROL, None, &Policy::Root(root_replacement.clone())).is_err());
+    assert!(h.server.install_lease(parent, root_replacement).is_err());
+    let ceiling = vec![
+        Mount::new(b"/home/operator", true),
+        Mount::new(b"/home/operator/locked", false),
+        Mount::new(b"/tmp/session-1", true),
+    ];
+    h.server.install_lease(parent, ceiling).unwrap();
+    h.server.prepare_lease(parent.reference()).unwrap();
+    h.server.activate_lease(lease_committed(parent)).unwrap();
+    let target = b"/home/operator/target";
+    let sibling = b"/home/operator/sibling";
+    let protected = b"/home/operator/locked/target";
+    let stage = b"/tmp/session-1/pkg";
+    let temporary = b"/tmp/session-1/pkg/new";
+    assert_eq!(h.write_file(1, target, b"old"), 0);
+    assert_eq!(h.write_file(1, sibling, b"unchanged"), 0);
+    assert_eq!(h.path_op(1, op::MKDIR, stage), 0);
+
+    let child = lease_observation(1, 101, 12, 13, Some(parent.reference()));
+    let unowned = vec![Mount::replace_file(protected)];
+    assert_eq!(
+        h.server.lease_mounts(1, Some(parent.reference()), &Policy::Mounts(unowned.clone())),
+        Err(status::DENIED)
+    );
+    assert_eq!(h.server.install_lease(child, unowned), Err(status::DENIED));
+    let granted = vec![Mount::replace_file(target), Mount::new(stage, true)];
+    let selected = h.server.lease_mounts(1, Some(parent.reference()), &Policy::Mounts(granted)).unwrap();
+    h.server.install_lease(child, selected).unwrap();
+    h.server.prepare_lease(child.reference()).unwrap();
+    h.server.activate_lease(lease_committed(child)).unwrap();
+    assert_eq!(h.write_file(2, temporary, b"new"), 0);
+    assert_eq!(h.rename(2, temporary, sibling, false), status::NOT_FOUND);
+    assert_eq!(h.rename(2, temporary, target, true), status::DENIED);
+    assert_eq!(h.rename(2, temporary, target, false), 0);
+    assert_eq!(h.read_all(1, target).unwrap(), b"new");
+    assert_eq!(h.read_all(1, sibling).unwrap(), b"unchanged");
+    assert!(h.server.lease_mounts(2, Some(child.reference()),
+        &Policy::Mounts(vec![Mount::new(target, false)])).is_err());
+    assert_eq!(h.server.lease_mounts(2, Some(child.reference()), &Policy::ReadOnly),
+        Ok(vec![Mount::new(stage, false)]));
+    assert_eq!(h.path_op(1, op::UNLINK, target), 0);
+    assert_eq!(h.path_op(1, op::MKDIR, target), 0);
+    assert_eq!(h.write_file(1, b"/home/operator/target/hidden", b"private"), 0);
+    assert_eq!(h.names(2, target), Err(status::DENIED));
+    assert_eq!(h.read_all(2, b"/home/operator/target/hidden"), Err(status::NOT_FOUND));
+    assert_eq!(h.server.fence_lease(child.reference()), Ok(true));
+    assert_eq!(h.rename(2, temporary, target, false), status::DENIED);
+}
+
+#[test]
 fn nested_mounts_pin_rename_endpoints_and_rmdir() {
     // A mount can name a currently absent subtree. Its namespace anchor
     // remains pinned, whether the nested mount is read-only or writable.
@@ -1078,6 +1153,41 @@ fn access_run_parser_preserves_argv_and_refuses_upgrade_or_missing_narrowing() {
     ] {
         assert!(access::parse_run(&args).is_err(), "accepted {args:?}");
     }
+}
+
+#[test]
+fn access_run_can_select_only_one_directory_with_inherited_access() {
+    let parent = [
+        Mount::new(b"/bin", false),
+        Mount::new(b"/share", false),
+        Mount::new(b"/home/operator", true),
+        Mount::new(b"/home/operator/doom-dos/protected", false),
+    ];
+    let game = access::parse_run(&["--only", "/home/operator/game", "--", "dosbox"]).unwrap();
+    let child = access::narrow(&parent, &game.selections, "/").unwrap();
+    assert_eq!(child, [Mount::new(b"/home/operator/game", true)]);
+    assert_eq!(
+        access::visibility(&child, b"/home/operator/game/SMMU.CFG"),
+        access::Visibility::ReadWrite
+    );
+    assert_eq!(
+        access::visibility(&child, b"/home/operator/private"),
+        access::Visibility::Hidden
+    );
+    assert_eq!(
+        access::visibility(&child, b"/bin/dosbox"),
+        access::Visibility::Hidden
+    );
+    let shared = access::parse_run(&["--only", "/share/data", "--", "dosbox"]).unwrap();
+    assert_eq!(
+        access::narrow(&parent, &shared.selections, "/").unwrap(),
+        [Mount::new(b"/share/data", false)]
+    );
+    let wider = access::parse_run(&["--only", "/home/operator/doom-dos", "--", "dosbox"]).unwrap();
+    assert!(access::narrow(&parent, &wider.selections, "/").is_err());
+    let ancestor = access::parse_run(&["--only", "/home", "--", "dosbox"]).unwrap();
+    assert!(access::narrow(&parent, &ancestor.selections, "/").is_err());
+    assert!(access::parse_run(&["--only", "/share", "--ro", "/bin", "--", "dosbox"]).is_err());
 }
 
 #[test]
@@ -2435,6 +2545,13 @@ fn the_release_record_check_names_each_reason() {
         select(&release_image(&id, None, Some(&selected))),
         Err(Refusal::NoReleaseTree)
     );
+    // A valid record copied under a different tree name does not
+    // authenticate that tree as the selected release.
+    assert_ne!(id.as_slice(), b"other");
+    assert_eq!(
+        select(&release_image(b"other", Some(&good), Some(b"other\n"))),
+        Err(Refusal::ReleaseMismatch)
+    );
     let mut truncated = good.clone();
     truncated.pop();
     assert_eq!(
@@ -3097,7 +3214,7 @@ fn configuration_owner_admits_initial_snapshot_without_lending_session_write_rig
 }
 
 fn configuration_snapshot(label: &[u8])->crate::config::Snapshot {
-    crate::config::Snapshot::required([label.to_vec(),b"port 22\n".to_vec(),b"public keys only\n".to_vec(),b"absd\n".to_vec()])
+    crate::config::Snapshot::ssh([label.to_vec(),b"port 22\n".to_vec(),b"public keys only\n".to_vec(),b"absd\n".to_vec()])
 }
 fn configuration_selection(fs:&mut Fs<Disk>){
     if fs.stat(b"/absd").is_err(){fs.mkdir(b"/absd").unwrap();}
@@ -3393,7 +3510,7 @@ fn configuration_apply_faults_never_expose_pending_and_get_refuses_poisoned_stor
         let selected=recovered.snapshot(&mut reboot,state.good).unwrap();
         if state.good==before.next {
             committed+=1;
-            assert_eq!(selected,crate::config::Snapshot::required([b"immediate".to_vec(),b"port 2201\n".to_vec(),b"new explicit authority\n".to_vec(),b"new-host\n".to_vec()]));
+            assert_eq!(selected,crate::config::Snapshot::ssh([b"immediate".to_vec(),b"port 2201\n".to_vec(),b"new explicit authority\n".to_vec(),b"new-host\n".to_vec()]));
         } else { assert_eq!(selected,configuration_snapshot(b"old")); }
     }
     assert!(committed>0,"must witness selection committed despite failed acknowledgment");
@@ -3568,7 +3685,7 @@ impl crate::lease_service::Kernel for LeaseServiceKernel {
         let mut f=self.0.borrow_mut();f.events.push("fence");let mut w=f.observation.words();w[19]=1;f.observation=crate::lease_status::LeaseStatus::from_words(w).unwrap();Ok(())
     }
     fn retire(&mut self,_:crate::lease_status::Reservation,settled:bool)->Result<(),i64>{
-        let mut f=self.0.borrow_mut();if let Some(probe)=&f.probe{let durable=probe();f.events.push(if durable{"durable"}else{"volatile"});}f.events.push("retire");assert!(settled);assert!(f.handles.is_empty());assert!(!f.observation.process_settled());
+        let mut f=self.0.borrow_mut();if let Some(probe)=&f.probe{let durable=probe();f.events.push(if durable{"durable"}else{"volatile"});}f.events.push("retire");assert!(settled);assert!(f.handles.is_empty());if f.observation.words()[10]==0 && f.observation.words()[13]==0{assert!(!f.observation.process_settled());}
         if f.retire_pending{return Err(-11);}else if f.retire_noop{return Ok(());}
         let mut w=f.observation.words();w[16]=4;w[17]=0;w[20]=0;f.observation=crate::lease_status::LeaseStatus::from_words(w).unwrap();Ok(())
     }
@@ -3578,7 +3695,7 @@ impl crate::lease_service::Kernel for LeaseServiceKernel {
 }
 /// One management visit, then the commit cycles the loop would step in the
 /// passes that follow (management-path tickets wait for them).
-fn manage<K:crate::lease_service::Kernel>(registry:&mut crate::lease_service::Registry<K>,server:&mut Server<Disk>)->Result<(),i64>{
+fn manage<K:crate::lease_service::Kernel,D:Device>(registry:&mut crate::lease_service::Registry<K>,server:&mut Server<D>)->Result<(),i64>{
     let result=registry.management(server);
     while server.commit_due(u64::MAX/4){if server.commit_step(u64::MAX/4).is_err(){break;}}
     result
@@ -3981,7 +4098,7 @@ fn legacy_log_open_returns_its_handle_when_fstat_fails() {
         Ok(reply)
     });
     rpc.begin().unwrap();
-    let mut log = crate::log::LogFile::new(b"/var/log/sshd", "sshd");
+    let mut log = crate::log::LogFile::new(crate::journal::WORKER_LOG, crate::journal::WORKER_NAME);
     for attempt in 0..=crate::server::MAX_OPEN {
         assert_eq!(
             log.append(&mut rpc, None, b"test line\n"),
@@ -4125,9 +4242,13 @@ fn logd_call(model: &RefCell<BootFsd>, frame: Vec<u8>) -> Result<(i64, Vec<u8>),
     result
 }
 
-fn sshd_log(model: &RefCell<BootFsd>) -> Vec<u8> {
+fn worker_startup() -> &'static [u8] {
+    if cfg!(feature = "no-ssh") { b"served: network up\n" } else { b"sshd: network up\n" }
+}
+
+fn worker_log(model: &RefCell<BootFsd>) -> Vec<u8> {
     let fs = &mut model.borrow_mut().wire.h.server.fs;
-    let handle = fs.open(b"/var/log/sshd", OpenFlags { read: true, ..Default::default() }).unwrap();
+    let handle = fs.open(crate::journal::WORKER_LOG, OpenFlags { read: true, ..Default::default() }).unwrap();
     let mut bytes = vec![0; 4096];
     let count = fs.read_at(handle, 0, &mut bytes).unwrap();
     fs.close(handle).unwrap();
@@ -4146,8 +4267,8 @@ fn logd_settles_an_open_answered_late_by_a_busy_boot_fsd() {
     rpc.begin().unwrap();
     model.borrow_mut().busy_for(300);
     let start = model.borrow().wire.now;
-    let mut log = crate::log::LogFile::new(b"/var/log/sshd", "sshd");
-    assert_eq!(log.append(&mut rpc, None, b"sshd: network up\n"), Ok(()));
+    let mut log = crate::log::LogFile::new(crate::journal::WORKER_LOG, crate::journal::WORKER_NAME);
+    assert_eq!(log.append(&mut rpc, None, worker_startup()), Ok(()));
     assert!(!rpc.needs_reattachment(), "a late reply is a known outcome");
     let m = model.borrow();
     assert_eq!(m.reconciles, 1);
@@ -4155,7 +4276,7 @@ fn logd_settles_an_open_answered_late_by_a_busy_boot_fsd() {
     assert_eq!(m.wire.now - start, 300);
     assert_eq!(m.wire.h.server.logger_opens(), 1, "the late OPEN's handle is the one in use");
     drop(m);
-    assert_eq!(sshd_log(&model), b"sshd: network up\n");
+    assert_eq!(worker_log(&model), worker_startup());
 }
 
 /// A WRITE_AT answered late used to leave the conversation pending; the
@@ -4167,12 +4288,12 @@ fn logd_settles_a_late_write_so_the_next_open_is_sent() {
     let model = BootFsd::new(&disk);
     let mut rpc = RpcStore::new(|frame| logd_call(&model, frame));
     rpc.begin().unwrap();
-    let mut log = crate::log::LogFile::new(b"/var/log/sshd", "sshd");
+    let mut log = crate::log::LogFile::new(crate::journal::WORKER_LOG, crate::journal::WORKER_NAME);
     assert_eq!(log.append(&mut rpc, None, b"first\n"), Ok(()));
     model.borrow_mut().busy_for(250);
     assert_eq!(log.append(&mut rpc, None, b"second\n"), Ok(()));
     assert_eq!(
-        crate::journal::read_bounded(&mut rpc, b"/var/log/sshd"),
+        crate::journal::read_bounded(&mut rpc, crate::journal::WORKER_LOG),
         Ok(b"first\nsecond\n".to_vec())
     );
     assert!(!rpc.needs_reattachment());
@@ -4197,7 +4318,7 @@ fn logd_still_reattaches_after_the_settle_bound_when_fsd_is_stalled() {
             Some(ticks) => model.borrow_mut().busy_for(ticks),
         }
         let start = model.borrow().wire.now;
-        let mut log = crate::log::LogFile::new(b"/var/log/sshd", "sshd");
+        let mut log = crate::log::LogFile::new(crate::journal::WORKER_LOG, crate::journal::WORKER_NAME);
         assert_eq!(log.append(&mut rpc, None, b"lost\n"), Err(Error::Device(-110)));
         assert!(rpc.needs_reattachment(), "{stall:?}: an unanswered OPEN is unknown");
         assert_eq!(model.borrow().wire.now - start, SETTLE_TICKS, "{stall:?}");
@@ -4220,7 +4341,7 @@ fn logd_settle_stops_at_the_pass_deadline() {
     model.borrow_mut().busy_for(600);
     let start = model.borrow().wire.now;
     model.borrow_mut().pass_end = start + 400;
-    let mut log = crate::log::LogFile::new(b"/var/log/sshd", "sshd");
+    let mut log = crate::log::LogFile::new(crate::journal::WORKER_LOG, crate::journal::WORKER_NAME);
     assert_eq!(log.append(&mut rpc, None, b"late\n"), Err(Error::Device(-110)));
     assert!(rpc.needs_reattachment());
     assert_eq!(model.borrow().wire.now, start + 400);
@@ -4235,13 +4356,13 @@ fn logd_settles_only_timeouts() {
     let model = BootFsd::new(&disk);
     let mut rpc = RpcStore::new(|frame| logd_call(&model, frame));
     rpc.begin().unwrap();
-    let mut log = crate::log::LogFile::new(b"/var/log/sshd", "sshd");
+    let mut log = crate::log::LogFile::new(crate::journal::WORKER_LOG, crate::journal::WORKER_NAME);
     assert_eq!(log.append(&mut rpc, None, b"prompt\n"), Ok(()));
     assert_eq!(model.borrow().reconciles, 0);
     assert!(model.borrow().late.is_empty());
     model.borrow_mut().wire.wrong_sequence = true;
     assert_eq!(
-        crate::journal::read_bounded(&mut rpc, b"/var/log/sshd"),
+        crate::journal::read_bounded(&mut rpc, crate::journal::WORKER_LOG),
         Err(Error::Device(-74))
     );
     assert!(rpc.needs_reattachment());
@@ -4261,8 +4382,8 @@ fn logd_refuses_a_late_wrong_sequence_reply_during_settle() {
     model.borrow_mut().busy_for(300);
     model.borrow_mut().wire.wrong_sequence = true;
     let start = model.borrow().wire.now;
-    let mut log = crate::log::LogFile::new(b"/var/log/sshd", "sshd");
-    assert_eq!(log.append(&mut rpc, None, b"sshd: network up\n"), Err(Error::Device(-74)));
+    let mut log = crate::log::LogFile::new(crate::journal::WORKER_LOG, crate::journal::WORKER_NAME);
+    assert_eq!(log.append(&mut rpc, None, worker_startup()), Err(Error::Device(-74)));
     assert!(rpc.needs_reattachment());
     let m = model.borrow();
     assert_eq!(m.reconciles, 1, "the wrong reply arrived during reconciliation");
@@ -4847,14 +4968,32 @@ fn configuration_apply_snapshot(store: &mut crate::config::Store, fs: &mut Fs<Di
 }
 
 #[test]
-fn component_declaration_keeps_the_first_four_and_appends_one_optional() {
+fn component_declaration_keeps_wire_indices_while_ssh_becomes_optional() {
     use crate::config::{COMPONENTS, LABELS, NAMES, NET_ACCESS, PATHS, REQUIRED};
-    assert_eq!(LABELS, ["network", "sshd", "authorized-keys", "hostname", "net-access"]);
-    assert_eq!(NAMES, ["network.conf", "sshd.conf", "authorized_keys", "hostname", "net-access.conf"]);
-    assert_eq!(PATHS[..4], [&b"/etc/network.conf"[..], b"/etc/sshd.conf", b"/ssh/authorized_keys", b"/etc/hostname"]);
+    #[cfg(feature = "no-ssh")]
+    let (label, file, remote, keys) = ("remote", "remote.conf", &b"/accounts/remote.conf"[..], &b"/accounts/authorized_keys"[..]);
+    #[cfg(not(feature = "no-ssh"))]
+    let (label, file, remote, keys) = ("sshd", "sshd.conf", &b"/etc/sshd.conf"[..], &b"/ssh/authorized_keys"[..]);
+    assert_eq!(LABELS, ["network", label, "authorized-keys", "hostname", "net-access"]);
+    assert_eq!(NAMES, ["network.conf", file, "authorized_keys", "hostname", "net-access.conf"]);
+    assert_eq!(PATHS[..4], [&b"/etc/network.conf"[..], remote, keys, b"/etc/hostname"]);
     assert_eq!(PATHS[NET_ACCESS], b"/etc/net-access.conf");
-    assert_eq!((REQUIRED, NET_ACCESS), (4, 4));
-    assert_eq!(COMPONENTS.iter().map(|c| c.optional).collect::<Vec<_>>(), [false, false, false, false, true]);
+    assert_eq!((REQUIRED, NET_ACCESS), (2, 4));
+    assert_eq!(COMPONENTS.iter().map(|c| c.optional).collect::<Vec<_>>(), [false, true, true, false, true]);
+}
+
+#[test]
+fn no_ssh_snapshot_construction_preserves_the_legacy_four_entry_wire_form() {
+    use crate::config::Snapshot;
+    let snapshot = Snapshot::required([b"address x\n".to_vec(), b"absd\n".to_vec()]);
+    assert_eq!(snapshot.0[1], b"");
+    assert_eq!(snapshot.0[2], b"");
+    assert_eq!(snapshot.0[3], b"absd\n");
+    let expected = four_entry_bytes([b"address x\n", b"", b"", b"absd\n"]);
+    let mut encoded = Vec::new();
+    snapshot.encode(&mut encoded);
+    assert_eq!(encoded, expected);
+    assert_eq!(Snapshot::decode(&mut Reader(&encoded)).unwrap(), snapshot);
 }
 
 #[test]
@@ -4864,7 +5003,7 @@ fn snapshot_wire_is_the_four_entry_form_until_an_optional_component_is_present()
     let old = four_entry_bytes(files);
     // Old writer, new reader: the component is absent (empty).
     let decoded = Snapshot::decode(&mut Reader(&old)).unwrap();
-    assert_eq!(decoded, Snapshot::required(files.map(<[u8]>::to_vec)));
+    assert_eq!(decoded, Snapshot::ssh(files.map(<[u8]>::to_vec)));
     assert!(decoded.0[crate::config::NET_ACCESS].is_empty());
     // New writer with it absent, old reader: byte-for-byte what the old writer sends.
     let mut again = Vec::new();
@@ -4944,7 +5083,9 @@ fn a_generation_staged_without_net_access_reads_absent_and_leaves_the_image_file
             assert_eq!(h.open(1, 1, b"/etc/net-access.conf"), status::NOT_FOUND);
         }
         assert_eq!(names.iter().filter(|n| n.as_slice() == b"net-access.conf").count(), usize::from(legacy), "{names:?}");
-        for required in [&b"network.conf"[..], b"sshd.conf", b"hostname"] {
+        assert_eq!(names.iter().any(|n| n == b"sshd.conf"), !cfg!(feature = "no-ssh"));
+        assert!(!names.iter().any(|n| n == b"remote.conf" || n == b"authorized_keys"));
+        for required in [&b"network.conf"[..], b"hostname"] {
             assert!(names.contains(&required.to_vec()), "{names:?}");
         }
         // A session cannot create or change it through the alias.
@@ -4965,6 +5106,29 @@ fn a_generation_staged_without_net_access_reads_absent_and_leaves_the_image_file
         recovered.recover(&mut fs).unwrap();
         assert_eq!(recovered.state.unwrap().previous, good);
     }
+}
+
+#[test]
+fn absent_ssh_components_have_no_files_and_survive_recovery() {
+    use crate::config::{Snapshot, path};
+    let disk = image();
+    let mut h = Harness::new(&disk);
+    configuration_selection(&mut h.server.fs);
+    let snapshot = Snapshot::required([b"address 10.0.2.15\nnetmask 255.255.255.0\n".to_vec(), b"absd\n".to_vec()]);
+    let mut request = vec![crate::config::INIT];
+    request.extend_from_slice(&0u64.to_le_bytes());
+    snapshot.encode(&mut request);
+    h.server.config.request(&mut h.server.fs, &mut Reader(&request), 100, &[]).unwrap();
+    let good = h.server.config.selected().unwrap();
+    for index in [1, 2] {
+        assert_eq!(h.server.fs.stat(&path(good, index)), Err(Error::NotFound));
+    }
+    assert_eq!(h.server.config.snapshot(&mut h.server.fs, good).unwrap(), snapshot);
+    drop(h);
+    let mut fs = Fs::mount(disk, true).unwrap();
+    let mut recovered = crate::config::Store::default();
+    recovered.recover(&mut fs).unwrap();
+    assert_eq!(recovered.snapshot(&mut fs, good).unwrap(), snapshot);
 }
 
 #[test]
@@ -5205,4 +5369,309 @@ fn read_at_through_the_read_cache_is_coherent_across_sessions() {
         assert_eq!(h.write_file(1, b"/home/operator/other", &second), 0);
         assert_eq!(h.read_all(2, b"/home/operator/other").unwrap(), second);
     }
+}
+
+#[cfg(feature = "no-ssh")]
+const LOGIN_DIR: &[u8] = crate::accounts::DIR;
+#[cfg(not(feature = "no-ssh"))]
+const LOGIN_DIR: &[u8] = b"/ssh";
+
+fn login_disk() -> Disk {
+    let disk = image();
+    #[cfg(feature = "no-ssh")]
+    {
+        let mut fs = Fs::mount(disk.clone(), true).unwrap();
+        fs.mkdir(LOGIN_DIR).unwrap();
+        fs.sync().unwrap();
+    }
+    disk
+}
+
+fn login_harness(disk: &Disk) -> Harness {
+    let fs = Fs::mount(disk.clone(), true).unwrap();
+    Harness {
+        server: Server::new(fs, 6, vec![Mount::new(LOGIN_DIR, false), Mount::new(b"/bin", false)]),
+        pipes: quiet,
+        now: 1,
+    }
+}
+
+#[test]
+fn passwd_replaces_the_open_password_object() {
+    use crate::write_guard::{LOCAL_PATH, local_record};
+    let mut h = login_harness(&login_disk());
+    let old = local_record(&[21; 48]);
+    let new = local_record(&[42; 48]);
+    put(&mut h.server.fs, LOCAL_PATH, &old);
+    let held = h.open(CONTROL, 1, LOCAL_PATH);
+    assert!(held >= 0);
+
+    let request = Frame::request(op::PASSWD).bytes(&old).bytes(&new).finish();
+    assert_eq!(h.status(CONTROL, request), 0);
+    assert_eq!(h.read_all(CONTROL, LOCAL_PATH).unwrap(), new);
+
+    let read = Frame::request(op::READ_AT)
+        .u64(held as u64)
+        .u64(0)
+        .u32(old.len() as u32)
+        .finish();
+    let (count, held_bytes) = h.call(CONTROL, read);
+    assert_eq!(count, old.len() as i64);
+    assert_eq!(held_bytes, old, "the open reader must retain the old object");
+}
+
+#[test]
+fn passwd_readonly_refusal_attests_no_replacement() {
+    use crate::write_guard::{LOCAL_PATH, local_record};
+    let mut h = login_harness(&login_disk());
+    let old = local_record(&[21; 48]);
+    let new = local_record(&[42; 48]);
+    put(&mut h.server.fs, LOCAL_PATH, &old);
+    h.server.fs.set_readonly_path(LOCAL_PATH, true).unwrap();
+    let request = Frame::request(op::PASSWD).bytes(&old).bytes(&new).finish();
+    assert_eq!(
+        h.call(CONTROL, request),
+        (status::DENIED, proto::PASSWD_REFUSED.to_vec())
+    );
+    assert_eq!(h.read_all(CONTROL, LOCAL_PATH).unwrap(), old);
+}
+
+#[test]
+fn passwd_private_compare_and_replace_survives_every_write_and_flush() {
+    use crate::write_guard::{LOCAL_PATH, LOCAL_PENDING, enrollment_pending, local_record};
+    let base = login_disk();
+    let mut fs = Fs::mount(base.clone(), true).unwrap();
+    let old = local_record(&[21; 48]);
+    let new = local_record(&[42; 48]);
+    put(&mut fs, LOCAL_PATH, &old);
+    fs.sync().unwrap();
+    drop(fs);
+    let request = |from: &[u8], to: &[u8]| Frame::request(op::PASSWD).bytes(from).bytes(to).finish();
+    let frame = request(&old, &new);
+    let mut h = login_harness(&base);
+    assert_eq!(h.bind(1, &[], &session_mounts(b"one")), 0);
+    assert_eq!(h.status(1, frame.clone()), status::DENIED);
+    assert_eq!(
+        h.call(CONTROL, request(&new, &old)),
+        (status::DENIED, proto::PASSWD_REFUSED.to_vec())
+    );
+    assert!(h.status(CONTROL, request(&old, LOCAL_PENDING)) < 0);
+    assert_eq!(h.read_all(CONTROL, LOCAL_PATH).unwrap(), old);
+    drop(h);
+
+    let run = |cut: Option<usize>| {
+        let disk = configuration_fault_copy(&base);
+        let fs = Fs::mount(disk.clone(), true).unwrap();
+        let mut server = Server::new(fs, 6, vec![Mount::new(LOGIN_DIR, false)]);
+        disk.count.set(0);
+        disk.at.set(cut);
+        let reply = server.serve(CONTROL, 1, body(&frame), &quiet, 1).unwrap();
+        let mut reply = Reader(body(&reply));
+        let status = reply.i64().unwrap();
+        assert_eq!(status == 0, cut.is_none(), "cut {cut:?}");
+        assert!(reply.rest().is_empty(), "unexpected payload at cut {cut:?}");
+        drop(server);
+        let count = disk.count.get();
+        disk.at.set(None);
+        let mut reboot = login_harness(&disk.disk);
+        let saved = reboot.read_all(CONTROL, LOCAL_PATH).unwrap();
+        assert!(saved == old || saved == new, "cut {cut:?}");
+        assert!(!enrollment_pending(&mut reboot.server.fs));
+        if cut.is_none() {
+            assert_eq!(saved, new);
+            assert!(reboot.status(CONTROL, request(&old, &old)) < 0);
+        }
+        count
+    };
+    let count = run(None);
+    assert!(count > 0);
+    for cut in 0..count {
+        run(Some(cut));
+    }
+    std::println!("passwd interrupted at {count} write/flush boundaries");
+}
+#[path = "settlement_tests.rs"]
+mod settlement_tests;
+
+#[test]
+fn personal_history_survives_unlink_and_remount() {
+    let disk = image();
+    crate::personal_history::test_persistence(&mut Fs::mount(disk.clone(), true).unwrap());
+    crate::personal_history::test_reboot(&mut Fs::mount(disk, true).unwrap());
+}
+
+#[test]
+fn personal_history_at_dispatch() {
+    use crate::personal_history::{provision, versions};
+    let disk = image();
+    let mut h = Harness::new(&disk);
+    h.server.fs.mkdir(b"/var").unwrap();
+    h.server.fs.mkdir(b"/home/operator").unwrap();
+    provision(&mut h.server.fs).unwrap();
+    assert_eq!(h.bind(1, &[], &session_mounts(b"s1")), 0);
+    let path = b"/home/operator/Documents/note";
+    assert_eq!(h.write_file(1, path, b"one"), 0);
+    assert_eq!(h.write_file(1, path, b"two"), 0);
+    assert_eq!(versions(&mut h.server.fs), [b"one"]);
+    let ro = h.open(1, 1, path) as u64;
+    let write = |id| Frame::request(op::WRITE_AT).u64(id).u64(0).bytes(b"a").finish();
+    assert!(h.status(1,write(ro))<0);
+    assert_eq!(versions(&mut h.server.fs), [b"one"]);
+    let rw = h.open(1, 3, path) as u64;
+    assert_eq!(h.status(1,write(rw)),1);
+    assert_eq!(h.status(1,write(rw)),1);
+    assert_eq!(versions(&mut h.server.fs), [b"one", b"two"]);
+    assert_eq!(h.path_op(1, op::UNLINK, path), 0);
+    assert_eq!(versions(&mut h.server.fs), [b"one", b"two", b"awo"]);
+    assert!(h.read_all(1,b"/var/personal-history/versions").is_err());
+}
+
+#[test]
+fn personal_history_selective_restore_requires_current_preview_and_scope() {
+    let disk = image();
+    let mut h = Harness::new(&disk);
+    h.server.fs.mkdir(b"/var").unwrap();
+    h.server.fs.mkdir(b"/home/operator").unwrap();
+    crate::personal_history::provision(&mut h.server.fs).unwrap();
+    assert_eq!(h.bind(1, &[], &session_mounts(b"s1")), 0);
+    assert_eq!(h.bind(2, &[], &[Mount::new(b"/home/operator",false)]),0);
+    let a = b"/home/operator/Documents/a";
+    let b = b"/home/operator/Documents/b";
+    let request = |args: &[&[u8]]| Frame::request(op::VERSIONS).bytes(&args.join(&0)).finish();
+    let preview = || request(&[b"preview", b"1", a]);
+    for path in [a,b] { assert_eq!(h.write_file(1, path, b"first"),0); }
+    assert_eq!(h.status(1,request(&[b"save",b"friday",a,b])),0);
+    assert_eq!(h.status(2,preview()),status::DENIED);
+    assert_eq!(h.write_file(1,a,b"second"),0);
+    assert_eq!(h.path_op(1,op::UNLINK,b),0);
+    let restore = |report: Vec<u8>| {
+        let text = alloc::string::String::from_utf8(report).unwrap();
+        request(&[b"restore",b"1",a,text.lines().last().unwrap().as_bytes()])
+    };
+    let stale = restore(h.call(1,preview()).1);
+    assert_eq!(h.write_file(1,a,b"third"),0);
+    assert_eq!(h.status(1,stale),status::AGAIN);
+    assert_eq!(h.read_all(1,a).unwrap(),b"third");
+    let confirmed = restore(h.call(1,preview()).1);
+    assert_eq!(h.status(1,confirmed),0);
+    assert_eq!(h.read_all(1,a).unwrap(),b"first");
+    assert!(h.read_all(1,b).is_err());
+    assert!(crate::personal_history::versions(&mut h.server.fs).contains(&b"third".to_vec()));
+    let purge = |report: Vec<u8>| {
+        let text = alloc::string::String::from_utf8(report).unwrap();
+        request(&[b"purge",a,text.lines().last().unwrap().as_bytes()])
+    };
+    let stale = purge(h.call(1,request(&[b"purge",a])).1);
+    assert_eq!(h.write_file(1,a,b"later"),0);
+    assert_eq!(h.status(1,stale),status::AGAIN);
+    let confirmed = purge(h.call(1,request(&[b"purge",a])).1);
+    assert_eq!(h.status(1,confirmed),0);
+    assert_eq!(h.status(1,preview()),status::NOT_FOUND);
+    assert_eq!(h.call(1,request(&[b"show",b"1",b])),(0,b"first".to_vec()));
+}
+
+#[test]
+fn personal_history_readonly_unlink_preserves_contents() {
+    let disk = image();
+    let mut h = Harness::new(&disk);
+    h.server.fs.mkdir(b"/var").unwrap();
+    h.server.fs.mkdir(b"/home/operator").unwrap();
+    crate::personal_history::provision(&mut h.server.fs).unwrap();
+    assert_eq!(h.bind(1, &[], &session_mounts(b"s1")), 0);
+    let path = b"/home/operator/Documents/locked";
+    assert_eq!(h.write_file(1, path, b"protected"), 0);
+    h.server.fs.set_readonly_path(path, true).unwrap();
+    assert_eq!(h.path_op(1, op::UNLINK, path), 0);
+    assert_eq!(crate::personal_history::versions(&mut h.server.fs), [b"protected"]);
+}
+
+#[test]
+fn personal_history_large_payload() {
+    crate::personal_history::test_large(&mut Fs::mount(image(), true).unwrap());
+}
+
+#[test]
+fn control_mount_report_does_not_expand_grant_requests() {
+    let mut mounts: Vec<_> = (0..8)
+        .map(|i| Mount::new(format!("/base/{i}").as_bytes(), false))
+        .collect();
+    for path in ["notebook-a", "notebook-b", "absd_publish"] {
+        mounts.push(Mount::new(format!("/home/operator/Services/bin/{path}").as_bytes(), false));
+    }
+    for count in [11, 12, 13] {
+        let frame = Frame::reply(0).mounts(&mounts).finish();
+        let mut reader = Reader(body(&frame));
+        assert_eq!(reader.i64(), Some(0));
+        assert!(Reader(reader.0).mounts().is_none());
+        assert_eq!(reader.mount_reply(), (count <= 12).then(|| mounts.clone()));
+        mounts.push(Mount::new(b"/enrollment", true));
+    }
+}
+
+/// One populated sector identifies the live object, the other its saved copy.
+/// Disturb only the latter, outside Fs, as after a successful earlier read.
+fn damaged_saved_sector(size: usize, capacity: usize) {
+    let disk = image();
+    let mut h = Harness::new(&disk);
+    h.server.fs.set_read_cache(capacity);
+    h.server.fs.mkdir(b"/var").unwrap();
+    h.server.fs.mkdir(b"/home/operator").unwrap();
+    crate::personal_history::provision(&mut h.server.fs).unwrap();
+    assert_eq!(h.bind(1, &[], &session_mounts(b"s1")), 0);
+    let path = b"/home/operator/Documents/retry";
+    let mut bytes = vec![0; size];
+    let marker = b"only intact copy of this note";
+    bytes[..marker.len()].copy_from_slice(marker);
+    let locate = || {
+        disk.0
+            .borrow()
+            .iter()
+            .filter_map(|(&sector, data)| {
+                data.windows(marker.len())
+                    .position(|w| w == marker)
+                    .map(|i| (sector, i))
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(h.write_file(1, path, &bytes), 0);
+    let live = locate();
+    assert_eq!(live.len(), 1);
+    // First attempt stops after saving the preimage, before changing the file.
+    crate::personal_history::capture(&mut h.server.fs, path).unwrap();
+    assert_eq!(
+        crate::personal_history::versions(&mut h.server.fs),
+        [bytes.clone()]
+    );
+    let saved: Vec<_> = locate().into_iter().filter(|s| !live.contains(s)).collect();
+    assert_eq!(saved.len(), 1);
+    let (sector, index) = saved[0];
+    disk.0.borrow_mut().get_mut(&sector).unwrap()[index] ^= 1;
+    assert_eq!(h.open(1, 2 | 32, path), -74);
+    let hits = h.server.fs.read_cache_stats().hits;
+    assert_eq!(h.read_all(1, path).unwrap(), bytes);
+    if capacity > 0 {
+        // Discarding stale evidence should not flush an unrelated live file.
+        assert!(h.server.fs.read_cache_stats().hits > hits);
+    }
+    assert_eq!(h.server.fs.read_cache_stats().capacity, capacity);
+    if size > 32 * 1024 {
+        let repair = Frame::request(op::VERSIONS)
+            .bytes(b"repair\x001\x00/home/operator/Documents/retry")
+            .finish();
+        assert_eq!(h.status(1, repair), 0);
+        assert_eq!(h.write_file(1, path, b"edited"), 0);
+        assert_eq!(crate::personal_history::versions(&mut h.server.fs), [bytes]);
+    }
+}
+
+#[test]
+fn personal_history_cached_blob_cannot_authorize_truncation() {
+    damaged_saved_sector(36 * 1024, 0);
+    damaged_saved_sector(36 * 1024, 128);
+}
+
+#[test]
+fn personal_history_cached_index_cannot_authorize_truncation() {
+    damaged_saved_sector(8 * 1024, 0);
+    damaged_saved_sector(8 * 1024, 128);
 }

@@ -198,3 +198,39 @@ ptrdiff_t __absd_std_write(const unsigned char *b, size_t n) {
     memcpy(out_data + out_len, b, n); out_len += n; return (ptrdiff_t)n;
 }
 ptrdiff_t __absd_std_stderr_write(const unsigned char *b, size_t n) { return __absd_std_write(b, n); }
+
+uint32_t mock_terminal_roles, mock_terminal_columns, mock_terminal_rows;
+int mock_terminal_flags;
+int64_t mock_terminal_refusal;
+uint64_t mock_terminal_wait;
+static unsigned char terminal_keys[32];
+static size_t terminal_count;
+static int terminal_ended;
+void mock_terminal_input(const unsigned char *bytes, size_t count, int ended) {
+    if (count) memcpy(terminal_keys, bytes, count);
+    terminal_count = count;
+    terminal_ended = ended;
+}
+uint32_t __absd_c_terminal_roles(void) { return mock_terminal_roles; }
+int64_t __absd_c_terminal_mode(int flags) {
+    if (mock_terminal_refusal) return mock_terminal_refusal;
+    mock_terminal_flags = flags;
+    return 0;
+}
+int64_t __absd_c_wait_input(uint64_t timeout) {
+    mock_terminal_wait = timeout;
+    return terminal_count ? 1 : terminal_ended ? 2 : 0;
+}
+size_t __absd_c_take_terminal(unsigned char *bytes, size_t count) {
+    if (count > terminal_count) count = terminal_count;
+    memcpy(bytes, terminal_keys, count);
+    terminal_count -= count;
+    memmove(terminal_keys, terminal_keys + count, terminal_count);
+    return count;
+}
+int __absd_terminal_size(uint32_t *columns, uint32_t *rows) {
+    if (!mock_terminal_columns || !mock_terminal_rows) return 0;
+    *columns = mock_terminal_columns;
+    *rows = mock_terminal_rows;
+    return 1;
+}

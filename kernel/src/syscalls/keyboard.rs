@@ -13,8 +13,21 @@ use crate::syscall::{
 
 pub use crate::keyboard_control_types::Control;
 
+/// Unknown usages may accompany valid translated text. Rollover and
+/// malformed lengths still discard the report.
+pub fn text_eligible(
+    report: &Result<crate::usb_keyboard::ObservedReport, crate::usb_keyboard::Error>,
+) -> bool {
+    use crate::usb_keyboard::Error;
+    matches!(
+        report,
+        Ok(_) | Err(Error::ReportReserved | Error::ReportUsage(_))
+    )
+}
+
 pub struct Authority {
     pub seat: Seat,
+    installed_source: Option<crate::console_input::Source>,
     admin_generation: u64,
     admin_writers: u32,
 }
@@ -24,9 +37,50 @@ impl Authority {
     pub const fn new(init: u64) -> Self {
         Self {
             seat: Seat::new(1, init),
+            installed_source: None,
             admin_generation: 0,
             admin_writers: 0,
         }
+    }
+
+    /// Installed consoles share text. Only the first active physical report
+    /// establishes the raw keyboard, independently of enumeration order.
+    /// PS/2 has no hot-unplug signal and remains bound until reboot.
+    /// Never splice key transitions from two devices into one baseline.
+    pub fn installed_report(
+        &mut self,
+        source: crate::console_input::Source,
+        report: Result<crate::usb_keyboard::ObservedReport, crate::usb_keyboard::Error>,
+        tick: u64,
+    ) -> bool {
+        if self.installed_source.is_none()
+            && report
+                .as_ref()
+                .is_ok_and(|r| r.after.key_count != 0 || r.after.modifiers != 0)
+        {
+            if !self.seat.source_live() && self.seat.recover_attachment().is_err() {
+                return true;
+            }
+            self.installed_source = Some(source);
+        }
+        if self.installed_source == Some(source) {
+            self.observe(report, tick)
+        } else {
+            self.seat.readiness().is_none() && text_eligible(&report)
+        }
+    }
+
+    /// Retired channel tags are unavailable until the ready mask is sampled.
+    pub fn reconcile_installed(&mut self, ready: u64) -> bool {
+        if self
+            .installed_source
+            .is_some_and(|s| s.usb_bit() & !ready != 0)
+        {
+            self.installed_source = None;
+            self.seat.retire(RetireReason::SourceFence);
+            return true;
+        }
+        false
     }
 
     /// Validated driver observation; true selects Console text for this report.

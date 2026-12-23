@@ -45,7 +45,43 @@ fn seed_network(fs:&mut Fs<Disk>){
     if std::env::var("SAMPLE_MODE").as_deref()==Ok("wrongboot"){record.boot=*b"02020202020202020202020202020202";}
     let mut ledger=recovery::format_ledger(&recovery::Ledger {seq:7,boot,streak:0});ledger.resize(recovery::LEDGER_BYTES,0);
     let fixture_log = if std::env::var("EXEC_NAME").as_deref() == Ok("/bin/net-status") {
-        record.origin = Origin::Defaults;
+        match std::env::var("SAMPLE_MODE").as_deref() {
+            Ok("bound" | "bound-host-route" | "bound-no-listener" | "renewal-due" | "deadline-passed") => {
+                if std::env::var("SAMPLE_MODE").as_deref() == Ok("bound-host-route") {
+                    record.prefix = 32;
+                    record.gateway = Some([192, 0, 2, 1]);
+                }
+                let (renew, expiry) = match std::env::var("SAMPLE_MODE").as_deref() {
+                    Ok("renewal-due") => (100, 320_100),
+                    Ok("deadline-passed") => (80, 100),
+                    _ => (200_100, 320_100),
+                };
+                if std::env::var("SAMPLE_MODE").as_deref() == Ok("bound-no-listener") {
+                    record.listener = Listener::Fault;
+                }
+                record.origin = Origin::Dhcp(absd_fsd::net_status::Dhcp::BoundWithRenewal(renew), expiry);
+                record.ipv4_source = absd_fsd::net_status::Ipv4Source::Engine;
+            }
+            Ok("renewing") => {
+                record.origin = Origin::Dhcp(absd_fsd::net_status::Dhcp::Renewing, 120000);
+                record.ipv4_source = absd_fsd::net_status::Ipv4Source::Engine;
+            }
+            Ok("expired" | "short") => {
+                use absd_fsd::net_status::Dhcp;
+                let phase = if std::env::var("SAMPLE_MODE").as_deref() == Ok("short") {
+                    Dhcp::TooShort(59)
+                } else {
+                    Dhcp::Expired
+                };
+                record.origin = Origin::Dhcp(phase, 0);
+                record.ipv4_source = absd_fsd::net_status::Ipv4Source::Unknown;
+                record.address = [0;4];
+                record.gateway = None;
+                record.prefix = 0;
+                record.listener = Listener::Fault;
+            }
+            _ => record.origin = Origin::Defaults,
+        }
         Some(std::path::PathBuf::from(std::env::var_os("NET_STATUS_FIXTURE_DIR").unwrap()))
     } else {
         None
@@ -69,5 +105,14 @@ fn main(){
         "/bin/ifconfig" => ifconfig_main::invoke(),
         "/bin/net-status" => net_status_main::invoke(),
         _ => netstat_main::invoke(),
+    }
+}
+
+// The host shim has no ABSD foreground channel. Opt in to a terminal
+// observation for the compact presentation check only.
+pub mod foreground {
+    pub struct Provenance { pub stdout_terminal: bool }
+    pub fn provenance() -> Result<Option<Provenance>, ()> {
+        Ok(Some(Provenance { stdout_terminal: std::env::var_os("TTY_SAMPLE").is_some() }))
     }
 }

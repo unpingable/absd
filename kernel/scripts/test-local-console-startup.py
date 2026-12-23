@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Actual init relay/publication through unchanged paired host consumers; no guest."""
 import argparse
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -28,9 +29,27 @@ init = (ROOT / 'user/src/bin/init.rs').read_text()
 user = (ROOT / 'user/src/lib.rs').read_text()
 assert init.count('external_worker_chunk(') == 3, 'both actual stream call sites must use the tested publication function'
 production = '\n'.join(item(user, marker) for marker in ('pub struct LineBuffer', 'impl LineBuffer', 'impl core::fmt::Write for LineBuffer'))
-production += '\n' + '\n'.join(item(init, 'fn ' + name + '(') for name in ('external_line', 'external_chunk', 'external_split_notice', 'external_worker_chunk', 'external_worker_startup', 'external_output_end'))
+production += '\n' + '\n'.join(item(init, 'fn ' + name + '(') for name in ('remaining_wait', 'external_line', 'external_chunk', 'external_split_notice', 'external_worker_chunk', 'external_worker_startup', 'external_output_end'))
 production += '\n' + init[init.index('static mut FSD_LOG_READERS:'):init.index('fn finish_fsd_logs(')]
 production += '\n' + item(init, 'fn finish_fsd_logs(')
+production += '\nuse absd_abi::{program, syscall::Outcome};\n'
+production += '\n#[derive(Debug, PartialEq, Eq)]\n' + item(init, 'enum InspectionEnd')
+production += '\n' + init[init.index('const INSPECTION_EXIT:'):init.index('fn inspection_end(')]
+production += item(init, 'fn inspection_end(')
+production += '\n' + item(init, 'fn pre_ready_hold_reason(')
+production += '\n' + item(init, 'fn finish_inspection(')
+# Execute the dirty, checked-local branch up to the writable spawn boundary.
+decision = init.split('    let resume_local =', 1)[1].split('    let (server_child,', 1)[0]
+production += """
+fn recovery_gate(console: Console, block: u64, reached: &mut bool) -> Result<(), String> {
+    static mut LOCAL_FENCE: bool = true;
+    fn run_private_fsd(_: Console, _: u64, _: bool, _: bool) -> Result<i64, ()> { Ok(42) }
+    let resume_local = """ + decision + """
+    assert!(resume_local);
+    *reached = true;
+    Ok(())
+}
+"""
 fixture = (ROOT / 'scripts/fixtures/local-console-startup.rs').read_text().replace('@ROOT@', str(ROOT)).replace('@PRODUCTION@', production)
 ident = '0123456789abcdef0123456789abcdef'
 fsd = f'RECOVERY WRITABLE RESUMED id={ident} previous=failed fs_seq=1926 ledger_seq=2\nRELEASE OK release=fixture\n'.encode()
@@ -39,7 +58,7 @@ with tempfile.TemporaryDirectory(prefix='absd-local-startup-') as temporary:
     out = Path(temporary)
     (out / 'fixture.rs').write_text(fixture)
     subprocess.run(['rustc', '--edition=2024', '--crate-name', 'absd_abi', '--crate-type=rlib', str(ROOT / 'abi/src/lib.rs'), '-o', str(out / 'libabsd_abi.rlib')], check=True)
-    subprocess.run(['rustc', '--edition=2024', str(out / 'fixture.rs'), '--extern', 'absd_abi=' + str(out / 'libabsd_abi.rlib'), '-o', str(out / 'fixture')], check=True)
+    subprocess.run(['rustc', '--edition=2024', str(out / 'fixture.rs'), '--cfg', 'feature="foreground-graphics"', '--extern', 'absd_abi=' + str(out / 'libabsd_abi.rlib'), '-o', str(out / 'fixture')], check=True, env=os.environ | {'ABSD_LOCAL_CONSOLE': '1'})
     (out / 'fsd.input').write_bytes(fsd)
     cases = [(mode, chunk, split) for mode in ('network-local', 'local-1', 'local-0', 'headless') for chunk, split in ((1, 1), (7, 17), (96, 256), (256, 3))]
     cases.append(('network-race', 256, 256))
@@ -76,4 +95,13 @@ with tempfile.TemporaryDirectory(prefix='absd-local-startup-') as temporary:
         subprocess.run([str(out / 'fixture'), str(out), mode, '256', '256'], check=True)
         assert b'LOCAL LOGIN FIXTURE' not in (out / 'serial').read_bytes()
     subprocess.run([str(out / 'fixture'), str(out), 'prefix-expiry', '256', '256'], check=True)
+    subprocess.run([str(out / 'fixture'), str(out), 'claim-transitions', '256', '256'], check=True)
+    subprocess.run([str(out / 'fixture'), str(out), 'foreground-cut', '256', '256'], check=True)
     print(f'actual producer/relay and unchanged recovery/readiness readers: {len(cases)} positive + 3 refusal cases + prefix recovery PASS')
+    for case in ('orderly', 'idle-eof', 'active-eof', 'active-request'):
+        subprocess.run([str(out / 'fixture'), str(out), 'custody-' + case, '256', '256'], check=True)
+    for case in ('inspection-end', 'inspection-exit', 'inspection-refused',
+                 'inspection-shutdown', 'inspection-unprinted-shutdown', 'diagnostics-hold'):
+        subprocess.run([str(out / 'fixture'), str(out), case, '256', '256'], check=True, timeout=10)
+    for case in ('recovery-timeout', 'recovery-stop'):
+        subprocess.run([str(out / 'fixture'), str(out), case, '256', '256'], check=True, timeout=10)

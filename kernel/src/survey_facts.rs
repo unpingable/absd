@@ -32,6 +32,38 @@ pub fn tags(info: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
     })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PortableLoader {
+    Efi64,
+    Bios,
+}
+
+/// GRUB identifies a PC boot explicitly. Missing EFI tags alone are
+/// insufficient. Never dereference the firmware pointer.
+pub fn portable_loader(info: &[u8]) -> Option<PortableLoader> {
+    let line = crate::boot_line::find(info);
+    if line == crate::boot_line::BootLine::Malformed {
+        return None;
+    }
+    let pc = line
+        .bytes()
+        .is_some_and(|s| crate::boot_line::has_option(s, b"install-bios"));
+    let mut tables = tags(info).filter(|(kind, _)| matches!(*kind, TAG_EFI32 | TAG_EFI64));
+    match (pc, tables.next(), tables.next()) {
+        (false, Some((TAG_EFI64, tag)), None) if tag.len() == 16 && tag[8..] != [0; 8] => {
+            Some(PortableLoader::Efi64)
+        }
+        (true, None, _)
+            if !tags(info).any(|(kind, _)| {
+                matches!(kind, TAG_EFI_MEMORY_MAP | TAG_EFI_BOOT_SERVICES | 19 | 20)
+            }) =>
+        {
+            Some(PortableLoader::Bios)
+        }
+        _ => None,
+    }
+}
+
 pub fn has_tag(info: &[u8], kind: u32) -> bool {
     tags(info).any(|(found, _)| found == kind)
 }
@@ -142,6 +174,19 @@ pub fn storage_kind(subclass: u8, interface: u8) -> (&'static str, &'static str)
 /// The only network function the kernel's e1000 driver accepts.
 pub const E1000_IDS: (u16, u16) = (0x8086, 0x100e);
 
+/// The `driver=` label of a network function. `i219-unqualified` means the
+/// opt-in I219 driver admits the ID (`i219_pci::DEVICES`) and has never run
+/// on hardware; it is not a claim that the function works.
+pub fn network_driver(vendor: u16, device: u16) -> &'static str {
+    if (vendor, device) == E1000_IDS {
+        "e1000"
+    } else if crate::i219_pci::status(vendor, device).is_some() {
+        "i219-unqualified"
+    } else {
+        "none"
+    }
+}
+
 /// Width of one compact PCI cell on the summary screen:
 /// `BB:DD.F VVVV:DDDD CCSSPP` and two spaces.
 pub const PCI_CELL: usize = 26;
@@ -155,6 +200,19 @@ mod tests {
     extern crate std;
     use super::*;
     use std::vec::Vec;
+
+    #[test]
+    fn network_driver_labels_never_claim_a_qualified_i219() {
+        assert_eq!(network_driver(0x8086, 0x100e), "e1000");
+        for row in &crate::i219_pci::DEVICES {
+            assert_eq!(network_driver(0x8086, row.id), "i219-unqualified");
+        }
+        // 82574L (the survey gate's laptop row), 82579LM, RTL8125.
+        for (vendor, device) in [(0x8086, 0x10d3), (0x8086, 0x1502), (0x10ec, 0x8125)] {
+            assert_eq!(network_driver(vendor, device), "none");
+        }
+        assert_eq!(network_driver(0x17aa, 0x15d7), "none");
+    }
 
     fn tag(kind: u32, body: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
@@ -217,6 +275,32 @@ mod tests {
         bad[8] = 20; // entry size below 24
         assert_eq!(memory_map(&info(&[bad])), None);
         assert_eq!(memory_map(&info(&[])), None);
+    }
+
+    #[test]
+    fn portable_loader_needs_unambiguous_firmware() {
+        let valid = || tag(TAG_EFI64, &1u64.to_le_bytes());
+        let old = || tag(TAG_EFI32, &1u32.to_le_bytes());
+        let pc = || tag(TAG_COMMAND_LINE, b"native-install install-bios\0");
+        assert_eq!(
+            portable_loader(&info(&[valid()])),
+            Some(PortableLoader::Efi64)
+        );
+        assert_eq!(portable_loader(&info(&[pc()])), Some(PortableLoader::Bios));
+        for block in [
+            info(&[]),
+            info(&[old()]),
+            info(&[pc(), valid()]),
+            info(&[pc(), old()]),
+            info(&[pc(), tag(TAG_EFI_MEMORY_MAP, &[])]),
+            info(&[valid(), old()]),
+            info(&[valid(), valid()]),
+            info(&[tag(TAG_EFI64, &[0; 8])]),
+            info(&[tag(TAG_EFI64, &[1; 4])]),
+            info(&[valid()])[..24].to_vec(),
+        ] {
+            assert_eq!(portable_loader(&block), None);
+        }
     }
 
     #[test]

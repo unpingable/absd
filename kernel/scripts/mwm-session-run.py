@@ -202,7 +202,7 @@ def typed_command(command):
 
 
 SCENARIO_PROGRAMS = scenario_programs()
-CATALOG_SLOTS = 46
+CATALOG_SLOTS = 47
 CATALOG_NAME = re.compile(rb"[a-z0-9-]{1,32}")
 
 

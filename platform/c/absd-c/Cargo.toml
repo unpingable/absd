@@ -29,4 +29,4 @@ codegen-units = 1
 
 [features]
 c-foreground = []
-native-pcm-experiment = ["absd-runtime/native-pcm-experiment"]
+dosbox-graphics = ["absd-runtime/dosbox-graphics"]

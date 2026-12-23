@@ -6,7 +6,7 @@ USER EXIT only for an `exited` outcome; (2) each SPAWN/USER/BOUND record is
 one whole line in each process's own order; (3) a child's spawn record
 follows its parent's SPAWN OK, and a root's terminal record follows every
 bound descendant's terminal or abort record. Also K1 (a kernel-log sequence
-is assigned at commit, consecutively), K2 (SPAWN EXHAUSTION OK precedes every
+is assigned at commit, consecutively), K2 (PROCESS RECORDS READY precedes every
 spawn after the self-tests), H21 (the kernel's own children after that line)
 and K3 (no CPU runs a process before its SPAWN OK). The base run is the host
 tests (kernel_record, session_retirement, spawn_transition, the K1 kernel_log tests) plus a
@@ -142,10 +142,10 @@ MUTANTS = [
        r'if r.sequence == 0 {\n\1    r.sequence = self.end;\n\1    self.end += 1;\n\1}\n\1self.records[((r.sequence - 1) % CAPACITY as u64) as usize] = r;')],
      None, 'lib'),
     # K2: the anchor line written after init's spawn.
-    ('exhaustion-line-after-init', 'src/main.rs',
-     [(r'        serial_write\("SPAWN EXHAUSTION OK\\n"\);\n', ''),
+    ('record-boundary-after-init', 'src/main.rs',
+     [(r'        serial_write\("PROCESS RECORDS READY\\n"\);\n', ''),
       (r'(        serial_write\("PROCESS MODEL OK\\n"\);\n)',
-       lambda m: '        serial_write("SPAWN EXHAUSTION OK\\n");\n' + m.group(1))],
+       lambda m: '        serial_write("PROCESS RECORDS READY\\n");\n' + m.group(1))],
      None, 'structure'),
     # H21: a further kernel-parented child after the anchor.
     ('extra-kernel-child', 'src/main.rs',
@@ -189,7 +189,7 @@ MUTANTS = [
        r'\1    serial::log_only(absd_kernel::kernel_record::spawn_binding(process.identity(), process.bound_root()).as_str());\n')],
      None, 'structure'),
     ('abort-skips-binding', 'src/sched.rs',
-     r'(            reason,\n        \)\n        \.as_str\(\),\n    \);\n)    serial::log_only\(\s*absd_kernel::kernel_record::spawn_binding\([^;]*;\n',
+     r'(        serial::write\(record\.as_str\(\)\);\n    \}\n)    serial::log_only\(\s*absd_kernel::kernel_record::spawn_binding\([^;]*;\n',
      r'\1', 'structure'),
     # #145 follow-up: SPAWN BINDING back on the default console at either
     # writer, the kernel-log-only writer also reaching the console, or not
@@ -201,9 +201,9 @@ MUTANTS = [
      r'(fn write_spawn_aborted\([\s\S]*?)serial::log_only\(\n(\s*)absd_kernel::kernel_record::spawn_binding\(',
      r'\1serial::write(\n\2absd_kernel::kernel_record::spawn_binding(', 'structure'),
     ('log-only-reaches-console', 'src/serial.rs',
-     r'(pub fn log_only\(s: &str\) \{\n    for byte in s\.bytes\(\) \{\n)', r'\1        display_byte_out(byte);\n', 'structure'),
+     r'(pub fn log_only\(s: &str\) \{\n    for byte in s\.bytes\(\) \{\n)', r'\1        display_byte_out(byte, Output::User);\n', 'structure'),
     ('arm-log-only-reaches-console', 'src/arch/aarch64/serial.rs',
-     r'(pub fn log_only\(s: &str\) \{\n    for byte in s\.bytes\(\) \{\n)', r'\1        display_byte_out(byte);\n', 'structure'),
+     r'(pub fn log_only\(s: &str\) \{\n    for byte in s\.bytes\(\) \{\n)', r'\1        display_byte_out(byte, Output::User);\n', 'structure'),
     ('log-only-skips-kernel-log', 'src/serial.rs',
      r'(pub fn log_only\(s: &str\) \{\n    for byte in s\.bytes\(\) \{\n)        absd_kernel::kernel_log::LOG\.byte\(\n[^;]*;\n',
      r'\1        let _ = byte;\n', 'structure'),
@@ -258,7 +258,7 @@ MUTANTS = [
     # Source attribution: no process writes the ring itself; only root init
     # appends service entries, never as kernel (inferred) entries.
     ('console-write-enters-the-log', 'src/syscalls.rs',
-     r'serial::console_write\(&bytes\[\.\.length\]\)', 'serial::byte_out(&bytes[..length])', 'structure'),
+     r'serial::console_write\(&bytes\[\.\.length\], diagnostic\)', 'serial::byte_out(&bytes[..length])', 'structure'),
     ('service-append-without-root-init', 'src/syscalls.rs',
      r'(unsafe fn syscall_service_append[^\n]*\n[^\n]*\n[^\n]*\n)    if !root_init_role\(process\.pid, process\.parent, process\.program\) \{',
      r'\1    if false {', 'structure'),
@@ -447,16 +447,16 @@ def structure(tree):
     # line the U2 promise starts at.
     main = (tree / 'src/main.rs').read_text()
     kernel_main = main[main.index('pub extern "C" fn kernel_main('):]
-    anchor = kernel_main.index('serial_write("SPAWN EXHAUSTION OK\\n");')
-    assert main.count('SPAWN EXHAUSTION OK') == 1
+    anchor = kernel_main.index('serial_write("PROCESS RECORDS READY\\n");')
+    assert main.count('PROCESS RECORDS READY') == 1
     for call in ('exhaustion_test(', 'smp_startup::finish('):
         sites = [m.start() for m in re.finditer(re.escape(call), main)]
         assert sites and all(main.index('pub extern "C" fn kernel_main(') < site
                              < main.index('pub extern "C" fn kernel_main(') + anchor for site in sites), \
-            f'{call} can run after SPAWN EXHAUSTION OK'
+            f'{call} can run after PROCESS RECORDS READY'
     # K2: no other spawn in kernel_main before the anchor.
     spawn_call = re.compile(r'\b(spawn_with|spawn_with_arg|activate_spawn|stopped_pipe_wake_control)\(')
-    assert not spawn_call.search(kernel_main[:anchor]), 'kernel_main spawns before SPAWN EXHAUSTION OK'
+    assert not spawn_call.search(kernel_main[:anchor]), 'kernel_main spawns before PROCESS RECORDS READY'
     # H21: every kernel-parented spawn site on x86_64, each where the contract
     # says it is.
     parented = re.compile(r'\bspawn_with(?:_arg)?\(\s*[^,;]+,\s*'
@@ -533,7 +533,10 @@ def structure(tree):
         and 'spawn_binding(' not in activate, \
         'the publish effect does not write SPAWN BINDING right after SPAWN OK, before the child can run'
     aborted = body(sched, 'fn write_spawn_aborted(')
-    assert re.search(r'kernel_record::spawn_aborted\([^;]*;\n    ' + binding + r'$', aborted), \
+    assert re.search(r'let record = absd_kernel::kernel_record::spawn_aborted\([^;]*;\n'
+                     r'    if PROBING_QUOTA\.load\(core::sync::atomic::Ordering::Relaxed\) \{\n'
+                     r'        serial::record_only\(\|\| serial::write\(record\.as_str\(\)\)\);\n'
+                     r'    \} else \{\n        serial::write\(record\.as_str\(\)\);\n    \}\n    ' + binding + r'$', aborted), \
         'write_spawn_aborted does not write SPAWN BINDING right after SPAWN ABORTED'
     binders = sorted(str(path.relative_to(tree)) for path in (tree / 'src').rglob('*.rs')
                      if not path.name.endswith('_tests.rs') and path.name != 'kernel_record.rs'
@@ -549,7 +552,7 @@ def structure(tree):
     # never into the kernel log; only root init appends (service) entries,
     # with flags 0, so no process can make an inferred (kernel) entry.
     console = body(calls, 'unsafe fn console_write(')
-    assert console.count('serial::console_write(&bytes[..length])') == 1 \
+    assert console.count('serial::console_write(&bytes[..length], diagnostic)') == 1 \
         and 'byte_out(' not in console.replace('display_byte_out(', '') and 'LOG' not in console, \
         'console_write reaches the kernel log'
     append = body(calls, 'unsafe fn syscall_service_append(')

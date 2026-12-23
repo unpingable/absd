@@ -1,5 +1,10 @@
 # Native TCP malformed-advice and current-grant isolation
 
+> Historical smoltcp experiment. Use platform revision
+> `b485456eecf54e082aac228af7ef05def2fc95ca` for the complete probe sources,
+> fixtures and commands below. Current [native TCP](NATIVE-NETSTACK-DIFFERENCES.md)
+> resends smaller segments on the same connection.
+
 This is a prospective finite consumer for existing issue
 absd-coord #34. Source preparation
 does not establish a host-test or native result. The earlier genuine Linux

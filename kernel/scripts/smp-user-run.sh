@@ -21,7 +21,7 @@ printf '%s\n' 'accel=kvm vcpus=2 memory=256MiB' "options=$option" > "$out/identi
 mkdir -p "$out/iso/boot/grub"
 cp "$kernel" "$out/iso/boot/absd-kernel"
 printf '%s\n' 'set timeout=0' 'menuentry "ABSD SMP user test" {' \
-    "  multiboot2 /boot/absd-kernel $option" '  boot' '}' > "$out/iso/boot/grub/grub.cfg"
+    "  multiboot2 /boot/absd-kernel $option dev-vm" '  boot' '}' > "$out/iso/boot/grub/grub.cfg"
 python3 -I "$boot_iso_tool" -o "$out/boot.iso" "$out/iso" > "$out/iso.log" 2>&1
 printf '%s\n' running-kvm > "$out/phase"
 qstatus=0

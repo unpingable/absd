@@ -41,10 +41,10 @@ fn config_validation() {
         ),
         (
             Ipv4Config {
-                prefix_len: 31,
+                prefix_len: 33,
                 ..good
             },
-            "prefix 31",
+            "prefix 33",
         ),
         (
             Ipv4Config {
@@ -76,10 +76,10 @@ fn config_validation() {
         ),
         (
             Ipv4Config {
-                gateway: Some([10, 0, 0, 1]),
+                gateway: Some([198, 51, 100, 255]),
                 ..good
             },
-            "off-link gateway",
+            "broadcast gateway",
         ),
         (
             Ipv4Config {
@@ -286,7 +286,7 @@ fn arp_queue_bounds() {
     e.udp_send(h, b"2", 0).unwrap();
     assert_eq!(
         e.udp_send(h, b"3", 0),
-        Err(UdpError::Exhausted),
+        Err(UdpError::Again),
         "per-entry bound"
     );
     assert_eq!(e.arp_queued(), 2);
@@ -341,6 +341,7 @@ fn arp_probe_for_our_address_is_answered_not_cached() {
         Disposition::Replied
     );
     assert_eq!(arp_of(&drain(&mut e)[0]).target_mac, prober);
+    assert_eq!(e.counters().last_conflict, None);
     assert_eq!(e.arp_entries(), 0);
     assert_eq!(
         e.ingress(&arp_request(prober, [0; 4], PEER_IP), 0),
@@ -1071,4 +1072,123 @@ fn identification_follows_seed_and_increments() {
         ids,
         [ids[0], ids[0].wrapping_add(1), ids[0].wrapping_add(2)]
     );
+}
+
+#[test]
+fn udp_close_purges_only_the_spent_generation_before_and_after_resolution() {
+    let mut e = engine();
+    let old = e.udp_open(7000, PEER_IP, 53).unwrap();
+    let other = e.udp_open(7001, PEER_IP, 53).unwrap();
+    e.udp_send(old, b"old", 0).unwrap();
+    e.udp_send(other, b"live", 0).unwrap();
+    assert_eq!(drain(&mut e).len(), 1); // ARP request
+    e.udp_close(old).unwrap();
+    assert_eq!(e.arp_queued(), 1);
+    let new = e.udp_open(7000, PEER_IP, 53).unwrap();
+    e.udp_send(new, b"new", 1).unwrap();
+    assert_eq!(e.udp_close(old), Err(UdpError::Stale));
+    e.ingress(&arp_reply(PEER_MAC, PEER_IP), 2);
+    assert_eq!(e.arp_queued(), 0);
+    let sent = drain(&mut e);
+    assert_eq!(sent.len(), 2);
+    assert!(sent[0].ends_with(b"live") && sent[1].ends_with(b"new"));
+    e.udp_send(other, b"still-live", 3).unwrap();
+    e.udp_send(new, b"cancel", 3).unwrap();
+    e.udp_close(new).unwrap();
+    let sent = drain(&mut e);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].ends_with(b"still-live"));
+}
+
+#[test]
+fn udp_close_after_arp_resolution_before_drain() {
+    let mut e = engine();
+    let old = e.udp_open(7000, PEER_IP, 53).unwrap();
+    e.udp_send(old, b"cancel", 0).unwrap();
+    drain(&mut e);
+    e.ingress(&arp_reply(PEER_MAC, PEER_IP), 1);
+    assert_eq!(e.tx_queued(), 1);
+    e.udp_close(old).unwrap();
+    assert!(drain(&mut e).is_empty());
+}
+
+#[test]
+fn aggregate_neighbor_pressure_does_not_admit_a_third_packet() {
+    let mut limits = Limits::standard();
+    limits.arp_queue_total = 2;
+    limits.arp_queue_per_entry = 2;
+    let mut e = Engine::new(config(), limits, crate::Secret::from_test_seed(0), 0).unwrap();
+    let first = e.udp_open(7000, [198, 51, 100, 10], 53).unwrap();
+    let second = e.udp_open(7001, [198, 51, 100, 11], 53).unwrap();
+    e.udp_send(first, b"a", 0).unwrap();
+    e.udp_send(second, b"b", 0).unwrap();
+    assert_eq!(e.udp_send(second, b"c", 0), Err(UdpError::Again));
+    assert_eq!(e.arp_queued(), 2);
+    e.udp_close(first).unwrap();
+    e.udp_send(second, b"c", 1).unwrap();
+    assert_eq!(e.arp_queued(), 2);
+}
+
+#[test]
+fn path_mtu_only_limits_the_matched_grant_for_one_bounded_episode() {
+    let mut e = resolved_engine();
+    let h = e.udp_open(7002, PEER_IP, 5353).unwrap();
+    let other = e.udp_open(7003, PEER_IP, 5353).unwrap();
+    let advice = |e: &mut Engine, now, mtu: u16, size| {
+        e.udp_send(h, &std::vec![0; size], now).unwrap();
+        let big = drain(e).pop().unwrap();
+        e.submitted(&big, now);
+        let [hi, lo] = mtu.to_be_bytes();
+        let frame = icmp_error(GATEWAY_IP, GATEWAY_MAC, 3, 4, [0, 0, hi, lo], &quote_of(&big));
+        assert_eq!(e.ingress(&frame, now), Disposition::Consumed);
+    };
+    advice(&mut e, 100, 900, 1000);
+    assert_eq!(e.udp_send(h, &[0; 873], 101), Err(UdpError::PathMtu { maximum: 872 }));
+    advice(&mut e, 2000, 576, 872);
+    assert_eq!(e.udp_feedback(h, 2000), Ok(Some(IcmpReport::FragmentationNeeded { mtu: 576 })));
+    e.udp_close(other).unwrap();
+    assert_eq!(e.udp_send(other, b"stale", 0), Err(UdpError::Stale));
+    let other = e.udp_open(7003, PEER_IP, 5353).unwrap();
+    let end = 100 + absd_net::icmp::CEILING_MS;
+    assert_eq!(e.udp_send(h, &[0; 549], end - 1), Err(UdpError::PathMtu { maximum: 548 }));
+    assert!(drain(&mut e).is_empty());
+    e.udp_send(other, &[0; 1000], end - 1).unwrap();
+    e.udp_send(h, &[0; 548], end - 1).unwrap();
+    e.udp_send(h, &[0; 1000], end).unwrap();
+    drain(&mut e);
+    advice(&mut e, end + 1, 576, 1000);
+    e.udp_send(h, &[0; 549], end).unwrap(); // clock rewind
+    e.ingress(&arp_reply(PEER_MAC, PEER_IP), end + 1);
+    drain(&mut e);
+    advice(&mut e, end + 2, 576, 1000);
+    e.udp_close(h).unwrap();
+    let fresh = e.udp_open(7002, PEER_IP, 5353).unwrap();
+    e.udp_send(fresh, &[0; 549], end + 3).unwrap();
+}
+
+#[test]
+fn neighbor_probe_is_one_shot_on_link_and_conveys_no_application_data() {
+    let mut e = engine();
+    assert!(!e.probe_neighbor(REMOTE_IP, 1, 2001));
+    assert!(!e.probe_neighbor(OUR_IP, 1, 2001));
+    assert!(!e.probe_neighbor(PEER_IP, 1, 1));
+    assert!(e.probe_neighbor(PEER_IP, 1, 2001));
+    assert!(!e.probe_neighbor(PEER_IP, 1, 2001));
+    let frames = drain(&mut e);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(arp_of(&frames[0]).target_ip, PEER_IP);
+    assert_eq!(e.arp_queued(), 0);
+    e.tick(1001);
+    assert!(drain(&mut e).is_empty());
+    assert!(!e.neighbor_matches(PEER_IP, PEER_MAC, 1001));
+    assert_eq!(e.ingress(&arp_reply(PEER_MAC, PEER_IP), 1002), Disposition::Consumed);
+    assert!(e.neighbor_matches(PEER_IP, PEER_MAC, 1002));
+    assert_eq!(e.udp_open_count(), 0);
+    assert!(drain(&mut e).is_empty());
+    let mut expired = engine();
+    assert!(expired.probe_neighbor(PEER_IP, 1, 2001));
+    drain(&mut expired);
+    expired.tick(2001);
+    assert_eq!(expired.arp_entries(), 0);
+    assert!(drain(&mut expired).is_empty());
 }

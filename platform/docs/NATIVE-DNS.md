@@ -2,7 +2,7 @@
 
 This is issue #13's initial UDP-only resolver tranche toward a mature network
 stack for common Internet protocols. `absd_net::dns` owns the ABSD interface;
-smoltcp remains the IPv4/TCP/UDP engine. No new kernel object or syscall is used.
+the diagnostic service uses absd-netstack for IPv4, TCP and UDP. No new kernel object or syscall is used.
 It does not install a resolver in the operator image or add SSH hostname lookup.
 
 ## Authority and use
@@ -64,7 +64,9 @@ a fresh owner-issued channel, even when the last RPC happened to complete:
 near the deadline a partially completed stream transaction cannot be resumed.
 An RPC timeout at the overall lookup deadline reports `Timeout`; an earlier
 RPC timeout remains a distinct channel error. Neither resends an uncertain SEND.
-A locally full TX queue is retried within the same deadline; interrupted SEND
+Temporary neighbor queue pressure returns Again. The resolver paces
+admission retries inside the deadline, starts receiving after the first
+accepted send and propagates Exhausted for hard limits. Interrupted SEND
 pipe transactions invalidate the channel and never cause a SEND retry. The UDP
 engine still distinguishes local queueing from remote receipt.
 
@@ -117,15 +119,21 @@ not implemented by this tranche.
 
 ## Build and qualification
 
+The two features select different diagnostic programs on the same
+native engine. `native-dns-probe` exercises QEMU user networking with
+concurrent TCP service. `native-netstack-dns-probe` selects the direct
+Ethernet fixture. The reference implementation remains in the host
+comparison suite.
+
 ```
 cargo +1.95.0 test --manifest-path net/Cargo.toml \
   --target x86_64-unknown-linux-gnu --target-dir .dns-host --locked --offline
 scripts/build-native-dns.sh
 python3 scripts/native-dns-matrix.py WORK --linux
-python3 scripts/native-dns-matrix.py WORK --kernel ISOLATED_KERNEL --elf dns-service-probe.elf
+python3 -I scripts/native-dns-matrix.py GUEST_WORK --kernel "$ISOLATED_KERNEL" --elf "$PWD/dns-service-probe.elf"
 ```
 
-Apply the steward's current CPU/job/load/storage limits to builds. The last
+Apply the current CPU/job/load/storage limits to builds. The last
 command needs an exact guest admission and a private kernel checkout at the
 pinned revision; it never acquires the slot itself. Existing net-matrix helpers
 remain unchanged. Linux `dig` checks seven fixture cases over UDP and TCP; this establishes

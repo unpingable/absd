@@ -2,6 +2,8 @@
 use crate::{
     acpi::{Cpu, CpuKind},
     process::{Process, ProcessState},
+    run_queue::online_mask,
+    smp_plan::MAX_PLAN,
 };
 
 pub const RETIREMENT_BOUND_TSC: u64 = 1 << 34;
@@ -31,8 +33,16 @@ pub fn admit_compiled(line: &[u8]) -> Result<bool, &'static str> {
     Ok(admit_compiled_count(line)?.is_some())
 }
 pub fn admit_compiled_count(line: &[u8]) -> Result<Option<u8>, &'static str> {
-    let count = admit_count(
+    compiled_request(line, &mut "")
+}
+
+pub fn compiled_request<'a>(
+    line: &'a [u8],
+    reason: &mut &'a str,
+) -> Result<Option<u8>, &'static str> {
+    let count = validate_count(
         line,
+        reason,
         cfg!(feature = "smp-operator"),
         cfg!(feature = "frame-admission-v0"),
         cfg!(feature = "smp-operator-controls"),
@@ -56,8 +66,122 @@ pub fn admit_compiled_count(line: &[u8]) -> Result<Option<u8>, &'static str> {
 pub fn admit(line: &[u8], build: bool, frames: bool, controls: bool) -> Result<bool, &'static str> {
     Ok(admit_count(line, build, frames, controls)?.is_some())
 }
+/// The automatic request is a ceiling. ACPI must still produce the
+/// concrete per-boot plan before operator mode can be published.
+pub fn request_limit(value: &[u8]) -> Result<u8, &'static str> {
+    if value == b"auto" {
+        return Ok(MAX_PLAN as u8);
+    }
+    if value.is_empty() || value[0] == b'0' || !value.iter().all(u8::is_ascii_digit) {
+        return Err("option");
+    }
+    let n = core::str::from_utf8(value)
+        .map_err(|_| "option")?
+        .parse::<u8>()
+        .map_err(|_| "cpu-capacity")?;
+    if usize::from(n) > MAX_PLAN {
+        return Err("cpu-capacity");
+    }
+    Ok(n)
+}
+
+pub fn automatic(line: &[u8]) -> bool {
+    line.split(|b| *b == b' ')
+        .any(|w| w == b"smp-operator=auto")
+}
+
+pub fn automatic_plan(cpus: &[Cpu], bsp: u32) -> Result<crate::smp_plan::Plan, &'static str> {
+    let count = crate::smp_plan::census(cpus).startable.min(MAX_PLAN);
+    if count < 2 {
+        return Err("fewer than two startable CPUs");
+    }
+    crate::smp_plan::plan(cpus, bsp, count, MAX_PLAN).map_err(|_| "invalid CPU topology")
+}
+
+// UP modes that can boot without the served operator profile. Diagnostic
+// controls, fault injection and installer modes are deliberately absent.
+fn ordinary_mode(word: &[u8]) -> bool {
+    matches!(
+        word,
+        b"shell"
+            | b"external"
+            | b"external-live"
+            | b"survey"
+            | b"ahci-census"
+            | b"block-probe"
+            | b"net-probe"
+            | b"i219-init"
+            | b"rtl8125-probe"
+            | b"rtl8125-linkdiag"
+            | b"rtl8125-phy"
+            | b"xhci-controller"
+            | b"xhci-probe"
+            | b"xhci-quiesce"
+            | b"ps2-keyboard"
+            | b"ps2-pointer"
+            | b"usb-keyboard"
+            | b"pcm-probe"
+    )
+}
+
+// Recognize ordinary one-CPU words independently of SMP admission.
+// Binding and PCI values use the same parsers as the BSP. A device
+// consumer still owns its hardware checks after fallback.
+fn ordinary_option(word: &[u8]) -> bool {
+    if ordinary_mode(word)
+        || word == b"ata-legacy"
+        || (crate::bind_admit::request_word(word) && !word.starts_with(b"ata-legacy"))
+    {
+        return true;
+    }
+    if let Some(value) = word.strip_prefix(b"usb-pointer=") {
+        return crate::usb_keyboard::Input::pointer_option(value).is_some();
+    }
+    if let Some(at) = word.iter().position(|b| *b == b'=') {
+        let (key, value) = (&word[..at], &word[at + 1..]);
+        return match key {
+            b"udev" => crate::udev_policy::parse(value).is_some(),
+            b"xhci-rounds" => matches!(value, b"2" | b"3"),
+            b"rtl8125-hold" => {
+                value.iter().all(u8::is_ascii_digit)
+                    && core::str::from_utf8(value)
+                        .ok()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .is_some_and(|n| n <= 3600)
+            }
+            b"virtio-blk"
+            | b"virtio-blk-write"
+            | b"maintenance-target"
+            | b"maintenance-partition"
+            | b"xhci-pci" => !value.is_empty(),
+            _ => false,
+        };
+    }
+    matches!(
+        word,
+        b"block-module"
+            | b"usb-keyboard-observe"
+            | b"xhci-hotplug"
+            | b"xhci-observe"
+            | b"usb-audio"
+            | b"hda-enable"
+            | b"pcm-enable"
+            | b"bind-plan"
+    )
+}
+
 pub fn admit_count(
     line: &[u8],
+    build: bool,
+    frames: bool,
+    controls: bool,
+) -> Result<Option<u8>, &'static str> {
+    validate_count(line, &mut "", build, frames, controls)
+}
+
+fn validate_count<'a>(
+    line: &'a [u8],
+    reason: &mut &'a str,
     build: bool,
     frames: bool,
     controls: bool,
@@ -71,50 +195,109 @@ pub fn admit_count(
     if !words().any(|w| w.starts_with(b"smp-operator")) {
         return Ok(None);
     }
-    if !build || !frames {
+    if words().next() == Some(b"native-install") {
+        return Err("installer-mode");
+    }
+    let auto = automatic(line);
+    // This closed profile owns the root binding and polled console.
+    // Do not parse "storage" as a named domain or accept its root words
+    // on other operator lines. parse_profile admits only a single auto.
+    if words().any(|w| w == b"dma-contain=storage") {
+        let Some(crate::native_installer::StorageProfile::Installed(_)) =
+            crate::native_installer::parse_profile(words())
+        else {
+            return Err("option");
+        };
+        if !build || !frames {
+            return Err("build-gate");
+        }
+        return Ok(Some(MAX_PLAN as u8));
+    }
+    if !auto && (!build || !frames) {
         return Err("build-gate");
     }
     let mut words_iter = words();
     let mode = words_iter.next().ok_or("mode")?;
-    let digits = mode.strip_prefix(b"durable=").ok_or("mode")?;
-    if digits.is_empty() || digits.len() > 19 || !digits.iter().all(u8::is_ascii_digit) {
-        return Err("mode");
+    let ordinary = auto && ordinary_mode(mode);
+    if !ordinary {
+        let digits = mode.strip_prefix(b"durable=").ok_or("mode")?;
+        if digits.is_empty() || digits.len() > 19 || !digits.iter().all(u8::is_ascii_digit) {
+            return Err("mode");
+        }
+        let step = digits
+            .iter()
+            .try_fold(0u64, |n, b| {
+                n.checked_mul(10)?.checked_add(u64::from(*b - b'0'))
+            })
+            .ok_or("mode")?;
+        if step > crate::program::INIT_STEP_MAX {
+            return Err("mode");
+        }
     }
-    let step = digits
-        .iter()
-        .try_fold(0u64, |n, b| {
-            n.checked_mul(10)?.checked_add(u64::from(*b - b'0'))
-        })
-        .ok_or("mode")?;
-    if step > crate::program::INIT_STEP_MAX {
-        return Err("mode");
-    }
+    let mut up_only = ordinary.then_some(mode);
     let mut count = None;
-    for word in words_iter {
+    'options: for word in words_iter {
         if let Some(value) = word.strip_prefix(b"smp-operator=") {
-            let n = match value {
-                b"2" => 2,
-                b"4" => 4,
-                b"6" => 6,
-                _ => return Err("option"),
-            };
-            if count.replace(n).is_some() {
+            if count.is_some() {
                 return Err("duplicate");
             }
+            count = Some(request_limit(value)?);
+            continue;
+        }
+        // These options have independent consumers. Check shape and
+        // uniqueness here without granting access to a disk or DMA target.
+        for key in [
+            b"block-partition=".as_slice(),
+            b"dma-contain=",
+            b"ahci-disk=",
+            b"ahci-write=",
+            b"nvme-write=",
+            b"storage-fence=",
+        ] {
+            let Some(value) = word.strip_prefix(key) else {
+                continue;
+            };
+            if words().filter(|w| w.starts_with(key)).count() != 1 {
+                return Err("duplicate");
+            }
+            let valid = match key {
+                b"block-partition=" => {
+                    crate::gpt::Guid::parse(value).is_some_and(|g| g != crate::gpt::Guid::ZERO)
+                }
+                b"dma-contain=" => {
+                    crate::dma_contain::parse_named(value).is_ok()
+                        || crate::dma_contain::automatic_ahci(value).is_ok()
+                }
+                b"storage-fence=" => matches!(value, b"external" | b"controller"),
+                _ => (1..=20).contains(&value.len()) && value.iter().all(u8::is_ascii_graphic),
+            };
+            if !valid {
+                return Err("option");
+            }
+            continue 'options;
         }
         let allowed = matches!(
             word,
             b"net"
+                | b"safe-mode"
                 | b"fsd"
                 | b"served"
-                | b"smp-operator=2"
-                | b"smp-operator=4"
-                | b"smp-operator=6"
                 | b"acpi-reset-qemu"
                 | b"acpi"
                 | b"acpi-poweroff"
+                | b"no-poweroff"
                 | b"halt-on-exit"
-                | b"nvme-write=absd"
+                | b"dev-vm"
+                | b"net-rtl8125"
+                | b"rtl8125-no-phy-tuning"
+                | b"net-i219"
+                | b"net-82540"
+                | b"strict-isolation"
+                | b"dma-report"
+                | b"ps2-keyboard"
+                | b"local-input"
+                | b"usb-keyboard"
+                | b"usb-keyboard-recover"
         ) || (cfg!(feature = "runtime-memory-smp-test")
             && word == b"runtime-memory-missing-ack")
             || (controls
@@ -130,18 +313,86 @@ pub fn admit_count(
                         | b"smp-operator-ap-panic-held-peers"
                 ));
         if !allowed {
-            return Err("option");
+            if !auto || !ordinary_option(word) {
+                return Err("option");
+            }
+            if let Some(at) = word.iter().position(|b| *b == b'=')
+                && !word.starts_with(b"dma-uncontained=")
+                && words().filter(|w| w.starts_with(&word[..=at])).count() != 1
+            {
+                return Err("duplicate");
+            }
+            up_only.get_or_insert(word);
         }
         if words().filter(|w| *w == word).count() != 1 {
             return Err("duplicate");
         }
     }
-    for required in [b"net".as_slice(), b"fsd", b"served"] {
-        if !words().any(|w| w == required) {
-            return Err("required-option");
+    // A durable boot may use the block handle directly or run fsd
+    // without a served worker. Only the full served profile admits SMP.
+    let has = |key: &[u8]| words().any(|w| w == key);
+    if has(b"served") && !has(b"fsd") {
+        return Err("required-option");
+    }
+    for (key, missing) in [
+        (b"net".as_slice(), b"missing net".as_slice()),
+        (b"fsd", b"missing fsd"),
+        (b"served", b"missing served"),
+    ] {
+        if !has(key) {
+            if !auto {
+                return Err("required-option");
+            }
+            up_only.get_or_insert(missing);
         }
     }
-    if words()
+    if (words().any(|w| w.starts_with(b"nvme-write="))
+        && words().any(|w| w.starts_with(b"ahci-disk=") || w.starts_with(b"ahci-write=")))
+        || crate::bind_plan::requested_network_backend(has).is_err()
+        || (words().any(|w| w == b"usb-keyboard-recover") && !words().any(|w| w == b"usb-keyboard"))
+    {
+        return Err("option");
+    }
+    if auto {
+        let value = |key: &[u8]| words().find_map(|w| w.strip_prefix(key));
+        let binding =
+            crate::bind_admit::parse(words(), crate::bind_plan::TABLE).map_err(|_| "option")?;
+        crate::pci_selection::option(words()).map_err(|_| "option")?;
+        crate::ahci_command::select(value(b"ahci-disk="), value(b"ahci-write="), true)
+            .map_err(|_| "option")?;
+        crate::ahci_command::select(value(b"virtio-blk="), value(b"virtio-blk-write="), true)
+            .map_err(|_| "option")?;
+        let disk_kinds = [
+            has(b"block-module"),
+            value(b"virtio-blk=").is_some() || value(b"virtio-blk-write=").is_some(),
+            value(b"ahci-disk=").is_some() || value(b"ahci-write=").is_some(),
+            value(b"nvme-write=").is_some(),
+        ];
+        let keyboard = has(b"usb-keyboard") || has(b"local-input");
+        let usb = keyboard || value(b"usb-pointer=").is_some();
+        if disk_kinds.into_iter().filter(|v| *v).count() > 1
+            || (keyboard && value(b"usb-pointer=") == Some(b"tablet"))
+            || (usb && (has(b"xhci-probe") || has(b"xhci-controller")))
+            || (has(b"ps2-pointer") && value(b"usb-pointer=").is_some())
+        {
+            return Err("option");
+        }
+        if let Some(targets) = value(b"dma-contain=")
+            && crate::dma_contain::automatic_ahci(targets).is_err()
+        {
+            let named = crate::dma_contain::parse_named(targets).map_err(|_| "option")?;
+            let present = |key: &[u8]| {
+                if key.ends_with(b"=") {
+                    value(key).is_some()
+                } else {
+                    has(key)
+                }
+            };
+            crate::dma_contain::check_named_options(&named, present, present, binding.disk)
+                .map_err(|_| "option")?;
+        }
+    }
+    let control_count = words()
         .filter(|w| {
             matches!(
                 *w,
@@ -155,18 +406,64 @@ pub fn admit_count(
                     | b"smp-operator-ap-panic-held-peers"
             )
         })
-        .count()
-        > 1
-    {
+        .count();
+    if control_count > 1 {
         return Err("conflicting-controls");
     }
     let count = count.ok_or("required-option")?;
+    if automatic(line)
+        && (control_count != 0 || words().any(|w| w == b"runtime-memory-missing-ack"))
+    {
+        return Err("control-count");
+    }
+    if count == 1 {
+        return if control_count == 0 && !words().any(|w| w == b"runtime-memory-missing-ack") {
+            Ok(None)
+        } else {
+            Err("control-count")
+        };
+    }
     if (words().any(|w| w == b"smp-operator-start-missing") && count == 2)
         || (words().any(|w| w == b"smp-operator-ap-panic-held-peers") && count != 6)
     {
         return Err("control-count");
     }
+    if words().any(|w| w == b"usb-keyboard") {
+        return Err("usb-interrupts");
+    }
+    if let Some(word) = up_only {
+        // Publish the cause only after every option and conflict has passed.
+        *reason = core::str::from_utf8(word).map_err(|_| "option")?;
+        return Err("up-only");
+    }
+    if !build || !frames {
+        return Err("build-gate");
+    }
     Ok(Some(count))
+}
+
+/// Local input discovers its route before AP startup. An installed USB
+/// runtime can enter interrupt recovery even with no keyboard attached.
+#[derive(Clone, Copy)]
+pub struct UsbConsole {
+    pub destination: u8,
+    pub remapped: Option<u8>,
+    pub local_recovery: bool,
+}
+
+pub fn console_admission(
+    automatic: bool,
+    bsp: u8,
+    usb: Option<UsbConsole>,
+) -> Result<(), &'static str> {
+    let Some(usb) = usb else { return Ok(()) };
+    if !automatic || !usb.local_recovery {
+        return Err("USB keyboard needs automatic CPU selection and local recovery");
+    }
+    if bsp == u8::MAX || usb.destination != bsp || usb.remapped.is_some_and(|id| id != bsp) {
+        return Err("USB keyboard interrupt destination differs from the boot CPU");
+    }
+    Ok(())
 }
 
 pub fn topology(
@@ -176,7 +473,7 @@ pub fn topology(
     msr_base: u64,
     count: usize,
 ) -> Result<(), &'static str> {
-    if !matches!(count, 2 | 4 | 6)
+    if !(2..=MAX_PLAN).contains(&count)
         || bsp != 0
         || madt_base != msr_base
         || madt_base == 0
@@ -197,7 +494,7 @@ pub fn topology(
         }
         ids |= 1 << cpu.apic;
     }
-    if ids != (1 << count) - 1 {
+    if ids != online_mask(count) {
         return Err("topology");
     }
     Ok(())
@@ -221,7 +518,8 @@ impl Placement {
         self.publish_to(p, u8::from(eligible(p)), 2)
     }
     pub fn publish_to(&mut self, p: &Process, target: u8, count: u8) -> Result<u8, &'static str> {
-        if !matches!(count, 2 | 4 | 6) || target >= count || (target != 0) != eligible(p) {
+        if !(2..=MAX_PLAN as u8).contains(&count) || target >= count || (target != 0) != eligible(p)
+        {
             return Err("target");
         }
         // Construction authority is complete before Runnable publication.
@@ -278,7 +576,7 @@ impl PlacementCursor {
         p: &Process,
         count: u8,
     ) -> Result<u8, &'static str> {
-        if !matches!(count, 2 | 4 | 6) || self.0 == 0 || self.0 >= count {
+        if !(2..=MAX_PLAN as u8).contains(&count) || self.0 == 0 || self.0 >= count {
             return Err("target");
         }
         let target = if eligible(p) { self.0 } else { 0 };
@@ -319,7 +617,7 @@ impl Lifecycle {
         }
     }
     pub fn bit(raw: u8, count: u8) -> Option<u8> {
-        if matches!(count, 2 | 4 | 6) && raw > 0 && raw < count {
+        if (2..=MAX_PLAN as u8).contains(&count) && raw > 0 && raw < count {
             Some(1 << raw)
         } else {
             None
@@ -362,10 +660,10 @@ impl Lifecycle {
         self.calibrating.load(Ordering::Acquire)
     }
     pub fn all_ready(&self, count: u8) -> bool {
-        matches!(count, 2 | 4 | 6)
+        (2..=MAX_PLAN as u8).contains(&count)
             && !self.stopped()
             && self.failed() == 0
-            && self.ready.load(Ordering::Acquire) == (1 << count) - 2
+            && self.ready.load(Ordering::Acquire) == (online_mask(count as usize) & !1)
     }
     pub fn stop(&self, owner: Option<u8>) -> bool {
         if owner != Some(0) {
@@ -422,6 +720,161 @@ impl Lifecycle {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn automatic_fallback_reports_the_first_limiting_word_after_validation() {
+        for (line, expected) in [
+            ("shell smp-operator=auto", "shell"),
+            (
+                "durable=0 dev-vm net fsd served ps2-keyboard hda-enable ata-legacy smp-operator=auto",
+                "hda-enable",
+            ),
+            (
+                "durable=0 net fsd served smp-operator=auto xhci-pci=ab:17.6",
+                "xhci-pci=ab:17.6",
+            ),
+            ("durable=0 fsd served smp-operator=auto", "missing net"),
+            ("durable=0 net smp-operator=auto", "missing fsd"),
+            ("durable=0 net fsd smp-operator=auto", "missing served"),
+        ] {
+            let mut reason = "";
+            assert_eq!(
+                compiled_request(line.as_bytes(), &mut reason),
+                Err("up-only")
+            );
+            assert_eq!(reason, expected);
+        }
+        let mut reason = "";
+        assert_eq!(
+            compiled_request(b"durable=0 hda-enable smp-operator=auto typo", &mut reason),
+            Err("option")
+        );
+        assert_eq!(reason, "");
+    }
+
+    #[test]
+    fn installed_supplement_auto_yields_to_single_cpu_options() {
+        for word in [
+            "shell",
+            "xhci-controller",
+            "xhci-pci=ab:17.6",
+            "dma-quiesce=resolved",
+            "ata-legacy",
+            "virtio-blk-write=SN",
+            "usb-keyboard-observe",
+            "ps2-pointer",
+            "hda-enable",
+            "udev=ab:0f.2",
+            "maintenance-target=SN",
+        ] {
+            let auto = std::format!("durable=0 net fsd served smp-operator=auto {word}");
+            assert_eq!(
+                admit(auto.as_bytes(), true, true, false),
+                Err("up-only"),
+                "{word}"
+            );
+            assert_eq!(
+                admit(auto.replace("=auto", "=2").as_bytes(), true, true, false),
+                Err("option")
+            );
+            let unknown = std::format!("{auto} surprise");
+            assert_eq!(admit(unknown.as_bytes(), true, true, false), Err("option"));
+        }
+    }
+
+    #[test]
+    fn auto_falls_back_for_ordinary_non_served_boot() {
+        for words in [
+            "durable=0",
+            "durable=1 fsd",
+            "durable=0 fsd served",
+            "durable=0 shell",
+            "durable=0 net fsd served xhci-rounds=2",
+        ] {
+            let line = std::format!("{words} smp-operator=auto");
+            assert_eq!(
+                admit(line.as_bytes(), true, true, false),
+                Err("up-only"),
+                "{line}"
+            );
+        }
+        assert_eq!(
+            admit(b"durable=0 served smp-operator=auto", true, true, false),
+            Err("required-option")
+        );
+        assert_eq!(
+            admit(b"durable=0 smp-operator=2", true, true, false),
+            Err("required-option")
+        );
+    }
+
+    #[test]
+    fn auto_refuses_fixture_values_and_conflicts() {
+        for bad in [
+            "xhci-firmware=stuck",
+            "xhci-rounds=0",
+            "rtl8125-hold=3601",
+            "udev=ab:0f.2,no-reset",
+            "virtio-blk=X virtio-blk-write=Y",
+            "local-input usb-pointer=tablet",
+        ] {
+            let line = std::format!("durable=0 net fsd served smp-operator=auto {bad}");
+            assert_eq!(
+                admit(line.as_bytes(), true, true, false),
+                Err("option"),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_validates_before_any_fallback() {
+        for build in [true, false] {
+            for mode in ["shell", "xhci-controller", "xhci-probe"] {
+                let line = std::format!("{mode} smp-operator=auto");
+                assert_eq!(admit(line.as_bytes(), build, build, true), Err("up-only"));
+            }
+            for bad in [
+                "unknown",
+                "ata-legacytypo",
+                "fault-test",
+                "smp-user-test",
+                "xhci-fault=bad",
+                "smp-operator=2",
+                "dma-quiesce=unknown",
+                "net-i219 net-rtl8125",
+                "net-82540 net-i219",
+                "net-rtl8125 net-82540",
+                "virtio-blk=X ahci-write=Y",
+                "virtio-blk=X virtio-blk=Y",
+                "xhci-pci=bad",
+                "xhci-controller usb-keyboard",
+                "smp-operator-retire-no-ack",
+            ] {
+                let line = std::format!("durable=0 net fsd served smp-operator=auto shell {bad}");
+                assert!(
+                    matches!(
+                        admit(line.as_bytes(), build, build, true),
+                        Err("option" | "duplicate" | "control-count")
+                    ),
+                    "{line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn installed_supplement_rejects_smp_at_install_even_without_build_support() {
+        for word in ["auto", "1", "2", ""] {
+            let line = std::format!("native-install dev-vm smp-operator={word}");
+            for build in [false, true] {
+                assert_eq!(
+                    admit(line.as_bytes(), build, build, false),
+                    Err("installer-mode")
+                );
+            }
+        }
+    }
+
     use super::*;
     use crate::{
         handle::{Object, RIGHT_READ},
@@ -436,9 +889,123 @@ mod tests {
         p
     }
     #[test]
+    fn installed_operator_selects_this_boot_and_falls_back_before_start() {
+        extern crate std;
+        let line = b"durable=0 net fsd served smp-operator=auto";
+        assert_eq!(
+            admit_count(line, true, true, false),
+            Ok(Some(MAX_PLAN as u8))
+        );
+        let mut cpus: std::vec::Vec<_> = (0..=MAX_PLAN as u32)
+            .map(|id| Cpu {
+                apic: 7 + id * 3,
+                uid: id,
+                kind: CpuKind::Xapic,
+                flags: 1,
+            })
+            .collect();
+        let bsp = cpus.last().unwrap().apic;
+        let plan = automatic_plan(&cpus, bsp).unwrap();
+        assert_eq!(plan.apic().len(), MAX_PLAN);
+        assert_eq!(&plan.apic()[..2], &[bsp as u8, 7]);
+        assert_eq!(plan.unstarted(), 1);
+        for cpu in &mut cpus[1..MAX_PLAN] {
+            cpu.flags = 2;
+        }
+        assert_eq!(automatic_plan(&cpus, bsp).unwrap().apic(), &[bsp as u8, 7]);
+        cpus[0].kind = CpuKind::X2apic;
+        assert!(automatic_plan(&cpus, bsp).is_err());
+        cpus[0].kind = CpuKind::Xapic;
+        cpus[0].apic = bsp;
+        assert!(automatic_plan(&cpus, bsp).is_err());
+        assert!(automatic_plan(&cpus, 0).is_err());
+    }
+
+    #[test]
+    fn installed_operator_words_keep_device_and_cpu_choice_separate() {
+        extern crate std;
+        let guid = "block-partition=12345678-1234-1234-1234-123456789abc";
+        for opts in [
+            "local-input dev-vm ahci-write=any halt-on-exit",
+            "ahci-write=SN-1 dma-contain=ahci@03:01.0 storage-fence=controller",
+            "nvme-write=X7 dma-contain=nvme@02:00.0",
+            "ahci-disk=A net-rtl8125 rtl8125-no-phy-tuning",
+            "nvme-write=Z9 net-i219",
+            "ahci-write=SN-1 net-82540",
+            "local-input halt-on-exit no-poweroff",
+            "ps2-keyboard",
+        ] {
+            for request in ["auto", "3"] {
+                let line =
+                    std::format!("durable=0 net fsd served {opts} {guid} smp-operator={request}");
+                assert_eq!(
+                    admit(line.as_bytes(), true, true, false),
+                    Ok(true),
+                    "{line}"
+                );
+                for bad in [
+                    "block-partition=bad",
+                    "surprise",
+                    "smp-operator=auto",
+                    "smp-operator=2",
+                ] {
+                    assert!(
+                        admit(std::format!("{line} {bad}").as_bytes(), true, true, false).is_err()
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            admit(
+                b"durable=0 net fsd served usb-keyboard usb-keyboard-recover smp-operator=auto",
+                true,
+                true,
+                false
+            ),
+            Err("usb-interrupts")
+        );
+        for bad in [
+            "dma-contain=bad",
+            "dma-contain=storage",
+            "ahci-write=",
+            "nvme-write=",
+            "nvme-write=a nvme-write=b",
+            "nvme-write=a ahci-write=b",
+            "storage-fence=external storage-fence=controller",
+            "block-partition=bad",
+            "block-partition=00000000-0000-0000-0000-000000000000",
+            "smp-operator-retire-no-ack",
+        ] {
+            let line = std::format!("durable=0 net fsd served smp-operator=auto {bad}");
+            assert!(admit(line.as_bytes(), true, true, true).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn installed_console_defers_to_interrupt_driven_input() {
+        let line = b"durable=0 net fsd served smp-operator=auto local-input dev-vm halt-on-exit block-partition=12345678-1234-1234-1234-123456789abc ahci-write=ANY";
+        assert_eq!(admit(line, true, true, false), Ok(true));
+        let mut usb = UsbConsole {
+            destination: 19,
+            remapped: None,
+            local_recovery: true,
+        };
+        assert_eq!(console_admission(false, 19, None), Ok(()));
+        assert_eq!(console_admission(true, 19, Some(usb)), Ok(()));
+        assert!(console_admission(false, 19, Some(usb)).is_err());
+        assert!(console_admission(true, 0, Some(usb)).is_err());
+        usb.remapped = Some(0);
+        assert!(console_admission(true, 19, Some(usb)).is_err());
+        usb.remapped = Some(19);
+        assert_eq!(console_admission(true, 19, Some(usb)), Ok(()));
+        usb.local_recovery = false;
+        assert!(console_admission(true, 19, Some(usb)).is_err());
+    }
+
+    #[test]
     fn candidate_counts_and_ordinary_reset_admit() {
         extern crate std;
-        for n in [2, 4, 6] {
+        for n in 2..=8 {
             let line = std::format!("durable=0 net fsd served smp-operator={n}");
             assert_eq!(admit(line.as_bytes(), true, true, false), Ok(true));
             let reset = std::format!("{line} acpi-reset-qemu");
@@ -446,9 +1013,9 @@ mod tests {
         }
     }
     #[test]
-    fn candidate_topology_accepts_four_and_six() {
+    fn candidate_topology_accepts_each_smp_count() {
         extern crate std;
-        for n in [4, 6] {
+        for n in 2..=8 {
             let cpus: std::vec::Vec<_> = (0..n)
                 .map(|apic| Cpu {
                     kind: CpuKind::Xapic,
@@ -463,6 +1030,77 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn operator_count_tracks_current_startable_cpus_through_retirement() {
+        use crate::smp_plan::{Refusal, plan};
+        extern crate std;
+        let mut cpus: std::vec::Vec<_> = (0..8)
+            .map(|i| Cpu {
+                kind: CpuKind::Xapic,
+                uid: i,
+                apic: 11 + 2 * i,
+                flags: 1,
+            })
+            .collect();
+        for n in 2u8..=8 {
+            let line = std::format!("durable=0 net fsd served smp-operator={n} dev-vm");
+            let requested = admit_count(line.as_bytes(), true, true, false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(requested, n);
+            let count = usize::from(requested);
+            let selected = plan(&cpus, 11, count, crate::run_queue::MAX_CPUS).unwrap();
+            assert_eq!(selected.apic().len(), count);
+            assert_eq!(selected.unstarted(), 8 - count);
+            cpus[count - 1].flags = 2;
+            assert_eq!(
+                plan(&cpus[..count], 11, count, crate::run_queue::MAX_CPUS),
+                Err(Refusal::TooFew)
+            );
+            cpus[count - 1].flags = 1;
+            let life = Lifecycle::new();
+            let mut cursor = PlacementCursor::new();
+            for cpu in 1..n {
+                let mut pin = Placement::EMPTY;
+                assert_eq!(cursor.publish(&mut pin, &child(u64::from(cpu)), n), Ok(cpu));
+                assert!(!life.all_ready(n));
+                assert!(life.attempt(cpu, n) && life.ready(cpu, n));
+            }
+            assert!(life.all_ready(n));
+            assert!(life.stop(Some(0)));
+            for cpu in 1..n {
+                assert!(!life.complete(Some(0), life.parked()));
+                assert!(life.park(cpu, n));
+            }
+            assert!(life.complete(Some(0), life.parked()));
+        }
+        for bad in [
+            "0",
+            "9",
+            "256",
+            "9999999999999999999999",
+            "03",
+            "+3",
+            "3x",
+            "",
+        ] {
+            let line = std::format!("durable=0 net fsd served smp-operator={bad}");
+            assert!(
+                admit_count(line.as_bytes(), true, true, false).is_err(),
+                "{line}"
+            );
+        }
+        assert_eq!(
+            admit_count(
+                b"durable=0 net fsd served smp-operator=1",
+                true,
+                true,
+                false
+            ),
+            Ok(None)
+        );
+    }
+
     #[test]
     fn placement_round_robin_skips_bsp_and_failed_publications() {
         let mut cursor = PlacementCursor::new();
@@ -488,7 +1126,7 @@ mod tests {
                 assert!(pin.validate(&p, if cpu == 1 { 2 } else { 1 }).is_err());
             }
         }
-        for count in [0, 1, 3, 5, 7, 255] {
+        for count in [0, 1, 9, 10, 255] {
             let mut pin = Placement::EMPTY;
             assert!(cursor.publish(&mut pin, &child(999), count).is_err());
         }
@@ -609,6 +1247,19 @@ mod tests {
         for n in [2, 4, 6] {
             let base = std::format!("durable=0 net fsd served smp-operator={n}");
             assert_eq!(admit_count(base.as_bytes(), true, true, false), Ok(Some(n)));
+            // The external GRUB template appends the virtual development
+            // profile word after the operator options.
+            let dev_vm = std::format!("{base} dev-vm");
+            assert_eq!(
+                admit_count(dev_vm.as_bytes(), true, true, false),
+                Ok(Some(n)),
+                "{dev_vm}"
+            );
+            let twice = std::format!("{base} dev-vm dev-vm");
+            assert!(
+                admit(twice.as_bytes(), true, true, false).is_err(),
+                "{twice}"
+            );
             for word in [
                 "smp-cpus=4",
                 "acpi-reset-qemu-extra",
@@ -755,7 +1406,7 @@ mod tests {
     fn placement_rejects_stale_claim_epoch_and_invalid_targets() {
         let mut p = child(44);
         let mut pin = Placement::EMPTY;
-        for (target, count) in [(0, 6), (6, 6), (255, 6), (1, 1), (1, 3), (1, 255)] {
+        for (target, count) in [(0, 6), (6, 6), (255, 6), (1, 1), (1, 9), (1, 255)] {
             assert!(pin.publish_to(&p, target, count).is_err());
         }
         pin.publish_to(&p, 5, 6).unwrap();
@@ -1015,12 +1666,12 @@ mod tests {
         assert!(admit(line, true, false, false).is_err());
         assert_eq!(
             admit(
-                b"durable=0 net fsd served smp-operator=2 nvme-write=absd",
+                b"durable=0 net fsd served smp-operator=2 nvme-write=",
                 true,
                 true,
                 false
             ),
-            Ok(true)
+            Err("option")
         );
         for control in [
             b"durable=0 net fsd served smp-operator=2 smp-operator-retire-no-ack".as_slice(),
@@ -1044,7 +1695,7 @@ mod tests {
             Ok(false)
         );
         for line in [
-            b"durable=0 net fsd served smp-operator=3".as_slice(),
+            b"durable=0 net fsd served smp-operator=9".as_slice(),
             b"durable=0 net fsd served smp-operator=2 smp-operator=2",
             b"durable=0 net fsd smp-operator=2",
             b"durable=0 net fsd served smp-operator=2 smp-user-pressure",

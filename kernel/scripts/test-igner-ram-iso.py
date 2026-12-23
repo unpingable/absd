@@ -16,6 +16,22 @@ spec.loader.exec_module(iso)
 
 
 class BootContract(unittest.TestCase):
+    def test_bringup_menu_leaves_addresses_for_the_current_census(self):
+        env = {k: v for k, v in os.environ.items()
+               if k not in ('IGNER_AHCI', 'IGNER_RTL8125', 'MAKEFLAGS', 'MAKEOVERRIDES')}
+        command = ['make', '-n', '-o', 'physical-build', 'igner-iso']
+        root = Path(__file__).resolve().parents[1]
+        menu = subprocess.check_output(command, cwd=root, env=env, text=True)
+        self.assertEqual(menu.count('ahci@ADDRESS '), 2)
+        self.assertIn('rtl8125@ADDRESS ', menu)
+        self.assertIn('dma-contain=none ', menu)
+        pins = ['IGNER_AHCI=02:03.1', 'IGNER_RTL8125=07:01.2']
+        selected = subprocess.check_output(command + pins, cwd=root, env=env, text=True)
+        self.assertEqual(selected.count('ahci@02:03.1 '), 2)
+        self.assertIn('rtl8125@07:01.2 ', selected)
+        with self.assertRaises(ValueError):
+            iso.boot_lines('ADDRESS')
+
     def test_empty_platform_is_a_clean_error(self):
         with self.assertRaises(argparse.ArgumentTypeError):
             iso.platform_path('')

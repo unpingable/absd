@@ -80,6 +80,7 @@
     "scripts/native-ipv6-tcp-server-matrix-test.py": "native protocol matrices/controls",
     "scripts/native-ipv6-tcp-server-matrix.py": "native protocol matrices/controls",
     "scripts/native-ipv6-tcp-server-peer.py": "native protocol matrices/controls",
+    "scripts/native-process-monitor/native-monitor.py": "native protocol matrices/controls",
     "scripts/native-quic-ipv6-wire.py": "native protocol matrices/controls",
     "scripts/native-quic-q01-peer.py": "native protocol matrices/controls",
     "scripts/native-quic-q01-source-controls.py": "native protocol matrices/controls",
@@ -89,14 +90,6 @@
     "scripts/native-sntp-time-certificates.py": "native protocol matrices/controls",
     "scripts/native-tcp-last-refusal-test.py": "native protocol matrices/controls",
     "scripts/native-tcp-matrix.py": "native protocol matrices/controls",
-    "scripts/native-tcp-mtu-boundary-matrix.py": "native protocol matrices/controls",
-    "scripts/native-tcp-mtu-boundary-peer.py": "native protocol matrices/controls",
-    "scripts/native-tcp-mtu-boundary-tests.py": "native protocol matrices/controls",
-    "scripts/native-tcp-mtu-delegated-matrix.py": "native protocol matrices/controls",
-    "scripts/native-tcp-mtu-delegated-tests.py": "native protocol matrices/controls",
-    "scripts/native-tcp-mtu-matrix.py": "native protocol matrices/controls",
-    "scripts/native-tcp-mtu-peer.py": "native protocol matrices/controls",
-    "scripts/native-tcp-mtu-tests.py": "native protocol matrices/controls",
     "scripts/native-tcp-server-cleanup-test.py": "native protocol matrices/controls",
     "scripts/native-tcp-server-matrix-test.py": "native protocol matrices/controls",
     "scripts/native-tcp-server-matrix.py": "native protocol matrices/controls",
@@ -249,15 +242,15 @@
     },
     "scripts/clock-authority-matrix.py": {
       "owning_step": "integration-only guest run off the gate host (clock-authority row of the TLS clock slice 1 gate row proposal)",
-      "reason": "Integration-only guest script, run off crow. Evidence is in lane records: the post-Preview 3 composition lane's gojira-08 run (CLOCK AUTHORITY OK checks=108). Steward 2026-11-28; a lane record is not gate coverage."
+      "reason": "Integration-only guest script, requires an admitted guest host."
     },
     "scripts/net-default-grant.py": {
       "owning_step": "integration-only guest run off the gate host (net-default-grant-guest and net-legacy-policy-guest rows of the network slice 2a gate row proposal)",
-      "reason": "Integration-only guest script, run off crow; it needs real outbound network. Evidence is in lane records: the slice 2a author's runs c6 and f5 and the post-Preview 3 composition lane's gojira-08 run (NET DEFAULT GRANT OK checks=64, NET LEGACY POLICY OK checks=23). Steward 2026-11-28; a lane record is not gate coverage. Its host tests and mutant sweep (scripts/test-net-default-grant.py) are reached and are not covered by this entry."
+      "reason": "Integration-only guest script, requires an admitted guest host."
     },
     "scripts/net-https-default.py": {
       "owning_step": "integration-only guest run off the gate host (net-https-default-guest and net-https-pinned-kept-guest rows of the HTTPS-by-default gate row proposal)",
-      "reason": "Integration-only guest script, run off crow; its default run needs real outbound network, its --pinned run makes no connection. Evidence is in lane records: the HTTPS lane's gojira run absd-fable-net-https-16 at dfea2428 (NET HTTPS DEFAULT OK checks=55, NET HTTPS PINNED KEPT OK checks=19) and the fifth composition's guest pair at the composed head. Steward 2026-11-29; a lane record is not gate coverage. Its host checks (scripts/test-https-fetch-peer.py, through scripts/test-private-https-fetch-operator.py) and the trust mutants (scripts/test-net-default-grant.py) are reached and are not covered by this entry."
+      "reason": "Integration-only guest script, requires an admitted guest host."
     },
     "scripts/native-c-llvm-notices.py": {
       "owning_step": "native C LLVMSupport notice regeneration, run by hand as provenance.toml:836 generator names (cxx/README.md:447): python3 -I scripts/native-c-llvm-notices.py WORKTREE LLVM_TARBALL MAPS_DIR",

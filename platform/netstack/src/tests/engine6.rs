@@ -831,3 +831,73 @@ fn the_routed_peer_is_reached_through_the_router_only() {
     assert_eq!(e.ingress(&request, now + 7), Disposition::Replied);
     assert_eq!(drain6(&mut e)[0].destination, PEER6);
 }
+
+#[test]
+fn udp_close_purges_only_the_spent_ipv6_generation() {
+    let mut e = engine6();
+    let now = DAD_MS + 1;
+    let old = e.udp6_open(7000, PEER6, 53).unwrap();
+    let other = e.udp6_open(7001, PEER6, 53).unwrap();
+    e.udp6_send(old, b"old", now).unwrap();
+    e.udp6_send(other, b"live", now).unwrap();
+    assert_eq!(e.udp6_send(other, b"blocked", now), Err(UdpError::Again));
+    assert_eq!(drain6(&mut e).len(), 1);
+    e.udp6_close(old).unwrap();
+    let new = e.udp6_open(7000, PEER6, 53).unwrap();
+    e.udp6_send(new, b"new", now).unwrap();
+    assert_eq!(e.udp6_close(old), Err(UdpError::Stale));
+    e.ingress(&na(PEER_MAC, PEER6, OUR6, PEER6, true, true, Some(PEER_MAC)), now);
+    e.udp6_close(new).unwrap();
+    let sent = drain6(&mut e);
+    assert_eq!(sent.len(), 1);
+    assert!(matches!(&sent[0].body, Body6::Udp { source_port: 7001, payload, .. } if payload == b"live"));
+}
+
+#[test]
+fn dad_submission_requires_queue_space_without_discarding_ipv4() {
+    use super::support::{OUR_IP, PEER_IP, arp_request};
+    let mut e = engine();
+    let arp = arp_request(PEER_MAC, PEER_IP, OUR_IP);
+    let capacity = e.limits().tx_queue;
+    for _ in 0..capacity {
+        e.ingress(&arp, 100);
+    }
+    assert_eq!(e.tx_queued(), capacity);
+    assert_eq!(e.configure_ipv6(config6(), 100), Err(Ipv6Error::Again));
+    assert_eq!(e.ipv6_state(), None);
+    for _ in 0..capacity {
+        assert_eq!(&e.transmit().unwrap()[12..14], &[8, 6]);
+    }
+    e.configure_ipv6(config6(), 100).unwrap();
+    assert_eq!(e.ipv6_state(), Some(AddressState::Tentative));
+}
+
+#[test]
+fn dad_submission_must_leave_a_full_observation_window() {
+    let mut e = engine();
+    for submitted in [99, u64::MAX] {
+        e.configure_ipv6(config6(), 100).unwrap();
+        e.transmit().unwrap();
+        assert!(!e.finish_dad_submission(100, Some(submitted)));
+        assert_eq!(e.ipv6_state(), None);
+    }
+    e.configure_ipv6(config6(), 100).unwrap();
+    e.transmit().unwrap();
+    assert!(e.finish_dad_submission(100, Some(200)));
+    e.tick(199 + DAD_MS);
+    assert_eq!(e.ipv6_state(), Some(AddressState::Tentative));
+    e.tick(200 + DAD_MS);
+    assert_eq!(e.ipv6_state(), Some(AddressState::Preferred));
+}
+
+#[test]
+fn dad_submission_rewind_restarts_only_an_uninterrupted_window() {
+    let mut e = engine();
+    assert_eq!(e.configure_ipv6(config6(), u64::MAX), Err(Ipv6Error::Again));
+    e.configure_ipv6(config6(), 200).unwrap();
+    e.transmit().unwrap();
+    e.tick(100);
+    assert_eq!(e.poll_at(), Some(100 + DAD_MS));
+    e.tick(100 + DAD_MS);
+    assert_eq!(e.ipv6_state(), Some(AddressState::Preferred));
+}

@@ -1,0 +1,47 @@
+--- a/arithmetic.c
++++ b/arithmetic.c
+@@ -77,13 +77,14 @@
+  */
+ 
+ #include <sys/types.h>
+-#include <sys/signal.h>
++#include <signal.h>
+ #include <ctype.h>
+ #include <stdio.h>
+ #include <string.h>
+ #include <stdlib.h>
+ #include <time.h>
+ #include <unistd.h>
++#include "games.h"
+ 
+ const char keylist[] = "+-x/";
+ const char defaultkeys[] = "+-";
+@@ -131,13 +132,17 @@
+ 			nkeys = p - optarg;
+ 			break;
+ 		}
+-		case 'r':
+-			if ((rangemax = atoi(optarg)) <= 0) {
++		case 'r': {
++			char *end;
++			long range = strtol(optarg, &end, 10);
++			if (*end != '\0' || range < 1 || range > 46340) {
+ 				(void)fprintf(stderr,
+ 				    "arithmetic: invalid range.\n");
+ 				exit(1);
+ 			}
++			rangemax = range;
+ 			break;
++		}
+ 		case '?':
+ 		default:
+ 			usage();
+@@ -146,7 +151,7 @@
+ 		usage();
+ 
+ 	/* Seed the random-number generator. */
+-	srandomdev();
++	games_seed();
+ 
+ 	(void)signal(SIGINT, intr);
+ 

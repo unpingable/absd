@@ -654,6 +654,26 @@ impl PipeTable {
             writers: pipe.writers,
         })
     }
+    /// A graphical supervisor withdrawing the sole events writer can discard
+    /// bytes the child has yet to read. The caller closes that writer before
+    /// leaving the kernel lock. Already completed reads cannot be withdrawn.
+    pub fn discard_foreground_input(&mut self, id: PipeId) -> bool {
+        let Ok(index) = self.slot(id) else {
+            return false;
+        };
+        let pipe = &mut self.pipes[index];
+        if pipe.writers != 1
+            || pipe
+                .charge
+                .is_some_and(|charge| charge.class != PipeClass::Foreground)
+        {
+            return false;
+        }
+        pipe.head = 0;
+        pipe.len = 0;
+        true
+    }
+
     /// Appends as much of `bytes` as fits; returns the count taken.
     pub fn write(&mut self, id: PipeId, bytes: &[u8]) -> Result<usize, PipeError> {
         let index = self.slot(id)?;
@@ -866,6 +886,20 @@ mod pipe_tests {
                 expected += limit;
             }
         }
+        // Baseline high water: two pairs (logger and inspector), three
+        // FSD capture/startup pipes, worker streams/startup/service and
+        // display channels, logger startup and four SSH construction pipes.
+        // CONTROL and standby are charged separately above.
+        let baseline_peak = 4 + 3 + 10 + 3 + 4;
+        assert!(
+            baseline_peak
+                <= PipeCharge {
+                    reservation: None,
+                    class: PipeClass::Baseline,
+                    account: None
+                }
+                .account_limit()
+        );
         assert_eq!(expected, 414);
         assert_eq!(table.live(), expected);
         assert_eq!(MAX_PIPES - table.live(), 98);
@@ -1004,6 +1038,44 @@ mod pipe_tests {
         let mut out = [0u8; 100];
         assert_eq!(table.read(id, &mut out), Ok(100));
         assert_eq!(table.write(id, &big), Ok(100));
+    }
+
+    #[test]
+    fn foreground_revocation_discards_unread_bytes_for_all_reader_aliases() {
+        let mut table = PipeTable::boxed_for_test();
+        let id = table.create(HANDLE_WRITE).unwrap();
+        table.retain(id, true, false).unwrap();
+        table.retain(id, true, false).unwrap();
+        table.write(id, b"held key").unwrap();
+        assert!(table.discard_foreground_input(id));
+        let status = table.release(id, false, true).unwrap().unwrap();
+        assert_eq!(
+            (status.available, status.readers, status.writers),
+            (0, 2, 0)
+        );
+        assert_eq!(table.read(id, &mut [0; 16]), Ok(0));
+    }
+
+    #[test]
+    fn foreground_revocation_refuses_other_classes_and_shared_writers() {
+        let mut table = PipeTable::boxed_for_test();
+        let ordinary = table
+            .create_charged(
+                HANDLE_READ | HANDLE_WRITE,
+                PipeCharge {
+                    class: PipeClass::Baseline,
+                    account: None,
+                    reservation: None,
+                },
+            )
+            .unwrap();
+        let shared = table.create(HANDLE_READ | HANDLE_WRITE).unwrap();
+        table.retain(shared, false, true).unwrap();
+        for id in [ordinary, shared] {
+            table.write(id, b"queued").unwrap();
+            assert!(!table.discard_foreground_input(id));
+            assert_eq!(table.status(id).unwrap().available, 6);
+        }
     }
 
     #[test]

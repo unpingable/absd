@@ -70,7 +70,7 @@ fn ioapic(handle: u8, source: u16) -> Vec<u8> {
     vec![0x48, 0, 0, 0, handle, s[0], s[1], 1]
 }
 
-/// QEMU 10.2.1's own table for q35 + amd-iommu, observed on bobcephala
+/// QEMU 10.2.1's own table for q35 + amd-iommu, observed on guest-host
 /// (corrective evidence `inc3/qemu-10.2.1-ivrs/`), with an `edu` function
 /// at 00:05.0 added to the device list as QEMU lists every present
 /// function: IVinfo EFRSup | PAsize 40; 10h flags d1h, feature 44h; 11h
@@ -561,6 +561,18 @@ fn the_alias_closure_rule() {
         admit_device(&unit, 0x0100),
         Err(DeviceRefusal::Aliased(EDU))
     );
+    assert_eq!(keyboard_requester(&unit, EDU), Ok(EDU));
+    for (keyboard, peer) in [(EDU, 0x0100), (0x0100, EDU)] {
+        let live = |master| keyboard_peers_quiet(&unit, keyboard, EDU, |id| id == master);
+        assert!(live(keyboard));
+        assert!(!live(peer));
+        assert!(live(0x0200));
+    }
+    assert_eq!(keyboard_requester(&unit, 0x0100), Ok(EDU));
+    assert_eq!(
+        keyboard_requester(&unit, QEMU_IOMMU),
+        Err(DeviceRefusal::Iommu)
+    );
     // The tolerated tail alias: its bus and its target are excluded, the
     // rest of the range is not.
     let range = |first: u16, last: u16| {
@@ -574,6 +586,66 @@ fn the_alias_closure_rule() {
         let t = target.to_le_bytes();
         vec![0x43, f[0], f[1], 0, 0, t[0], t[1], 0, 4, l[0], l[1], 0]
     };
+    assert_eq!(bridge_storage_requester(&unit, 0x0100, false), None);
+    let shared = table(
+        1,
+        0x2801,
+        &[ivhd(
+            0x10,
+            0xd1,
+            QEMU_IOMMU,
+            0xfed8_0000,
+            0x8000_0044,
+            0,
+            &alias_range(0x0900, 0x0bff, 0x0900),
+        )],
+    );
+    let (_, bridge) = parse(&shared);
+    let peers = StoragePeers::default();
+    let check = |active, mut reads: usize| {
+        let quiet = peers.quiet(&bridge, 0x0921, 0x0900, |id| {
+            reads += 1;
+            (id == 0x0901 || id == active).then_some(id == active)
+        });
+        (quiet, reads)
+    };
+    assert!(check(0, 0).0);
+    assert_eq!(check(0, 0), (true, 1));
+    assert!(!check(0x0901, 0).0);
+    peers.refresh();
+    assert!(!check(0x0bff, 0).0);
+    assert!(check(0, 0).0);
+    assert!((0..128).any(|_| !check(0x0bff, 0).0));
+    // More than sixteen populated functions, including two at the
+    // far end of the group. Every observed peer remains live-checked.
+    let dense = StoragePeers::default();
+    let sample = |active, gone| {
+        let mut reads = 0;
+        let quiet = dense.quiet(&bridge, 0x0921, 0x0900, |id| {
+            reads += 1;
+            (matches!(id, 0x0901..=0x0918 | 0x0bfe..=0x0bff) && id != gone).then_some(id == active)
+        });
+        (quiet, reads)
+    };
+    assert!(sample(0, 0).1 > 700);
+    assert_eq!(sample(0, 0), (true, 26));
+    assert!(!sample(0x0bff, 0).0);
+    assert!(!sample(0, 0x0bfe).0);
+    dense.refresh();
+    assert!(!sample(0, 0x0bff).0);
+    assert!(sample(0, 0).0);
+    assert!((0..128).any(|_| sample(0, 0).1 > 700));
+    dense.reset();
+    assert!(dense.quiet(&bridge, 0x0921, 0x0900, |_| None));
+    assert!(peers.quiet(&bridge, 0x0921, 0x0900, |_| Some(false)));
+    assert!(!check(0x0bff, 0).0);
+    for endpoint in [0x0900, 0x0921, 0x0bff] {
+        assert_eq!(bridge_storage_requester(&bridge, endpoint, true), None);
+        assert_eq!(
+            bridge_storage_requester(&bridge, endpoint, false),
+            Some(0x0900)
+        );
+    }
     let bytes = table(
         1,
         0x2801,
@@ -762,10 +834,47 @@ fn two_targets_are_each_granted_in_their_own_domain_after_the_sweep() {
         ]
     );
     assert_eq!(second, first + 4);
-    // A fourth target is never granted.
-    let three = [(EDU, 1), (NVME, 2), (0x0040, 3), (0x0048, 4)];
-    let plan: Vec<Step> = enforcement_plan(false, &three, &[]).collect();
-    assert!(!plan.contains(&Step::GrantTarget(3)));
+    // Every operator slot fits, including the last storage bank.
+    let targets: Vec<_> = (0..=OPERATOR_TARGETS)
+        .map(|i| ((8 * i) as u16, (i + 1) as u16))
+        .collect();
+    let plan: Vec<_> = enforcement_plan(false, &targets, &[]).collect();
+    for i in 0..OPERATOR_TARGETS {
+        assert!(plan.contains(&Step::GrantTarget(i)));
+    }
+    assert!(!plan.contains(&Step::GrantTarget(OPERATOR_TARGETS)));
+}
+
+#[test]
+fn only_a_registered_function_can_select_bank_zero() {
+    use crate::pci_selection::Function;
+    let first = Function {
+        bus: 17,
+        device: 6,
+        function: 1,
+    };
+    let other = Function {
+        function: 2,
+        ..first
+    };
+    let mut banks = [None; FAMILY_BANKS];
+    assert_eq!(controller_bank(&banks, first), None);
+    banks[0] = Some(first);
+    assert_eq!(controller_bank(&banks, first), Some(0));
+    assert_eq!(controller_bank(&banks, other), None);
+    banks[1] = Some(other);
+    assert_eq!(controller_bank(&banks, other), Some(1));
+    assert_eq!(controller_bank(&banks, Function { bus: 18, ..first }), None);
+    assert_eq!(
+        controller_bank(&banks, Function { device: 7, ..first }),
+        None
+    );
+}
+
+#[test]
+fn operator_frame_budget_includes_every_bank() {
+    // 512 DTE + 3 unit + 14 * 3 fixed + (4 * 32 + 4 * 102 + 4 * 6 + 31 + 32) leaves.
+    assert_eq!(OPERATOR_FRAME_BOUND, 1_180);
 }
 
 #[test]
@@ -1617,6 +1726,51 @@ mod operator_policy {
         );
     }
 
+    /// Codex review r2 (a): an overflow loses records, not the unit, so
+    /// the terminal transition still writes and invalidates (R3 can be
+    /// confirmed); only a unit failure takes the lost-unit path. Fails at
+    /// 88062b62, where `note_loss` marked the unit lost on overflow.
+    #[test]
+    fn an_overflow_loses_records_and_the_unit_still_takes_commands() {
+        use crate::stop_authority::{R3Attempt, r3_attempt};
+        assert_eq!(log_loss(true, false), LogLoss::Records);
+        assert_eq!(log_loss(true, true), LogLoss::Unit);
+        assert_eq!(log_loss(false, true), LogLoss::Unit);
+        assert_eq!(log_loss(false, false), LogLoss::Nothing);
+        let unit_lost = |loss| loss == LogLoss::Unit;
+        assert_eq!(
+            r3_attempt(true, unit_lost(log_loss(true, false)), false),
+            R3Attempt::WriteAndInvalidate
+        );
+        assert_eq!(
+            r3_attempt(true, unit_lost(log_loss(false, true)), false),
+            R3Attempt::WriteOnly
+        );
+    }
+
+    /// Steward ruling 2026-12-05 on outcome (iii), condition 4: once the
+    /// unit is lost, a record lost or the terminal transition run, no new
+    /// grant is made behind it.
+    #[test]
+    fn a_lost_unit_takes_no_new_grant() {
+        assert!(grant_admitted(false, LogLoss::Nothing));
+        assert!(!grant_admitted(true, LogLoss::Nothing));
+        assert!(!grant_admitted(false, LogLoss::Unit));
+        assert!(!grant_admitted(false, LogLoss::Records));
+    }
+
+    /// Codex review r3 #1: the check's follow-up read is never made once
+    /// the drain after the forbidden command found the unit unusable; a
+    /// completed command alone no longer decides it. Does not compile at
+    /// 3a7a253c (no `check_reads_again`).
+    #[test]
+    fn the_check_reads_nothing_more_once_the_unit_is_unusable() {
+        assert!(check_reads_again(true, true));
+        assert!(!check_reads_again(true, false));
+        assert!(!check_reads_again(false, true));
+        assert!(!check_reads_again(false, false));
+    }
+
     #[test]
     fn overflow_and_unit_failure_are_terminal() {
         assert!(operator_log_terminal(true, false));
@@ -1793,5 +1947,53 @@ mod operator_policy {
             0x5000,
             Attribution::DevidOnly
         ));
+    }
+}
+
+/// Codex bind-migrate r4 blocking 2: the command engine completing is not
+/// the unit translating. A control read-back without IommuEn (or all ones)
+/// refuses the unit; only a read-back with every written bit is enabled.
+#[test]
+fn a_unit_is_enabled_only_when_its_control_reads_back_enabled() {
+    let written = 1 | (1 << 2) | (1 << 12);
+    assert!(enable_latched(written, written));
+    assert!(enable_latched(written, written | (1 << 40)));
+    assert!(!enable_latched(written, written & !1));
+    assert!(!enable_latched(written, 0));
+    assert!(!enable_latched(written, u64::MAX));
+}
+
+/// Codex review r3, quarantine audit note C: a grant is admitted only when
+/// every page lies whole inside the kernel image. Does not compile at
+/// 3a7a253c (no `pages_in_image`).
+#[test]
+fn a_grant_page_outside_the_kernel_image_is_refused() {
+    let image = (0x0010_0000, 0x0040_0000);
+    assert!(pages_in_image([0x0010_0000, 0x003f_f000], image));
+    assert!(pages_in_image([0u64; 0], image));
+    assert!(!pages_in_image([0x000f_f000], image));
+    assert!(!pages_in_image([0x0040_0000], image));
+    assert!(!pages_in_image([0x003f_f800], image));
+    assert!(!pages_in_image([0x0020_0000, 0x8000_0000], image));
+    assert!(!pages_in_image([!0xfff], (0, u64::MAX)));
+}
+
+#[test]
+fn bridge_forwarding_is_not_an_endpoint_grant() {
+    for primary in [2u16, 43, 172] {
+        let peer = (primary << 8) + 19;
+        let endpoint = peer + 512;
+        let window = u32::from(primary) * 0x10101 + 0x20100;
+        assert!(forwarding_bridge(peer, endpoint, 0x060400, 0x81, window));
+        assert!(!forwarding_bridge(peer, endpoint, 0x010601, 1, window));
+        assert!(!forwarding_bridge(peer, endpoint, 0x060400, 0, window));
+        assert!(!forwarding_bridge(
+            peer,
+            endpoint,
+            0x060400,
+            1,
+            window - 65536
+        ));
+        assert!(!forwarding_bridge(peer, endpoint, 0x060400, 1, window + 1));
     }
 }

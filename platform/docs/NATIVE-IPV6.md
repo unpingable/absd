@@ -1,11 +1,11 @@
 # Native static IPv6 datagrams
 
 The NIC holder can configure one static on-link IPv6 address and issue a
-dedicated pipe session for one exact peer and local port. smoltcp 0.14 remains
-the IPv6, UDP, checksum and Neighbor Discovery implementation. The kernel
+dedicated pipe session for one exact peer and local port. The on-link DNS probe uses
+ABSD NativeStack for IPv6, UDP, checksums and Neighbor Discovery. The kernel
 continues to move Ethernet frames. No syscall or startup role is added.
 
-`Stack::configure_ipv6` takes a 128-bit address, prefix and nonzero owner-issued
+`NativeStack::configure_ipv6` takes a 128-bit address, prefix and nonzero owner-issued
 link scope. `ipv6_bind` creates an endpoint for a nonprivileged local port,
 unicast on-link peer address/port, and exactly that scope. Unspecified,
 loopback, mapped, multicast, self and off-link destinations are refused.
@@ -13,17 +13,16 @@ Global unicast, unique-local and link-local addresses are supported by the
 bounded address policy. A second configuration is refused; changing addresses
 requires a fresh stack. There is no route learned from received packets.
 
-Each of eight IPv6 endpoint slots has four transmit and four receive packet
-slots, with at most 1232 data bytes per datagram. This enforces a 1280-byte IP
-ceiling without extension headers; it is not routed PMTU support. Successful
-SEND means queued locally. Neither NIC submission nor UDP implies receipt.
-Small RECEIVE leaves the packet available. Exact peer filtering happens before
-delivery; wrong peer/scope bytes cannot select another session's grant.
-The ingress wrapper admits UDP from any on-link source to the configured local
-address before the endpoint applies its exact peer check. Such traffic can fill
-the four-entry receive queue until the owner reads and discards it, delaying
-the granted peer within that bounded queue. Exact peer delivery is an authority
-boundary, not protection against on-link receive-queue pressure.
+The standard configuration admits eight endpoints with four receive
+slots each. Exact source address and port are checked before enqueueing.
+A short receive buffer leaves the datagram available. The payload ceiling
+is 1232 bytes for the 1280-byte IP profile without extension headers.
+
+A successful SEND indicates local acceptance only. A resolved peer can
+receive traffic immediately. An unresolved neighbor holds up to two
+datagrams across endpoints. Further submissions return Again. Closing
+the endpoint retires its held datagrams. It cannot recall a frame already
+submitted to the driver.
 
 ## Version 2 messages
 
@@ -58,20 +57,19 @@ whose channel ends; the diagnostic allows a bounded terminal-exit wait.
 
 ## Direct Neighbor Discovery policy
 
-The initial ingress policy accepts UDP to the configured local address and
-direct NS/NA only. It validates header size, hop limit, ICMP checksum, target,
-solicited-node destination and bounded nonzero options. Ethernet address
-options must have the Ethernet length and agree with the source MAC. An NA
-must concern a currently granted peer, have source equal to target, and carry
-no Router flag. These are intentionally stricter direct-neighbor rules, not
-general proxy or router Neighbor Discovery conformance.
+The probe waits for duplicate address detection to finish before granting
+the child access. A duplicate or an address still tentative after the
+deadline prevents delegation. The fixture uses one static link and no
+router. Route, TCP and feedback probes have separate scopes.
 
-Router advertisements, automatic address/route installation, DAD, IPv6 TCP,
-other ICMPv6, extension headers and fragments are explicitly refused in this
-first tranche. Configured addresses must already be assigned uniquely by the
-owner. The kernel companion change admits all-nodes and solicited-node MACs;
-hardware hash reception can be broader than software delivery, as documented
-in the kernel's NETWORK.md. Driver receive-pressure limits remain material.
+The diagnostic fills the unresolved neighbor queue without polling between
+submissions. It expects one neighbor solicitation, a retry response on the
+third send and no endpoints left after cleanup. The external capture must
+also show bidirectional discovery and only the granted DNS datagrams.
+The strict Linux fixture suppresses its own MLDv2 reports to ff02::16 on
+the isolated TAP. The separate accounting cases retain their traffic.
+The disposable VM uses dev-vm to admit emulated storage and Ethernet.
+The previous write option alone left both devices unbound.
 
 ## Consumer and qualification
 
@@ -79,7 +77,7 @@ in the kernel's NETWORK.md. Driver receive-pressure limits remain material.
 parent. The child has no NIC or spawn grant, first checks peer/scope refusals,
 then asks for A and AAAA answers over the same IPv6 UDP capability. Answer
 family and transport family are independent. The DNS adapter has no implicit
-TCP grant; truncation remains explicit until IPv6 stream fallback is provided.
+TCP grant. The separate IPv6 TCP diagnostic tests fallback.
 The fixture addresses are fd00:ab5d::15/64 and fd00:ab5d::2, link scope 1.
 
 Engine-pair tests cover bounds, framing, malformed ND, peer/scope refusal,

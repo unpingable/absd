@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd November 5, 2026
+.Dd December 22, 2026
 .Dt SHUTDOWN 8
 .Os ABSD
 .Sh NAME
@@ -68,9 +68,10 @@ reaps the commands it is running before it exits.
 The server kills a shell itself only if it has not exited within a second
 of reading that, or has not read it within 10 seconds (a shell waiting on
 the file server reads it late).
-Commands cannot start programs
-.Pq Xr absd-sh 1 ,
-so a shell that ends its commands leaves nothing behind.
+Commands with a spawn right can start their own children.
+See
+.Xr process 7
+for session accounting and retirement.
 A shell the server had to kill
 .Pq Ql SSH SESSION END ... forced=true
 may leave the commands it was running; see
@@ -114,7 +115,7 @@ Qualified in a served boot
 .Pq Ql net fsd served
 under QEMU, where a halt ends QEMU with status 3.
 The operator image
-.Pq Ql net fsd served acpi-poweroff ,
+.Pq Ql net fsd served acpi-poweroff usb-keyboard ,
 .Xr afterboot 8
 instead powers off through ACPI S5 and QEMU exits 0 with
 .Ql ACPI S5 POWEROFF

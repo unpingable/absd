@@ -54,7 +54,7 @@ class GoldenContract(unittest.TestCase):
     def test_shared_v1_vector(self):
         root = ROOT / 'tests/boot-artifacts-v1'
         self.assertEqual(hashlib.sha256((root / 'kernel.json').read_bytes()).hexdigest(),
-                         '725f05c72b14421a61f6a49880b13dc1312799e9e016c937dae8e096a1d162d0')
+                         '884a47a069eca4a0556e767137564cd3a5db0ad9877f3250ce828454c4f4fb61')
         result = subprocess.run([sys.executable, '-I', '-B', str(TOOL), 'verify',
                                  '--boot', str(root / 'kernel.boot'), '--debug', str(root / 'kernel.debug'),
                                  '--manifest', str(root / 'kernel.json')], capture_output=True, text=True)

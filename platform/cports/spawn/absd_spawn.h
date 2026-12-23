@@ -56,10 +56,12 @@ struct absd_spawn_request {
     int null_stdin;
 };
 /* output is caller-owned. Only EXITED is an ordinary status. A nonzero
-   error_number, cleanup_error or cleanup_pending, or RUNTIME_ERROR, means the
-   caller spawns nothing more and exits nonzero through the accounted teardown
-   path: once a construction scope has opened, any failure leaves every later
-   call EBUSY.
+   error_number, cleanup_error or cleanup_pending, or RUNTIME_ERROR, reports a
+   failure. On a supervision failure (cleanup_error, cleanup_pending or
+   RUNTIME_ERROR), the caller stops spawning and exits nonzero through the
+   accounted teardown path. An interactive caller may finish unrelated work,
+   such as saving an editor buffer. Clean preflight refusals leave the unit
+   usable. Once the unit is poisoned, every later call returns EBUSY.
 
    error_number and cleanup_error are always this libc's errno values. Where
    one comes from a runtime hook, native_error or cleanup_native holds the
@@ -179,4 +181,21 @@ const char *absd_spawn_reason(const struct absd_spawn_result *result);
    spawn instead. Returns 0, ENOENT (an empty name, or no match), or
    ENAMETOOLONG (no match, and some candidate did not fit out_size). */
 int absd_spawn_search(const char *name, char *out, size_t out_size);
+
+/* Resolve argv commands before opening a construction scope. A supported
+   shebang uses /bin/sh with the script path as a separate first operand.
+   Only a regular file is probed. Other files and unreadable paths still
+   receive the runtime's native start disposition. */
+struct absd_spawn_program {
+    char path[4096];
+    int script;
+};
+int absd_spawn_resolve(const char *name, struct absd_spawn_program *program);
+const char *absd_spawn_resolve_reason(int error);
+/* Use the original path and vector in q. Both functions count the script
+   operand against the same bounds that absd_spawn_run enforces. */
+int absd_spawn_program_check(const struct absd_spawn_program *program,
+                            const char *const *argv, size_t argc);
+struct absd_spawn_result absd_spawn_program_run(const struct absd_spawn_program *program,
+                                                struct absd_spawn_request q);
 #endif

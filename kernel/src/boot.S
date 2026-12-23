@@ -645,6 +645,45 @@ serial_stub:
     popq %rax
     split_iretq
 
+/* i8042 port 1 (IRQ1, vector 33): queue what the controller holds and
+   acknowledge. Masked at the PIC unless `ps2-keyboard` brought it up.
+   Decoding happens later in the BSP scheduler pump. */
+.global ps2_keyboard_stub
+.type ps2_keyboard_stub, @function
+ps2_keyboard_stub:
+    clear_ac
+    nway_epoch 8
+    pushq %rax
+    pushq %rcx
+    pushq %rdx
+    pushq %rsi
+    pushq %rdi
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    pushq %r12
+    cld
+    fxsave BSP_CPU_LOCAL+{cpu_serial_fpu}(%rip)
+    movq %rsp, %r12
+    andq $-16, %rsp
+    call ps2_keyboard_interrupt
+    movq %r12, %rsp
+    fxrstor BSP_CPU_LOCAL+{cpu_serial_fpu}(%rip)
+    movb $0x20, %al
+    outb %al, $0x20
+    popq %r12
+    popq %r11
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %rcx
+    popq %rax
+    iretq
+
 /* IRQ14: the primary IDE channel finished a command. The block driver
    polls the status register after waking, so the stub only acknowledges
    both PICs and lets `hlt` in the driver return. */

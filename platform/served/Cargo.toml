@@ -1,0 +1,52 @@
+[package]
+name = "absd-served"
+version = "0.1.0"
+edition = "2024"
+autobins = false
+
+[features]
+default = ["ssh", "native-netstack", "dhcpv4"]
+ssh = ["dep:absd-sshd", "absd-served-core/ssh", "absd-fsd/ssh", "absd-runtime/ssh"]
+no-ssh = ["absd-served-core/no-ssh", "absd-fsd/no-ssh", "absd-runtime/no-ssh"]
+dhcpv4 = ["absd-net/dhcpv4", "absd-served-core/dhcpv4"]
+native-netstack = ["absd-served-core/native-netstack", "absd-sshd?/native-netstack", "dep:absd-netstack"]
+fault-qualification = ["absd-runtime/fault-qualification", "absd-sshd?/fault-qualification"]
+
+[[bin]]
+name = "absd-served"
+path = "src/main.rs"
+
+[dependencies]
+absd-served-core = { path = "../served-core", default-features = false }
+absd-sshd = { path = "../ssh", optional = true, default-features = false, features = ["ssh"] }
+absd-fsd = { path = "../tree/fsd", default-features = false }
+absd-terminal = { path = "../tree/terminal" }
+getrandom = "0.4"
+sha2 = "0.11"
+
+[target.'cfg(target_os = "absd")'.dependencies]
+absd-runtime = { path = "../tree/runtime" }
+absd-net = { path = "../tree/net", default-features = false }
+absd-netstack = { path = "../tree/netstack", optional = true }
+absd-fs = { path = "../tree/fs" }
+absd-release = { path = "../tree/release" }
+
+[dev-dependencies]
+absd-net = { path = "../tree/net", default-features = false }
+base64 = "0.22"
+absd-netstack = { path = "../tree/netstack" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("absd"))'] }
+
+[workspace]
+
+[patch.crates-io]
+sunset = { path = "../tree/sunset" }
+
+# The worker is a separate workspace. Keep the same target link profile
+# as the SSH and FSD executables, including a single LTO codegen unit.
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1

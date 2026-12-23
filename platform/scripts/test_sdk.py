@@ -212,8 +212,8 @@ class SDKTest(unittest.TestCase):
                          '90567e2718bf7fd65a71a3a43c5596488e80e5f51ed02bfea6fec54458b5f3d1')
         self.assertFalse((notices / 'notices/libcxx').exists(), 'C++ notices without --cxx')
 
-    def test_c_receipt_refuses_experimental_and_unknown_fields(self):
-        for marker in ('native-pcm-experiment 1', 'profile unsupported', 'future-runtime-mode 1'):
+    def test_c_receipt_refuses_unsupported_profiles_and_unknown_fields(self):
+        for marker in ('profile unsupported', 'future-runtime-mode 1'):
             with self.subTest(marker=marker):
                 (self.kit / 'BUILT-FROM').write_text(self.stamp + marker + '\n')
                 out = self.base / ('refused-' + marker.split()[0])

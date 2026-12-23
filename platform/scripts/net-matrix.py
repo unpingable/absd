@@ -30,7 +30,7 @@ QMP before `cont`, so the kernel grants a NIC with no carrier):
 
 deadnic (step 3, `-netdev user`, the kernel's `nic-ring-fault` injection):
   DEAD NIC OK    the stack opens, the first poll finds the device disabled
-                 (`NIC DISABLED reason=rx-head-outside-ring head=35`), and
+                 (head=35, software latch, stop requested, BME clear), and
                  two seconds of poll/wait make one pass per 5..=20 ms (the
                  idle cadence: neither a spin nor a stall), every pass
                  counted in link_errors with last_error -5 and the stack
@@ -89,7 +89,7 @@ def fail(message):
 def stdout_of(log_path):
     """The worker's stdout, decoded from init's hex frames so far."""
     try:
-        raw = open(log_path, "rb").read()
+        raw = pathlib.Path(log_path).read_bytes()
     except FileNotFoundError:
         return b""
     data = bytearray()
@@ -199,20 +199,78 @@ class Qmp:
         self.sock.close()
 
 
-def finish_boot(qemu, log_path, done_pattern, link_line=rb"\nNETWORK LINK OK ", disabled_line=None):
+# The kernel's e1000 exit stop (kernel src/e1000.rs `shutdown`, through the
+# one stop authority, kernel 4acc5d10): a NIC still enabled at exit_qemu is
+# stopped, and with no enforcement (dev-vm) the 82540's stop is never
+# confirmed. A live-NIC boot ends with exactly this pair, consecutive, after
+# ABSD BOOT OK; a dead-NIC boot, already disabled, prints neither.
+EXIT_BDF = rb"[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]"
+EXIT_PAIR = re.compile(
+    rb"(?m)^DMA STOP pci=(" + EXIT_BDF + rb") path=e1000-exit outcome=stop-unconfirmed "
+    rb"bme=clear r4=attempted-unconfirmed step=device-stop\n"
+    rb"NIC DISABLED reason=exit latch=software-disabled rx-tx-stop=requested bme-readback=clear\n")
+EXIT_CONTROLLER = re.compile(rb"(?m)^NIC CONTROLLER pci=(" + EXIT_BDF + rb") ")
+# Output that belongs to the case, never to teardown after the pair.
+EXIT_CASE = re.compile(rb"(?m)^(NIC |NET |NETWORK |DURABLE |ABSD BOOT |init: |EXTERNAL |.*WORKLOAD )")
+
+
+def exit_stop_body(raw, require_boot):
+    """`raw` without the one e1000 exit stop pair. The stop names the boot's
+    one NIC CONTROLLER function, follows the case outcome (ABSD BOOT OK, or
+    a failed workload when `require_boot` is false) and only non-case output,
+    such as a later device's own exit stop, follows it."""
+    found = list(EXIT_PAIR.finditer(raw))
+    if len(found) != 1 or raw.count(b"path=e1000-exit") != 1 or raw.count(b"NIC DISABLED reason=exit") != 1:
+        return None, "e1000 exit stop pair, once and consecutive"
+    pair = found[0]
+    if EXIT_CONTROLLER.findall(raw) != [pair.group(1)]:
+        return None, "exit stop names the boot's one NIC CONTROLLER function"
+    outcomes = [m.start() for m in re.finditer(rb"(?m)^ABSD BOOT OK$", raw)]
+    if not outcomes and not require_boot:
+        outcomes = [m.start() for m in re.finditer(rb"(?m)^\S+ WORKLOAD FAILED$", raw)]
+    if not outcomes or outcomes[-1] > pair.start():
+        return None, "exit stop after the case outcome"
+    if EXIT_CASE.search(raw, pair.end()):
+        return None, "no case output after the exit stop"
+    return raw[:pair.start()] + raw[pair.end():], None
+
+
+def without_exit_stop(log):
+    """`log` without the live-NIC exit stop pair (exit_stop_body). Every
+    other `NIC DISABLED` line is left for the caller to refuse."""
+    body, reason = exit_stop_body(log, True)
+    if body is None:
+        fail("serial log: " + reason)
+    return body
+
+
+def finish_boot(qemu, log_path, done_pattern, link_line=rb"\nNETWORK LINK OK ", disabled_line=None,
+                *, smp_pressure=False):
     """Waits for QEMU to end and checks the boot's accounting. `disabled_line`
-    is the one `NIC DISABLED` line a dead-NIC boot must print; otherwise any
-    such line fails the boot."""
+    is the one `NIC DISABLED` line a dead-NIC boot must print, and such a boot
+    has no exit stop; a live-NIC boot must end with the exit stop pair and
+    otherwise any `NIC DISABLED` line fails the boot."""
     try:
         status = qemu.wait(timeout=60)
     except subprocess.TimeoutExpired:
         fail("QEMU did not exit after the quit command")
-    log = open(log_path, "rb").read()
+    log = pathlib.Path(log_path).read_bytes()
+    if disabled_line is None:
+        log = without_exit_stop(log)
+    elif b"path=e1000-exit" in log or b"NIC DISABLED reason=exit" in log:
+        fail("dead-NIC serial log has an exit stop")
     output = stdout_of(log_path)
     done = re.search(done_pattern, output)
     if not done:
         fail(f"no {done_pattern!r} in the worker's output")
-    for line in (rb"DURABLE status=0 frames=0 processes=0 cells=0 pipes=0 ", rb"\nDURABLE WORKLOAD OK\n",
+    # smp_user::allocate_shared reserves one fixture page before sched::init
+    # takes the reclamation baseline. Only the pressure runner requests it.
+    expected = b"1" if smp_pressure else b"0"
+    census = re.findall(rb"(?m)^DURABLE status=.*$", log)
+    prefix = b"DURABLE status=0 frames=" + expected + b" processes=0 cells=0 pipes=0 "
+    if len(census) != 1 or not census[0].startswith(prefix):
+        fail(f"expected one {prefix!r}, saw {census!r}")
+    for line in (rb"\nDURABLE WORKLOAD OK\n",
                  rb"\nABSD BOOT OK\n", link_line):
         if not re.search(line, log):
             fail(f"serial log lacks {line!r}")
@@ -297,6 +355,33 @@ class Wire:
         return None
 
 
+def verify_udp_reuse(wire, guest_mac, qemu):
+    # Wire.receive answers the first ARP request. The second round exercises
+    # the resolved transmit queue. Accept no retired or duplicate payloads.
+    for phase in ("unresolved", "resolved"):
+        before = stats_query(wire, guest_mac, qemu)
+        wire.send(ethernet(guest_mac, b"U" + bytes(45), CONTROL))
+        for port, payload in ((7003, b"independent"), (7002, b"replacement")):
+            frame = wire.receive(5.0, qemu)
+            if not frame or len(frame) < 42 or frame[:14] != HOST_MAC + guest_mac + b"\x08\x00":
+                fail(f"{phase} UDP missing or misaddressed Ethernet frame")
+            header = frame[14:34]
+            length = 8 + len(payload)
+            if (header[0] != 0x45 or header[9] != 17 or header[12:] != GUEST_IP + HOST_IP
+                    or int.from_bytes(header[2:4], "big") != 20 + length or checksum(header)):
+                fail(f"{phase} UDP invalid IP header")
+            udp = frame[34:34 + length]
+            pseudo = GUEST_IP + HOST_IP + struct.pack("!HH", 17, length)
+            if (udp[:6] != struct.pack("!HHH", port, 7070, length) or udp[8:] != payload
+                    or checksum(pseudo + udp)):
+                fail(f"{phase} UDP wrong sender, payload or checksum: {udp!r}")
+        after = stats_query(wire, guest_mac, qemu)
+        # Two data frames, the previous counter reply and (only once) ARP.
+        if after[1] - before[1] != 3 + (phase == "unresolved"):
+            fail(f"{phase} UDP unexpected transmit count")
+    print("UDP REUSE OK queued=ARP,TX retired=0 independent=2 replacement=2", flush=True)
+
+
 def stats_query(wire, guest_mac, qemu):
     wire.send(ethernet(guest_mac, b"S" + b"\0" * 45, CONTROL))
     frame = wire.receive(5.0, qemu, lambda frame: frame[12:14] == b"\x88\xb5" and frame[14:15] == b"s")
@@ -357,6 +442,7 @@ def run_frames_with_sockets(kernel, elf, work, sockets, link_down=False):
             wait_output(log, rb"NETD LINK UP\n", qemu, timeout=30.0)
             print("LINK DOWN OK ready=link-down wire=silent then=link-up", flush=True)
 
+        verify_udp_reuse(wire, guest_mac, qemu)
         # ARP: an answer for our address, silence for another.
         wire.send(arp_request(GUEST_IP))
         reply = wire.receive(5.0, qemu, lambda frame: frame[12:14] == b"\x08\x06")
@@ -448,6 +534,15 @@ def run_frames_with_sockets(kernel, elf, work, sockets, link_down=False):
 
 # ---------------------------------------------------------------- dead NIC
 
+# Kernel 4acc5d10 reports the software latch and the actual stop evidence
+# on faults too. A clear BME readback does not confirm a drained 82540.
+DEAD_DISABLED = (rb"\nNIC DISABLED reason=rx-head-outside-ring head=35 "
+                 rb"latch=software-disabled rx-tx-stop=requested bme-readback=clear\n")
+DEAD_PAIR = re.compile(
+    rb"(?m)^DMA STOP pci=(" + EXIT_BDF + rb") path=e1000-disable outcome=stop-unconfirmed "
+    rb"bme=clear r4=attempted-unconfirmed step=device-stop" + DEAD_DISABLED)
+
+
 def run_dead_nic(kernel, elf, work):
     """A `net` boot with the kernel's `nic-ring-fault` injection: the device
     disables itself at the stack's first ring access and the worker's
@@ -463,7 +558,7 @@ def run_dead_nic(kernel, elf, work):
         done, nic = finish_boot(
             qemu, log,
             rb"NETD DEAD NIC DONE passes=(\d+) ms=(\d+) link_errors=(\d+) last_error=(-?\d+) disabled=yes\n",
-            disabled_line=rb"\nNIC DISABLED reason=rx-head-outside-ring head=35\n")
+            disabled_line=DEAD_DISABLED)
         passes, ms, errors, last = (int(group) for group in done.groups())
         # Pacing: with no sockets every wait pauses its 10 ms bound, so a
         # pass takes 5..=20 ms. A spin makes tens of thousands of passes in
@@ -471,8 +566,15 @@ def run_dead_nic(kernel, elf, work):
         # makes almost none.
         if not ms // 20 <= passes <= ms // 5 or errors < passes or last != -5:
             fail(f"dead-NIC loop passes={passes} ms={ms} link_errors={errors} last_error={last}")
-        if not re.search(rb"\nNIC RING FAULT INJECTED rdh=35\n", open(log, "rb").read()):
+        serial = pathlib.Path(log).read_bytes()
+        injection = re.search(rb"\nNIC RING FAULT INJECTED rdh=35\n", serial)
+        if not injection:
             fail("serial log lacks the ring fault injection line")
+        pair = DEAD_PAIR.search(serial, injection.end())
+        if (not pair or serial.count(b"path=e1000-disable") != 1
+                or EXIT_CONTROLLER.findall(serial) != [pair.group(1)]
+                or pair.end() > serial.rfind(b"ABSD BOOT OK\n")):
+            fail("expected the injected NIC's single disable stop pair before boot completion")
         if not re.search(rb" flags=2$", nic.encode(), re.M):
             fail(f"NIC STATS without the disabled flag: {nic}")
         print(f"DEAD NIC OK passes={passes} ms={ms} link_errors={errors} last_error={last} "

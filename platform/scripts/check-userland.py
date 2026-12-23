@@ -65,11 +65,13 @@ FIXTURES = {
     "tree/sub/leaf.txt": b"leaf\n",
     # ed command scripts (fed as stdin)
     "ed-new.ed": b"a\n#include <stdio.h>\nint main(void) { puts(\"hi\"); return 0; }\n.\nw hello.c\nq\n",
+    "ed-new-file.ed": b"a\n#include <stdio.h>\nint main(void) { puts(\"preview4-native-c-ok\"); return 0; }\n.\nw\nq\n",
     "ed-edit.ed": b"2,3d\n1s/line/LINE/\n$a\nadded\n.\n,n\nw\nq\n",
     "ed-global.ed": b"g/c/s//C/\n,p\nQ\n",
     "ed-undo.ed": b"1d\nu\n1p\nQ\n",
     "ed-read.ed": b"r words-short.txt\n,p\nQ\n",
     "ed-shell.ed": b"!echo hi\nh\nQ\n",
+    "find-ok.y": b"y\n",
     "ed-wshell.ed": b"a\nx\n.\nw !cat\nh\nQ\n",
     "ed-modified.ed": b"a\nx\n.\nq\nh\nQ\n",
     "ed-eof.ed": b"a\nunsaved\n.\n",
@@ -160,7 +162,7 @@ def lib_table(side):
 
 # Ports that link the shared spawn unit (userland/Makefile SPAWN_UTILS), and
 # its objects there (SPAWN_OBJS).
-SPAWN_PORTS = ("xargs", "env")
+SPAWN_PORTS = ("xargs", "env", "find", "ed")
 SPAWN_OBJECTS = ("absd_spawn.o", "absd_spawn_path.o")
 
 

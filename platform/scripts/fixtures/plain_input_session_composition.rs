@@ -1,19 +1,30 @@
 #![allow(dead_code,unused_imports)]
 use std::{cell::RefCell,collections::VecDeque,fs::{File,OpenOptions},io::{self,Read,Write},path::PathBuf,rc::Rc,sync::{Arc,Mutex,OnceLock,atomic::{AtomicBool,AtomicU8,AtomicUsize,Ordering}},time::{Duration,Instant}};
 #[path="@SOURCE@/sh/src/lib.rs"]mod shell;
+use shell::{completion, path_completion};
 #[path="@SOURCE@/src/sh_input.rs"]mod sh_input;
+#[path="@SOURCE@/src/sh_prompt.rs"]mod sh_prompt;
 #[path="@SOURCE@/ssh/terminal/src/tty.rs"]mod tty;
 #[path="@SOURCE@/ssh/terminal/src/plain_input.rs"]mod plain_input;
-#[path="@SOURCE@/ssh/src/control.rs"]mod control;
-#[path="@SOURCE@/ssh/src/config_request.rs"]mod config_request;
+#[path="@SOURCE@/served-core/src/control.rs"]mod control;
+#[path="@SOURCE@/served-core/src/config_request.rs"]mod config_request;
 mod config_owner{@CONFIG_ORIGIN@}
-#[path="@SOURCE@/ssh/src/local_console.rs"]mod local_console;
+#[path="@SOURCE@/served-core/src/local_console.rs"]mod local_console;
 mod oplog{pub fn line(_:String){}}
-#[path="@SOURCE@/ssh/src/capacity.rs"]mod capacity;
+#[path="@SOURCE@/ssh/src/frontend/capacity.rs"]mod capacity;
+// The worker's core is a crate of its own now; here its modules are this
+// crate's, under the names its sources use for each other.
+extern crate self as absd_served_core;
+#[path="@SOURCE@/served-core/src/identity.rs"]pub mod identity;
+// The selected names only (presentation.rs also formats network lines,
+// which this composition does not link): the stock image's.
+mod presentation{pub const NOUN:&str="sshd";pub const TAG:&str="SSH";pub const COMPONENT:&str="sshd";pub const LEGACY:bool=true;}
+mod session{pub use crate::conn::*;}
+mod session_context{pub use crate::conn::session_context::*;}
 mod conn{
  use std::{io,time::Instant};
- use crate::tty::Terminal;
- #[path="@SOURCE@/ssh/src/conn/session_context.rs"]pub(crate) mod session_context;
+ use crate::tty::{self, Terminal};
+ #[path="@SOURCE@/served-core/src/session_context.rs"]pub(crate) mod session_context;
  pub use session_context::RemoteSession;
  @CONN_TRAITS@
 }
@@ -31,6 +42,15 @@ mod posix{
  pub fn pipe()->(u64,u64){let mut f=[0;2];assert_eq!(unsafe{pipe2(f.as_mut_ptr(),0x80000|0x800)},0);(f[0]as u64,f[1]as u64)}
  pub fn capacity(fd:u64,n:i32)->i32{unsafe{fcntl(fd as i32,1031,n)}}
  pub fn ready(fd:u64,writing:bool,ms:u64)->bool{let mut p=Poll{fd:fd as i32,events:if writing{4}else{1},revents:0};(unsafe{poll(&mut p,1,ms.min(1000)as i32)})>0}
+ pub fn wait_many(fds:&[u64],ticks:u64)->Result<u64,i64>{
+  let mut entries:Vec<_>=fds.iter().map(|&fd|Poll{fd:fd as i32,events:1,revents:0}).collect();
+  let timeout=if ticks==0{-1}else{ticks.min(i32::MAX as u64) as i32};
+  match unsafe{poll(entries.as_mut_ptr(),entries.len(),timeout)} {
+   n if n>0=>Ok(entries.iter().enumerate().fold(0,|mask,(i,p)|mask|((p.revents!=0)as u64)<<i)),
+   0=>Err(-110),
+   _=>Err(-1),
+  }
+ }
  pub fn read_fd(fd:u64,b:&mut[u8],ms:u64)->Result<usize,i64>{if !ready(fd,false,ms){return Err(-110)}let n=unsafe{read(fd as i32,b.as_mut_ptr(),b.len())};if n<0{Err(-110)}else{Ok(n as usize)}}
  pub fn write_fd(fd:u64,b:&[u8],ms:u64)->Result<usize,i64>{if !ready(fd,true,ms){return Err(-110)}let n=unsafe{write(fd as i32,b.as_ptr(),b.len().min(256))};if n<0{Err(-32)}else{Ok(n as usize)}}
  pub fn all(fd:u64,mut b:&[u8]){while !b.is_empty(){match write_fd(fd,b,10){Ok(n)if n>0=>b=&b[n..],Err(-110)=>{},other=>panic!("IPC write {other:?}")}}}
@@ -60,9 +80,20 @@ mod absd_runtime{
   n
  }
  pub fn write_within(fd:u64,b:&[u8],ticks:u64)->Result<usize,i64>{posix::write_fd(fd,b,ticks)}
+ pub fn wait_readable(fds:&[u64],ticks:u64)->Result<u64,i64>{posix::wait_many(fds,ticks)}
  pub mod session{pub fn channel()->Option<(u64,u64)>{super::CONFIG.with(|c|{let c=c.borrow();Some((c.1,c.2))})}}
  pub mod fsd{pub fn pipe_info(fd:u64)->Result<[u64;4],i64>{super::posix::available(fd)}}
  pub mod terminal{pub struct Size{pub columns:u32,pub rows:u32}pub fn size()->Option<Size>{None}}
+ // The composition copies the real Host overrides. These boundaries are
+ // unreachable in the plain-input scenarios and refuse unexpected use.
+ pub mod audio {
+  pub fn supervisor_device() -> Result<(), i64> { panic!("plain input called the audio supervisor") }
+  pub fn supervisor_underruns() -> Result<u64, i64> { panic!("plain input read audio underruns") }
+ }
+ pub mod graphics {
+  pub fn pointer_source() -> Option<&'static str> { panic!("plain input queried the graphical pointer") }
+  pub fn ps2_resyncs() -> Option<u64> { panic!("plain input read PS/2 resynchronizations") }
+ }
 }
 #[unsafe(no_mangle)]unsafe extern "C" fn __absd_std_read(ptr:*mut u8,len:usize)->isize{
  assert!(!matches!(PHASE.load(Ordering::SeqCst),1|2),"shell attempted stdin read during control-only discard wait");
@@ -77,9 +108,20 @@ mod getrandom_0_2{pub fn getrandom(b:&mut[u8])->Result<(),std::io::Error>{use st
  super::audit("entropy-drawn");std::fs::File::open("/dev/urandom")?.read_exact(b)}}
 mod native{
  use super::{absd_runtime,root_path,getrandom_0_2};use std::{fs::{File,OpenOptions},io::{self,Read,Write}};
- use crate::control::{self,Decoder,Frame};use crate::shell::{Authority,Exit,Host,Input,Output,Ran,SessionRequest,Stage};
- const KERNEL_TIMEOUT:i64=-110;const ANSWER_TICKS:u64=60000;
+ use crate::control::{self,Decoder,Frame};use crate::shell::{Authority,Exit,Host,Input,InterruptDisposition,Output,Ran,SessionRequest,Stage};
+ use std::collections::BTreeMap;
+ const KERNEL_TIMEOUT:i64=-110;const KERNEL_BROKEN_PIPE:i64=-32;const ANSWER_TICKS:u64=60000;
+ const CONTROL_TICKS:u64=4;
+ // This slice has no process-launch adapter. Its job table is necessarily empty.
+ enum Background {}
+ fn advance_background(jobs:&mut BTreeMap<u32,Background>)->io::Result<bool>{
+  assert!(jobs.is_empty());Ok(false)
+ }
  @NATIVE_STRUCTS@
+ impl Absd{
+  fn refresh_jobs(&mut self)->io::Result<()>{advance_background(&mut self.background).map(|_|())}
+ }
+
  impl Host for Absd{
   @NATIVE_METHODS@
   type Source=File;type Sink=File;

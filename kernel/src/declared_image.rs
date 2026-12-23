@@ -50,6 +50,22 @@ impl Reservation {
 }
 
 impl Declaration {
+    /// Accounted low-base construction can hold only the backing committed
+    /// by its validated region plan. The wire budget cannot enlarge it.
+    #[cfg(all(feature = "low-region", feature = "frame-admission-v0"))]
+    pub fn accounted_reservation(&self) -> Result<Reservation, Error> {
+        if !self.plan.low() {
+            return Err(Error::Invalid);
+        }
+        let frames = self
+            .plan
+            .charge(regions::ChargeScope::Declared)
+            .ok()
+            .and_then(|frames| frames.total())
+            .ok_or(Error::NoMemory)?;
+        Ok(Reservation(Some(frames)))
+    }
+
     /// `frame_budget` is the caller's own number. Where the build reserves
     /// frames for children (`frame-admission-core`), a reservation withholds
     /// idle frames from every other owner, so only a caller holding the
@@ -329,6 +345,39 @@ mod tests {
             stack_pointer: 0x3002_0000 - 128,
             ..begin()
         }
+    }
+
+    #[cfg(all(feature = "low-region", feature = "frame-admission-v0"))]
+    #[test]
+    fn accounted_reservation_charges_shared_tables_and_unbacked_regions_exactly() {
+        let heap = wire::Region {
+            start: 0x20_1000,
+            end: 0x20_3000,
+            initial_start: 0x20_3000,
+            permissions: wire::Permissions::READ_WRITE,
+            kind: wire::Kind::Heap,
+            content_address: 0,
+            content_bytes: 0,
+        };
+        let begin = wire::Begin {
+            region_count: 3,
+            frame_budget: u64::MAX,
+            ..low_begin()
+        };
+        let image = Declaration::validate(begin, &[low_image(), heap, low_stack()]).unwrap();
+        let mut frames = crate::memory::FrameAllocator::new();
+        frames.add_usable(4096, 65 * 4096);
+        let expected = 35 + 2 + 3 + layout::KERNEL_STACK_PAGES;
+        image
+            .accounted_reservation()
+            .unwrap()
+            .admit(&mut frames, 9)
+            .unwrap();
+        assert_eq!(frames.reservation(9), Some((expected, 0)));
+        assert_eq!(frames.idle_reserved_frames(), expected);
+        frames.retire_reservation(9).unwrap();
+        assert_eq!(frames.idle_reserved_frames(), 0);
+        assert_eq!(declaration().accounted_reservation(), Err(Error::Invalid));
     }
 
     #[test]

@@ -24,9 +24,15 @@ class Observations(unittest.TestCase):
         release = cls.out / 'libabsd_release.rlib'
         subprocess.run(['rustc', '--edition=2024', '--crate-name', 'absd_release',
                         '--crate-type=rlib', str(release_source), '-o', str(release)], check=True)
+        monitor = cls.out / 'libabsd_monitor.rlib'
+        subprocess.run(['rustc', '--edition=2024', '--crate-name', 'absd_monitor',
+                        '--crate-type=rlib', str(ROOT / 'src/monitor/lib.rs'),
+                        '--extern', 'absd_runtime=' + str(library), '--extern', 'absd_fsd=' + str(library), '-o', str(monitor)],
+                       env=env, check=True)
         for name in ['ps', 'interfaces', 'sysinfo', 'top']:
             subprocess.run(['rustc', '--edition=2024', str(ROOT / 'src/bin' / (name + '.rs')),
-                            '--extern', 'absd_runtime=' + str(library), '--extern', 'absd_release=' + str(release), '-o', str(cls.out / name)],
+                            '--extern', 'absd_runtime=' + str(library), '--extern', 'absd_release=' + str(release),
+                            '--extern', 'absd_monitor=' + str(monitor), '-o', str(cls.out / name)],
                            env=env, check=True)
 
     def test_top_repeats_and_limits_output(self):
@@ -45,6 +51,79 @@ class Observations(unittest.TestCase):
         self.assertNotIn(b'PID', memory.stdout)
         self.assertEqual(self.run_cli('top', '--memory', '-o', 'pid').returncode, 2)
         self.assertEqual(self.run_cli('top', '-n', '0').returncode, 2)
+
+    def test_atomic_accounting_and_load_reach_top_and_ps(self):
+        result = self.run_cli('top', '-n', '2', '-d', '1', scenario='atomic')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        first, second = result.stdout.split(b'top: snapshot ')[1:]
+        self.assertIn(b'load average (1m 5m 15m): 1.234 0.235 0.050', first)
+        self.assertEqual(first.count(b'cpu_pct=n/a'), 3)
+        rows = [line.split() for line in second.splitlines() if b'cpu_pct=' in line]
+        self.assertEqual([r[0] for r in rows], [b'49', b'48', b'47'])
+        self.assertEqual([r[-1] for r in rows], [b'cpu_pct=55.0', b'cpu_pct=45.0', b'cpu_pct=0.0'])
+        self.assertTrue(all(b'resident_bytes=69632' in row for row in rows))
+        ps = self.run_cli('ps', '-A', '--json', scenario='atomic')
+        self.assertEqual(ps.returncode, 0, ps.stderr)
+        self.assertEqual(ps.stdout.count(b'"snapshot":"atomic"'), 3)
+        self.assertEqual(ps.stdout.count(b'"resident_bytes":69632'), 3)
+
+    def test_top_never_reuses_an_incarnations_counter(self):
+        result = self.run_cli('top', '-n', '2', '-d', '1', scenario='atomic-reuse')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        second = result.stdout.split(b'top: snapshot ')[2]
+        rows = [line.split() for line in second.splitlines() if b'cpu_pct=' in line]
+        self.assertEqual([r[0] for r in rows], [b'48', b'47', b'49'])
+        self.assertEqual(rows[-1][-1], b'cpu_pct=n/a')
+
+    def test_v2_ps_distinguishes_memory_and_queries_retained_incarnation(self):
+        listing = self.run_cli('ps', '-A', '--json', scenario='atomic-v2')
+        self.assertEqual(listing.returncode, 0, listing.stderr)
+        self.assertEqual(listing.stdout.count(b'"v":2'), 3)
+        self.assertEqual(listing.stdout.count(b'"boot":"01000000000000000000000000000000"'), 3)
+        self.assertEqual(listing.stdout.count(b'"allocated_bytes":null'), 3)
+        self.assertEqual(listing.stdout.count(b'"resident_bytes":28672'), 3)
+        self.assertEqual(listing.stdout.count(b'"shared_bytes":0'), 3)
+        self.assertEqual(listing.stdout.count(b'"charged_bytes":69632'), 3)
+        key = '01000000000000000000000000000000:47'
+        old = self.run_cli('ps', '--incarnation', key, scenario='atomic-v2')
+        self.assertEqual(old.returncode, 0, old.stderr)
+        self.assertIn(b'pid=47 incarnation=47 issue=11', old.stdout)
+        self.assertIn(b'payer=fsd-account=1:10 root-pid=40', old.stdout)
+        self.assertIn(b'class=unsettled-custody blocking=retire-fsd-escrow', old.stdout)
+        for scenario in ('atomic-v2-successor', 'atomic', 'atomic-v2-refused'):
+            result = self.run_cli('ps', '--incarnation', key, scenario=scenario)
+            self.assertEqual((result.returncode, result.stdout), (1, b''))
+        for scenario in ('atomic-v2-torn', 'atomic-v2-refused'):
+            result = self.run_cli('ps', '-A', scenario=scenario)
+            self.assertEqual((result.returncode, result.stdout), (1, b''))
+        foreign = self.run_cli('ps', '--incarnation', '0' * 32 + ':47', scenario='atomic-v2')
+        self.assertEqual((foreign.returncode, foreign.stdout), (1, b''))
+
+    def test_torn_accounting_snapshot_refuses_without_legacy_fallback(self):
+        for command in [('ps', '-A'), ('top', '-n', '1')]:
+            result = self.run_cli(*command, scenario='atomic-torn')
+            self.assertEqual((result.returncode, result.stdout), (1, b''))
+            self.assertIn(b'code=-22', result.stderr)
+
+    def test_init_status_uses_explicit_authority_and_exact_identity(self):
+        result = self.run_cli('ps', '--init-status', scenario='atomic')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b'service=sshd state=running pid=3 incarnation=43', result.stdout)
+        self.assertIn(b'service=logd state=n/a', result.stdout)
+        denied = self.run_cli('ps', '--init-status')
+        self.assertEqual((denied.returncode, denied.stdout), (1, b''))
+        self.assertIn(b'init status n/a', denied.stderr)
+
+    def test_neutral_init_status_labels_the_same_worker_identity(self):
+        subprocess.run(['rustc', '--edition=2024', '--cfg', 'feature="no-ssh"',
+                        str(ROOT / 'src/bin/ps.rs'), '--extern',
+                        'absd_runtime=' + str(self.out / 'libabsd_runtime.rlib'),
+                        '-o', str(self.out / 'neutral-ps')],
+                       env=dict(os.environ, RUSTC_BOOTSTRAP='1'), check=True)
+        result = self.run_cli('neutral-ps', '--init-status', scenario='atomic')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b'service=served state=running pid=3 incarnation=43', result.stdout)
+        self.assertNotIn(b'sshd', result.stdout)
 
     def test_frame_peak_actual_producer_is_opt_in_and_named(self):
         result = self.run_cli('sysinfo', '--frame-peak')
@@ -126,20 +205,20 @@ class Observations(unittest.TestCase):
     def test_embedded_catalog_names_and_unchanged_human_rows(self):
         result = self.run_cli('ps', '-A', scenario='embedded-17')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertRegex(result.stdout, rb'47\s+2\s+waiting\s+pipe\s+1\s+-\s+shell\n')
+        self.assertRegex(result.stdout, rb'47\s+2\s+waiting\s+pipe\s+1\s+-\s+shell cpu_ms=n/a resident_bytes=n/a\n')
         base = self.run_cli('ps', '-A')
-        self.assertEqual(base.stdout.splitlines()[1], b'   47     2 waiting   pipe             1 -   boot-worker')
+        self.assertEqual(base.stdout.splitlines()[1], b'   47     2 waiting   pipe             1 -   boot-worker cpu_ms=n/a resident_bytes=n/a')
 
     def test_filesystem_image_row_is_unnamed_and_unchanged(self):
         result = self.run_cli('ps', '-A', scenario='fs-image')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.splitlines()[1], b'   47     2 waiting   pipe             1 -   filesystem-image')
+        self.assertEqual(result.stdout.splitlines()[1], b'   47     2 waiting   pipe             1 -   filesystem-image cpu_ms=n/a resident_bytes=n/a')
         self.assertEqual(result.stderr, b'')
 
     def test_declared_label_is_a_separate_field(self):
         result = self.run_cli('ps', '-A', scenario='fs-image-labelled')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertRegex(result.stdout, rb'\n +12 +11 running +- +0 -   filesystem-image declared=init\n')
+        self.assertRegex(result.stdout, rb'\n +12 +11 running +- +0 -   filesystem-image declared=init cpu_ms=n/a resident_bytes=n/a\n')
         result = self.run_cli('ps', '-A', '--json', scenario='fs-image-labelled')
         self.assertIn(b'"image":"filesystem-image","image_index":4294967295', result.stdout)
         self.assertIn(b'"declared_name":"init","incarnation":null', result.stdout)
@@ -200,7 +279,7 @@ class Observations(unittest.TestCase):
         the shared kernel vector, through the actual ps."""
         result = self.run_cli('ps', '-A', scenario='bound-member')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertRegex(result.stdout, rb'\n +47 +2 terminating +- +0 -   boot-worker incarnation=61 bound-root=40 bound-root-incarnation=55\n')
+        self.assertRegex(result.stdout, rb'\n +47 +2 terminating +- +0 -   boot-worker incarnation=61 bound-root=40 bound-root-incarnation=55 cpu_ms=n/a resident_bytes=n/a\n')
         result = self.run_cli('ps', '-A', '--json', scenario='bound-member')
         self.assertIn(b'"state":"terminating"', result.stdout)
         self.assertIn(b'"incarnation":61,"binding":"bound","bound_root_pid":40,"bound_root_incarnation":55}', result.stdout)
@@ -229,6 +308,27 @@ class Observations(unittest.TestCase):
                      b'delivered=11 refused=12 missed=13', b'completed=14 refused=15 errors=16',
                      b'02:03.1 10ec:8125 rev=07 selected']:
             self.assertIn(line, result.stdout)
+
+    def test_interface_on_narrow_terminal(self):
+        def tty(*args, scenario=''):
+            return subprocess.run([self.out / 'interfaces', *args], capture_output=True,
+                env=dict(os.environ, MOCK_TTY='1', COLUMNS='40', OBSERVATION_MOCK=scenario),
+                check=True, timeout=5).stdout
+        output = tty()
+        self.assertTrue(output.startswith(b'rtl8125: link up (initialized)'))
+        self.assertIn(b'\n\nPackets\n  Received  11\n  Missed    13', output)
+        self.assertLessEqual(max(map(len, output.splitlines())), 40)
+        self.assertNotIn(b'ticks', output)
+        self.assertEqual(tty('-v'), self.run_cli('interfaces').stdout)
+        self.assertIn(b'First stop: RxTrouble(16)', tty(scenario='stall'))
+        self.assertIn(b'Counters unavailable', tty(scenario='unavailable'))
+
+    def test_quarantined_interface_reports_first_stop_without_log(self):
+        result = self.run_cli('interfaces', scenario='stall')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b'disabled=yes carrier=unknown', result.stdout)
+        self.assertIn(b'first driver stop: RxTrouble(16) RX descriptor stall pre-open ISR=0x10', result.stdout)
+        self.assertNotIn(b'first driver stop:', self.run_cli('interfaces').stdout)
 
     def test_missing_device_sample_does_not_claim_zero_counters(self):
         result = self.run_cli('interfaces', scenario='unavailable')

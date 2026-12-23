@@ -29,13 +29,19 @@ const NAMES: [&str; 10] = [
 pub fn configure(early_publication: bool) {
     CONTROL.store(early_publication, Ordering::Release);
 }
-fn wait_until(predicate: impl Fn() -> bool) {
-    let end = super::virtio::counter() + super::virtio::frequency() * 2;
-    while !predicate() {
+// One ticket is in flight. Its deadline is published by the Release GO
+// store and remains immutable until the secondary publishes DONE.
+static TICKET_DEADLINE: AtomicU64 = AtomicU64::new(0);
+
+fn wait_until(end: u64, predicate: impl Fn() -> bool) {
+    loop {
         assert!(
             super::virtio::counter() < end,
             "controlled publication timeout"
         );
+        if predicate() {
+            return;
+        }
         core::hint::spin_loop();
     }
 }
@@ -53,15 +59,15 @@ pub fn primary() {
                 REFS.store(2, Ordering::Relaxed);
                 DONE.store(0, Ordering::Relaxed);
                 CASE.store(case, Ordering::Relaxed);
+                let end = super::virtio::counter() + super::virtio::frequency() * 2;
                 if case == 9 {
-                    while LOCK.try_acquire(0).is_err() {
-                        core::hint::spin_loop();
-                    }
+                    wait_until(end, || LOCK.try_acquire(0).is_ok());
                 }
+                TICKET_DEADLINE.store(end, Ordering::Relaxed);
                 ticket.store(sequence, Ordering::Release);
                 if CONTROL.load(Ordering::Acquire) && case == 1 {
                     FLAG.store(sequence, Ordering::Release);
-                    wait_until(|| DONE.load(Ordering::Acquire) == sequence);
+                    wait_until(end, || DONE.load(Ordering::Acquire) == sequence);
                     assert_eq!(
                         RESULT[0].load(Ordering::Relaxed),
                         sequence,
@@ -71,20 +77,20 @@ pub fn primary() {
                 if case == 2 {
                     DATA[0].store(1, Ordering::SeqCst);
                     let observed = DATA[1].load(Ordering::SeqCst);
-                    wait_until(|| DONE.load(Ordering::Acquire) == sequence);
+                    wait_until(end, || DONE.load(Ordering::Acquire) == sequence);
                     assert!(
                         observed != 0 || RESULT[0].load(Ordering::Relaxed) != 0,
                         "forbidden SC store-load outcome"
                     );
                 } else if case == 7 {
-                    wait_until(|| REFS.load(Ordering::Acquire) == 1);
+                    wait_until(end, || REFS.load(Ordering::Acquire) == 1);
                     assert_eq!(REFS.fetch_sub(1, Ordering::AcqRel), 1);
                     assert_eq!(
                         DATA[0].load(Ordering::Relaxed),
                         sequence,
                         "reclaim before final reference publication"
                     );
-                    wait_until(|| DONE.load(Ordering::Acquire) == sequence);
+                    wait_until(end, || DONE.load(Ordering::Acquire) == sequence);
                 } else {
                     for (i, data) in DATA.iter().enumerate() {
                         data.store(sequence + i as u64, Ordering::Relaxed);
@@ -94,7 +100,7 @@ pub fn primary() {
                     } else {
                         FLAG.store(sequence, Ordering::Release);
                     }
-                    wait_until(|| DONE.load(Ordering::Acquire) == sequence);
+                    wait_until(end, || DONE.load(Ordering::Acquire) == sequence);
                     for (i, result) in RESULT.iter().enumerate() {
                         assert_eq!(
                             result.load(Ordering::Relaxed),
@@ -119,6 +125,11 @@ pub fn secondary(cpu: usize) {
     if sequence == 0 || SEEN[cpu].load(Ordering::Relaxed) == sequence {
         return;
     }
+    let end = TICKET_DEADLINE.load(Ordering::Relaxed);
+    assert!(
+        super::virtio::counter() < end,
+        "controlled publication timeout"
+    );
     let case = CASE.load(Ordering::Relaxed);
     if case == 2 {
         DATA[1].store(1, Ordering::SeqCst);
@@ -128,11 +139,9 @@ pub fn secondary(cpu: usize) {
         assert_eq!(REFS.fetch_sub(1, Ordering::Release), 2);
     } else {
         if case == 9 {
-            while LOCK.try_acquire(cpu as u8).is_err() {
-                core::hint::spin_loop();
-            }
+            wait_until(end, || LOCK.try_acquire(cpu as u8).is_ok());
         } else {
-            wait_until(|| FLAG.load(Ordering::Acquire) == sequence);
+            wait_until(end, || FLAG.load(Ordering::Acquire) == sequence);
         }
         for (i, result) in RESULT.iter().enumerate() {
             result.store(DATA[i].load(Ordering::Relaxed), Ordering::Relaxed);

@@ -1142,3 +1142,16 @@ custody; it is not an endpoint keeper or a process credit. The exhaustive kind
 witness includes it. Kernel replacement requires drain/refusal until explicit
 versioned authority transfer exists. This source change alone does not prove
 native retirement, scheduling, service effects or full slice1 readiness.
+
+### W1 local foreground display disposition — 2026-12-10
+
+The x86-64 local console shares the existing bounded Display writer. It adds
+a spawn-copyable DisplayPermit, issued only to original init, and a unique
+DisplayController for a single reserved generation. The controller cannot be
+duplicated or transferred, including with zero rights. Closing it fences
+the writer generation even if writer copies live on. Closing an old writer
+does not affect its successor. The controller, permit and writer each pin
+holders to the BSP. The reservation, controller and writer operations have
+one expected object kind each and check rights at that boundary. A general
+multi-kind lookup would add a dispatcher without removing any of these
+checks. The exhaustive kind witness includes both new kinds.

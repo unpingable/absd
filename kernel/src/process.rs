@@ -257,6 +257,10 @@ impl OutcomeRecord {
 pub struct Process {
     pub pid: u64,
     pub parent: u64,
+    /// Exact current parent, maintained at creation and adoption.
+    pub parent_incarnation: u64,
+    /// The consumed creation decision. Adoption changes only the parent.
+    pub creation_origin: Option<CreationOrigin>,
     /// This entry's incarnation: issued when it is claimed, from a boot-wide
     /// counter that never moves back (a never-published pid may be handed
     /// back and claimed again; its incarnation never is). Zero only for an
@@ -349,11 +353,15 @@ pub struct Process {
     /// While `Waiting`: tick at which the wait is cut short (timeout) or, for
     /// a sleep, ends.
     pub wake_at: Option<u64>,
+    /// Absolute deadline of a rewound console write. Waking clears only its
+    /// one-tick sleep, leaving this deadline for the resumed native trap.
+    pub console_write_deadline: Option<u64>,
     pub class: crate::rt::SchedulingClass,
     /// Optional foreign ABI state; native processes carry no pending request.
     pub foreign: crate::foreign::ForeignState,
     /// `None` is the only state eligible for a new CPU claim.
     pub cpu_owner: Option<CpuClaim>,
+    pub cpu_time: crate::accounting::CpuTime,
     pub claim_epoch: u64,
     pub stop: StopState,
     /// Whether `spawn` and `spawn_many_copy` are permitted. The kernel grants
@@ -374,6 +382,12 @@ pub struct Process {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CreationOrigin {
+    pub kind: CreationKind,
+    pub creator: Option<Identity>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WaitKind {
     None,
     Child,
@@ -387,6 +401,13 @@ pub enum WaitKind {
     /// `nic_receive`: woken by a received frame, a disabled NIC, or its
     /// deadline (a NIC receive always has one).
     Nic,
+    /// One authorized read awaiting the BSP. Its arguments belong to this
+    /// wait only. Completion resolves the grant and mapping again.
+    NicObservation {
+        handle: u64,
+        address: u64,
+        query: u64,
+    },
     /// A remote stop is pending; wait for departed-then-drained completion.
     StopFence,
     /// A userspace personality owns one bounded request and its exact reply.
@@ -410,6 +431,8 @@ impl Process {
     pub const EMPTY: Self = Self {
         pid: 0,
         parent: KERNEL_PARENT,
+        parent_incarnation: 0,
+        creation_origin: None,
         incarnation: 0,
         trace_floor: 0,
         bound_account: 0,
@@ -453,9 +476,11 @@ impl Process {
         wait_transfer: None,
         wait_kind: WaitKind::None,
         wake_at: None,
+        console_write_deadline: None,
         class: crate::rt::SchedulingClass::Normal,
         foreign: crate::foreign::ForeignState::NATIVE,
         cpu_owner: None,
+        cpu_time: crate::accounting::CpuTime::ZERO,
         claim_epoch: 0,
         stop: StopState::Active,
         may_spawn: false,
@@ -1258,6 +1283,7 @@ impl ProcessTable {
         if !self.entries[init].is_live() || self.entries[init].is_retiring() {
             return None;
         }
+        let init_incarnation = self.entries[init].incarnation;
         let mut adopted = 0;
         for child in &mut self.entries {
             if child.state != ProcessState::Empty
@@ -1265,6 +1291,7 @@ impl ProcessTable {
                 && child.bound_account == 0
             {
                 child.parent = 1;
+                child.parent_incarnation = init_incarnation;
                 // Crash registers go only to the original parent (#231).
                 child.crash_record = false;
                 child.crash_regs = CrashRegs::NONE;
@@ -1293,6 +1320,29 @@ mod session_lifecycle_tests;
 mod tests {
     use super::*;
     #[test]
+    fn device_observation_waits_for_departure_and_timeout_discards_arguments() {
+        let mut p = Process {
+            state: ProcessState::Runnable,
+            ..Process::EMPTY
+        };
+        let claim = p.claim_cpu(1);
+        p.wait_kind = WaitKind::NicObservation {
+            handle: 5,
+            address: 0x1000,
+            query: 512,
+        };
+        p.wake_at = Some(101);
+        p.state = ProcessState::Waiting;
+        assert!(!p.can_wake());
+        p.depart_cpu(claim);
+        assert!(p.can_wake());
+        assert_eq!(p.timed_wake_result(), Some(crate::syscall::ERROR_TIMEOUT));
+        p.clear_wait();
+        assert_eq!(p.wait_kind, WaitKind::None);
+        assert!(p.wake_at.is_none());
+    }
+
+    #[test]
     fn stopped_waiter_never_enters_any_wake_path() {
         // The shared predicate gates every waker before user copy, wait
         // clearing, context mutation, or Runnable publication. Exercise each
@@ -1307,6 +1357,11 @@ mod tests {
             WaitKind::Sleep,
             WaitKind::RtRelease,
             WaitKind::Nic,
+            WaitKind::NicObservation {
+                handle: 1,
+                address: 0x1000,
+                query: 256,
+            },
             WaitKind::StopFence,
             WaitKind::ForeignCall,
             WaitKind::ConsoleWrite,
@@ -1760,7 +1815,7 @@ mod tests {
         let empty = core::hint::black_box(Process::EMPTY);
         assert!(!empty.crash_record);
         assert!(empty.crash_regs.is_none());
-        let mut table = ProcessTable::new();
+        let mut table = ProcessTable::boxed_for_test();
         for undo in [ProcessTable::release, ProcessTable::unclaim] {
             let index = table.claim(0, 3).unwrap();
             table.entries[index].crash_record = true;
@@ -1816,7 +1871,7 @@ mod tests {
 
     #[test]
     fn adoption_drops_the_crash_record_of_live_and_terminal_orphans() {
-        let mut table = ProcessTable::new();
+        let mut table = ProcessTable::boxed_for_test();
         insert(&mut table, process(1, 0, ProcessState::Running)).unwrap();
         let parent = insert(&mut table, process(2, 1, ProcessState::Running)).unwrap();
         let mut live = process(3, 2, ProcessState::Runnable);

@@ -167,17 +167,25 @@ if want empty; then
 	passed=$((passed + 1))
 fi
 
-# 4. Not probed unless asked: the suite boot never touches the controller.
+# 4. Not probed unless asked: the suite boot binds no USB driver. SeaBIOS
+# leaves the controller bus-mastering, so the C7 unbound quiesce
+# (docs/XHCI-CONTAIN.md, "XHCI UNBOUND"; src/xhci.rs quiesce_unbound) opens
+# it to read its registers, halts it and clears Bus Master Enable: exactly
+# one quiesced XHCI UNBOUND line, the open's register reads, and no port,
+# device, round or keyboard line.
 # #185: the no-option production ISO is the interactive shell, so this
 # control uses the explicit test-init suite ISO.
 if want default; then
 	status=0
-	timeout 120s $qemu -cdrom build/absd-suite.iso $common -serial "file:$work/default.log" \
+	log=$work/default.log
+	timeout 120s $qemu -cdrom build/absd-suite.iso $common -serial "file:$log" \
 		-device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 >/dev/null 2>&1 || status=$?
 	test "$status" -eq 3 || die "default: QEMU exited $status, not 3"
-	settled "$work/default.log"
-	lacks_re '^XHCI' "$work/default.log"
-	echo 'xhci-test: default boot: controller present, never probed'
+	settled "$log"
+	# One function, opening diagnostics then the unbound outcome and its
+	# cleared record, in order, bus mastering clear (scripts/check-xhci-unbound.py).
+	python3 -I scripts/check-xhci-unbound.py "$log" || die "default: xHCI unbound evidence"
+	echo 'xhci-test: default boot: controller quiesced unbound, never probed'
 	passed=$((passed + 1))
 fi
 
@@ -451,6 +459,14 @@ if want nec; then
 	passed=$((passed + 1))
 fi
 
+# 6e1ef311 reports the balance of the 33 boot sets at final stop.
+# Only a second installed generation consumes a fresh set in these cases.
+retained() {
+	count '^XHCI SCRATCHPAD RETAINED' "$1" 1
+	has "XHCI SCRATCHPAD RETAINED set=$2 stop=device-reported remaining=$3" "$1"
+	lacks_re '^XHCI .*RECLAIM\|state=free' "$1"
+}
+
 # 19. One scratchpad, observed installed while the controller runs.
 if want scratch-one; then
 	observe_boot scratch-one scratch-one -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0,port=1
@@ -459,8 +475,8 @@ if want scratch-one; then
 	has_re '^XHCI SCRATCHPAD INSTALLED round=1 count=1 page_bytes=4096 ' "$log"
 	observed scratch-one 1 1
 	completed "$log"
-	has 'XHCI SCRATCHPAD RELEASED state=free installs=1' "$log"
-	echo 'xhci-test: scratch-one: one scratchpad installed, observed in DCBAA[0], released after the halt'
+	retained "$log" 0 32
+	echo 'xhci-test: scratch-one: one scratchpad installed, observed in DCBAA[0], retained after the halt'
 	passed=$((passed + 1))
 fi
 
@@ -475,9 +491,9 @@ if want scratch-many; then
 	has "XHCI DEVICE round=2 port=5 slot=1 address=1 $kbd_hs" "$log"
 	has 'XHCI ROUND OK round=2' "$log"
 	has 'XHCI DONE rounds=2' "$log"
-	count '^XHCI SCRATCHPAD RELEASED ' "$log" 2
-	has 'XHCI SCRATCHPAD RELEASED state=free installs=2' "$log"
-	echo 'xhci-test: scratch-many: 32 scratchpads, two rounds, observed both times, released after each reset'
+	has 'XHCI DMA RETAINED stop=device-reported old-set=0 pool=fresh set=1 remaining=31' "$log"
+	retained "$log" 1 31
+	echo 'xhci-test: scratch-many: 32 scratchpads, two rounds, observed both times, uses a fresh set on the second round'
 	passed=$((passed + 1))
 fi
 
@@ -536,7 +552,7 @@ if want scratch-alloc; then
 	has_re '^XHCI SCRATCHPAD INSTALLED round=2 count=8 ' "$log"
 	has 'XHCI ROUND OK round=2' "$log"
 	has 'XHCI DONE rounds=2' "$log"
-	has 'XHCI SCRATCHPAD RELEASED state=free installs=1' "$log"
+	retained "$log" 0 32
 	echo 'xhci-test: scratch-alloc: partial preparation rolled back unseen, next round installs and runs'
 	passed=$((passed + 1))
 fi
@@ -546,11 +562,10 @@ if want scratch-reclaim; then
 	kbd scratch-reclaim scratch-reclaim
 	log=$work/scratch-reclaim.log
 	has 'XHCI FAULT INJECTED early-reclaim' "$log"
-	has 'XHCI SCRATCHPAD RECLAIM REFUSED state=installed halted=0 bus_master=1' "$log"
-	lacks_re '^XHCI SCRATCHPAD RECLAIMED WHILE RUNNING' "$log"
+	has 'XHCI SCRATCHPAD REUSE REFUSED state=installed halted=0 bus_master=1' "$log"
 	completed "$log"
-	has 'XHCI SCRATCHPAD RELEASED state=free installs=1' "$log"
-	echo 'xhci-test: scratch-reclaim: reclaim while running refused; released only after halt and bus-master off'
+	retained "$log" 0 32
+	echo 'xhci-test: scratch-reclaim: reclaim while running refused; retained after halt and bus-master off'
 	passed=$((passed + 1))
 fi
 
@@ -712,7 +727,7 @@ if want both-alloc; then
 fi
 
 # 36. Both, initialization failure after ownership (Run/Stop never set):
-# ABSD's failure, so halted and off the bus, scratchpads released after.
+# ABSD's failure, so halted and off the bus, scratchpads retained after.
 if want both-run-timeout; then
 	kbd both-run-timeout both-run-timeout
 	log=$work/both-run-timeout.log
@@ -720,8 +735,8 @@ if want both-run-timeout; then
 	has_re '^XHCI SCRATCHPAD INSTALLED round=1 count=8 ' "$log"
 	failed_closed "$log" 'Timeout("run")'
 	released "$log"
-	has 'XHCI SCRATCHPAD RELEASED state=free installs=1' "$log"
-	echo 'xhci-test: both-run-timeout: owned controller failed, halted, off the bus, pool released after'
+	retained "$log" 0 32
+	echo 'xhci-test: both-run-timeout: owned controller failed, halted, off the bus, pool retained after'
 	passed=$((passed + 1))
 fi
 
@@ -790,6 +805,37 @@ untouched() {
 	count '^pci_cfg_write [a-z-]* [0-9a-f:.]* @0x\(4\|10\|14\) ' "$after" 6
 	tail -n 1 "$after" | grep -q "@0x4 <- 0x$claim\$" || die "$1: command register not restored to 0x$claim"
 }
+# Deliberate non-binding (src/xhci_quiesce.rs): the handoff, halt, reset
+# and idle confirmation, bus mastering cleared only once quiesced; a
+# controller firmware keeps or whose state is unresolved is left as it is
+# and degrades the isolation claim. Never started, never claimed by the
+# driver.
+if want quiesce; then
+	kbd quiesce quiesce
+	log=$work/quiesce.log
+	has_re '^XHCI UNBOUND bdf=[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]\.[0-7] outcome=quiesced bus_master=\(cleared\|was-clear\) pci_command=[0-9a-f]\{4\} isolation=kept$' "$log"
+	lacks_re '^XHCI RUNNING\|^XHCI CONTROLLER\|^XHCI CLAIMED' "$log"
+	kbd quiesce-release quiesce-release
+	log=$work/quiesce-release.log
+	spliced "$log"
+	has_re '^XHCI UNBOUND .* outcome=quiesced bus_master=\(cleared\|was-clear\) .* isolation=kept$' "$log"
+	has_re '^XHCI FIRMWARE MODEL behaviour=Release violations=0 legsup=01000001 control=00000000 requests=1 withdrawals=0$' "$log"
+	kbd quiesce-never quiesce-never
+	log=$work/quiesce-never.log
+	has_re '^XHCI UNBOUND .* outcome=firmware-retained reason=FirmwareRetained { legsup: 16842753, waited: 100[0-9] } legsup=00010001 bus_master=left pci_command=[0-9a-f]\{4\} isolation=degraded$' "$log"
+	has 'XHCI FIRMWARE MODEL behaviour=Never violations=0 legsup=00010001 control=00002001 requests=1 withdrawals=1' "$log"
+	kbd quiesce-smi-stuck quiesce-smi-stuck
+	log=$work/quiesce-smi-stuck.log
+	has_re '^XHCI UNBOUND .* outcome=unresolved reason=Handoff { error: SmiStuck { .* bus_master=left .* isolation=degraded$' "$log"
+	has_re '^XHCI FIRMWARE MODEL behaviour=SmiStuck violations=0 ' "$log"
+	kbd quiesce-reacquire quiesce-reacquire
+	log=$work/quiesce-reacquire.log
+	has_re '^XHCI UNBOUND .* outcome=unresolved reason=OwnershipLost(Lost { .* bus_master=left .* isolation=degraded$' "$log"
+	has_re '^XHCI FIRMWARE MODEL behaviour=Reacquire(2) violations=0 ' "$log"
+	echo 'xhci-test: quiesce: deliberate non-binding quiesced and took bus mastering away only after the halt; retained and unresolved controllers left'
+	passed=$((passed + 1))
+fi
+
 if want trace-gate; then
 	untouched bar-bounds bar-bounds -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0
 	for case in legacy-never legacy-late legacy-duplicate legacy-clears-os legacy-reacquire-smi; do

@@ -1,0 +1,176 @@
+.Dd December 12, 2026
+.Dt ABSD-TOP 1
+.Os ABSD
+.Sh NAME
+.Nm absd-top
+.Nd inspect live processes and retained resource custody
+.Sh SYNOPSIS
+.Nm
+.Op Fl -account-local
+.Op Fl -mono
+.Op Fl -theme Ar theme
+.Op Fl -dump | Fl -dump-sgr
+.Nm
+.Fl -help
+.Sh DESCRIPTION
+.Nm
+opens a read-only system monitor in the Custody view.
+The display refreshes while you inspect an item.
+A selected process is identified by its boot nonce and incarnation.
+A selected provider resource also carries its issue number.
+If the holder exits and its process slot or PID is reused, the selection
+and its questions still refer to the old incarnation.
+A holder name and PID shown after exit come from observations of that
+incarnation in the current scope.
+.Pp
+System-wide accounting, Init status and global frame, handle and pipe
+totals require an inherited Diagnostics READ grant.
+Without Diagnostics READ, or with
+.Fl -account-local ,
+process and obligation reads are limited to the caller's account scope.
+Interactive use requires the shell's foreground key lease and a terminal
+attestation on standard output.
+Viewing observations and asking questions require no administrative
+write grant.
+.Sh VIEWS
+.Bl -tag -width "6 Authority"
+.It Ic 1 Custody
+Unsettled holdings associated with departed processes, with the recorded
+payer and blocking step when available.
+.It Ic 2 Processes
+Process state, CPU and memory observations with sortable columns,
+search, filters and a tree.
+A tree edge marked
+.Sq +
+uses recorded parentage.
+A
+.Sq ~
+edge is a parent PID hint.
+.It Ic 3 Services
+Init's observed service state, incarnation and generation.
+Health, restart counts and dependencies are unavailable.
+.It Ic 4 Pressure
+Frame use, handle and pipe counts, device backing, and the classification
+of recorded holdings where available.
+Press Enter to list holders.
+.It Ic 5 Resources
+Individual recorded holdings, their payers and their classification.
+Provider issues appear as identifiers such as
+.Sq FSD lease #12 .
+.It Ic 6 Authority
+Direct recorded creation and resource grants.
+Press Enter to inspect the selected edge.
+.El
+.Sh KEYS
+.Bl -tag -width "Page Up, Page Down"
+.It Ic 1 Ns (en Ns Ic 6
+Switch views. Click a tab on a terminal that reports mouse events.
+.It Ic Up , Down , j , k
+Move the selection. The mouse wheel also scrolls.
+.It Ic Page Up , Page Down , Home , End
+Page through rows or select the first or last row.
+.Ic g
+and
+.Ic G
+also select the first and last row.
+.It Ic Enter
+Open the selected row, holder list or authority evidence.
+In resource details, press Enter again to inspect the holder.
+.It Ic Esc , Left , Backspace
+Return to the previous view or close a pane.
+.It Ic F1 , h , &?
+Open help.
+.It Ic F10 , q
+Quit.
+.It Ic F3 , /
+Search Processes by name, PID or incarnation. Enter keeps the search.
+.It Ic F4 , f , \e
+Open process filters. Enter cycles accounts,
+.Ic p
+cycles personalities, and
+.Ic 0
+clears the filters. Session filtering is unavailable.
+.It Ic F5 , t
+Toggle the process tree.
+.It Ic F6 , < , >
+Cycle the process sort column.
+.Ic r
+reverses the sort direction.
+.It Ic c
+Choose process columns. Keys
+.Ic 1 Ns (en Ns Ic 9
+toggle the columns.
+.It Ic F
+Toggle scrolling that follows the selected row.
+.It Ic y , o , a , w
+Ask Why (observed state and blocker), Owe (outstanding obligation),
+Alibi (what evidence excludes) or Who (recorded payer and grant).
+The pane reports its item-read tick alongside the table sample tick.
+.El
+.Sh DISPLAY
+.Bl -tag -width "Unknown (cannot exclude)"
+.It Ql &?
+The observation does not establish the value.
+.It Ql n/a , Ql -
+The value does not apply.
+A custody age of
+.Ql no source
+means no age was observed.
+.It Ql Unknown (cannot exclude)
+The available evidence rules out no cause.
+An Alibi result can say this even when the exact item was observed.
+.It Ql &!
+Unsettled custody or exhausted capacity, depending on the view.
+.It Ql ~
+A reservation in resource tables.
+.It Ql [+meters]
+Some meters are hidden at the current terminal width.
+.El
+.Sh OPTIONS
+.Bl -tag -width "--account-local"
+.It Fl -account-local
+Use account-local accounting and item queries even with Diagnostics READ.
+.It Fl -mono
+Disable colour while retaining selection, bold and dim attributes.
+.It Fl -theme Ar theme
+Select
+.Cm default ,
+.Cm light
+or
+.Cm high-contrast .
+.It Fl -dump
+Print one plain-text Custody grid without acquiring the interactive key lease
+or reading or writing preferences.
+.It Fl -dump-sgr
+Print one Custody grid with terminal text attributes.
+.It Fl -help
+Print usage.
+.El
+.Sh ENVIRONMENT
+.Bl -tag -width "ABSD_TOP_CONFIG"
+.It Ev ABSD_TOP_CONFIG
+Override the preferences file path.
+.It Ev HOME
+An absolute home directory other than
+.Pa /
+supplies the default preferences directory.
+.It Ev NO_COLOR
+If set, disable colour even when a theme is selected explicitly.
+.El
+.Sh FILES
+.Bl -tag -width "/home/operator/.absd-top.conf"
+.It Pa $HOME/.absd-top.conf
+Interactive preferences for columns, sorting, tree mode and personality.
+Saving changes requires write access to the preferences directory.
+.It Pa /home/operator/.absd-top.conf
+Fallback on ABSD when
+.Ev HOME
+does not supply a usable directory.
+.El
+.Sh SEE ALSO
+.Xr alibi 1 ,
+.Xr owe 1 ,
+.Xr ps 1 ,
+.Xr top 1 ,
+.Xr who 1 ,
+.Xr why 1

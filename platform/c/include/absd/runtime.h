@@ -6,6 +6,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+#ifndef _Noreturn
+#define _Noreturn [[noreturn]]
+#endif
+extern "C" {
+#endif
+
 /* Memory (runtime/src/lib.rs). Sized: dealloc needs the same size and align. */
 unsigned char *__absd_std_alloc(size_t size, size_t align);
 void __absd_std_dealloc(unsigned char *ptr, size_t size, size_t align);
@@ -16,7 +23,12 @@ ptrdiff_t __absd_std_read(unsigned char *bytes, size_t length);
 ptrdiff_t __absd_std_write(const unsigned char *bytes, size_t length);
 ptrdiff_t __absd_std_stderr_write(const unsigned char *bytes, size_t length);
 uint32_t __absd_std_getpid(void);
-_Noreturn void __absd_std_exit(int32_t code);
+#ifdef __cplusplus
+[[noreturn]]
+#else
+_Noreturn
+#endif
+void __absd_std_exit(int32_t code);
 const size_t (*__absd_std_environ(size_t *count))[2];
 uint64_t __absd_std_ticks(void);
 int64_t __absd_std_wall_clock_seconds(void);
@@ -27,6 +39,8 @@ int64_t __absd_std_wall_clock_seconds(void);
    Returns 0 only after filling the whole buffer; -1 may leave a partial fill.
    This hook returns on failure; only Rust std's infallible adapter exits. */
 int32_t __absd_std_random_fill(unsigned char *bytes, size_t length);
+/* A nonzero result invalidates the whole destination. */
+int32_t __absd_random_fill(unsigned char *bytes, size_t length);
 
 /* Working directory (runtime/src/cwd.rs). */
 ptrdiff_t __absd_std_getcwd(unsigned char *out, size_t capacity);
@@ -184,6 +198,14 @@ int64_t __absd_std_foreground_restore(void);
 
 /* Private native terminal observation, not termios/ioctl. Returns 1 and
    writes columns/rows when observed, or 0 when dimensions are unknown. */
-int __absd_terminal_size(uint32_t *columns, uint32_t *rows);
+int __absd_terminal_size(uint32_t *cell_columns, uint32_t *cell_rows);
+/* Attested terminal standard-stream mask and C foreground byte adapter. */
+uint32_t __absd_c_terminal_roles(void);
+int64_t __absd_c_terminal_mode(int flags);
+int64_t __absd_c_wait_input(uint64_t timeout);
+size_t __absd_c_take_terminal(unsigned char *bytes, size_t capacity);
 
+#ifdef __cplusplus
+}
+#endif
 #endif

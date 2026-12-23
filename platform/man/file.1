@@ -1,0 +1,22 @@
+.Dd December 21, 2026
+.Dt FILE 1
+.Os ABSD
+.Sh NAME
+.Nm file
+.Nd identify common file types from a short sample
+.Sh SYNOPSIS
+.Nm
+.Op Fl Fl
+.Ar path ...
+.Sh DESCRIPTION
+Print each path and a description based on metadata and the first 4096 bytes.
+Recognized signatures include ELF, interpreter scripts, gzip, ar, Zip, tar
+and PNG. Other samples are classified as empty, text or data.
+A sampled prefix can misidentify a truncated file or a partial UTF-8 character.
+The result does not establish that a program will run or an archive is valid.
+.Sh EXIT STATUS
+Exit 0 on success, 1 on failure and 2 for missing arguments.
+.Sh SEE ALSO
+.Xr hexdump 1 ,
+.Xr pkg 1 ,
+.Xr stat 1

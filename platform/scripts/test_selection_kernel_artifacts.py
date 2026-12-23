@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import kernel_artifacts as artifacts
+import packaging_fixture
 import release
 
 
@@ -28,10 +29,14 @@ class SelectionArtifacts(unittest.TestCase):
             for label in ('release-a', 'release-b'):
                 source = root / label
                 source.mkdir()
-                (source / 'fixture-import.elf').write_bytes(b'importer')
+                importer = source / 'fixture-import.elf'
+                importer.write_bytes(b'importer')
                 selected = SimpleNamespace(id=label, path=source, fields={'fsd_protocol': 3},
                                            kernel_commit=lambda: 'a' * 40, verified_tree_files=lambda: [],
-                                           artifact_digests=lambda: {release.ISO: 'a' * 64})
+                                           artifact_digests=lambda: {
+                                               release.ISO: 'a' * 64,
+                                               importer.name: release.sha256_file(importer),
+                                           })
                 selected.verified_copy = lambda name, dest, source=source: Path(shutil.copyfile(source / name, dest))
                 work = root / ('work-' + label)
                 work.mkdir()
@@ -42,15 +47,12 @@ class SelectionArtifacts(unittest.TestCase):
                 payload = root / 'payload'
                 payload.write_bytes(label.encode())
                 subprocess.run(['objcopy', '--add-section', f'.selection={payload}', str(debug)], check=True)
-                tree = root / 'tree'
-                (tree / 'boot').mkdir(parents=True, exist_ok=True)
-                boot = tree / 'boot/absd-kernel'
+                boot = root / 'boot.elf'
                 subprocess.run(['objcopy', '--strip-debug', str(debug), str(boot)], check=True)
                 manifest.write_text(json.dumps(dict(schema=artifacts.SCHEMA,
                     transformation=['objcopy', '--strip-debug'], original=artifacts.identity(debug),
                     debug=artifacts.identity(debug), boot=artifacts.identity(boot))))
-                subprocess.run(['xorriso', '-as', 'mkisofs', '-o', str(output), str(tree)],
-                               capture_output=True, check=True)
+                packaging_fixture.pack_iso(output, boot, 4, "", packaging_fixture.SELECTION_ISO_SHA256[label])
                 with patch.object(release.oi, 'kernel_iso', return_value=output):
                     built = release.build_select_cache(kernel, selected, work)
                 release.install_select_cache(target, built)

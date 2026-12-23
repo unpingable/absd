@@ -32,9 +32,11 @@ def positive(value):
 def process_rows(data):
     rows = [json.loads(line, object_pairs_hook=unique_json) for line in data.splitlines()]
     if not rows or any(type(row.get("v")) is not int or row["v"] != 1
-                       or row.get("snapshot") != "per-slot" or not positive(row.get("pid"))
+                       or row.get("snapshot") not in ("per-slot", "atomic") or not positive(row.get("pid"))
                        for row in rows):
         raise ValueError("Wrong process snapshot")
+    if len({r["snapshot"] for r in rows}) != 1:
+        raise ValueError("Mixed process snapshot modes")
     if len({r["pid"] for r in rows}) != len(rows):
         raise ValueError("Duplicate process PID")
     return rows

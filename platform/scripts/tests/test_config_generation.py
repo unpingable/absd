@@ -181,4 +181,52 @@ class OptionalNetAccess(unittest.TestCase):
         view=cfg.boot_view(tree)
         self.assertEqual((view['/etc/net-access.conf'],view['/etc/hostname']),(self.DEFAULT,b'new-name\n'))
 
+class NoSshLayout(unittest.TestCase):
+    """What the file server of an image without SSH leaves after one boot:
+    the generation has no file for an absent remote-access component and
+    names the pair under /accounts (fsd/src/config_components.rs)."""
+    def tree(self):
+        prefix='/absd/config/g0000000000000001'
+        return {'/accounts/local-login':b'verifier','/etc/network.conf':b'address dhcp\n','/etc/hostname':b'absd\n',
+                prefix+'/network.conf':b'address dhcp\n',prefix+'/hostname':b'absd\n',prefix+'/remote.conf':b'port 22\n',
+                '/absd/config/selector':selector(1,1,0,0,2),'/absd/selected':cfg.rr.selected_bytes('dev',True)}
+    def test_the_declaration_of_each_selection_matches(self):
+        with tempfile.TemporaryDirectory(prefix="config-declaration-") as directory:
+            path=Path(directory)
+            source=path/'declaration.rs'
+            source.write_text('#[allow(dead_code)]\n#[path='+json.dumps(str(ROOT/'fsd/src/config_components.rs'))+'] mod declaration;\nfn main(){for c in declaration::COMPONENTS {println!("{}\\t{}\\t{}",String::from_utf8_lossy(c.logical),c.filename,c.optional);}}')
+            for flags,paths,names in (([],cfg.PATHS,cfg.NAMES),(['--cfg','feature="no-ssh"'],cfg.NO_SSH_PATHS,cfg.NO_SSH_NAMES)):
+                subprocess.run(['rustc','--edition=2024',*flags,str(source),'-o',str(path/'declaration')],check=True)
+                rows=[line.split('\t') for line in subprocess.check_output([str(path/'declaration')],text=True).splitlines()]
+                self.assertEqual([row[0] for row in rows],list(paths))
+                self.assertEqual([row[1] for row in rows],list(names))
+                self.assertEqual([row[2]=='true' for row in rows],list(cfg.OPTIONAL))
+    def test_a_booted_no_ssh_image_is_read_and_its_absent_components_are_not_demanded(self):
+        tree=self.tree()
+        self.assertTrue(cfg.no_ssh(tree))
+        view=cfg.boot_view(tree)
+        self.assertEqual((view['/etc/network.conf'],view['/accounts/remote.conf']),(b'address dhcp\n',b'port 22\n'))
+        self.assertNotIn('/accounts/authorized_keys',view)
+        self.assertNotIn('/etc/sshd.conf',view)
+        # A required component is still demanded.
+        del tree['/absd/config/g0000000000000001/hostname']
+        with self.assertRaisesRegex(cfg.Refused,'incomplete configuration generation: .*/hostname'):cfg.boot_view(tree)
+    def test_an_offline_change_stages_the_no_ssh_names_and_no_empty_file(self):
+        tree=self.tree()
+        plan=cfg.offline_plan(tree,[('/etc/network.conf',b'address 10.0.2.15\nnetmask 255.255.255.0\n')])
+        names=sorted(path for path,_ in plan if path.startswith('/absd/config/g0000000000000002/'))
+        self.assertEqual(names,[cfg.generation_path(2,index,cfg.NO_SSH_NAMES) for index in (3,0,1)])
+        for path,data in plan:tree[path]=data
+        self.assertEqual(cfg.boot_view(tree)['/etc/network.conf'],b'address 10.0.2.15\nnetmask 255.255.255.0\n')
+    def test_an_ssh_generation_without_keys_is_read_and_an_ssh_tree_is_not_taken_for_no_ssh(self):
+        tree=files()
+        self.assertFalse(cfg.no_ssh(tree))
+        del tree['/absd/config/g0000000000000002/authorized_keys']
+        view=cfg.boot_view(tree)
+        self.assertEqual(view['/etc/sshd.conf'],b'port 2202\n')
+        self.assertNotIn('/ssh/authorized_keys',view)
+        # Both namespaces present is an SSH image (a base image keeps /ssh).
+        tree['/accounts/x']=b'';tree['/ssh/local-login']=b'v'
+        self.assertFalse(cfg.no_ssh(tree))
+
 if __name__=='__main__':unittest.main()

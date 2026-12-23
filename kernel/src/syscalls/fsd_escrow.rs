@@ -736,10 +736,10 @@ pub(super) unsafe fn commit_r(current: usize, token: u64, row: u64, issue: u64) 
         return ERROR_RIGHTS;
     }
     let mut failure = ERROR_INVALID;
-    let mut published_handle = 0u64;
+    let mut published = None;
     let result = unsafe { state() }.commit(issuer, &reservation, reference, super::now(), |pair| {
         let mut owned = Some(pair);
-        let operation = (|| -> Result<u64, i64> {
+        let operation = (|| {
             let ends = owned.as_ref().unwrap();
             let ids = [ends[0].pipe, ends[1].pipe];
             if view.pipes != Some(ids) {
@@ -778,8 +778,8 @@ pub(super) unsafe fn commit_r(current: usize, token: u64, row: u64, issue: u64) 
             }
         })();
         match operation {
-            Ok(handle) => {
-                published_handle = handle;
+            Ok(publication) => {
+                published = Some(publication);
                 assert!(owned.is_none());
                 Ok(())
             }
@@ -790,7 +790,11 @@ pub(super) unsafe fn commit_r(current: usize, token: u64, row: u64, issue: u64) 
         }
     });
     match result {
-        Ok(()) => published_handle as i64,
+        Ok(()) => {
+            let (handle, consumer) = published.expect("committed lease without publication");
+            unsafe { state() }.record_consumer(reference, consumer.into());
+            handle as i64
+        }
         Err(Error::CommitRefused) => failure,
         Err(error) => escrow_error(error),
     }

@@ -7,15 +7,16 @@
 //! Children are filesystem executables started by `std::process::Command`
 //! with the shell's working directory; a stream that is not piped or
 //! redirected is the shell's own. Accounted children retain the existing
-//! spawn ceiling for nested make/compiler commands; legacy children have no
-//! spawn right by default.
+//! spawn ceiling for nested make/compiler commands. Legacy commands start
+//! with the spawn right removed, with a one-shot delegation for the
+//! `pkg run` intermediary.
 
 #[path = "../../sh/src/lib.rs"]
 mod shell;
 #[path = "../sh_host.rs"]
 mod sh_host;
 // The session control protocol (sshd's side is ssh/src/absd.rs).
-#[path = "../../ssh/src/control.rs"]
+#[path = "../../served-core/src/control.rs"]
 #[allow(dead_code)]
 mod session_control;
 
@@ -40,7 +41,24 @@ fn main() {
     // they fault, for `lastcrash` to show on request. Nothing prints them
     // otherwise, and a kernel without crash records is never sent the flag.
     absd_runtime::process::crash_record_children(true);
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let cwd = std::env::current_dir()
+        .ok()
+        .and_then(|p| p.to_str().map(str::to_string))
+        .filter(|p| p.starts_with('/'))
+        .unwrap_or_else(|| "/".to_string());
+    let mut host = sh_host::Absd::new();
+    if args.as_slice() == ["--edit-prompt"] {
+        host.edit_prompt = true;
+        args.clear();
+    }
+    let mut shell = Shell::new(host, cwd);
+    shell.set_environment(std::env::vars());
+    if args.first().is_some_and(|arg| arg == shell::STAGE_OPTION) {
+        let status =
+            shell::stage_session(&mut shell, &args[1..], &mut io::stdout(), &mut io::stderr());
+        std::process::exit(status);
+    }
     let mode = match shell::parse_args(&args) {
         Ok(mode) => mode,
         Err(usage) => {
@@ -48,13 +66,6 @@ fn main() {
             std::process::exit(shell::STATUS_USAGE);
         }
     };
-    let cwd = std::env::current_dir()
-        .ok()
-        .and_then(|p| p.to_str().map(str::to_string))
-        .filter(|p| p.starts_with('/'))
-        .unwrap_or_else(|| "/".to_string());
-    let mut shell = Shell::new(sh_host::Absd::new(), cwd);
-    shell.set_environment(std::env::vars());
     let status = if mode.is_interactive() {
         shell::session(
             &mut shell,

@@ -31,11 +31,12 @@ class ServedCapacity(unittest.TestCase):
         cls.temp = tempfile.TemporaryDirectory(prefix='served-capacity-producer-')
         cls.addClassCleanup(cls.temp.cleanup)
         work = Path(cls.temp.name)
-        source = (ROOT / 'ssh/src/absd.rs').read_text()
+        source = (ROOT / 'served/src/absd.rs').read_text()
         start = source.index('fn report_quiescent_capacity(')
         end = source.index('\npub fn run(', start)
-        emitter = source[start:end]
+        emitter = source[start:end].removesuffix('#[cfg(feature = "ssh")]')
         rust = '''use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+macro_rules! say { ($($arg:tt)*) => { println!($($arg)*) }; }
 struct NicLink;
 struct Stack<T>(std::marker::PhantomData<T>);
 // The emitter is engine-neutral: it reads the census through the two

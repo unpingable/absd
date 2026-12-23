@@ -96,6 +96,14 @@ while IFS="$tab" read -r name upstream source build gated sha bytes; do
         { rm -f "$ports/$name"; fail "$name: stripping changed the program headers"; }
     python3 -I "$root/scripts/check-c-elf.py" "$ports/$name" >/dev/null ||
         { rm -f "$ports/$name"; fail "$name: ports/$name fails the ELF gate"; }
+    # Awk links the collection's private copy. Normalize the path that
+    # actually occurs in the map only after verifying the archive bytes.
+    linked_posix=$posix
+    if [ "$name" = awk ]; then
+        linked_posix=$out/awk/lib/libabsd-posix.a
+        cmp "$posix" "$linked_posix" || fail "awk: linked POSIX adapter differs"
+    fi
+    python3 -I "$root/scripts/base_link.py" copy-c "$out/$build" "$ports/$name" "$out" "$kit" "$linked_posix"
     printf '%s\n' "PORT INSTALLED $upstream $name $size $got"
     n=$((n + 1))
 done < "$tmp/rows"

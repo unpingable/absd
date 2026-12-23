@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd September 27, 2026
+.Dd December 21, 2026
 .Dt SSHD.CONF 5
 .Os ABSD
 .Sh NAME
@@ -33,10 +33,10 @@ An absent keyword keeps its default.
 The TCP port to listen on, 1 to 65535.
 Default 22.
 .It Cm max-connections Ar number
-Connections served at once, authenticated or not, 1 to 4.
+Ordinary authenticated sessions served at once, 1 to 4.
 Default 4.
 Each connection has one session.
-Remote admission is bounded to four sessions independently of the two reserved
+Management has one additional slot. Remote shells are independent of the two reserved
 local-console sessions. Each ordinary shell needs one file-server channel and
 two spares; failed or still-held bindings do not become free merely because
 the configured limit changes. A live
@@ -65,20 +65,23 @@ Refused authentication attempts before the connection is dropped, 1 to
 Default 6.
 .El
 .Pp
-Without the file every value is its default, and
-.Nm sshd
-says so on the console.
-The operator image installs the file with the default values.
+If this file is absent, the server uses the limits above.
+The operator image supplies those limits in the file.
+Fresh guided local setup leaves SSH off. A listener needs separately
+enrolled keys, an enabled service and a usable network address.
+The local console remains available while SSH is off.
+See
+.Xr network.conf 5 .
 .Ss When every connection is taken
-While
-.Cm max-connections
-connections are open,
-.Nm sshd
-takes no new one.
-A further client's TCP handshake is still completed by the network stack,
-up to the listener's backlog (which equals
-.Cm max-connections ),
-but a connection over the limit receives an SSH identification followed by
+A transfer, a remote command and a shell on separate connections
+each occupy one ordinary slot. Leave room for administration, or
+enroll a separate management key before filling ordinary capacity.
+See Management access below for the commands available with that key.
+.Pp
+At the ordinary session limit, another connection may still authenticate.
+An ordinary session request then fails without starting the command.
+When all ordinary slots and the management slot are authenticated,
+an excess client can receive an SSH identification followed by
 an explicit disconnect with reason code 12:
 .Ql Too many SSH connections (limit 4); close an existing session and retry .
 The number in the message is the configured limit.
@@ -109,9 +112,7 @@ The server sends FIN after that message, without creating a session slot, with
 on the console.
 If the peer does not complete the close within two seconds, the server
 resets the connection and releases its TCP buffers on the next poll.
-Authenticated sessions do not consume that allowance, but still count
-against
-.Cm max-connections .
+Authenticated sessions count against their own class instead.
 .Pp
 Separately, every shell session needs a file-server channel plus its command
 spares. Local-console reservations are independent of remote admission,
@@ -141,9 +142,9 @@ A key in both files is a management key.
 .Pp
 Besides the
 .Cm max-connections
-ordinary sessions, one management session is always available: ordinary
-sessions cannot take it.
-A fifth ordinary login is refused with
+ordinary sessions, one slot is reserved for management.
+This does not guarantee network reachability or successful authentication.
+With the default limit a fifth ordinary login is refused with
 .Dq sshd: ordinary session capacity is full (N); end a session, or use a management key for recovery
 and status 126; a second management login is refused likewise.
 Neither starts a program.
@@ -267,7 +268,7 @@ in place of the request to enter the bytes again, and is logged; a
 connection that ends without an orderly end only logs it.
 A paste refusal still requires the displayed recovery procedure.
 .Sh DIAGNOSTICS
-At every start
+When starting with a configured address,
 .Nm sshd
 prints on the console, and writes to
 .Pa /var/log/sshd :

@@ -130,6 +130,19 @@ impl Key {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RawKey {
+    pub pressed: bool,
+    pub usage: u16,
+    pub modifiers: u8,
+}
+
+pub enum TerminalInput {
+    Idle,
+    End,
+    Key(Key),
+}
+
 pub struct Client {
     events: u64,
     requests: u64,
@@ -170,7 +183,7 @@ impl Client {
         }
         client.child_id = hello.child_id;
         client.provenance = Provenance::decode(hello.payload()).map_err(|e| client.protocol(e))?;
-        SEEN.0.set(Some(Ok(client.provenance.stdin))); Ok(client)
+        SEEN.0.set(Some(Ok(client.provenance))); Ok(client)
     }
     pub fn provenance(&self) -> Provenance {
         self.provenance
@@ -294,6 +307,22 @@ impl Client {
     }
     /// Acquire immediate keys independently from file/pipe data stdin.
     pub fn acquire(&mut self, intent: DataIntent) -> Result<(), Error> {
+        self.acquire_kind(intent, Kind::Acquire, &[intent as u8])
+    }
+
+    /// Activate the display and raw keyboard grants from this spawn.
+    pub fn acquire_graphics(&mut self) -> Result<(), Error> {
+        self.acquire_kind(DataIntent::Unused, Kind::AcquireGraphics, &[])
+    }
+
+    pub fn acquire_terminal(&mut self, mode: crate::keyboard_wire::TerminalMode) -> Result<(), Error> {
+        if self.provenance.stdin != InputKind::Terminal {
+            return Err(Error::Refused(Refusal::NonTerminal));
+        }
+        self.acquire_kind(DataIntent::Unused, Kind::AcquireTerminal, &[mode.encode()])
+    }
+
+    fn acquire_kind(&mut self, intent: DataIntent, kind: Kind, payload: &[u8]) -> Result<(), Error> {
         if self.lease != 0 {
             return Err(Error::Refused(Refusal::Busy));
         }
@@ -306,7 +335,7 @@ impl Client {
         }
         let request = self.next_request()?;
         let until = deadline();
-        let frame = Frame::new(Kind::Acquire, self.child_id, 0, request, &[intent as u8])
+        let frame = Frame::new(kind, self.child_id, 0, request, payload)
             .map_err(|e| self.protocol(e))?;
         self.send(frame, until)?;
         let frame = self.receive(Some(until))?;
@@ -333,7 +362,46 @@ impl Client {
         if self.lease == 0 {
             return Err(Error::Unavailable);
         }
+        self.read_key(Kind::Key)
+    }
+
+    /// Wait for input readiness before starting a framed key read. An idle
+    /// timeout preserves the lease. Once ready, malformed or incomplete
+    /// input uses the existing bounded protocol-failure path.
+    pub fn wait_key_ready(&mut self, ticks: u64) -> Result<bool, Error> {
+        if self.lease == 0 {
+            return Err(Error::Unavailable);
+        }
+        match crate::wait_readable(&[self.events], ticks) {
+            Ok(mask) => Ok(mask != 0),
+            Err(-110) => Ok(false),
+            Err(code) => Err(self.fail(TransportError::Io(code))),
+        }
+    }
+
+    /// Poll one HID usage edge. Empty live queues return `Ok(None)`.
+    pub fn try_raw_key(&mut self) -> Result<Option<RawKey>, Error> {
+        if self.lease == 0 {
+            return Err(Error::Unavailable);
+        }
+        if let Ok([0, _, _, writers]) = crate::fsd::pipe_info(self.events)
+            && writers != 0
+        {
+            return Ok(None);
+        }
+        self.read_key(Kind::RawKey).map(|event| event.map(|key| RawKey {
+            pressed: key.bytes[0] != 0,
+            usage: u16::from_le_bytes([key.bytes[1], key.bytes[2]]),
+            modifiers: key.bytes[3],
+        }))
+    }
+
+    fn read_key(&mut self, kind: Kind) -> Result<Option<Key>, Error> {
         let frame = self.receive(None)?;
+        self.key_from_frame(frame, kind)
+    }
+
+    fn key_from_frame(&mut self, frame: Frame, kind: Kind) -> Result<Option<Key>, Error> {
         if frame.kind == Kind::Ended {
             if frame.child_id != self.child_id || frame.lease != self.lease {
                 return Err(self.protocol(WireError::Identity));
@@ -345,7 +413,7 @@ impl Client {
         frame
             .matches(self.child_id, self.lease, self.acquisition)
             .map_err(|e| self.protocol(e))?;
-        if frame.kind != Kind::Key {
+        if frame.kind != kind {
             return Err(self.protocol(WireError::Kind));
         }
         let mut bytes = [0; MAX_KEY_BYTES];
@@ -355,6 +423,74 @@ impl Client {
             length: frame.payload().len(),
         }))
     }
+    /// Change a terminal lease's producer modes without dropping keys
+    /// emitted before the acknowledgement. The caller supplies bounded storage.
+    pub fn configure_terminal(
+        &mut self,
+        mode: crate::keyboard_wire::TerminalMode,
+        mut save_key: impl FnMut(Key) -> bool,
+    ) -> Result<(), Error> {
+        let lease = self.lease().ok_or(Error::Unavailable)?;
+        let request = self.next_request()?;
+        let until = deadline();
+        let frame = Frame::new(Kind::TerminalMode, self.child_id, lease, request, &[mode.encode()])
+            .map_err(|e| self.protocol(e))?;
+        self.send(frame, until)?;
+        loop {
+            let frame = self.receive(Some(until))?;
+            if matches!(frame.kind, Kind::Key | Kind::Ended) {
+                let Some(key) = self.key_from_frame(frame, Kind::Key)? else {
+                    return Err(self.fail(TransportError::Closed));
+                };
+                if !save_key(key) { return Err(self.protocol(WireError::Length)); }
+                continue;
+            }
+            frame.matches(self.child_id, lease, request).map_err(|e| self.protocol(e))?;
+            self.refusal(&frame)?;
+            return if frame.kind == Kind::TerminalModeSet { Ok(()) }
+                else { Err(self.protocol(WireError::Kind)) };
+        }
+    }
+
+    /// Read a complete terminal key, preserving a partial wire frame on
+    /// expiry. Empty live and generation end are separate states.
+    pub fn terminal_key_within(
+        &mut self,
+        ticks: u64,
+        mut wait: impl FnMut(u64, u64) -> Result<u64, i64>,
+    ) -> Result<TerminalInput, Error> {
+        if self.lease == 0 { return Err(Error::Unavailable); }
+        let poll = ticks == u64::MAX;
+        let until = (!poll && ticks != 0).then(|| crate::ticks().saturating_add(ticks));
+        loop {
+            let remaining = match until {
+                Some(end) => {
+                    let left = end.saturating_sub(crate::ticks());
+                    if left == 0 { return Ok(TerminalInput::Idle); }
+                    left
+                }
+                None => ticks,
+            };
+            match wait(self.events, remaining) {
+                Ok(0) | Err(-110) => return Ok(TerminalInput::Idle),
+                Ok(_) => {}
+                Err(error) => return Err(self.fail(TransportError::Io(error))),
+            }
+            let mut byte = [0];
+            match crate::read_within(self.events, &mut byte, 1) {
+                Ok(0) if !self.decoder.is_partial() => return Ok(TerminalInput::End),
+                Ok(0) => return Err(self.protocol(WireError::Length)),
+                Ok(1) => {}
+                Ok(_) => return Err(self.protocol(WireError::Length)),
+                Err(code) => return Err(self.fail(TransportError::Io(code))),
+            }
+            if let Some(frame) = self.decoder.push(byte[0]).map_err(|e| self.protocol(e))? {
+                return self.key_from_frame(frame, Kind::Key)
+                    .map(|key| key.map_or(TerminalInput::End, TerminalInput::Key));
+            }
+        }
+    }
+
     /// Wait for matching upstream restoration; never rely on a destructor.
     /// Already queued keys of this lease are discarded while waiting, without
     /// requiring the supervisor to enqueue a final reply into a full pipe.
@@ -369,7 +505,7 @@ impl Client {
         self.send(frame, until)?;
         loop {
             let frame = self.receive(Some(until))?;
-            if frame.kind == Kind::Key {
+            if matches!(frame.kind, Kind::Key | Kind::RawKey) {
                 frame
                     .matches(self.child_id, self.lease, self.acquisition)
                     .map_err(|e| self.protocol(e))?;
@@ -401,7 +537,7 @@ impl Drop for Client {
 
 // Appended after every earlier line so no panic location above moves (the
 // C kit links this file's spawn hand-off code; see lib.rs `c-entry`).
-struct Seen(Cell<Option<Result<InputKind, Error>>>);
+struct Seen(Cell<Option<Result<Provenance, Error>>>);
 unsafe impl Sync for Seen {}
 /// The stdin provenance of the Hello this process has read, or the error
 /// `stdin_kind`'s own connection failed with, so every later ask agrees.
@@ -420,6 +556,10 @@ static PROBED: Probed = Probed(Cell::new(None));
 /// and connects later sees one ordinary connection. A failed Hello is the
 /// connection's error (its endpoint is closed), and stays the answer.
 pub fn stdin_kind() -> Result<Option<InputKind>, Error> {
+    provenance().map(|origin| origin.map(|p| p.stdin))
+}
+
+pub fn provenance() -> Result<Option<Provenance>, Error> {
     if let Some(seen) = SEEN.0.get() {
         return seen.map(Some);
     }
@@ -428,9 +568,9 @@ pub fn stdin_kind() -> Result<Option<InputKind>, Error> {
     }
     match Client::connect() {
         Ok(client) => {
-            let kind = client.provenance.stdin;
+            let origin = client.provenance;
             PROBED.0.set(Some(client));
-            Ok(Some(kind))
+            Ok(Some(origin))
         }
         Err(error) => {
             SEEN.0.set(Some(Err(error)));

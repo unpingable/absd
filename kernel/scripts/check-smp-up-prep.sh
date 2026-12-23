@@ -27,7 +27,7 @@ boot_case() {
     options=$2
     cpu_count=$3
     printf '%s\n' 'set timeout=0' "menuentry ABSD-$name {" \
-        "  multiboot2 /boot/absd-kernel $options" '  boot' '}' \
+        "  multiboot2 /boot/absd-kernel $options dev-vm" '  boot' '}' \
         > "$output/iso/boot/grub/grub.cfg"
     build_iso "$output/$name.iso" "$output/iso"
     status=0

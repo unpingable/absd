@@ -50,8 +50,6 @@ pub const REQUEST_SPAWN: u8 = 1;
 
 pub mod role {
     /// Private #96 experiment; not a supported startup role.
-    #[cfg(feature = "native-pcm-experiment")]
-    pub const PLAYBACK: u8 = 0xf0;
     pub const STDIN: u8 = 1;
     /// The stdout pipe's write end, the same pipe the console handle is.
     pub const STDOUT: u8 = 2;
@@ -130,6 +128,13 @@ pub mod role {
     /// only beside a file-server channel, and no process passes it on.
     pub const FS_STANDBY_REQUEST: u8 = 30;
     pub const FS_STANDBY_REPLY: u8 = 31;
+    pub const DISPLAY: u8 = 32;
+    pub const PHYSICAL_REQUESTS: u8 = 33;
+    pub const SSH_COMMANDS: u8 = 35;
+    pub const SSH_EVENTS: u8 = 36;
+    pub const TRANSPORT_COMMANDS: u8 = 37;
+    pub const TRANSPORT_EVENTS: u8 = 38;
+    pub const PHYSICAL_EVENTS: u8 = 34;
 }
 
 pub mod reply {
@@ -217,8 +222,6 @@ pub struct NetIndexes {
 /// A validated startup record. Indexes are positions in the startup vector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Startup<'a> {
-    #[cfg(feature = "native-pcm-experiment")]
-    pub playback: Option<usize>,
     pub stdin: Option<usize>,
     pub stdout: Option<usize>,
     pub stderr: Option<usize>,
@@ -233,6 +236,10 @@ pub struct Startup<'a> {
     pub session_requests: Option<usize>,
     pub foreground_events: Option<usize>,
     pub foreground_requests: Option<usize>,
+    pub ssh_commands: Option<usize>,
+    pub ssh_events: Option<usize>,
+    pub transport_commands: Option<usize>,
+    pub transport_events: Option<usize>,
     pub liveness: Option<usize>,
     pub terminal: Option<usize>,
     pub diagnostics: Option<usize>,
@@ -243,6 +250,9 @@ pub struct Startup<'a> {
     pub service_replies: Option<usize>,
     pub standby_request: Option<usize>,
     pub standby_reply: Option<usize>,
+    pub physical_events: Option<usize>,
+    pub physical_requests: Option<usize>,
+    pub display: Option<usize>,
     pub slots: [SlotIndexes; MAX_SLOTS],
     pub slot_count: usize,
     pub channels: [ChannelIndexes; MAX_CHANNELS],
@@ -262,6 +272,52 @@ pub struct Startup<'a> {
 }
 
 impl<'a> Startup<'a> {
+    /// Presence bits for the standard startup roles (role numbers 1 through 31).
+    pub fn role_mask(&self) -> u64 {
+        let mut mask = 0;
+        let mut put = |present: bool, role: u8| {
+            if present {
+                mask |= 1 << role;
+            }
+        };
+        put(self.stdin.is_some(), role::STDIN);
+        put(self.stdout.is_some(), role::STDOUT);
+        put(self.stderr.is_some(), role::STDERR);
+        put(self.block.is_some(), role::BLOCK);
+        put(self.step.is_some(), role::STEP);
+        put(self.request.is_some(), role::REQUEST);
+        put(self.reply.is_some(), role::REPLY);
+        put(self.slot_count != 0, role::SLOT_STDIN);
+        put(self.slot_count != 0, role::SLOT_STDOUT);
+        put(self.slot_count != 0, role::SLOT_STDERR);
+        put(self.fs.is_some(), role::FS);
+        put(self.nic.is_some(), role::NIC);
+        put(self.channel_count != 0, role::FS_REQUEST);
+        put(self.channel_count != 0, role::FS_REPLY);
+        put(self.machine.is_some(), role::MACHINE);
+        put(self.session_events.is_some(), role::SESSION_EVENTS);
+        put(self.session_requests.is_some(), role::SESSION_REQUESTS);
+        put(self.ssh_commands.is_some(), role::SSH_COMMANDS);
+        put(self.ssh_events.is_some(), role::SSH_EVENTS);
+        put(self.transport_commands.is_some(), role::TRANSPORT_COMMANDS);
+        put(self.transport_events.is_some(), role::TRANSPORT_EVENTS);
+        put(self.liveness.is_some(), role::LIVENESS);
+        put(self.local_terminal.is_some(), role::LOCAL_TERMINAL);
+        put(self.diagnostics.is_some(), role::DIAGNOSTICS);
+        put(self.terminal.is_some(), role::TERMINAL);
+        put(self.clock_owner.is_some(), role::CLOCK_OWNER);
+        put(self.foreground_events.is_some(), role::FOREGROUND_EVENTS);
+        put(self.foreground_requests.is_some(), role::FOREGROUND_REQUESTS);
+        put(self.maintenance.is_some(), role::MAINTENANCE_TARGET);
+        put(self.net_count != 0, role::NET_REQUESTS);
+        put(self.net_count != 0, role::NET_REPLIES);
+        put(self.service_requests.is_some(), role::SERVICE_REQUESTS);
+        put(self.service_replies.is_some(), role::SERVICE_REPLIES);
+        put(self.standby_request.is_some(), role::FS_STANDBY_REQUEST);
+        put(self.standby_reply.is_some(), role::FS_STANDBY_REPLY);
+        mask
+    }
+
     /// The runtime arguments, in order, without a program name.
     pub fn args(&self) -> Args<'a> {
         Args { rest: self.args, left: self.argc }
@@ -338,6 +394,55 @@ impl<'a> Reader<'a> {
     }
 }
 
+impl Startup<'_> {
+    /// Names the roles this launch carried, for a refusal message.
+    pub fn write_roles(&self, out: &mut dyn core::fmt::Write) -> core::fmt::Result {
+        let roles = [
+            ("stdin", self.stdin), ("stdout", self.stdout), ("stderr", self.stderr), ("block", self.block),
+            ("fs", self.fs), ("step", self.step), ("request", self.request), ("reply", self.reply),
+            ("nic", self.nic), ("machine", self.machine), ("session_events", self.session_events),
+            ("session_requests", self.session_requests), ("foreground_events", self.foreground_events),
+            ("foreground_requests", self.foreground_requests), ("liveness", self.liveness),
+            ("terminal", self.terminal), ("diagnostics", self.diagnostics), ("clock_owner", self.clock_owner),
+            ("local_terminal", self.local_terminal), ("maintenance", self.maintenance),
+            ("service_requests", self.service_requests), ("service_replies", self.service_replies),
+            ("standby_request", self.standby_request), ("standby_reply", self.standby_reply),
+            ("physical_events", self.physical_events), ("physical_requests", self.physical_requests),
+            ("display", self.display),
+        ];
+        for (name, index) in roles {
+            if let Some(index) = index {
+                write!(out, "{name}@{index} ")?;
+            }
+        }
+        write!(out, "channels={} nets={} slots={}", self.channel_count, self.net_count, self.slot_count)
+    }
+
+    /// Whether a launch carried only the roles a managed graphics client with
+    /// one file server channel uses: standard streams, the optional terminal
+    /// size cell, the read-only kernel diagnostics every accounted child
+    /// receives, the foreground pair, the display and exactly one channel.
+    /// The parser accounts for every handle between the record pipe and the
+    /// console once, so any other role (a network channel, a block or file
+    /// view, session control, playback) makes the count differ.
+    pub fn is_managed_graphics_client(&self, handle_count: usize) -> bool {
+        let allowed = [
+            self.stdin,
+            self.stdout,
+            self.stderr,
+            self.terminal,
+            self.diagnostics,
+            self.foreground_events,
+            self.foreground_requests,
+            self.display,
+        ];
+        self.channel_count == 1
+            && self.display.is_some()
+            && self.foreground_events.is_some()
+            && handle_count == 2 + allowed.iter().flatten().count() + 2 * self.channel_count
+    }
+}
+
 /// Validates a startup record for a vector of `handle_count` handles.
 ///
 /// Index 0 is the startup pipe and the last index the console, so roles name
@@ -355,8 +460,6 @@ pub fn parse_startup(record: &[u8], handle_count: usize) -> Result<Startup<'_>, 
         return Err(Malformed);
     }
     let mut startup = Startup {
-        #[cfg(feature = "native-pcm-experiment")]
-        playback: None,
         stdin: None,
         stdout: None,
         stderr: None,
@@ -371,6 +474,10 @@ pub fn parse_startup(record: &[u8], handle_count: usize) -> Result<Startup<'_>, 
         session_requests: None,
         foreground_events: None,
         foreground_requests: None,
+        ssh_commands: None,
+        ssh_events: None,
+        transport_commands: None,
+        transport_events: None,
         liveness: None,
         terminal: None,
         diagnostics: None,
@@ -381,6 +488,9 @@ pub fn parse_startup(record: &[u8], handle_count: usize) -> Result<Startup<'_>, 
         service_replies: None,
         standby_request: None,
         standby_reply: None,
+        physical_events: None,
+        physical_requests: None,
+        display: None,
         slots: [SlotIndexes::default(); MAX_SLOTS],
         slot_count: 0,
         channels: [ChannelIndexes::default(); MAX_CHANNELS],
@@ -407,8 +517,6 @@ pub fn parse_startup(record: &[u8], handle_count: usize) -> Result<Startup<'_>, 
         }
         assigned |= 1 << index;
         let single = match role {
-            #[cfg(feature = "native-pcm-experiment")]
-            role::PLAYBACK => &mut startup.playback,
             role::STDIN => &mut startup.stdin,
             role::STDOUT => &mut startup.stdout,
             role::STDERR => &mut startup.stderr,
@@ -419,6 +527,10 @@ pub fn parse_startup(record: &[u8], handle_count: usize) -> Result<Startup<'_>, 
             role::REPLY => &mut startup.reply,
             role::NIC => &mut startup.nic,
             role::MACHINE => &mut startup.machine,
+            role::SSH_COMMANDS => &mut startup.ssh_commands,
+            role::SSH_EVENTS => &mut startup.ssh_events,
+            role::TRANSPORT_COMMANDS => &mut startup.transport_commands,
+            role::TRANSPORT_EVENTS => &mut startup.transport_events,
             role::LIVENESS => &mut startup.liveness,
             role::TERMINAL => &mut startup.terminal,
             role::DIAGNOSTICS => &mut startup.diagnostics,
@@ -429,6 +541,9 @@ pub fn parse_startup(record: &[u8], handle_count: usize) -> Result<Startup<'_>, 
             role::SERVICE_REPLIES => &mut startup.service_replies,
             role::FS_STANDBY_REQUEST => &mut startup.standby_request,
             role::FS_STANDBY_REPLY => &mut startup.standby_reply,
+            role::PHYSICAL_EVENTS => &mut startup.physical_events,
+            role::PHYSICAL_REQUESTS => &mut startup.physical_requests,
+            role::DISPLAY => &mut startup.display,
             role::SESSION_EVENTS => &mut startup.session_events,
             role::SESSION_REQUESTS => &mut startup.session_requests,
             role::FOREGROUND_EVENTS => &mut startup.foreground_events,
@@ -501,6 +616,19 @@ pub fn parse_startup(record: &[u8], handle_count: usize) -> Result<Startup<'_>, 
         return Err(Malformed);
     }
     startup.net_count = net_ends[0];
+    // Exactly three named grants. Startup and the private console sink
+    // occupy the two unlabelled positions. Never mix child and owner roles.
+    if (startup.transport_commands.is_some() || startup.transport_events.is_some())
+        && !(handle_count == 5 && startup.transport_commands == Some(1)
+            && startup.transport_events == Some(2) && startup.liveness == Some(3))
+    { return Err(Malformed); }
+    if startup.ssh_commands.is_some() != startup.ssh_events.is_some()
+        || (startup.ssh_commands.is_some() && (startup.nic.is_none()
+            || startup.channel_count == 0 || startup.block.is_some()))
+    { return Err(Malformed); }
+    if startup.physical_requests.is_some() != startup.physical_events.is_some() {
+        return Err(Malformed);
+    }
     if startup.foreground_events.is_some() != startup.foreground_requests.is_some() {
         return Err(Malformed);
     }

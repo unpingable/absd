@@ -1,4 +1,20 @@
-# Native Echo responder boundary fixture
+# IPv6 echo boundary fixture v2
+
+The native responder uses `fixtures/native-ipv6-echo-responder/boundary-v2.txt`.
+Its solicited neighbor advertisement sets both Solicited and Override
+(0x60). The historical responder used 0x40. The v2 checker requires exact
+v2 bytes and the corresponding checksum. The v1 text markers identify
+the unchanged **record layout**. Never infer the packet profile from them.
+
+First establish the allowed neighbor, then the other neighbor. Only then
+send the four literal negative inputs. Require the actual guest receive
+records, zero reply attempts and a subsequent successful Linux ping with
+one correlated reply. Test the capture checker with
+`python3 -IB scripts/native-ipv6-echo-boundary-test.py`.
+
+## Historical fixture v1
+
+Replay the following profile with platform `b6d9740e5`.
 
 This source-only successor uses the existing manifest feature, native probe and
 build recipe. All new controls/build/Linux/native results are UNRUN. Production

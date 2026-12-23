@@ -3624,3 +3624,6 @@ fn read_ahead_mount_equals_plain_mount_under_writes_and_resizes() {
     assert!(ahead_requests > 30, "the workload exercised read-ahead ({ahead_requests})");
     assert!(!ahead.poisoned() && !plain.poisoned());
 }
+
+#[path = "history_tests.rs"]
+mod c12_history;

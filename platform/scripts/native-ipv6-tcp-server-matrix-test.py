@@ -317,6 +317,43 @@ def boundary_native(text=None):
     return m.native_output(serial(boundary_text() if text is None else text),3)
 
 
+class NativeReplay(unittest.TestCase):
+    def test_census_is_relative_to_exactly_one_dad_and_only_after_workload_stop(self):
+        start = m.NATIVE_START
+        body = boundary_text().replace(" tx=0", " tx_total=1")
+        stop = (b"Shutting down.\nNIC DISABLED reason=exit latch=software-disabled "
+                b"rx-tx-stop=requested bme-readback=clear\n"
+                b"DEVICE END storage=drained input=quiesced network=drain-unconfirmed\n")
+        def check(raw):
+            output = m.native_output(raw, 3, native_stack=True)
+            return m.boundary_observation(output, native_stack=True)
+        good = serial(start + body) + stop
+        self.assertEqual(check(good)["interruption"]["tx_total"], 1)
+        with self.assertRaises(AssertionError):
+            m.native_output(good, 3)
+        for bad in (serial(body)+stop, serial(start+body.replace("tx_total=1","tx_total=2",1))+stop,
+                    serial(start+body.replace("tx_total=1","tx=0"))+stop, good+stop,
+                    stop+serial(start+body), good.replace(b"reason=exit",b"reason=fault"),
+                    good.replace(b"bme-readback=clear",b"bme-readback=set")):
+            with self.assertRaises(AssertionError):
+                check(bad)
+
+    def test_exact_startup_solicitation_required_once(self):
+        dad = bytes.fromhex("3333ff00000152540012345686dd6000000000183aff"
+                            "00000000000000000000000000000000ff0200000000000000000001ff000001"
+                            "8700d24700000000fd00ab5d000000000000000000000001")
+        def capture(prefix):
+            rows = prefix + baseline()
+            return pcap(rows,[100000+i*100 for i in range(len(prefix))] +
+                        [1000000,1000100,1000200]+[2250300+i*100 for i in range(len(baseline())-3)])
+        self.assertEqual(m.inspect_capture(capture([dad]), native_stack=True)["application_bytes_each"],3072)
+        with self.assertRaises(AssertionError):
+            m.inspect_capture(capture([dad]))
+        for pre in ([], [dad,dad], [dad[:-1]+b"\x02"], [dad[:21]+b"\x40"+dad[22:]]):
+            with self.assertRaises(AssertionError):
+                m.inspect_capture(capture(pre), native_stack=True)
+
+
 class BoundaryControls(unittest.TestCase):
     def refuse(self,text):
         with self.assertRaises(AssertionError):m.boundary_observation(boundary_native(text))

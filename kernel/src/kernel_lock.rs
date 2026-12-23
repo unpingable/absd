@@ -12,6 +12,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering}
 const FREE: u8 = u8::MAX;
 pub const BSP: u8 = 0;
 pub const FIXTURE_AP: u8 = 1;
+const DEVICE_REACQUIRE_BOUND_TSC: u64 = 1 << 34;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -22,6 +23,7 @@ pub enum WaitSite {
     NicProbe = 3,
     NicSend = 4,
     Idle = 5,
+    InstallerUsb = 6,
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -33,9 +35,9 @@ static BSP_WAIT: AtomicU8 = AtomicU8::new(WaitSite::None as u8);
 static BSP_WAIT_SLOT: AtomicUsize = AtomicUsize::new(crate::cpu::NO_TASK);
 static BSP_WAIT_PID: AtomicU64 = AtomicU64::new(0);
 static BSP_WAIT_EPOCH: AtomicU64 = AtomicU64::new(0);
-static WAIT_ENTERED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-static WAIT_PIT_PROGRESS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-static WAIT_REVALIDATED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static WAIT_ENTERED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static WAIT_PIT_PROGRESS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static WAIT_REVALIDATED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WaitEvidence {
@@ -108,9 +110,10 @@ pub fn register_kernel_only_ap(id: u8) {
         id > 0 && (id as usize) < crate::cpu::count(),
         "unadmitted AP APIC ID"
     );
-    assert_ne!(id, FREE, "AP APIC ID collides with free sentinel");
-    assert_ne!(id, BSP_APIC_ID.load(Ordering::Acquire));
-    assert_eq!(AP_APIC_ID[id as usize].swap(id, Ordering::AcqRel), FREE);
+    let apic = crate::cpu::apic_id(id);
+    assert_ne!(apic, FREE, "AP APIC ID collides with free sentinel");
+    assert_ne!(apic, BSP_APIC_ID.load(Ordering::Acquire));
+    assert_eq!(AP_APIC_ID[id as usize].swap(apic, Ordering::AcqRel), FREE);
 }
 
 fn assert_cpu_identity(cpu: u8) {
@@ -155,20 +158,40 @@ pub fn bsp_wait_site() -> WaitSite {
         3 => WaitSite::NicProbe,
         4 => WaitSite::NicSend,
         5 => WaitSite::Idle,
+        6 => WaitSite::InstallerUsb,
         _ => panic!("invalid BSP wait site"),
     }
 }
 
 pub fn acquire(cpu: u8) {
-    acquire_inner(cpu, None);
+    acquire_inner(cpu, None, None, None);
 }
 
 /// Uses the same ownership protocol, with a bound only for machine retirement.
 pub fn acquire_for_retirement(start: u64) {
-    acquire_inner(BSP, Some(start));
+    acquire_inner(BSP, Some(start), None, None);
 }
 
-fn acquire_inner(cpu: u8, retirement_start: Option<u64>) {
+/// Pinned qualification/runtime continuations must fail closed on expiry:
+/// protected state is inaccessible until this exact CPU owns the lock again.
+pub fn acquire_until(cpu: u8, deadline: u64) {
+    acquire_inner(cpu, None, None, Some(deadline));
+}
+
+fn check_deadline(deadline: Option<u64>) {
+    assert!(
+        deadline.is_none_or(before_deadline),
+        "kernel lock continuation deadline expired"
+    );
+}
+
+fn acquire_inner(
+    cpu: u8,
+    retirement_start: Option<u64>,
+    device_start: Option<u64>,
+    deadline: Option<u64>,
+) {
+    check_deadline(deadline);
     crate::smp_operator::check_bsp_failure(retirement_start);
     assert_cpu_identity(cpu);
     if !active() {
@@ -190,6 +213,12 @@ fn acquire_inner(cpu: u8, retirement_start: Option<u64>) {
     loop {
         crate::smp_operator::check_bsp_failure(retirement_start);
         crate::smp_operator::check_stop();
+        check_deadline(deadline);
+        if device_start
+            .is_some_and(|start| cycles().wrapping_sub(start) >= DEVICE_REACQUIRE_BOUND_TSC)
+        {
+            refuse_device_reacquire();
+        }
         match OWNER.try_acquire(cpu) {
             Ok(_) => break,
             Err(owner) => {
@@ -206,12 +235,31 @@ fn acquire_inner(cpu: u8, retirement_start: Option<u64>) {
         }
     }
     crate::smp_operator::check_bsp_failure(retirement_start);
+    check_deadline(deadline);
     crate::smp_measure::acquired(cpu, attempt);
     if let Some(start) = wait_start {
         crate::smp_bench::waited(
             cpu,
             unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start),
         );
+    }
+}
+
+/// No protected state is available if an AP still owns the BKL. Keep the
+/// published continuation and its CPU claim pinned and stop the BSP.
+fn refuse_device_reacquire() -> ! {
+    unsafe { asm!("cli", options(nomem, nostack)) };
+    crate::serial::fatal_raw(b"DEVICE WAIT REFUSED reason=bkl-reacquire-timeout\n");
+    crate::serial::fatal_restart_advice();
+    // On the portable path drawing belongs to the BSP even without the BKL.
+    // An AP user runtime can hold drawing authority, so leave its screen alone.
+    if !crate::syscalls::user_smp_enabled() {
+        crate::framebuffer::terminal_notice(
+            "\nABSD stopped waiting for a device. Restart the computer.\n",
+        );
+    }
+    loop {
+        unsafe { asm!("hlt", options(nomem, nostack)) };
     }
 }
 
@@ -258,6 +306,10 @@ pub fn cycles() -> u64 {
     unsafe { core::arch::x86_64::_rdtsc() }
 }
 
+pub fn before_deadline(deadline: u64) -> bool {
+    cycles().wrapping_sub(deadline) >= (1 << 63)
+}
+
 /// PIC devices and the COM1 console belong to the BSP throughout this gate.
 /// The AP has no device-call path even while the BSP has yielded its lock.
 pub fn assert_bsp_device_access() {
@@ -283,37 +335,63 @@ pub fn current_stop_requested() -> bool {
     process.stop != StopState::Active
 }
 
-/// Common interruptible wait. `site` is the BSP-owned continuation kind;
-/// its live task and device resources remain pinned until the enclosing
-/// bounded handler finishes or explicitly disables the device. No mutable
-/// process-table reference may cross this call.
-pub fn wait_for_irq(site: WaitSite) {
-    // Qualification first-poll hooks also precede the drivers' timeout loops.
-    // Their void interface must fail the fixture rather than hide a clock stall.
-    if matches!(
-        site,
-        WaitSite::Nvme | WaitSite::NicProbe | WaitSite::NicSend
-    ) {
-        assert!(poll_for_tick(site), "device fixture clock stalled");
-        return;
-    }
-    wait_window(site, || {
-        unsafe { asm!("sti", "hlt", "cli", options(nomem, nostack)) };
-        true
-    });
-}
-
-/// Tick-dependent polls must return even when no IRQ can wake HLT.
-/// Preserve exactly the same resource pins and lock revalidation as IRQ waits.
-pub fn poll_for_tick(site: WaitSite) -> bool {
-    let progress = wait_window(site, crate::device_wait::tick);
+/// ATA IRQ or PIT progress, with a TSC backstop when both stop arriving.
+pub fn wait_for_irq(site: WaitSite) -> bool {
+    assert_eq!(site, WaitSite::Ata);
+    let progress = wait_window(site, None, crate::device_wait::ata_interrupt);
     if !progress {
         crate::device_wait::report_stall();
     }
     progress
 }
 
-fn wait_window(site: WaitSite, wait: impl FnOnce() -> bool) -> bool {
+/// Tick-dependent polls must return even when no IRQ can wake HLT.
+/// Preserve exactly the same resource pins and lock revalidation as IRQ waits.
+pub fn poll_for_tick(site: WaitSite) -> bool {
+    let progress = wait_window(site, None, crate::device_wait::tick);
+    if !progress {
+        crate::device_wait::report_stall();
+    }
+    progress
+}
+
+pub fn poll_installer_usb(wait: impl FnOnce() -> bool) -> bool {
+    wait_window(WaitSite::InstallerUsb, None, wait)
+}
+
+/// Qualification only. Sample lock-free counters with IF set and the BKL
+/// released, then restore IF clear before either reentry path.
+pub fn wait_for_irq_until(site: WaitSite, deadline: u64, before_ap: u64, before_tick: u64) -> bool {
+    let wait = || {
+        unsafe { asm!("sti", options(nostack)) };
+        let progress =
+            absd_kernel::tick_wait::probe_progress(deadline, before_ap, before_tick, || {
+                (crate::ap::lock_probe_count(), crate::sched::now(), cycles())
+            });
+        unsafe { asm!("cli", options(nostack)) };
+        progress
+    };
+    if site == WaitSite::Idle {
+        let mut progress = false;
+        idle_window(Some(deadline), || progress = wait());
+        progress
+    } else {
+        wait_window(site, Some(deadline), wait)
+    }
+}
+
+fn reacquire(cpu: u8, deadline: Option<u64>) {
+    if let Some(deadline) = deadline {
+        acquire_until(cpu, deadline);
+    } else {
+        acquire(cpu);
+    }
+}
+
+/// Keep the live task and device resources pinned across the BSP window.
+/// No mutable process-table reference may cross this call. A caller deadline
+/// and the device reacquisition bound both apply during contention.
+fn wait_window(site: WaitSite, deadline: Option<u64>, wait: impl FnOnce() -> bool) -> bool {
     assert_bsp_device_access();
     assert!(site != WaitSite::None && site != WaitSite::Idle);
     if active() {
@@ -336,7 +414,7 @@ fn wait_window(site: WaitSite, wait: impl FnOnce() -> bool) -> bool {
         crate::smp_operator::bsp_panic_control();
         crate::smp_user::device_window(site as usize, ap_before);
         let progress = wait();
-        acquire(BSP);
+        acquire_inner(BSP, None, Some(cycles()), deadline);
         crate::smp_measure::tag(crate::smp_measure::DEVICE);
         assert_eq!(bsp_wait_site(), site, "device continuation changed");
         assert_eq!(current_wait_pin(), pin, "device wait owner changed");
@@ -375,7 +453,7 @@ fn wait_window(site: WaitSite, wait: impl FnOnce() -> bool) -> bool {
 /// A bounded runtime-memory wait retains the caller's exact CPU claim while
 /// allowing lock-free invalidation ACKs and ordinary interrupt progress.
 #[cfg(feature = "memory-object-experiment")]
-struct RuntimeWait;
+struct RuntimeWait(u64);
 
 #[cfg(feature = "memory-object-experiment")]
 impl absd_kernel::runtime_memory::WaitWindow for RuntimeWait {
@@ -402,7 +480,7 @@ impl absd_kernel::runtime_memory::WaitWindow for RuntimeWait {
     }
 
     fn acquire(&mut self, cpu: u8) {
-        acquire(cpu);
+        acquire_until(cpu, self.0);
     }
 
     fn assert_wait_pin(&self, cpu: u8, pin: Self::Pin) {
@@ -415,13 +493,18 @@ impl absd_kernel::runtime_memory::WaitWindow for RuntimeWait {
 }
 
 #[cfg(feature = "memory-object-experiment")]
-pub fn runtime_memory_wait() {
-    absd_kernel::runtime_memory::runtime_memory_wait(&mut RuntimeWait);
+pub fn runtime_memory_wait(deadline: u64) {
+    absd_kernel::runtime_memory::runtime_memory_wait(&mut RuntimeWait(deadline));
 }
 
 /// Idle owns no task or device continuation. Returning from the interrupt
 /// reacquires serialization before reading the run table or timers.
 pub fn idle_wait() {
+    idle_window(None, || {
+        unsafe { asm!("sti", "hlt", "cli", options(nomem, nostack)) };
+    });
+}
+fn idle_window(deadline: Option<u64>, wait: impl FnOnce()) {
     let tick_before = crate::sched::now();
     if active() {
         assert_held(BSP);
@@ -430,9 +513,9 @@ pub fn idle_wait() {
         BSP_WAIT.store(WaitSite::Idle as u8, Ordering::Release);
         release(BSP);
     }
-    unsafe { asm!("sti", "hlt", "cli", options(nomem, nostack)) };
+    wait();
     if active() {
-        acquire(BSP);
+        reacquire(BSP, deadline);
         crate::smp_measure::tag(crate::smp_measure::IDLE);
         assert_eq!(bsp_wait_site(), WaitSite::Idle);
         if crate::sched::now() > tick_before {

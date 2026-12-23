@@ -1,16 +1,19 @@
 // Actual init publisher/module; only finite console and pipe transport is adapted.
-fn external_abort(_: u64, _: Pipe, _: bool, _: Pipe) {
-    panic!("unexpected abort in the successful stream-flush fixture");
-}
 fn actual_stderr_read_error(worker_output: &mut worker_console::Output) -> Result<(), &'static str> {
+    fn unexpected_abort() -> Option<()> {
+        panic!("unexpected abort in the successful stream-flush fixture");
+    }
+    macro_rules! abort_worker {
+        () => { unexpected_abort() };
+    }
     struct Guard(bool);
     impl Guard { fn close(&mut self) { self.0 = true; } }
+    #[allow(unused_mut)]
     let mut stderr_guard = Guard(false);
     let mut stderr_open = true;
-    let (child, input_writer, writer_open, output_reader) = (0u64, Pipe(3), false, Pipe(4));
     assert!(stderr_open && !stderr_guard.0);
     @STDERR_READ_ERROR@
-    assert!(stderr_guard.0 && !stderr_open);
+    assert!(!stderr_guard.0 && !stderr_open, "stop polling but retain the capture until reap");
     Ok(())
 }
 fn main() {
@@ -27,7 +30,7 @@ fn main() {
             let mount = std::fs::read(out.join("mount.input")).unwrap();
             let cut: usize = std::fs::read_to_string(out.join("cut.input")).unwrap().trim().parse().unwrap();
             for (stream, bytes) in [(1, &key[..cut]), (0, &mount[..96]), (1, &key[cut..]), (0, &mount[96..])] {
-                external_worker_chunk(Console, None, &mut output, stream, bytes).unwrap();
+                external_worker_chunk(Console, None, &mut output, stream, bytes, u64::MAX).unwrap();
             }
             expected.extend_from_slice(&key); expected.extend_from_slice(&mount);
         }
@@ -46,7 +49,7 @@ fn main() {
                 }));
             }
             drop(sender);
-            for (stream, bytes) in receiver { external_worker_chunk(Console, None, &mut output, stream, &bytes).unwrap(); }
+            for (stream, bytes) in receiver { external_worker_chunk(Console, None, &mut output, stream, &bytes, u64::MAX).unwrap(); }
             for thread in threads { thread.join().unwrap(); }
         }
         "binary" | "long" | "cap-newline" | "tail" => {
@@ -56,13 +59,13 @@ fn main() {
                 "cap-newline" => [vec![b'x'; worker_console::LINE_BYTES - 1], b"\n".to_vec()].concat(),
                 _ => b"unterminated tail".to_vec(),
             };
-            for chunk in bytes.chunks(37) { external_worker_chunk(Console, None, &mut output, 0, chunk).unwrap(); }
+            for chunk in bytes.chunks(37) { external_worker_chunk(Console, None, &mut output, 0, chunk, u64::MAX).unwrap(); }
             output.finish_stream(0).unwrap(); output.finish_stream(1).unwrap();
             expected = bytes;
         }
         "abort" => {
-            external_worker_chunk(Console, None, &mut output, 0, b"stdout tail").unwrap();
-            external_worker_chunk(Console, None, &mut output, 1, b"stderr tail").unwrap();
+            external_worker_chunk(Console, None, &mut output, 0, b"stdout tail", u64::MAX).unwrap();
+            external_worker_chunk(Console, None, &mut output, 1, b"stderr tail", u64::MAX).unwrap();
             drop(output);
             std::fs::write(out.join("serial.log"), serial()).unwrap();
             std::fs::write(out.join("expected.bin"), b"stdout tailstderr tail").unwrap();
@@ -70,7 +73,7 @@ fn main() {
         }
         "write-failure" => {
             FAIL_SERIAL.with(|v| v.set(true));
-            assert!(external_worker_chunk(Console, None, &mut output, 0, b"refused\n").is_err());
+            assert!(external_worker_chunk(Console, None, &mut output, 0, b"refused\n", u64::MAX).is_err());
             FAIL_SERIAL.with(|v| v.set(false));
             assert!(output.push(0, b"must not resume\n").is_err());
             drop(output);
@@ -79,7 +82,7 @@ fn main() {
             return;
         }
         "read-error" => {
-            external_worker_chunk(Console, None, &mut output, 1, b"stderr read tail").unwrap();
+            external_worker_chunk(Console, None, &mut output, 1, b"stderr read tail", u64::MAX).unwrap();
             actual_stderr_read_error(&mut output).unwrap();
             expected.extend_from_slice(b"stderr read tail");
         }
@@ -108,37 +111,37 @@ fn main() {
 
         "fsd-interleaved" => {
             unsafe { FSD_LOG_READERS = [1, 2]; }
-            queue(1, b"out-a"); queue(2, b"err-a\n"); assert!(!drain_fsd_logs(Console));
-            queue(1, b"b\n"); queue(2, b"err-b\n"); assert!(!drain_fsd_logs(Console));
-            assert!(drain_fsd_logs(Console));
+            queue(1, b"out-a"); queue(2, b"err-a\n"); assert!(!drain_fsd_logs(Console, u64::MAX).unwrap());
+            queue(1, b"b\n"); queue(2, b"err-b\n"); assert!(!drain_fsd_logs(Console, u64::MAX).unwrap());
+            assert!(drain_fsd_logs(Console, u64::MAX).unwrap());
             let shown = String::from_utf8(serial()).unwrap();
             assert!(shown.contains("out-ab\n"));
             assert!(shown.find("err-a\n").unwrap() < shown.find("err-b\n").unwrap());
-            external_worker_chunk(Console, None, &mut output, 0, b"worker\n").unwrap();
+            external_worker_chunk(Console, None, &mut output, 0, b"worker\n", u64::MAX).unwrap();
             expected.extend_from_slice(b"worker\n");
         }
         "fsd-boundary" | "fsd-eof" | "fsd-error" | "fsd-close" => {
             unsafe { FSD_LOG_READERS = [1, 2]; }
             let tail = b"RECOVERY WRITABLE RESUMED id=partial";
             let before_tail = serial();
-            queue(1, tail); assert!(!drain_fsd_logs(Console));
+            queue(1, tail); assert!(!drain_fsd_logs(Console, u64::MAX).unwrap());
             assert_eq!(serial(), before_tail, "partial source must remain held");
             assert!(!console_lines::source_boundary(console_lines::FSD_STDOUT));
             if mode == "fsd-eof" { EOF_PIPE.with(|v| v.set(1)); }
             if mode == "fsd-error" { ERROR_PIPE.with(|v| v.set(1)); }
-            if mode == "fsd-close" { finish_fsd_logs(Console); }
-            else if mode != "fsd-boundary" { assert!(!drain_fsd_logs(Console)); }
-            external_worker_chunk(Console, None, &mut output, 0, b"worker\n").unwrap();
+            if mode == "fsd-close" { finish_fsd_logs(Console).unwrap(); }
+            else if mode != "fsd-boundary" { assert!(!drain_fsd_logs(Console, u64::MAX).unwrap()); }
+            external_worker_chunk(Console, None, &mut output, 0, b"worker\n", u64::MAX).unwrap();
             assert!(!console_lines::source_boundary(console_lines::FSD_STDOUT), "presentation supplied a source newline");
-            assert!(!drain_fsd_logs(Console));
+            assert!(!drain_fsd_logs(Console, u64::MAX).unwrap());
             assert!(RETAINED.with(|v| v.borrow().as_slice() == tail));
             if mode == "fsd-boundary" {
                 assert!(!serial().windows(tail.len()).any(|w| w == tail), "frame displayed a held source tail");
                 assert!(!serial().windows(b"[console partial]".len()).any(|w| w == b"[console partial]"));
-                queue(1, b" suffix\n"); assert!(!drain_fsd_logs(Console));
+                queue(1, b" suffix\n"); assert!(!drain_fsd_logs(Console, u64::MAX).unwrap());
                 assert!(serial().windows(b"id=partial suffix\n".len()).any(|w| w == b"id=partial suffix\n"));
                 assert!(console_lines::source_boundary(console_lines::FSD_STDOUT));
-                assert!(drain_fsd_logs(Console));
+                assert!(drain_fsd_logs(Console, u64::MAX).unwrap());
             } else {
                 assert!(serial().windows(b"id=partial [console partial]\n".len()).any(|w| w == b"id=partial [console partial]\n"));
             }
@@ -190,11 +193,11 @@ fn main() {
             terminal.step(Console, Pipe(3));
             let shown = String::from_utf8(serial()).unwrap();
             assert!(shown.contains("ABSD kernel maintenance"), "poisoned arbiter suppressed the maintenance banner");
-            assert!(shown.contains("[seq=1 ticks=123 severity=4 source=kernel flags=0] read-only snapshot survives\n"), "poisoned arbiter suppressed the actual snapshot");
+            assert!(shown.contains("[seq=1 ticks=123 severity=4 source=kernel flags=0] read-only snapshot survives\r\n"), "poisoned arbiter suppressed the actual snapshot");
             assert!(SNAPSHOT_READS.with(Cell::get) >= 2);
             assert!(!local_console::startup_capture_closed());
             let before = serial();
-            assert!(external_worker_chunk(Console, None, &mut output, 0, b"still refused\n").is_err());
+            assert!(external_worker_chunk(Console, None, &mut output, 0, b"still refused\n", u64::MAX).is_err());
             assert_eq!(serial(), before, "read-only diagnostics revived framed publication");
             complete = false;
         }
@@ -203,15 +206,15 @@ fn main() {
             queue(1, b"RECOVERY WRITABLE RESUMED id=0123456789abcdef0123456789abcdef previous=failed fs_seq=1926 ledger_seq=2\nRELEASE OK release=fixture\n");
             let mut terminal = local_console::Terminal::new().unwrap();
             queue(terminal.writer(), b"LOCAL LOGIN FIXTURE\n"); terminal.spawned();
-            external_worker_chunk(Console, Some(&mut terminal), &mut output, 0, b"pending startup").unwrap();
+            external_worker_chunk(Console, Some(&mut terminal), &mut output, 0, b"pending startup", u64::MAX).unwrap();
             let ready = b"SSH LISTENING port=22 authorized_keys=1 preauth_per_source=2\n";
-            external_worker_chunk(Console, Some(&mut terminal), &mut output, 1, ready).unwrap();
+            external_worker_chunk(Console, Some(&mut terminal), &mut output, 1, ready, u64::MAX).unwrap();
             assert!(terminal.startup_ready());
             assert!(!local_console::startup_capture_closed());
-            external_worker_startup(Console, &mut terminal, &mut output, Pipe(3), drain_fsd_logs(Console)).unwrap();
+            external_worker_startup(Console, &mut terminal, &mut output, Pipe(3), drain_fsd_logs(Console, u64::MAX).unwrap()).unwrap();
             assert!(local_console::startup_capture_closed());
             let before = serial();
-            external_worker_chunk(Console, Some(&mut terminal), &mut output, 0, b"runtime hidden\n").unwrap();
+            external_worker_chunk(Console, Some(&mut terminal), &mut output, 0, b"runtime hidden\n", u64::MAX).unwrap();
             assert_eq!(serial(), before, "runtime output crossed the owned prompt");
             expected.extend_from_slice(ready); expected.extend_from_slice(b"pending startup");
             output.finish().unwrap();

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The read-only maintenance target under QEMU (#63 slice 1, evidence class Q10).
 
+For iso and run specify the same free PCI slot with --slot (decimal).
 Four subcommands, in the order a run uses them:
 
   target   boot an operator image once, write the sentinel, interrupt the
@@ -25,6 +26,7 @@ the kernel carries `contain-qemu-fixture` and the IOMMU is QEMU's.
 """
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import pathlib
@@ -41,6 +43,8 @@ import uuid
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from served_kernel import kernel_make
+import operator_boot_binding as ob
+import validated_artifact as va
 from served_ram import served_qemu
 
 SECTOR = 512
@@ -52,7 +56,6 @@ PARTITION_GUID = "5a8b3c2d-1e4f-4a6b-8c9d-0e1f2a3b4c5d"
 WRONG_PARTITION_GUID = "11111111-2222-4333-8444-555555555555"
 PARTITION_FIRST = 2048
 TAIL_SECTORS = 2048
-BDF = "00:07.0"            # -device ich9-ahci,addr=0x7 on the q35 root bus
 TARGET_SERIAL = "target1"
 REPORT_PATH = "/var/maintenance/report.txt"
 SENTINEL_PATH = "/home/operator/sentinel.txt"
@@ -73,8 +76,8 @@ def guid_raw_hex(text):
     return uuid.UUID(text).bytes_le.hex()
 
 
-def menu_word(partition):
-    return (f"net fsd served block-module dma-contain=ahci@{BDF} "
+def menu_word(partition, slot):
+    return (f"net fsd served block-module dma-contain=ahci@00:{slot:02x}.0 "
             f"maintenance-target={TARGET_SERIAL} maintenance-partition={partition}")
 
 
@@ -85,25 +88,25 @@ def layout(image_sectors):
             "disk_sectors": PARTITION_FIRST + image_sectors + TAIL_SECTORS}
 
 
-def drives(case, target):
+def drives(case, target, slot):
     """The AHCI controller and its disks for one case."""
     if case == "B":
         return []
-    out = ["-device", "ich9-ahci,id=a7,addr=0x7"]
+    out = ["-device", f"ich9-ahci,id=a7,addr={slot:#x}"]
     for port in range(2 if case == "C" else 1):
         out += ["-drive", f"if=none,id=s{port},file={target},format=raw,snapshot=on",
                 "-device", f"ide-hd,bus=a7.{port},drive=s{port},serial={TARGET_SERIAL}"]
     return out
 
 
-def qemu_argv(qemu, case, iso, target, run_dir):
+def qemu_argv(qemu, case, iso, target, run_dir, slot):
     run_dir = pathlib.Path(run_dir)
     return served_qemu([qemu, "-M", "q35", "-accel", "tcg", "-cpu", "max,vendor=GenuineIntel,+rdrand",
             "-m", "1024M", "-smp", "1", "-rtc", "base=utc", "-display", "none", "-no-reboot",
             # SeaBIOS would otherwise boot the target's protective MBR and hang.
             "-boot", "order=d", "-device", "amd-iommu,dma-remap=on", "-cdrom", str(iso),
             # No NIC: containment admits none, and sshd then serves the local console.
-            "-nic", "none", *drives(case, target),
+            "-nic", "none", *drives(case, target, slot),
             "-chardev", f"socket,id=con,path={run_dir / 'console.sock'},server=on,wait=on,"
                         f"logfile={run_dir / 'console.log'}",
             "-serial", "chardev:con", "-monitor", "none",
@@ -114,7 +117,7 @@ def qemu_argv(qemu, case, iso, target, run_dir):
 
 COMMON_MUST = ["ABSD KERNEL BOOT", "BLOCK BACKEND ram access=read-write",
                "AMDVI OPERATOR unit=enabled", "FILE SERVER START pid=2 channels=21",
-               "ABSD local console 1"]
+               "Console 1."]
 # Scanned on the UART boot phase, the dmesg ring and the UART shutdown drain.
 # The last two are the kernel's distress lines (main.rs `ABSD PANIC`, `KERNEL
 # FAULT vector=`): a panic that prints and still halts in order is FAIL; the
@@ -134,12 +137,12 @@ CASE_A_ORDERED = [
     "ABSD KERNEL BOOT",                                             # main.rs: the first line
     "AMDVI OPERATOR unit=enabled",                                  # amdvi_hw/contain.rs:485, DMA CONTAIN START before any probe
     "BLOCK BACKEND ram access=read-write",                          # main.rs:1425 block::probe, the ordinary device first
-    f"DMA CONTAIN TAKEN pci={BDF} driver=ahci",                     # block.rs probe_maintenance -> probe_ahci_as takes the controller
-    f"AHCI CONTROLLER pci={BDF} vendor=",                           # block.rs:631 identity after the take
+    "DMA CONTAIN TAKEN pci={controller} driver=ahci",                     # block.rs probe_maintenance -> probe_ahci_as takes the controller
+    "AHCI CONTROLLER pci={controller} vendor=",                           # block.rs:631 identity after the take
     "BLOCK PARTITION guid=",                                        # block.rs publish_as: the range, then
     "MAINTENANCE TARGET published access=read-only",                # block.rs:836 publication
     "MAINTENANCE TARGET OK sectors=",                               # main.rs:1497 after probe_maintenance returns
-    "MAINTENANCE TARGET HELD stage=self-tests",                     # main.rs:2054 after SPAWN EXHAUSTION OK
+    "MAINTENANCE TARGET HELD stage=self-tests",                     # main.rs checks target identity before init
     "USER INIT STARTED",                                            # init: first line
     "FILE SERVER START pid=2 channels=21",                          # init.rs:827 inspects after the file server starts
     "ABSD_MAINTENANCE_REPORT v1",                                   # maintenance_inspector.rs:58 print!(text); fsd render() order:
@@ -166,7 +169,7 @@ RING_INSPECTOR_SPAWN = re.compile(r"SPAWN OK pid=(\d+) parent=1 program=maintena
 CASE_A_AFTER_PROMPT = ["SERVED SHUTDOWN action=halt"]
 # Present on the raw console, position and count not the kernel's: sshd paints
 # its view banner at readiness and again on operator request.
-CASE_A_UNORDERED = ["ABSD local console 1"]
+CASE_A_UNORDERED = ["Console 1."]
 PROMPT_MARKER = "operator token: "
 
 CASE_MARKERS = {
@@ -301,7 +304,7 @@ def external_text(console):
     return b"".join(data for _, data in pieces).decode("utf-8", "replace")
 
 
-def judge(case, console, extra_must=(), after_prompt=False, dmesg=None):
+def judge(case, console, extra_must=(), after_prompt=False, dmesg=None, *, slot):
     """(passed, lines) for the raw console of one case; `extra_must` adds run-specific markers.
 
     Every marker is the kernel's, init's or the inspector's own console line and is
@@ -312,6 +315,9 @@ def judge(case, console, extra_must=(), after_prompt=False, dmesg=None):
     lines once after the login prompt (a run that sent `shutdown`).
     """
     markers = CASE_MARKERS[case]
+    if "ordered" in markers:
+        markers = dict(markers, ordered=[m.replace("{controller}", f"00:{slot:02x}.0")
+                                         for m in markers["ordered"]])
     lines = []
     ok = True
     prompt = console.find(PROMPT_MARKER)
@@ -430,7 +436,7 @@ class Console:
     def login(self, token, timeout):
         self.expect(b"operator token: ", timeout)
         self.send(token + b"\r")
-        self.expect(b"Authenticated operator.", 60)
+        self.expect(b"Signed in.", 60)
         self.expect(PROMPT, 60)
 
 
@@ -606,7 +612,7 @@ def cmd_iso(args):
     for path in [ram, *elves.values()]:
         if not path.is_file():
             sys.exit(f"{path}: missing")
-    word = menu_word(args.partition)
+    word = menu_word(args.partition, args.slot)
     with tempfile.TemporaryDirectory(prefix="maintenance-native-") as work:
         empty = pathlib.Path(work) / "input-empty.bin"
         empty.write_bytes(b"")
@@ -618,14 +624,69 @@ def cmd_iso(args):
                    f"FILE_SERVER_ELF={elves['absd-fsd.elf']}", f"LOGD_ELF={elves['absd-logd.elf']}", "LOGD_FAULT=0",
                    f"MAINTENANCE_INSPECTOR_ELF={elves['maintenance-inspector.elf']}", "ABSD_LOCAL_CONSOLE=1",
                    f"DURABLE_MODULE={ram}", "BLOCK_SELECT="]
-        subprocess.run(command, check=True)
-    built = kernel / "build/durable/absd-durable-0.iso"
+        # The RAM module the ISO must carry: this source, selected before make.
+        ram_sha256 = sha256_file(ram)
+        # Freshness: clear make's fixed outputs first and keep inherited
+        # dry-run/question/touch MAKEFLAGS out, so an ISO there afterwards
+        # was written by this build. The build-tree lock keeps cooperating
+        # builders out from the clear through the read (advisory: not a
+        # defence against writers that do not take it).
+        built = kernel / "build/durable/absd-durable-0.iso"
+        env = {key: value for key, value in os.environ.items() if key not in ("MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS")}
+        with va.build_tree_lock(kernel):
+            for path in (built, pathlib.Path(str(built) + ".kernel.debug"), pathlib.Path(str(built) + ".kernel.json")):
+                path.unlink(missing_ok=True)
+            shutil.rmtree(kernel / "build/durable/iso-0", ignore_errors=True)
+            subprocess.run(command, check=True, env=env)
+            if built.is_symlink() or not built.is_file():
+                sys.exit(f"{built}: make reported success but this build wrote no ISO")
+            data = built.read_bytes()
+        check_built_iso(built, word, data)
+        check_ram_member(kernel, data, ram_sha256, pathlib.Path(work))
     out = pathlib.Path(args.out).resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(built, out)
-    print(f"ISO {out} sha256={sha256_file(out)}")
+    # Continuity: write exactly the validated bytes and report their digest.
+    try:
+        validated = va.admit(data, out, carry_record=False)
+    except va.Refused as error:
+        sys.exit(str(error))
+    print(f"ISO {out} sha256={validated}")
     print(f"ISO word: {word}")
-    print(f"ISO module: {ram} sha256={sha256_file(ram)}")
+    print(f"ISO module: {ram} sha256={ram_sha256}")
+
+
+def check_ram_member(kernel, data, ram_sha256, work):
+    """The ISO's boot/absd-operator.img must be the selected RAM source as
+    the kernel's ram_module.py stages it: its recovered source digest (or,
+    for an unmarked legacy source copied unchanged, its own digest) is the
+    source's."""
+    try:
+        (member,) = ob.iso_files(data, "boot/absd-operator.img")
+    except ob.BindingError as error:
+        sys.exit(f"maintenance ISO RAM module member: {error}")
+    if member[:8] == b"ABSDLAY1":
+        spec = importlib.util.spec_from_file_location("kernel_ram_module", kernel / "scripts" / "ram_module.py")
+        ram_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ram_module)
+        staged = work / "ram-member.img"
+        staged.write_bytes(member)
+        try:
+            found = ram_module.source_digest(staged)
+        except ValueError as error:
+            sys.exit(f"maintenance ISO RAM module member: {error}")
+    else:
+        found = hashlib.sha256(member).hexdigest()
+    if found != ram_sha256:
+        sys.exit(f"maintenance ISO RAM module member carries {found}, not the selected source {ram_sha256}")
+    return found
+
+
+def check_built_iso(built, word, data=None):
+    """This ISO's boot contract: its grub.cfg is exactly the recipe's commands
+    for step 0, this menu word, no disk selection and the RAM module."""
+    data = built.read_bytes() if data is None else data
+    return ob.validate_durable_grub(ob.iso_payload(data)[1], 0, word,
+                                    block_select="", operator_module=True)
 
 
 def cmd_run(args):
@@ -639,7 +700,7 @@ def cmd_run(args):
     token = read_token(args.token)
     target = pathlib.Path(args.target).resolve() if args.case != "B" else None
     before = sha256_file(target) if target else None
-    argv = qemu_argv(args.qemu, args.case, pathlib.Path(args.iso).resolve(), target, run_dir)
+    argv = qemu_argv(args.qemu, args.case, pathlib.Path(args.iso).resolve(), target, run_dir, args.slot)
     checks = []
     with open(run_dir / "cmd.txt", "w") as record:
         record.write(f"qemu {version}\ncase {args.case}\niso {sha256_file(args.iso)}  {args.iso}\n")
@@ -676,7 +737,7 @@ def cmd_run(args):
         alive = console.command("echo ram-service-alive > /home/operator/alive.txt; cat /home/operator/alive.txt")
         checks.append(f"{'ok     ' if alive.strip() == 'ram-service-alive' else 'FAILED '} RAM service writable: {alive.strip()!r}")
         # The kernel's own record of what it did after init claimed the display.
-        dmesg = console.command("dmesg", timeout=120)
+        dmesg = console.command("dmesg --trace", timeout=120)
         (run_dir / "dmesg.txt").write_text(dmesg)
         checks.append(f"{'ok     ' if ring_records(dmesg) else 'FAILED '} dmesg: {len(ring_records(dmesg))} records")
         console.send(b"shutdown\r")
@@ -701,7 +762,7 @@ def cmd_run(args):
     extra = [] if args.case == "A" else ["SERVED SHUTDOWN action=halt"]
     if args.case == "A" and args.partition:
         extra.append(f"BLOCK PARTITION guid={args.partition.lower()}")
-    passed, lines = judge(args.case, text, extra, after_prompt=args.case == "A", dmesg=dmesg if dmesg is not None else "")
+    passed, lines = judge(args.case, text, extra, slot=args.slot, after_prompt=args.case == "A", dmesg=dmesg if dmesg is not None else "")
     if target:
         after = sha256_file(target)
         same = after == before
@@ -766,6 +827,9 @@ def main(argv=None):
     r.add_argument("--timeout", type=int, default=900, help="seconds until the login prompt")
     r.add_argument("--any-qemu", action="store_true", help="skip the exact 10.2.1 check (evidence is then not Q10)")
     r.set_defaults(func=cmd_run)
+    for command in (i, r):
+        command.add_argument("--slot", required=True, type=int, choices=range(1, 32),
+                             help="free q35 PCI slot in decimal, identical for iso and run")
     c = sub.add_parser("compare", help="check a fetched report against the dirty image")
     c.add_argument("--dirty", required=True)
     c.add_argument("--report", required=True)

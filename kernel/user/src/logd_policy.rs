@@ -1,8 +1,7 @@
 //! One collector only: bounded boot-local crash restart decisions.
 //! Resource refusals and explicit attachment retirement use backoff without
-//! consuming the four successful crash replacements. No live substitution.
-pub const BACKOFF: u64 = 1000;
-pub const MAX_RESTARTS: u8 = 4;
+//! consuming a slot in the crash restart window. No live substitution.
+use super::restart_budget::{LOGD, Window, backoff};
 /// Private logger/init lifecycle v1; shared golden in tests/fixtures.
 pub const REATTACH_EXIT_STATUS: i64 = 75;
 pub const EXHAUSTED_NOTICE: &str =
@@ -27,8 +26,10 @@ pub enum State {
 }
 pub struct Policy {
     pub state: State,
+    /// Lifetime observation for service status. The window decides admission.
     pub restarts: u8,
     pub due: u64,
+    budget: Window<{ LOGD.limit as usize }>,
     crash_replacement: bool,
     pub unproductive: u32,
     productive: bool,
@@ -42,6 +43,7 @@ impl Policy {
             state: State::Dormant,
             restarts: 0,
             due: 0,
+            budget: Window::new(LOGD),
             crash_replacement: false,
             unproductive: 0,
             productive: false,
@@ -53,6 +55,7 @@ impl Policy {
     /// Authorize one construction attempt. A child does not exist yet.
     pub fn begin(&mut self, now: u64) -> bool {
         if self.state == State::Dormant || (self.state == State::Backoff && now >= self.due) {
+            self.budget.observe(now);
             self.report_attempt = self.should_notice();
             self.productive = false;
             self.first_collected_at = None;
@@ -63,10 +66,12 @@ impl Policy {
         }
     }
     /// Charge only once the spawn syscall has actually created a child.
-    pub fn spawned(&mut self) {
+    pub fn spawned(&mut self, now: u64) {
         assert_eq!(self.state, State::Starting);
+        self.budget.observe(now);
         if self.crash_replacement {
-            self.restarts += 1;
+            self.budget.charge(now);
+            self.restarts = self.restarts.saturating_add(1);
         }
         self.state = State::Running;
     }
@@ -88,8 +93,9 @@ impl Policy {
             return;
         }
         assert_eq!(self.state, State::Running);
+        self.budget.observe(now);
         self.crash_replacement = status != REATTACH_EXIT_STATUS;
-        if self.crash_replacement && self.restarts >= MAX_RESTARTS {
+        if self.crash_replacement && self.budget.full() {
             self.state = State::Exhausted;
         } else {
             self.backoff(now);
@@ -102,17 +108,9 @@ impl Policy {
             }
             self.unproductive = self.unproductive.saturating_add(1);
         }
-        let delay = match self.unproductive {
-            0 | 1 => BACKOFF,
-            2 => 2000,
-            3 => 4000,
-            4 => 8000,
-            5 => 16000,
-            6 => 30000,
-            _ => 60000,
-        };
+        let now = self.budget.observe(now);
         self.state = State::Backoff;
-        self.due = now.saturating_add(delay);
+        self.due = now.saturating_add(backoff(self.unproductive));
     }
     /// Only a later fresh, synced acquisition at least one minute after
     /// this exact generation's first milestone proves sustained productivity.
@@ -159,11 +157,12 @@ impl Policy {
     }
     /// An operator start after an operator stop or an exhausted crash
     /// budget: due at once, never charged as a crash replacement, and the
-    /// crash history (`restarts`) is kept, so it is not refunded.
+    /// crash window is retained and only elapsed boot time ages its charges.
     pub fn operator_start(&mut self, now: u64) -> bool {
         if !matches!(self.state, State::Held | State::Exhausted) {
             return false;
         }
+        let now = self.budget.observe(now);
         self.crash_replacement = false;
         self.state = State::Backoff;
         self.due = now;
@@ -176,7 +175,7 @@ mod tests {
     fn start(p: &mut Policy, now: u64) {
         assert!(p.begin(now));
         assert!(!p.begin(u64::MAX), "construction already in progress");
-        p.spawned();
+        p.spawned(now);
         assert!(!p.begin(u64::MAX), "live identity cannot be replaced");
     }
     #[test]
@@ -194,6 +193,30 @@ mod tests {
         p.ended(now, 3);
         assert_eq!(p.state, State::Exhausted);
         assert!(!p.begin(u64::MAX));
+    }
+    #[test]
+    fn spaced_crashes_can_each_create_a_replacement() {
+        let mut p = Policy::new();
+        start(&mut p, 0);
+        let mut now = 0;
+        for count in 1..=8 {
+            p.ended(now, -1);
+            assert_eq!(p.state, State::Backoff);
+            now = p.due;
+            start(&mut p, now);
+            assert_eq!(p.restarts, count);
+            now += LOGD.period;
+        }
+    }
+    #[test]
+    fn a_backwards_sample_cannot_shorten_the_crash_delay() {
+        let mut p = Policy::new();
+        start(&mut p, 10_000);
+        p.ended(1, -1);
+        assert_eq!(p.due, 11_000);
+        assert!(!p.begin(1_001));
+        start(&mut p, 11_000);
+        assert_eq!(p.restarts, 1);
     }
     #[test]
     fn more_than_four_refused_constructions_then_capacity_returns() {
@@ -221,24 +244,22 @@ mod tests {
         assert_eq!(p.restarts, 0);
         for n in 1..=4 {
             p.ended(now, -1);
-            for _ in 0..8 {
+            if n == 1 {
                 now = p.due;
                 assert!(p.begin(now));
                 p.refused(now);
-                assert_eq!(p.restarts, n - 1);
+                assert_eq!(p.restarts, 0);
             }
             now = p.due;
             start(&mut p, now);
             assert_eq!(p.restarts, n);
-            for _ in 0..8 {
-                p.ended(now, REATTACH_EXIT_STATUS);
-                now = p.due;
-                start(&mut p, now);
-                assert_eq!(
-                    p.restarts, n,
-                    "transient exit neither charges nor refunds a genuine crash"
-                );
-            }
+            p.ended(now, REATTACH_EXIT_STATUS);
+            now = p.due;
+            start(&mut p, now);
+            assert_eq!(
+                p.restarts, n,
+                "transient exit neither charges nor refunds a genuine crash"
+            );
         }
         p.ended(now, -1);
         assert_eq!(p.state, State::Exhausted);
@@ -273,13 +294,13 @@ mod round3_regression {
         let mut p = Policy::new();
         let mut now = 0;
         assert!(p.begin(now));
-        p.spawned();
+        p.spawned(p.due);
         for delay in [1000, 2000, 4000, 8000, 16000, 30000, 60000, 60000, 60000] {
             p.ended(now, REATTACH_EXIT_STATUS);
             assert_eq!(p.due - now, delay);
             now = p.due;
             assert!(p.begin(now));
-            p.spawned();
+            p.spawned(p.due);
         }
     }
 }
@@ -439,11 +460,11 @@ mod productivity_tests {
     fn capped_periodic_recovery_saturates_counts_and_only_collected_resets_them() {
         let mut p = Policy::new();
         assert!(p.begin(0));
-        p.spawned();
+        p.spawned(p.due);
         for _ in 0..1000 {
             p.ended(p.due, 75);
             assert!(p.begin(p.due));
-            p.spawned();
+            p.spawned(p.due);
         }
         assert_eq!(p.restarts, 0);
         assert_eq!(p.unproductive, 1000);
@@ -452,7 +473,7 @@ mod productivity_tests {
         assert_eq!(p.unproductive, u32::MAX);
         assert_eq!(p.due, 100060000);
         assert!(p.begin(p.due));
-        p.spawned();
+        p.spawned(p.due);
         let first = p.due;
         assert!(!p.collected(first));
         assert!(!p.collected(first + 59999));
@@ -461,7 +482,7 @@ mod productivity_tests {
         assert_eq!(p.unproductive, 0);
         p.ended(100130000, -1);
         assert!(p.begin(p.due));
-        p.spawned();
+        p.spawned(p.due);
         assert_eq!(p.restarts, 1);
         let first = p.due;
         assert!(!p.collected(first));
@@ -501,14 +522,14 @@ mod round4_regression {
         let mut p = Policy::new();
         let mut now = 0;
         assert!(p.begin(now));
-        p.spawned();
+        p.spawned(p.due);
         for delay in [1000, 2000, 4000, 8000, 16000, 30000, 60000, 60000] {
             assert!(!p.collected(now));
             p.ended(now + 100, 75);
             assert_eq!(p.due - (now + 100), delay);
             now = p.due;
             assert!(p.begin(now));
-            p.spawned();
+            p.spawned(p.due);
         }
         assert_eq!(p.restarts, 0);
     }
@@ -529,18 +550,18 @@ mod sustained_tests {
     fn lifetime_without_a_later_sync_does_not_reset_and_saturation_stays_periodic() {
         let mut p = Policy::new();
         assert!(p.begin(0));
-        p.spawned();
+        p.spawned(p.due);
         assert!(!p.collected(0));
         p.ended(60001, 75);
         assert_eq!(p.unproductive, 1);
         assert!(p.begin(p.due));
-        p.spawned();
+        p.spawned(p.due);
         p.unproductive = u32::MAX;
         for n in 1..=120 {
             p.ended(p.due, 75);
             assert_eq!(p.should_notice(), n % 60 == 0);
             assert!(p.begin(p.due));
-            p.spawned();
+            p.spawned(p.due);
         }
     }
 }
@@ -551,7 +572,7 @@ mod operator_tests {
     fn running(now: u64) -> Policy {
         let mut p = Policy::new();
         assert!(p.begin(now));
-        p.spawned();
+        p.spawned(now);
         p
     }
     #[test]
@@ -565,7 +586,7 @@ mod operator_tests {
             assert!(!p.begin(u64::MAX), "no automatic replacement");
             assert!(p.operator_start(20));
             assert!(p.begin(20));
-            p.spawned();
+            p.spawned(p.due);
             assert_eq!(p.restarts, 0, "status {status}");
         }
     }
@@ -595,14 +616,14 @@ mod operator_tests {
             p.ended(now, -1);
             now = p.due;
             assert!(p.begin(now));
-            p.spawned();
+            p.spawned(p.due);
         }
         p.ended(now, -1);
         assert_eq!(p.state, State::Exhausted);
         assert!(p.operator_start(now));
         assert!(p.begin(now));
-        p.spawned();
-        assert_eq!(p.restarts, MAX_RESTARTS);
+        p.spawned(p.due);
+        assert_eq!(u64::from(p.restarts), LOGD.limit);
         p.ended(now, -1);
         assert_eq!(p.state, State::Exhausted);
     }

@@ -24,7 +24,7 @@ def load(name):
 served = load('served-matrix')
 fsd = load('fsd-matrix')
 STORAGE = ('SSH STORAGE VIA FILE SERVER OK block=none control=/ssh:ro,/bin:ro,/etc:ro,/var/log:rw,'
-           '/var/log/journal:ro,/var/log/journal-health:ro,/var/state:ro,/var/state/facts:rw slots=18\n')
+           '/var/log/journal:ro,/var/log/journal-health:ro,/var/state:ro,/var/state/facts:rw,/home/operator/Services/bin/notebook-a:ro,/home/operator/Services/bin/notebook-b:ro,/home/operator/Services/bin/absd_publish:ro slots=18\n')
 
 
 class ReachedStart(Exception):

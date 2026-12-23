@@ -37,7 +37,7 @@ Markers (each printed only when every check behind it held):
                            (their behaviour is the guest qualification's,
                            userland/README.md; not checked here)
 
-`--host-check` boots nothing: it checks the sbase ports against their
+`--host-check` boots nothing: it checks the C ports against their
 manifest (userland/PORTS.tsv) and the image's command list
 (scripts/operator_image.py PORTS): every one listed for the image, none a
 native command, a Rust port, a shell builtin, or a command deliberately not
@@ -86,7 +86,7 @@ NATIVE = oi.NATIVE
 PORTS = oi.RUST_PORTS
 SBASE = [name for name in oi.PORTS if name not in oi.RUST_PORTS]
 # Deliberately not provided (README "Commands", "Not provided").
-ABSENT = ["kill", "chmod", "chown", "touch", "ln", "mount"]
+ABSENT = ["chmod", "chown", "touch", "ln", "mount"]
 
 LINES = "".join(f"line {i}\n" for i in range(1, 31)).encode()
 WORDS = b"b\na\na\nc\nc\nc\n"
@@ -484,7 +484,7 @@ class CmdsMatrix(sm.Matrix):
         self.expect(sh, "cp /etc/big.txt big", b"")
         self.expect(sh, "sha256sum big", f"{sha(BIG)}  big\n".encode())
         self.expect(sh, "cd /", b"")
-        m = self.expect_match(sh, "sync -v", r"commit (\d+)\n")
+        m = self.expect_match(sh, "sync -v", r"commit (\d+)\nSaved to disk\.\n")
         synced = int(m.group(1))
         selected, _, _ = self.image_state()
         self.check("sync: the commit it reports is the one the host reads", selected["seq"] == synced,
@@ -623,7 +623,7 @@ class CmdsMatrix(sm.Matrix):
         self.check("health in an exec session too", rc == 0 and out.startswith(b"release: ") and err == b"",
                    f"{rc} {out!r} {err!r}")
         self.expect_net_status(boot)
-        self.expect(sh, "net-status -v", b"net-status: usage: net-status\nabsd-sh: net-status: exit status 2\n")
+        self.expect(sh, "net-status --bad", b"usage: net-status [-v | --verbose | --json | --report]\nabsd-sh: net-status: exit status 2\n")
         self.expect(sh, "nofs net-status", b"net-status: unavailable (fsd_absent)\nabsd-sh: net-status: exit status 1\n")
         rc, out, err = self.ssh("/bin/health --json")
         self.check("health JSON exec status", rc == 0 and err == b"", f"{rc} {out!r} {err!r}")
@@ -697,10 +697,10 @@ class CmdsMatrix(sm.Matrix):
 
         # -- COMMAND ABSENCES -----------------------------------------------------------------
         for name in ABSENT:
-            self.expect(sh, name, f"absd-sh: {name}: not found\n".encode(), f"{name} is not provided")
+            self.expect(sh, name, f"absd-sh: {name}: not found (PATH=/bin)\n".encode(), f"{name} is not provided")
         self.expect(sh, "/bin/ps", b"absd-sh: /bin/ps: not found\n", "ps is not a program")
         self.check("no absent command is on the device", not any(self.t.physical(f"/bin/{n}") in self.device()
-                                                                for n in ABSENT + ["ps"]))
+                                                                for n in ABSENT + ["kill", "ps"]))
         self.mark("COMMAND ABSENCES OK")
         self.manual(sh)
         self.check("the session exits", sh.close() == 0)
@@ -780,9 +780,15 @@ def host_check(root=None, image_list=True):
              f"ports/{name} is {sha(data)} ({len(data)} bytes), not userland/PORTS.tsv's {table[name][5]} "
              f"({table[name][6]} bytes)")
         need((root / "man" / f"{name}.1").is_file(), f"man/{name}.1 missing")
-        origin = table[name][1].split("-", 1)[0]
-        need(re.search(rf"^\.Xr {origin} 7", (root / "man" / f"{name}.1").read_text(), re.M) is not None,
-             f"man/{name}.1 does not refer to {origin}(7)")
+        page = (root / "man" / f"{name}.1").read_text()
+        if name == "awk":
+            need((root / oi.AWK_NOTICE).is_file(), f"{oi.AWK_NOTICE} missing")
+            need(".B /share/ports/awk.LICENSE" in page.splitlines(),
+                 "man/awk.1 does not name its installed notice")
+        else:
+            origin = table[name][1].split("-", 1)[0]
+            need(re.search(rf"^\.Xr {origin} 7", page, re.M) is not None,
+                 f"man/{name}.1 does not refer to {origin}(7)")
     need((root / "man" / "sbase.7").is_file(), "man/sbase.7 missing")
     whatis = root / "manpages" / "whatis"
     if whatis.is_file():

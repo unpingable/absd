@@ -22,6 +22,7 @@ def _oracle_require(condition, message=None):
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -137,6 +138,14 @@ def native_output(raw, exit_status):
     for needed in (rb"DURABLE status=0 frames=0 processes=0 cells=0 pipes=0 ",
                    b"\nDURABLE WORKLOAD OK\n", b"\nABSD BOOT OK\n", b"\nNETWORK LINK OK "):
         _oracle_require((needed in raw), lambda: (f"serial lacks {needed!r}"))
+    # The dedicated e1000 guest reports its terminal fence after the
+    # workload. Never accept an early disable, a second disable, or the
+    # exit record of a different controller.
+    spec = importlib.util.spec_from_file_location("net_matrix", ROOT / "scripts/net-matrix.py")
+    net = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(net)
+    raw, reason = net.exit_stop_body(raw, require_boot=True)
+    _oracle_require(raw is not None, lambda: reason)
     for bad in (b"PANIC", b"KERNEL FAULT", b"init: FAILED", b"NIC DISABLED"):
         _oracle_require((bad not in raw), lambda: (f"serial contains {bad!r}"))
     output = bytearray()
@@ -197,7 +206,7 @@ def inspect(path, observation):
             _oracle_require(((sender, target) == ((GUEST, HOST) if outgoing else (HOST, GUEST))), lambda: ("unrelated ARP tuple"))
             peer_mac = HOST_MAC if outgoing else GUEST_MAC
             if operation == 1:
-                expected_hw = b"\xff" * 6 if outgoing else b"\0" * 6
+                expected_hw = bytes(6)
                 destinations = (b"\xff" * 6,) if outgoing else (b"\xff" * 6, peer_mac)
                 _oracle_require((target_mac in destinations and target_hw == expected_hw), lambda: ("ARP request destination"))
             else:

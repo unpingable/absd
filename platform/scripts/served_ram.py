@@ -36,7 +36,7 @@ def ram_bytes(value):
     return result
 
 
-def served_qemu(argv, memory=None, env=None):
+def served_qemu(argv, memory=None, env=None, *, operator=False):
     """Return a fresh argv with one validated -m, preserving larger requests.
 
     Accept either a shell-style QEMU command string or an argv sequence.
@@ -69,6 +69,10 @@ def served_qemu(argv, memory=None, env=None):
         index += 1
     if not result:
         raise ValueError("a QEMU command is required")
+    # Operator media can carry a larger frame reservation. Preserve
+    # explicit sizes, including floor probes, on every launch path.
+    if operator and len(sizes) == 1:
+        sizes.append("512M")
     # Prefer a caller's equally sized spelling/options over the default.
     selected = max(enumerate(sizes), key=lambda item: (ram_bytes(item[1]), item[0]))[1]
     return [*result, "-m", selected]
@@ -81,10 +85,10 @@ def main(args):
         if len(args) < 7:
             raise ValueError("--durable-boot SCRIPT ISO IMAGE LOG TIMEOUT QEMU...")
         command = [*args[1:6], *served_qemu(args[6:])]
-    elif args and args[0] == "--":
-        command = served_qemu(args[1:])
+    elif args and args[0] in ("--", "--operator"):
+        command = served_qemu(args[1:], operator=args[0] == "--operator")
     else:
-        raise ValueError("usage: served_ram.py -- QEMU... | --durable-boot SCRIPT ISO IMAGE LOG TIMEOUT QEMU...")
+        raise ValueError("usage: served_ram.py (--|--operator) QEMU... | --durable-boot SCRIPT ISO IMAGE LOG TIMEOUT QEMU...")
     os.execvp(command[0], command)
 
 

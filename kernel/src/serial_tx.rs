@@ -13,11 +13,52 @@ pub trait Uart {
     /// overrunning the transmitter (0 when it is busy).
     fn room(&mut self) -> usize;
     fn put(&mut self, byte: u8);
+
+    /// The hardware UART always uses its measured room. A renderer may
+    /// instead size its draw from the next contiguous bytes.
+    fn burst_room(&mut self, _pending: &[u8]) -> usize {
+        self.room()
+    }
+
+    fn put_slice(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.put(byte);
+        }
+    }
+}
+
+/// Group plain log lines for the framebuffer only. Limit lookahead to one
+/// console write. Leave control sequences on the original short path.
+pub fn screen_burst(pending: &[u8]) -> usize {
+    let mut lines = 0;
+    for (i, byte) in pending.iter().take(256).enumerate() {
+        match byte {
+            b'\n' => lines += 1,
+            b'\r' | b' '..=b'~' => {}
+            _ => return if lines >= 2 { i.max(16) } else { 16 },
+        }
+        if lines == 4 {
+            return (i + 1).max(16);
+        }
+    }
+    if lines >= 2 {
+        pending.len().clamp(16, 256)
+    } else {
+        16
+    }
+}
+
+#[test]
+fn screen_lookahead_stops_at_controls_and_limits_work() {
+    assert_eq!(screen_burst(b"\x1b[H\x1b[J"), 16);
+    assert_eq!(screen_burst(&[b'x'; 600]), 16);
+    assert_eq!(screen_burst(b"123456789012345\n\n\x1b[H"), 17);
+    assert_eq!(screen_burst(b"one\r\ntwo\r\nthree\r\nfour\r\nfive"), 23);
 }
 
 /// Pending bytes. Sized from boot volume: a served boot emits about 4.7 KB of
 /// kernel output before the first process runs (the stretch with no scheduler
-/// pump) and 5.5 KB up to `FSD READY` (servo run3, 2026-11-10). 16 KiB holds
+/// pump) and 5.5 KB up to `FSD READY` (test host run3, 2026-11-10). 16 KiB holds
 /// that whole prefix about 3x over, so a boot at any baud rate loses nothing
 /// even if no byte leaves before userspace starts.
 pub const CAPACITY: usize = 16 * 1024;
@@ -97,14 +138,20 @@ impl Tx {
     pub fn pump_while(&mut self, uart: &mut impl Uart, mut more: impl FnMut() -> bool) -> usize {
         let mut sent = 0;
         while self.len != 0 && more() {
-            let room = uart.room();
+            let room = uart
+                .burst_room(&self.bytes[self.head..self.head + self.len.min(CAPACITY - self.head)]);
             if room == 0 {
                 break;
             }
-            for _ in 0..room.min(self.len) {
-                self.send_one(uart);
-                sent += 1;
+            let count = room.min(self.len);
+            let first = count.min(CAPACITY - self.head);
+            uart.put_slice(&self.bytes[self.head..self.head + first]);
+            if first < count {
+                uart.put_slice(&self.bytes[..count - first]);
             }
+            self.head = (self.head + count) % CAPACITY;
+            self.len -= count;
+            sent += count;
         }
         sent
     }
@@ -295,6 +342,10 @@ impl Ending {
         self.state.load(Ordering::Acquire) == RUNNING
     }
 
+    pub fn fatal(&self) -> bool {
+        self.state.load(Ordering::Acquire) == FATAL
+    }
+
     pub fn stalled(&self) -> bool {
         self.stalled.load(Ordering::Acquire)
     }
@@ -393,6 +444,12 @@ pub struct ExitPlan {
     pub report_first: Option<u32>,
     /// Attempt the armed ACPI S5 power-off.
     pub power_off: bool,
+}
+
+/// The stop authority can downgrade a proposed clean ending. Never mask
+/// an earlier nonzero status, including a possibly incomplete write.
+pub fn stopped_exit_code(code: u32, stopped: bool) -> u32 {
+    if code == 0 && !stopped { 3 } else { code }
 }
 
 /// An orderly ending (`code` 0) powers off whether or not serial lost bytes:

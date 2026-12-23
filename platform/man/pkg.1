@@ -1,0 +1,253 @@
+.Dd December 21, 2026
+.Dt PKG 1
+.Os ABSD
+.Sh NAME
+.Nm pkg
+.Nd install, select, run, and remove local native packages
+.Sh SYNOPSIS
+.Nm
+.Cm inspect Ar archive Op Ar sha256
+.Nm
+.Cm install Ar archive Ar sha256
+.Nm
+.Cm list | status | recover
+.Nm
+.Cm info Ar artifact-id
+.Nm
+.Cm select Ar name Ar artifact-id
+.Nm
+.Cm rollback | forget-previous | deselect Ar name
+.Nm
+.Cm run Ar name Op Fl Fl Op Ar arguments ...
+.Nm
+.Cm run Ar name Fl -replace-file Ar absolute-path Fl Fl Op Ar arguments ...
+.Nm
+.Cm remove Ar artifact-id
+.Nm
+.Cm verify Ar archive Ar sha256
+.Nm
+.Cm export-home Ar bundle Ar item ...
+.Nm
+.Cm preview-home Ar bundle
+.Nm
+.Cm import-home Ar bundle Ar sha256 Ar file ...
+.Nm
+.Cm restore-package Ar bundle Ar sha256 Ar name Ar archive Ar archive-sha256
+.Sh DESCRIPTION
+.Nm
+manages provisional format-1 archives below
+.Pa /home/operator/.pkg .
+It performs no network access, dependency solving, install scripts, publisher
+authentication, trust-root enrollment, or OS image replacement.
+.Cm inspect
+checks a local archive and displays package information, file count, size
+and transfer digest without opening the store or running the program.
+An optional SHA-256 must match. Without it the digest identifies the file
+you inspected but cannot establish who supplied it.
+.Cm verify
+validates an archive without opening the store.
+.Cm install
+additionally publishes its artifact without selecting or launching it.
+The caller-supplied SHA-256 must match the exact transferred archive.
+This is integrity evidence only: packages are unsigned and the publisher is
+unauthenticated.
+.Pp
+Install streams regular members into reserved store space and publishes
+them only after verification. An incomplete staging tree is recovered
+by
+.Cm recover .
+A data artifact has no executable entry point and grants no runtime
+authority when installed or selected.
+.Pp
+Artifact IDs are SHA-256 of exact manifest bytes.
+.Cm list
+shows name, version, and ID.
+.Cm info
+shows entry point, runtime requirements, declared authority, declared
+source/receipt/toolchain provenance, and restricted-input state.
+.Cm list ,
+.Cm info ,
+and
+.Cm status
+are read-only and create no store, lock, format, or recovery object.
+.Pp
+.Cm select
+chooses an artifact for future runs and retains the previous ID.
+.Cm rollback
+swaps current and previous for future runs only; it does not rewind a process,
+application state, output, or authority.
+.Cm forget-previous
+clears only the rollback reference after an upgrade is confirmed.
+.Cm deselect
+removes the resolution record without deleting an artifact or run record.
+.Pp
+.Cm run
+creates a boot-scoped starting record, starts the selected entry point, then
+records exact PID, parent PID, and incarnation before waiting.
+The default stdio-only binding starts without filesystem access.
+The child receives stdin/stdout/stderr, a console duplicate, and any inherited
+read-only terminal-size observation, but no session, foreground, network,
+playback, or diagnostics role.
+Use shell redirection for file input and output.
+The shell delegates a one-shot spawn right only to this command.
+The package child cannot spawn in either profile.
+In a legacy SSH session,
+.Nm
+receives a sub-session control channel and reaps its child on interruption or
+session end; in an accounted session the child inherits the session account's
+binding and ends with the session tree.
+Arguments after
+.Fl Fl
+pass unchanged.
+The child's exit status is propagated unchanged and reported separately from
+.Nm Ns 's
+own diagnostics.
+A graphical package is started as the supervised foreground program
+of the managed local shell.
+.Cm pkg run
+and
+.Cm graphical
+resolve the same selection there. The shell exposes a declared,
+digest-matching selected data file through one read-only binding and
+keeps both artifact references through child retirement.
+A replace-file package requires an accounted SSH session and
+.Fl -replace-file
+with one canonical absolute path to an existing file.
+The filesystem lease permits reads and replacement of that name from private
+invocation scratch. Other file names and the package store are outside the
+binding.
+A read-only caller cannot run a package because no run reference can be
+recorded; there is no untracked fallback.
+Only this route is supported and tracked.
+Direct artifact-path launches are unsupported and untracked, although fully
+staged images remain independent of the artifact file after spawn.
+.Pp
+.Cm remove
+refuses current, rollback, running, pending-start, malformed, or unavailable
+references.
+A rollback refusal names
+.Cm forget-previous .
+A refused launch releases its starting reference after the process census
+confirms that no child survives. An uncertain start remains pending.
+Eligible artifacts move atomically to pending removal before recognized files
+are deleted.
+Removal never terminates a process.
+.Cm recover
+and the next mutation reconcile recognized pending install, selection, run, and
+removal state under FSD LOCK.
+They also repair an empty or missing format marker left by interrupted store
+initialization.
+.Cm status
+reports an incomplete marker without repairing it.
+Unrecognized objects remain for inspection; unknown store formats refuse.
+.Pp
+Process interruption is not power loss.
+Content readback is not immutable storage.
+Verification before spawn does not bind the loader's later reopen against a
+same-principal writer.
+See the native package guide for format and residual details.
+.Sh MOVING PERSONAL FILES
+.Cm export-home
+creates a new format 2 JSON bundle directly under
+.Pa /home/operator .
+Choose a simple name ending in
+.Pa .json .
+Specify each regular file individually.
+For example, with minigzip selected, run
+.Bd -literal -offset indent
+pkg export-home move.json Documents/project/report.bin Settings/minigzip.prefs pkg:minigzip
+.Ed
+.Pp
+Files under
+.Pa Documents ,
+.Pa Settings
+and
+.Pa AppData
+can contain arbitrary bytes.
+Use at most eight components below the named folder, up to 512 bytes
+for the entire relative path.
+Each component starts with an ASCII letter or digit and can include
+letters, digits, periods, underscores, plus signs and hyphens, up to 64 bytes.
+Hidden entries, common credential paths and recognizable private key headers
+are refused.
+No directory is scanned for additional items.
+Inspect every file before sharing.
+The bundle is unencrypted and a file may still contain secrets.
+.Pp
+The limit is 64 items, 512 KiB per file, 1 MiB total file content and
+2304 KiB encoded.
+Format 2 stores file bytes in lowercase hexadecimal.
+Format 1 remains readable for flat UTF-8 documents and .prefs files
+within its original limits of 16 items, 16 KiB per file and 64 KiB encoded.
+Both formats use the current path and credential filters.
+Older format 1 readers refuse format 2.
+Unrecognized formats are refused.
+.Ss Transfer and recovery
+Copy the bundle over a trusted channel to the other operator home.
+Enroll credentials on that machine separately.
+.Bd -literal -offset indent
+pkg preview-home move.json
+.Ed
+.Pp
+Check the displayed SHA256 against the export digest.
+Preview shows every destination and package reference without changing them.
+Replace SHA256 below with the verified digest.
+.Bd -literal -offset indent
+pkg import-home move.json SHA256 Documents/project/report.bin Settings/minigzip.prefs
+.Ed
+.Pp
+Only files named again are copied.
+Data stays passive.
+No active settings, package profile, identity, execution rights or
+credentials are enrolled.
+The importer checks all chosen paths, stages and syncs individual files,
+then publishes each without replacing an existing destination.
+Files can appear individually.
+An interrupted import can leave complete files and new directories.
+Repeat the same command with the same bundle and selection to resume.
+An existing file is accepted only for a pending selection and only
+if the bytes match.
+If a file has changed, keep it and select the remaining missing files.
+.Pp
+The importer reserves
+.Pa /home/operator/.home-import
+for its lock, temporary file and pending records.
+The empty
+.Pa absd-home-import-v1.lock
+file identifies this format.
+If the directory already contains files without this marker, the importer
+refuses to reuse it. Inspect and preserve those files before retrying.
+Each pending record names the exact bundle digest and paths.
+After reading back all selected files, the importer moves that record to
+.Pa last-complete .
+This records completion at that time.
+Later edits are independent.
+.Ss Reconstructing applications
+.Cm pkg:NAME
+exports the selected package name, version and manifest ID only.
+Obtain the original archive separately along with its trusted transfer digest.
+Inspect its requirements and compare the manifest ID to the preview.
+To install and select that package explicitly, use
+.Bd -literal -offset indent
+pkg inspect stock.tgz ARCHIVE_SHA256
+pkg restore-package move.json SHA256 minigzip stock.tgz ARCHIVE_SHA256
+.Ed
+.Pp
+The bundle digest, archive digest and selected manifest ID are distinct.
+Restoration verifies all three, the name, version and local compatibility.
+It refuses a different active selection.
+Use ordinary package commands to resolve a conflict.
+Repeat the command if interrupted after installation but before selection.
+Restoration does not run the application or authenticate the publisher.
+.Sh EXIT STATUS
+Zero for successful operations and for children that exit zero.
+A package child's status is propagated unchanged.
+Invalid command syntax exits 2; other
+.Nm
+failures exit 1.
+Diagnostics distinguish these failures from child termination even when their
+numeric statuses coincide.
+.Sh SEE ALSO
+.Xr sha256sum 1 ,
+.Xr absd-sh 1 ,
+.Xr ps 1

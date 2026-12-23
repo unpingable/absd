@@ -132,7 +132,7 @@ def main():
         rc, out, err = run(f'clock set {ASSERTED}')
         check('the operator sets the clock', rc == 0, (rc, out, err))
         # Read the record now: `logs` and `dmesg` show bounded tails that later commands push it out of.
-        text = run('logs -u service.sshd -n 200')[1] + run('dmesg')[1]
+        text = run('logs -u service.sshd -n 200')[1] + run('dmesg --trace')[1]
         check('the operator request was logged', 'clock request' in text and f'set {ASSERTED}' in text, text[-800:])
         check('the operator setting took effect', status() == ('operator-asserted', generation + 1))
         children('after an operator setting')

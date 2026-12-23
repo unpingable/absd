@@ -3,19 +3,22 @@
 
 use absd_user::mwm_frame_record::{FrameClient, OperatorState, present};
 use absd_user::mwm_input::{Applied, FrameTail, InputReceiver};
-use absd_user::mwm_jobs::{Job, JobEvent, JobIo, poll_job};
+use absd_user::mwm_jobs::{JOBS_UNREAPED_STATUS, Job, JobEvent, JobIo, poll_job};
 use absd_user::mwm_operator::Operator;
 use absd_user::mwm_pipe::Output;
 use absd_user::mwm_successor::*;
 use absd_user::mwm_terminal::{Command, MAX_JOBS, Terminal};
 use absd_user::{
     Child, Console, Error, LineBuffer, MultiStart, Outcome, Pipe, RIGHT_READ, RIGHT_WRITE,
-    SPAWN_NO_SPAWN, close, duplicate, kill, spawn_captured, time, wait_readable, wait_timeout,
-    yield_now,
+    SPAWN_NO_SPAWN, close, duplicate, kill, sleep, spawn_captured, time, wait_readable,
+    wait_timeout, yield_now,
 };
 use core::fmt::Write;
 
 absd_user::multi_entry!(main);
+
+const JOB_RECHECK_TICKS: u64 = 20;
+const JOB_STOP_TICKS: u64 = 1_000;
 
 static mut FRAME_SCRATCH: [u8; FRAME] = [0; FRAME];
 
@@ -263,6 +266,10 @@ impl TerminalClient {
     }
 
     fn spawn(&mut self, program: u64, argument: u64) {
+        let Some(slot) = self.jobs.iter_mut().find(|slot| slot.is_none()) else {
+            self.terminal.job_output(b"shell: job table full\n> ");
+            return;
+        };
         let Some(number) = self.terminal.job_started(program) else {
             self.terminal.job_output(b"shell: job table full\n> ");
             return;
@@ -295,36 +302,29 @@ impl TerminalClient {
             }
             let child = spawn_captured(program | SPAWN_NO_SPAWN, writing, argument);
             let writer_closed = close(writing);
-            match (child, writer_closed) {
-                (Ok(child), Ok(())) => Ok((Pipe::from_raw(reading), child)),
-                (Ok(child), Err(error)) => {
+            let child = match child {
+                Ok(child) => child,
+                Err(error) => {
                     let _ = close(reading);
-                    let _ = kill(child);
-                    let _ = wait_timeout(Some(child), 30_000);
-                    Err(error)
+                    return Err(error);
                 }
-                (Err(error), _) => {
-                    let _ = close(reading);
-                    Err(error)
-                }
+            };
+            let mut job = Job::new(number, child, Pipe::from_raw(reading));
+            if writer_closed.is_err() {
+                job.stop_after_setup_failure(Pipe::from_raw(writing));
             }
+            Ok((job, writer_closed))
         })();
         match result {
-            Ok((output, child)) => {
-                let slot = self.jobs.iter_mut().find(|slot| slot.is_none());
-                if let Some(slot) = slot {
-                    *slot = Some(Job {
+            Ok((job, writer_closed)) => {
+                *slot = Some(job);
+                if let Err(error) = writer_closed {
+                    self.terminal.job_note(
                         number,
-                        child,
-                        output: Some(output),
-                        outcome: None,
-                    });
-                } else {
-                    let _ = close(output.raw());
-                    let _ = kill(child);
-                    let _ = wait_timeout(Some(child), 30_000);
-                    self.terminal
-                        .job_wait_failed(number, Error::TooManyHandles.code());
+                        "stop pending after setup failure",
+                        error.code(),
+                    );
+                    return;
                 }
                 let _ = line(
                     self.console,
@@ -376,11 +376,48 @@ impl TerminalClient {
                 }
                 JobEvent::WaitFailed(error) => {
                     self.terminal.job_wait_failed(job.number, error);
-                    *slot = None;
                     self.dirty = true;
                 }
             }
         }
+    }
+
+    fn settle_jobs(&mut self) -> bool {
+        let deadline = time().saturating_add(JOB_STOP_TICKS);
+        for job in self.jobs.iter_mut().flatten() {
+            job.request_stop();
+            let _ = line(
+                self.console,
+                format_args!(
+                    "MWM JOB STOP PENDING job={} child={}\n",
+                    job.number,
+                    job.child.raw()
+                ),
+            );
+        }
+        while time() < deadline && self.jobs.iter().any(Option::is_some) {
+            self.poll_jobs();
+            let remaining = deadline.saturating_sub(time());
+            if remaining != 0 && self.jobs.iter().any(Option::is_some) {
+                sleep(remaining.min(JOB_RECHECK_TICKS));
+            }
+        }
+        for job in self.jobs.iter_mut().flatten() {
+            let io = if job.release_io(|pipe| close(pipe.raw()).is_ok()) {
+                "released"
+            } else {
+                "release-at-exit"
+            };
+            let _ = line(
+                self.console,
+                format_args!(
+                    "MWM JOB STOP UNREAPED job={} child={} outcome=unknown io={io}\n",
+                    job.number,
+                    job.child.raw()
+                ),
+            );
+        }
+        self.jobs.iter().all(Option::is_none)
     }
 }
 
@@ -415,10 +452,6 @@ impl JobIo for RealJobIo {
 
     fn close_pipe(&mut self, pipe: Pipe) {
         let _ = close(pipe.raw());
-    }
-
-    fn close_child(&mut self, child: Child) {
-        let _ = close(child.raw());
     }
 }
 
@@ -520,7 +553,12 @@ impl Client {
                     yield_now();
                     return Ok(());
                 }
-                match wait_readable(&handles[..count], 0) {
+                let ticks = if client.jobs.iter().any(Option::is_some) {
+                    JOB_RECHECK_TICKS
+                } else {
+                    0
+                };
+                match wait_readable(&handles[..count], ticks) {
                     Ok(_) | Err(Error::Timeout) => Ok(()),
                     Err(error) => Err(error),
                 }
@@ -657,6 +695,11 @@ fn main(start: MultiStart<'_>) -> i32 {
             })();
             match &mut client {
                 Client::Terminal(client) => {
+                    if !client.settle_jobs() {
+                        // Releasing I/O did not settle the job. Any failed
+                        // close is left to kernel teardown.
+                        return JOBS_UNREAPED_STATUS;
+                    }
                     if let Some(input) = client.input.as_mut() {
                         input.close();
                     }
@@ -679,5 +722,64 @@ fn main(start: MultiStart<'_>) -> i32 {
     } else {
         let _ = start.console.write_str("MWM SESSION CLIENT FAILED\n");
         91
+    }
+}
+
+#[cfg(test)]
+mod job_wake_tests {
+    use super::*;
+    use absd_user::{FakePipe, install, take};
+
+    #[test]
+    fn a_live_job_rechecks_even_when_no_pipe_becomes_ready() {
+        let mut terminal = TerminalClient::new(
+            InputChannel::new(Pipe::from_raw(2), 17),
+            Console::from_raw(4),
+        );
+        terminal.jobs[0] = Some(Job::new(1, Child::from_raw(40), Pipe::from_raw(5)));
+        let mut client = Client::Terminal(terminal);
+        install(
+            100,
+            [(2, FakePipe::new(128)), (5, FakePipe::new(128))].into(),
+            std::boxed::Box::new(|_| {}),
+        );
+        assert!(client.wait_idle().is_ok());
+        assert!(
+            take().clock > 100,
+            "quiet pipes prevented the exact wait retry"
+        );
+    }
+    #[test]
+    fn unreaped_job_report_matches_io_release_at_shutdown_deadline() {
+        let mut terminal = TerminalClient::new(
+            InputChannel::new(Pipe::from_raw(2), 17),
+            Console::from_raw(4),
+        );
+        let child = Child::from_raw(40);
+        let mut job = Job::new(1, child, Pipe::from_raw(5));
+        job.stop_after_setup_failure(Pipe::from_raw(6));
+        terminal.jobs[0] = Some(job);
+        install(
+            100,
+            [(5, FakePipe::new(128)), (6, FakePipe::new(128))].into(),
+            std::boxed::Box::new(move |world| {
+                world.pending_job = Some(child);
+                assert!(world.clock <= 1_100, "never-reaping job hung the terminal");
+            }),
+        );
+        yield_now();
+        assert!(!terminal.settle_jobs());
+        let world = take();
+        assert!(terminal.jobs[0].unwrap().outcome.is_none());
+        let console = std::str::from_utf8(&world.console).unwrap();
+        let disposition = console
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("MWM JOB STOP UNREAPED job=1 child=40 outcome=unknown io=")
+            })
+            .expect("unreaped job report");
+        let released = !world.pipes.contains_key(&5) && !world.pipes.contains_key(&6);
+        assert_eq!((disposition, released), ("released", true));
+        assert!(!console.contains("event=outcome"));
     }
 }

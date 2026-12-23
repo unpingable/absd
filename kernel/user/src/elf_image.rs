@@ -99,7 +99,7 @@ impl ProgramHeader {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Layout {
+pub struct Layout<const LOADS: usize = MAX_LOADS> {
     /// `e_entry` as the file states it. [`Layout::entry`] applies the bias;
     /// that is a separate step so a caller can refuse a file for its own
     /// reasons first.
@@ -109,16 +109,16 @@ pub struct Layout {
     pub header_count: usize,
     /// End of the highest region (biased).
     pub image_end: u64,
-    pub regions: [Region; MAX_LOADS],
-    pub sources: [FileContent; MAX_LOADS],
+    pub regions: [Region; LOADS],
+    pub sources: [FileContent; LOADS],
     /// The `PT_LOAD` headers behind `regions`, in file order.
-    pub loads: [ProgramHeader; MAX_LOADS],
+    pub loads: [ProgramHeader; LOADS],
     pub region_count: usize,
     pub headers: [ProgramHeader; MAX_PROGRAM_HEADERS],
     bias: u64,
 }
 
-impl Layout {
+impl<const LOADS: usize> Layout<LOADS> {
     pub fn regions(&self) -> &[Region] {
         &self.regions[..self.region_count]
     }
@@ -271,6 +271,15 @@ pub fn layout(
     placement: Placement,
     other: &mut dyn FnMut(&ProgramHeader) -> Result<(), Error>,
 ) -> Result<Layout, Error> {
+    layout_with_load_limit(bytes, expect, placement, other)
+}
+
+pub(crate) fn layout_with_load_limit<const LOADS: usize>(
+    bytes: &[u8],
+    expect: Expect,
+    placement: Placement,
+    other: &mut dyn FnMut(&ProgramHeader) -> Result<(), Error>,
+) -> Result<Layout<LOADS>, Error> {
     if bytes.get(..16)
         != Some(&[
             0x7f,
@@ -311,9 +320,9 @@ pub fn layout(
         headers_offset,
         header_count,
         image_end: 0,
-        regions: [Region::EMPTY; MAX_LOADS],
-        sources: [FileContent::EMPTY; MAX_LOADS],
-        loads: [ProgramHeader::EMPTY; MAX_LOADS],
+        regions: [Region::EMPTY; LOADS],
+        sources: [FileContent::EMPTY; LOADS],
+        loads: [ProgramHeader::EMPTY; LOADS],
         region_count: 0,
         headers: [ProgramHeader::EMPTY; MAX_PROGRAM_HEADERS],
         bias: placement.bias,
@@ -327,7 +336,7 @@ pub fn layout(
             continue;
         }
         let count = result.region_count;
-        if count == MAX_LOADS
+        if count == LOADS
             || header.memory_bytes < header.file_bytes
             || header.memory_bytes == 0
             || header.align > 1
@@ -387,18 +396,25 @@ pub fn layout(
 /// Copies `source` into declared region `region` of the image being built
 /// under `token`, from content offset 0, in pieces the kernel accepts.
 pub fn load_bytes(token: u64, region: u64, source: &[u8]) -> Result<(), crate::Error> {
+    load_bytes_with(region, source, |request| {
+        crate::declared::load(token, request)
+    })
+}
+
+pub(crate) fn load_bytes_with(
+    region: u64,
+    source: &[u8],
+    mut load: impl FnMut(&Load) -> Result<(), crate::Error>,
+) -> Result<(), crate::Error> {
     let mut offset = 0;
     while offset < source.len() as u64 {
         let bytes = (source.len() as u64 - offset).min(MAX_LOAD_BYTES);
-        crate::declared::load(
-            token,
-            &Load {
-                region_index: region,
-                content_offset: offset,
-                source_address: source.as_ptr() as u64 + offset,
-                bytes,
-            },
-        )?;
+        load(&Load {
+            region_index: region,
+            content_offset: offset,
+            source_address: source.as_ptr() as u64 + offset,
+            bytes,
+        })?;
         offset += bytes;
     }
     Ok(())

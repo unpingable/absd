@@ -34,6 +34,7 @@ import glob
 import hashlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 import re
@@ -994,6 +995,30 @@ def detect(rec, obligation, files):
     if not d:
         return None, "", False
     kind, limit = d["kind"], d.get("max")
+    if kind == "cargo-external-paths":
+        # Inspect declarations even when a checkout has no staging links.
+        # This measures source portability, not resolved build inputs.
+        def paths(node):
+            if isinstance(node, dict):
+                for key, value in node.items():
+                    if key == "path" and isinstance(value, str):
+                        yield value
+                    else:
+                        yield from paths(value)
+            elif isinstance(node, list):
+                for value in node:
+                    yield from paths(value)
+
+        count = 0
+        for name in files:
+            if Path(name).name != "Cargo.toml":
+                continue
+            manifest = rec.root / name
+            for path in paths(tomllib.loads(manifest.read_text())):
+                target = Path(os.path.abspath(manifest.parent / path))
+                if Path(path).is_absolute() or not target.is_relative_to(rec.root.absolute()):
+                    count += 1
+        return count > 0, f"{count} external Cargo paths, accepted at {limit}", count > limit
     if kind in ("exists", "missing"):
         found = [f for f in files if match(f, [d["path"]])]
         return (bool(found) if kind == "exists" else not found), f"{len(found)} file(s) match {d['path']}", False
@@ -1630,11 +1655,10 @@ def application_artifact(rec, cfg, receipt, bound, deps_dir, target, label, comp
     if any(re.search(r"(?:^|[ \t\n])" + re.escape(marker), dep_text)
            for marker in document_ring_source_markers(rec.root, stage / "ring")):
         compiled.add("ring-0.17.14")
-    # So is smoltcp, from the stage every workspace shares.
-    smoltcp = document_smoltcp_stage(rec.root, registries(rec.config))
-    if smoltcp is not None and any(re.search(r"(?:^|[ \t\n])" + re.escape(marker), dep_text)
-                                   for marker in document_smoltcp_source_markers(rec.root, smoltcp)):
-        compiled.add("smoltcp-0.14.0")
+    cargo_home = Path(receipt["explicit_environment"].get("CARGO_HOME", "."))
+    build_registries = sorted((cargo_home / "registry/src").glob("*")) if cargo_home.is_absolute() else []
+    overlays = document_getrandom_overlays(rec.root, build_registries, deps_dir, dep_text)
+    compiled.update(f"{name}-{version}" for name, version in overlays)
     expected = {f"{r['component']}-{r['version']}" for r in app_rows
                 if r["use"] in ("linked", "compiler-input") and r["origin"] == "registry"}
     if compiled != expected:
@@ -1655,8 +1679,9 @@ def application_artifact(rec, cfg, receipt, bound, deps_dir, target, label, comp
                     raise Problem(label + " toolchain manifest unresolved: " + key[0])
                 toolchain_manifests[key] = source_manifest.path
     compiled_crates = document_path_closure(app_rows, dep_files, rec.root, library,
-                                           registries(rec.config), stage / "ring", toolchain_manifests, binary=target,
-                                           smoltcp=smoltcp)
+                                           build_registries + registries(rec.config), stage / "ring",
+                                           toolchain_manifests, binary=target,
+                                           overlays=overlays)
     fingerprints = {}
     missing_fingerprints = []
     for entry in compiled_crates:
@@ -1702,8 +1727,56 @@ def document_dep_sources(text):
     lines = [line for line in text.replace("\\\n", " ").splitlines()
              if line and not line.startswith("#")]
     if any(":" in line for line in lines):
-        return "\n".join(line.split(": ", 1)[1] for line in lines if ": " in line)
-    return "\n".join(lines)
+        lines = [line.split(": ", 1)[1] for line in lines if ": " in line]
+    sources = "\n".join(lines)
+    # A leftover stage is irrelevant. Reject actual compiler inputs even
+    # if the checkout, link or patched source has since disappeared.
+    if re.search(r"(?:^|[/\s])(?:tree/smoltcp|\.staged-smoltcp/smoltcp|registry/src/[^/\s]+/smoltcp-[0-9][^/\s]*)/", sources):
+        raise Problem("retired smoltcp source in target dep-info")
+    return sources
+
+
+def document_getrandom_overlays(root, build_registries, deps_dir, dep_text):
+    """Bind the adapter's compiler source paths to the build's registry sources."""
+    paths = {Path(word) for word in dep_text.split() if ".absd-getrandom" in Path(word).parts}
+    if not paths:
+        return {}
+    directory = deps_dir.resolve() / ".absd-getrandom"
+    if directory.is_symlink() or any(not p.is_relative_to(directory) or ".." in p.parts for p in paths):
+        raise Problem("getrandom overlay source path differs from the target dependency directory")
+    targets = {directory / p.relative_to(directory).parts[0] for p in paths if p != directory}
+    try:
+        if not build_registries:
+            raise ValueError("getrandom overlay requires the build receipt's registry sources")
+        adapter_path = root / "scripts/rustc-getrandom.py"
+        spec = importlib.util.spec_from_file_location("rustc_getrandom", adapter_path)
+        adapter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adapter)
+        overlays = {}
+        for target in sorted(targets):
+            version, _, _ = target.name.rpartition("-")
+            package = "getrandom", version
+            if package in overlays or target.is_symlink() or not target.is_dir():
+                raise ValueError("getrandom overlay directory missing or ambiguous")
+            sources = []
+            for registry in build_registries:
+                source = (registry / f"getrandom-{version}").resolve()
+                if not (source / "Cargo.toml").is_file():
+                    continue
+                _, selection, bridge = adapter.adapted(source, version, False)
+                if target.name == adapter.overlay_name(source, version, selection, bridge):
+                    sources.append(source)
+            if len(sources) != 1:
+                raise ValueError("getrandom overlay does not identify a unique build registry source")
+            if any(not (p.is_dir() or p.is_file()) for p in target.rglob("*")):
+                raise ValueError("getrandom overlay contains a non-regular source object")
+            adapter.verify_overlay(sources[0], version, target)
+            overlays[package] = (sources[0], target)
+        if any(not p.is_file() for p in paths):
+            raise ValueError("getrandom overlay compiler source missing")
+    except (OSError, RuntimeError, KeyError, TypeError, ValueError) as error:
+        raise Problem(f"getrandom overlay cannot be verified: {error}") from None
+    return overlays
 
 
 def document_tls_entry_marker(root, source, entry):
@@ -1765,63 +1838,8 @@ def document_ring_source_markers(root, ring):
     return markers
 
 
-def document_smoltcp_stage(root, registry_roots):
-    """This tree's staged smoltcp (scripts/stage-smoltcp.sh), or None.
-
-    Every workspace compiles smoltcp from that patched copy, so its dep-info
-    never names registry/src. The copy counts as the pinned crate only if it
-    is exactly the registry source the inventory reads with the pinned patch
-    applied: same files, same bytes."""
-    root = Path(root)
-    stage = root / ".staged-smoltcp/smoltcp"
-    if not stage.is_dir():
-        return None
-    patch = root / "patches/smoltcp-0.14-absd-isn.patch"
-    pin = re.search(r"(?m)^patch_expected=([0-9a-f]{64})$", (root / "scripts/stage-smoltcp.sh").read_text())
-    if pin is None or hashlib.sha256(patch.read_bytes()).hexdigest() != pin[1]:
-        raise Problem("staged smoltcp: the patch differs from its pin in scripts/stage-smoltcp.sh")
-    upstream = [Path(p) / "smoltcp-0.14.0" for p in registry_roots if (Path(p) / "smoltcp-0.14.0/Cargo.toml").is_file()][:1]
-    if not upstream:
-        raise Problem("staged smoltcp: the pinned registry source is not expanded")
-
-    def listing(directory):
-        files = {}
-        for path in directory.rglob("*"):
-            if path.is_symlink() or not (path.is_file() or path.is_dir()):
-                raise Problem("staged smoltcp: a source tree contains a non-regular object")
-            if path.is_file() and path.name != ".cargo-ok":
-                files[path.relative_to(directory).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
-        return files
-
-    with tempfile.TemporaryDirectory(prefix="absd-smoltcp-") as scratch:
-        copy_ = Path(scratch) / "smoltcp"
-        shutil.copytree(upstream[0], copy_)
-        applied = subprocess.run(["git", "apply", str(patch)], cwd=copy_, capture_output=True,
-                                 env={**os.environ, "GIT_CEILING_DIRECTORIES": scratch})
-        if applied.returncode or listing(copy_) != listing(stage):
-            raise Problem("staged smoltcp differs from its pinned registry source with the pinned patch applied")
-    return stage
-
-
-def document_smoltcp_source_markers(root, stage):
-    """The stage's own path, and Cargo's `tree/smoltcp/` spelling when
-    tls/Cargo.toml declares that patch path and the link is this stage."""
-    root, stage = Path(root), Path(stage)
-    markers = [str(stage) + "/"]
-    manifest = root / "tls/Cargo.toml"
-    if manifest.is_file():
-        patch = tomllib.loads(manifest.read_text()).get("patch", {}).get("crates-io", {}).get("smoltcp", {})
-        try:
-            same = (root / "tls/tree/smoltcp").resolve(strict=True) == stage.resolve(strict=True)
-        except (OSError, RuntimeError):
-            same = False
-        if patch.get("path") == "tree/smoltcp" and same:
-            markers.append("tree/smoltcp/")
-    return markers
-
-
 def document_path_closure(rows, dep_files, root, library, registry_roots=None, ring=None, toolchain_manifests=None,
-                          binary="https_document", smoltcp=None):
+                          binary="https_document", overlays=None):
     """Bind each target dep-info file to an actual selected Cargo target.
 
     Source roots are exact build paths or the builder's explicit remaps.
@@ -1830,6 +1848,7 @@ def document_path_closure(rows, dep_files, root, library, registry_roots=None, r
     is accepted. This checks compiler inputs, not linker reachability.
     """
     root, library = Path(root), Path(library)
+    overlays = overlays or {}
     registry_roots = [Path(p) for p in (registry_roots if registry_roots is not None else registries({}))]
     toolchain = {}
     if toolchain_manifests is not None:
@@ -1854,8 +1873,8 @@ def document_path_closure(rows, dep_files, root, library, registry_roots=None, r
         elif origin in ("first-party", "vendored"):
             candidates = [root / row["source"] / "Cargo.toml"]
         elif origin == "registry":
-            candidates = ([Path(ring) / "Cargo.toml"] if key[0] == "ring" and ring is not None else
-                          [Path(smoltcp) / "Cargo.toml"] if key == ("smoltcp", "0.14.0") and smoltcp is not None else
+            candidates = ([overlays[key][0] / "Cargo.toml"] if key in overlays else
+                          [Path(ring) / "Cargo.toml"] if key[0] == "ring" and ring is not None else
                           [p / (key[0] + "-" + key[1]) / "Cargo.toml" for p in registry_roots
                            if (p / (key[0] + "-" + key[1]) / "Cargo.toml").is_file()][:1])
         else:
@@ -1880,8 +1899,8 @@ def document_path_closure(rows, dep_files, root, library, registry_roots=None, r
                 markers.append(link)
         elif key[0] == "ring" and ring is not None:
             markers = document_ring_source_markers(root, source)
-        elif key == ("smoltcp", "0.14.0") and smoltcp is not None:
-            markers = document_smoltcp_source_markers(root, source)
+        elif key in overlays:
+            markers = [str(overlays[key][1]) + "/"]
         else:
             markers += ["/cargo/registry/src/" + p.name + "/" + key[0] + "-" + key[1] + "/"
                         for p in registry_roots if source == p / (key[0] + "-" + key[1])]
@@ -1895,6 +1914,8 @@ def document_path_closure(rows, dep_files, root, library, registry_roots=None, r
                 markers.append(entry)
         expected[key] = {"coverage": "compiler-input; final ELF membership not established", "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
                          "source": str(source), "target": alias, "dep_info": []}
+        if key in overlays:
+            expected[key]["compiler_source_overlay"] = str(overlays[key][1])
         targets.setdefault(alias, []).append((key, markers))
         if key[0] == "absd-native-tls-fixture" or (origin == "first-party" and row["source"] == "tls"):
             bins = [entry for entry in doc.get("bin", []) if entry.get("name") == binary]
@@ -1976,11 +1997,35 @@ LICENCE_MARKERS = [
     ("weak-copyleft", re.compile(r"\b(MPL|EPL|CDDL|EUPL|SSPL|OSL|CPAL|RPL)" + r"-[0-9]")),
     ("weak-copyleft", re.compile("Sleepy" + "cat")),
 ]
-# A licence tag is a line of its own after at most a comment leader of
-# punctuation (//, //!, ///, #, /*, *, --, ;, <!--, .\"): a mention inside a
-# string literal or a sentence is not one.
-LICENCE_TAG = re.compile(r"^\s*(?:[^\w\s\"'`]{1,6}\s*)?" + "SPDX"
-                         + r"-License-Identifier\s*[:=]\s*\"?(.+?)\"?\s*(?:\*/|-->)?\s*$")
+# A standalone tag may use a punctuation leader (including less common
+# forms such as roff). Inline tags require a recognised comment leader.
+LICENCE_TAG = re.compile(r"^\s*(?:[^\w\s\"'`]+\s*)?" + "SPDX"
+                         + r"-License-Identifier\s*[:=]\s*\"?(.*?)\"?\s*(?:\*/|-->)?\s*$", re.I)
+COMMENT_OR_STRING = re.compile(
+    r'''"(?:\\.|[^"\\])*"|(?<!\w)'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`'''
+    r"|(?P<leader>//[!/]?|/\*+|<!--|-{2,}|[;#%]+|(?<![\w@])(?:@c(?:omment)?|@?rem)\s+)", re.I)
+
+
+def licence_tag(line):
+    """Find a standalone or comment-led directive outside quoted text."""
+    if "spdx-license-identifier" not in line.lower():
+        return None
+    if tag := LICENCE_TAG.match(line):
+        return tag
+    for token in COMMENT_OR_STRING.finditer(line):
+        leader = token["leader"]
+        if leader is None:
+            continue
+        text = line[token.end():]
+        if leader.startswith("/*"):
+            text = text.partition("*/")[0]
+        elif leader == "<!--":
+            text = text.partition("-->")[0]
+        if tag := LICENCE_TAG.match(text):
+            return tag
+    return None
+
+
 LICENCE_REF = re.compile(r"LicenseRef-[A-Za-z0-9.-]+")
 # The provenance tools are one implementation in the kernel and platform
 # repositories; each present here must be pinned in [shared_tools].
@@ -2113,6 +2158,57 @@ def licence_denied(term, policy):
     not change the family), or None."""
     base = term.split(" WITH ")[0]
     return next((p for p in policy.get("denied", []) if fnmatch.fnmatchcase(base, p)), None)
+
+
+def recorded_elections(elections, name, version, expression):
+    return [e for e in elections if e.get("component") == name
+            and isinstance(e.get("versions"), list) and version in e["versions"]
+            and isinstance(e.get("expression"), str)
+            and e["expression"].split() == expression.split() and e.get("decision")]
+
+
+def base_licence_problem(expression, policy, name, version):
+    """Judge an explicit base licence against the allowlist and a scoped election."""
+    try:
+        tree, problem = spdx_tree(expression, policy)
+        if problem:
+            return problem
+        allowed = {term for term in policy.get("allowed", []) if not licence_denied(term, policy)}
+        if unknown := {term for term in licence_leaves(tree) if term.startswith("LicenseRef-")} - allowed:
+            return "unknown base licence reference: " + ", ".join(sorted(unknown))
+
+        def has_choice(node):
+            kind, value = node
+            return kind == "or" or (kind == "and" and any(has_choice(part) for part in value))
+
+        if not has_choice(tree):
+            selected = set(licence_leaves(tree))
+        else:
+            records = recorded_elections(policy.get("election", []), name, version, expression)
+            if len(records) != 1:
+                return "requires one recorded licence election for the exact input"
+            elected, problem = spdx_tree(records[0].get("elected", ""), policy)
+            if problem or has_choice(elected):
+                return "election must name a single SPDX alternative"
+            selected = set(licence_leaves(elected))
+            # Each OR contributes one branch. An election may neither add
+            # terms nor silently drop a conjunct from that branch.
+            def alternatives(node):
+                kind, value = node
+                if kind == "id":
+                    return {frozenset([value])} if value in selected else set()
+                parts = [alternatives(part) for part in value]
+                if kind == "or":
+                    return set().union(*parts)
+                return {frozenset().union(*terms) for terms in itertools.product(*parts)}
+
+            if not selected <= allowed or frozenset(selected) not in alternatives(tree):
+                return "recorded election is not a permissive alternative in this expression"
+        if missing := selected - allowed:
+            return "not permitted in the base: " + ", ".join(sorted(missing))
+    except SpdxUnavailable as error:
+        return str(error)
+    return None
 
 
 def judge_licence(expr, policy, extra=(), cargo=False):
@@ -2832,7 +2928,7 @@ def pre_expressions(rec, policy, resolved, tables, gate):
         if is_binary(data):
             continue
         for n, line in enumerate(data.decode("utf-8", "replace").splitlines(), 1):
-            tag = LICENCE_TAG.search(line)
+            tag = licence_tag(line)
             if tag:
                 need(f"{path}:{n}", f"licence tag in {path}", tag.group(1))
     for artifact, rows in resolved:
@@ -2851,6 +2947,41 @@ def pre_expressions(rec, policy, resolved, tables, gate):
 
 
 # ---------------------------------------------------------------- the gate
+
+def optional_package_source(rec, policy, gate):
+    """Read the separately distributed package declarations for source checks.
+    These grants never enter the artifact, lock, pin, or linked-member checks."""
+    if not policy.get("optional_packages"):
+        return []
+    path = rec.root / "scripts/optional_packages.py"
+    grants = []
+    try:
+        spec = importlib.util.spec_from_file_location("optional_packages", path)
+        packages = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(packages)
+        for package in packages.declarations(rec.root, policy):
+            parsed = {}
+            for expression in [package["licence"], *(c["licence"] for c in package["component"])]:
+                tree, error = spdx_tree(expression, policy)
+                if tree is None:
+                    raise ValueError(error)
+                parsed[expression] = tree
+            for component in package["component"]:
+                paths = component.get("source_paths", [])
+                if not paths:
+                    continue
+                term = component["licence"]
+                # An exemption names one canonical licence, with no choice
+                # or exception, and covers only the existing source families.
+                if (parsed[term] != ("id", term) or " WITH " in term
+                        or licence_denied(term, policy) not in ("G" + "PL-*", "L" + "GPL-*")):
+                    raise ValueError(f"{package['name']}: unsupported optional source licence {term}")
+                grants.append({"id": f"optional package {package['name']}", "licence": term,
+                               "paths": paths, "markers": ["gpl", "lesser-gpl"], "optional_source": True})
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        gate.unmet("O3", "provenance/config.toml", "optional package source", str(error))
+    return grants
+
 
 def licence_gate(rec, full=False, peer=None, release=None, nested=False):
     """Check the gating obligations (O1 strict expression parsing with the
@@ -2896,6 +3027,7 @@ def licence_gate(rec, full=False, peer=None, release=None, nested=False):
     if not pre_spdx(policy, gate):
         return gate
     exceptions, elections, accepted = pre_identities(rec, policy, gate)
+    source_exceptions = exceptions + optional_package_source(rec, policy, gate)
     resolved = closure_resolution(rec, policy, gate)
     pre_crates(rec, policy, resolved, gate)
     tables = pre_member_tables(rec, policy, accepted, gate)
@@ -2909,11 +3041,11 @@ def licence_gate(rec, full=False, peer=None, release=None, nested=False):
     # Evaluation.
     files = tracked(rec)
     closure = licence_closure(rec, policy, resolved, tables, exceptions, elections, accepted, gate, held)
-    licence_gate_rules(rec, policy, exceptions, gate)
-    licence_gate_reuse(rec, policy, exceptions, elections, gate)
+    licence_gate_rules(rec, policy, source_exceptions, gate)
+    licence_gate_reuse(rec, policy, source_exceptions, elections, gate)
     licence_gate_locks(rec, policy, elections, files, closure, gate)
     licence_gate_pins(rec, policy, gate)
-    licence_gate_markers(rec, policy, exceptions, elections, files, gate, exempt)
+    licence_gate_markers(rec, policy, source_exceptions, elections, files, gate, exempt)
     licence_gate_outside(rec, policy, gate)
     gate.closure["tracked files (published source tree)"] = len(files)
     return gate
@@ -3004,9 +3136,8 @@ def licence_member_rows(table, receipt, rows, policy, elections, accepted, gate)
                  (row.get("input") in a["inputs"] and a["input_sha256"].get(row.get("input")) == row.get("sha256"))]
         ok, taken, why = judge_licence(row.get("licence", ""), policy, extra)
         if ok and why:
-            recorded = [e for e in elections if e["component"] == table.get("name") and table.get("version") in e["versions"]
-                        and " ".join(e["expression"].split()) == " ".join(row["licence"].split())
-                        and " ".join(e["elected"].split()) == " AND ".join(taken)]
+            recorded = [e for e in recorded_elections(elections, table.get("name"), table.get("version"), row["licence"])
+                        if " ".join(e["elected"].split()) == " AND ".join(taken)]
             if not recorded:
                 ok, why = False, f"election not recorded: {why}"
         if not ok:
@@ -3051,8 +3182,7 @@ def licence_election(name, version, expression, taken, why, elections, gate, whe
         else:
             gate.report("allowed", where, component, expression, f"taken as {elected}" if elected != expression else "")
         return
-    recorded = [e for e in elections if e["component"] == name and version in e["versions"]
-                and " ".join(e["expression"].split()) == " ".join(expression.split())]
+    recorded = recorded_elections(elections, name, version, expression)
     if recorded and " ".join(recorded[0]["elected"].split()) == elected:
         detail = f"elected {elected}; {recorded[0]['decision']}"
         gate.ok_entry(where, component, expression, detail) if in_closure else gate.report("elected", where, component, expression, detail)
@@ -3198,6 +3328,8 @@ def licence_gate_reuse(rec, policy, exceptions, elections, gate):
             ok, taken, why = judge_licence(expr, policy, extra)
             if not ok:
                 gate.fail(where, f"annotation for {target}", expr, "licence annotation: " + why)
+            elif any(e.get("optional_source") and target in e["paths"] and expr == e["licence"] for e in exceptions):
+                gate.ok_entry(where, f"annotation for {target}", expr, "exact source licence under an optional package")
             else:
                 licence_election(f"file:{target}", "", expr, taken, why, elections, gate, where, True)
 
@@ -3500,8 +3632,11 @@ def licence_gate_markers(rec, policy, exceptions, elections, files, gate, exempt
     readings = {(r["path"], int(r["line_number"])): r for r in policy_entries(
         policy, gate, "tag_reading", ("path", "line_number", "line", "tag", "read_as", "reason", "decision"))}
     used_readings = set()
-    allowed_ids = {leaf for term in policy["allowed"] + [e["licence"] for e in exceptions]
-                   for leaf in re.findall(r"[A-Za-z0-9.+-]+", term) if leaf not in ("WITH", "AND", "OR")}
+    allowed_ids = set()
+    for expression in policy["allowed"] + [e["licence"] for e in exceptions]:
+        tree, _ = spdx_tree(expression, policy)
+        if tree is not None:
+            allowed_ids.update(key for term in licence_leaves(tree) for key in term.split(" WITH "))
     tables = [p["path"] for p in policy.get("pin", []) + policy.get("member_table", [])]
     for path in files:
         try:
@@ -3516,7 +3651,8 @@ def licence_gate_markers(rec, policy, exceptions, elections, files, gate, exempt
         reviewed = {int(k): v for k, v in exempt[hit].get("lines", {}).items()} if hit is not None else {}
         wording = not (path.startswith("LICENSES/") and path.endswith(".txt") and path[9:-4] in allowed_ids) \
             and path not in tables
-        covering = [e for e in exceptions if path in e.get("paths", [])]
+        covering = [e for e in exceptions if path in e.get("paths", [])
+                    or (e.get("optional_source") and match(path, e["paths"]))]
         families = {f for e in covering for f in e.get("markers", [])}
         rule = rec.rules.match(path) or {}
         recorded = rule.get("upstream-license") or rule.get("license", "unclassified")
@@ -3526,7 +3662,7 @@ def licence_gate_markers(rec, policy, exceptions, elections, files, gate, exempt
                 gate.unmet("O3", f"{path}:{n}", f"marker_exempt {path}", "the reviewed line of a wording "
                            "exemption changed: review it again and record its text")
         for n, line in enumerate(lines, 1):
-            tag = LICENCE_TAG.search(line) if path != "REUSE.toml" else None
+            tag = licence_tag(line) if path != "REUSE.toml" else None
             if tag:
                 # A quoted upstream tag whose deprecated identifier the SPDX
                 # library would read as other terms: judged as the reading the
@@ -3551,6 +3687,8 @@ def licence_gate_markers(rec, policy, exceptions, elections, files, gate, exempt
                 ok, taken, why = judge_licence(tag.group(1), policy, [e["licence"] for e in covering])
                 if not ok:
                     gate.fail(f"{path}:{n}", f"file recorded as {recorded}", tag.group(1), "licence tag: " + why)
+                elif any(e.get("optional_source") and tag.group(1) == e["licence"] for e in covering):
+                    gate.ok_entry(f"{path}:{n}", path, tag.group(1), "exact source licence under an optional package")
                 else:
                     licence_election(f"file:{path}", "", tag.group(1), taken, why, elections, gate, f"{path}:{n}", True)
                 continue
@@ -3717,9 +3855,25 @@ def notices(rec, name, out_dir, quiet=False):
             continue
         ident = f"{row['component']}-{row['version']}".rstrip("-")
         sources = []
+        notice_root = None
         if row["component"] in extras:
             extra = extras[row["component"]]
             sources = [expand(p, rec.root) for p in extra.get("notice_files", [])]
+            # Several upstream components ship distinct LICENSE files of the
+            # same name. Keep the selected files' subpaths, never an entire tree.
+            if "notice_root" in extra:
+                notice_root = rec.root / extra["notice_root"]
+                if not notice_root.resolve().is_relative_to(rec.root.resolve()):
+                    raise Problem(f"{ident}: notice_root outside repository")
+                for src in sources:
+                    if src.is_dir():
+                        raise Problem(f"{ident}: specify individual files under notice_root")
+                    # Host toolchain inputs retain only the basename. Never
+                    # disclose an absolute host path in the destination.
+                    if ".." in src.parts or (rec.root in src.parents and (
+                            notice_root not in src.parents
+                            or not src.resolve().is_relative_to(notice_root.resolve()))):
+                        raise Problem(f"{ident}: {src} outside notice_root")
             actions += [f"{row['component']}: {a}" for a in extra.get("actions", [])]
         elif row["origin"] == "registry":
             for registry in regs:
@@ -3752,6 +3906,8 @@ def notices(rec, name, out_dir, quiet=False):
                 for base in [Path(r) / ident for r in regs] + ([rec.root / row["source"]] if row["origin"] == "vendored" else []):
                     if base in src.parents:
                         rel = src.relative_to(base)
+                if notice_root is not None and notice_root in src.parents:
+                    rel = src.relative_to(notice_root)
                 (out_dir / "licenses" / ident / rel).parent.mkdir(parents=True, exist_ok=True)
                 copy_notice(src, out_dir / "licenses" / ident / rel)
                 copied.append(rel.as_posix())

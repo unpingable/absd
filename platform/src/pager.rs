@@ -33,7 +33,8 @@ impl<E: std::fmt::Debug> PagerError<E> {
 pub struct Pager<'a, K: Keys> {
     keys: &'a mut K,
     budget: usize,
-    row: [u8; WIDTH],
+    width: usize,
+    row: [u8; 256],
     used: usize,
     rows: usize,
     stopped: bool,
@@ -71,7 +72,8 @@ impl<'a, K: Keys> Pager<'a, K> {
         Self {
             keys,
             budget,
-            row: [0; WIDTH],
+            width: WIDTH,
+            row: [0; 256],
             used: 0,
             rows: 0,
             stopped: false,
@@ -88,6 +90,23 @@ impl<'a, K: Keys> Pager<'a, K> {
             known: false,
             ..Self::new(keys, UNKNOWN_LINES)
         }
+    }
+
+    /// Snapshot geometry per operand. Reserve the question and the cursor
+    /// row following its newline. Bound retained history even for remote sizes.
+    pub fn sized(keys: &'a mut K, size: Option<(u32,u32)>, lines: Option<usize>) -> Self {
+        let Some((columns, rows)) = size.filter(|&(x,y)| x > 0 && y > 0) else {
+            return match lines {
+                Some(n) => Self::new(keys, n),
+                None => Self::unknown(keys),
+            };
+        };
+        let width = (columns as usize).min(256);
+        let reserved = 44usize.div_ceil(width) + 1;
+        let automatic = (rows as usize).saturating_sub(reserved).clamp(1, 64);
+        let mut pager = Self::new(keys, lines.unwrap_or(automatic));
+        pager.width = width;
+        pager
     }
 
     pub fn with_history(mut self) -> Self {
@@ -170,7 +189,7 @@ impl<'a, K: Keys> Pager<'a, K> {
     fn push(&mut self, byte: u8, output: &mut impl Write) -> Result<(), PagerError<K::Error>> {
         self.row[self.used] = byte;
         self.used += 1;
-        if self.used == WIDTH {
+        if self.used == self.width {
             self.finish_row(output, true, true)?;
             self.wrapped = true;
         }

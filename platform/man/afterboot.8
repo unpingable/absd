@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd November 29, 2026
+.Dd December 22, 2026
 .Dt AFTERBOOT 8
 .Os ABSD
 .Sh NAME
@@ -9,9 +9,9 @@
 This page is for the operator of an ABSD system: how to get the operator
 image, boot it, check it, and look after it, and what it cannot do yet.
 It describes the served
-.Ql net fsd served acpi-poweroff
+.Ql net fsd served acpi-poweroff usb-keyboard
 operator composition, whose file server holds the disk and whose session
-service provides SSH and two enrolled local text sessions.
+service provides two enrolled local text sessions and optional SSH.
 Local login and init's read-only kernel maintenance do not require networking;
 see
 .Xr local-console 7 .
@@ -19,10 +19,71 @@ Exact-image qualification and hardware limitations are separate from the
 facilities described here (see
 .Xr intro 1 ,
 .Sx ENGINEERING SCOPE ) .
-A developer preview booted with
-.Pa absd-try.py
-is already built and running; start at
-.Sx Look around .
+If you installed from removable media, skip the source build instructions.
+For the first session, see also
+.Xr software 7 .
+.Ss After guided installation
+Remove the installation media and start from the disk.
+The installed entry selects eligible CPUs automatically.
+Sign in locally with the password chosen during installation.
+Use
+.Ic hostname
+to see the saved computer name and
+.Ic hostname lab-1
+to rename this computer from a local or SSH session.
+The change persists across restarts and leaves SSH keys and DNS alone.
+Fresh local setup keeps remote sign-in (SSH) off and uses automatic IPv4
+(DHCP) unless you changed the network choice during setup.
+Type
+.Ic network
+to check the connection, and
+.Ic help
+to see everyday commands.
+For the first SSH key, type
+.Ic help ssh
+at the local console.
+Use
+.Ic ssh-enroll file PATH
+with an Ed25519 public key already on disk.
+If your local network policy permits, you can instead fetch a public key
+from a trusted client serving /key on port 8080 with
+.Ic ssh-enroll CLIENT_IP .
+Compare the complete fingerprint with
+.Ic ssh-keygen -lf KEY.pub
+on that client before typing
+.Ic ssh-enroll confirm CODE .
+If it differs, type
+.Ic ssh-enroll cancel .
+Keep the private key on the client.
+Check
+.Ic svc status sshd
+and
+.Ic net-status .
+Compare the host fingerprint shown by
+.Ic grep SHA256 /var/log/sshd
+at the console before accepting the host on the client.
+.Pp
+A computer with several network ports uses one of them at a time.
+Run
+.Ic netstat -i
+to see the selected port's MAC address and link state after sign-in.
+Automatic selection runs at each boot.
+Among eligible ports it favors a detected link and breaks ties by
+lowest PCI bus, device and function.
+Adding a linked adapter can therefore change the active network.
+A unique linked match for a configured MAC preference takes priority.
+If the preference cannot be matched uniquely, automatic selection applies.
+.Pp
+For automatic selection, connect only the intended port before startup.
+Restart after moving the cable to a different port.
+Reconnecting the selected port needs no restart.
+Verify access from the intended client before giving up local access.
+Use
+.Ic exit
+to sign out.
+See
+.Xr local-console 7
+for safe mode, login script repair and recovery after a power cut.
 .Ss Build the image
 The operator image is built on a Linux host from the ABSD platform
 repository and a disposable checkout of the ABSD kernel at the commit paired
@@ -42,14 +103,14 @@ the kernel checkout given explicitly:
 $ ssh-keygen -t ed25519 -f operator-key
 $ ABSD_KERNEL_RUN=/path/to/kernel-checkout \e
     scripts/build-operator-image.sh \e
-    --authorized-keys operator-key.pub [--etc DIR] [--disk-profile 128m|512m|2g] OUT
+    --authorized-keys operator-key.pub [--etc DIR] [--disk-profile 128m|256m|512m|2g] OUT
 .Ed
 .Pp
 It builds the platform, then writes
 .Pa OUT/absd-operator.iso
 (GRUB, the kernel, init, the file server, and the SSH server),
 .Pa OUT/absd-operator.img
-(a 128 MiB disk by default), and
+(a 256 MiB disk by default), and
 .Pa OUT/MANIFEST
 (the two commits and the SHA-256 of every file installed).
 For a larger fresh disk, select
@@ -58,15 +119,21 @@ For a larger fresh disk, select
 .Ql --disk-profile 2g :
 2 GiB of device space, with a 1 GiB filesystem region.
 The default
-.Ql 128m
-profile has a 64 MiB filesystem region.
+.Ql 256m
+profile has a 128 MiB filesystem region.
+Select
+.Ql --disk-profile 128m
+for a smaller fresh disk if the payload fits in its 64 MiB filesystem region.
 Filesystem metadata and installed files use part of each region.
-The profile applies only to fresh construction; it does not grow an existing disk.
+To grow an existing 128 MiB disk, take an ordinary halted backup and run
+.Ql scripts/release.py restore --clone --disk-profile 256m
+with the backup and a fresh destination.
+The clone regenerates the SSH host key.
 The private native C development image (resident
-.Xr cc 1 ,
+.Ic cc ,
 not publishable) is built with
 .Ev ABSD_NATIVE_C_TOOLCHAIN
-set, needs the 512m or 2g profile, and should be booted with
+set, needs the 2g profile, and should be booted with
 .Ql ABSD_GUEST_RAM=2G ;
 see the platform's
 .Pa docs/OPERATOR-RUNBOOK.md ,
@@ -104,9 +171,8 @@ This runs QEMU in the foreground with RDRAND
 the ISO, the disk as the primary IDE master
 .Pq Xr ata 4 ,
 one e1000 card on QEMU's user network with 127.0.0.1:2222 forwarded to
-the address and port the disk's
-.Pa /etc
-files name, and the serial console in
+the guest's lease or configured static address and the configured port,
+and the serial console in
 .Pa OUT/console.log .
 It returns when the machine powers off or halts
 .Pq status 0
@@ -142,8 +208,10 @@ for its run, keeps the previous console as
 .Pa OUT/console-<time>.log ,
 and runs the recovery precheck before QEMU starts
 .Pq status 7 when it refuses .
-.Ss Recover after an unclean stop
-A machine that stopped without
+.Ss Recover a host-managed image after an unclean stop
+An image launched by
+.Pa boot-operator.sh
+that stopped without
 .Xr shutdown 8
 or
 .Xr reboot 8
@@ -278,11 +346,17 @@ This manual
 .Pq Pa /share/man .
 Read-only.
 .It Pa /var/log
-The bounded boot/service history and retained owner network sample; see
+Read-only boot and service history and recovery records.
+Use
 .Xr logs 1
-and
-.Xr net-status 1 .
-Read-only.
+for retained history,
+.Xr net-status 1
+for the binary
+.Pa network-status
+sample, and
+.Xr health 1
+for the file server recovery verdict.
+The fixed-size recovery records may contain NUL padding.
 .It Pa /ssh
 The host key and authorized keys.
 Not visible to any session.
@@ -298,12 +372,20 @@ sets the port, the number of connections, the login grace time, the idle
 timeout, and the authentication tries.
 The SSH server reads both at start and prints what it uses:
 .Bd -literal -offset indent
-sshd: network 10.0.2.15/24 gateway 10.0.2.2 (/etc/network.conf)
+sshd: network 192.0.2.18/24 gateway 192.0.2.1 (/etc/network.conf)
 sshd: port 22, at most 4 connections, login grace 30 s, idle
 timeout 1800 s, 6 authentication tries (/etc/sshd.conf)
 .Ed
 .Pp
-At initial startup a missing file means the defaults, and the line says so.
+If
+.Pa /etc/network.conf
+is missing, the system requests DHCP.
+To keep networking off, supply an empty file or one containing only
+comments and whitespace.
+The local console remains available.
+A missing
+.Pa /etc/sshd.conf
+selects the SSH server defaults.
 Malformed input prevents SSH startup; inspect the console for the reason
 and use the Local next-boot recovery procedure in
 .Xr config 8
@@ -478,9 +560,9 @@ and so is a command whose program is a path other than
 .Pa /bin/ Ns Ar name
 (an uploaded program:
 .Ql ssh host /home/operator/prog in.txt ) ,
-or the installed
-.Xr cc 1
-script
+or the
+.Ic cc
+script on a native C development image
 .Pq Ql ssh host cc ... ;
 any other command runs directly.
 Paths are absolute, or relative to
@@ -498,6 +580,41 @@ Nothing of the upload keeps running after the client goes: the shell ends
 .Nm cat
 and exits.
 Nothing is copied that the session could not write itself.
+.Ss Running your own software
+Use
+.Ic ls /bin
+to see the base commands and
+.Ic pkg list
+for installed local packages.
+An empty list is normal before the first install.
+There is no online catalog.
+See
+.Xr software 7
+for obtaining files, checking their digests and selecting a package.
+Keep source and programs under
+.Pa /home/operator .
+Where SSH is configured, SFTP can bring in source or programs built for
+the ABSD native target.
+.Pp
+If
+.Ic which cc
+finds
+.Pa /bin/cc ,
+you can compile and run a C program named
+.Pa hello.c :
+.Bd -literal -offset indent
+cd /home/operator
+cc hello.c -o hello && ./hello
+.Ed
+On these images, run
+.Ql man cc
+for a complete example and the compiler options.
+.Pp
+See
+.Xr porting 7
+for native program requirements and the host build procedure, and
+.Xr hier 7
+for the operator view.
 .Ss What is persistent
 A file written under
 .Pa /home/operator
@@ -521,11 +638,13 @@ bounded configured unauthenticated network estimate; see
 and
 .Xr time.conf 5 .
 Corrections do not write the RTC, survive reboot or alter monotonic deadlines.
-An operator's
+On images with the optional
+.Ic https-fetch
+command, certificate checks can use an operator's
 .Ic clock set
-is also the time
-.Xr https-fetch 1
-checks certificates against; a network estimate is not.
+assertion or the hardware clock. A network estimate is not used directly
+for those checks. See
+.Xr clock 1 .
 .Xr uptime 1
 counts kernel ticks since boot and names the boot.
 A file records one time, its modification time
@@ -561,8 +680,8 @@ its handle bound before exhausting the global pipe table.
 Printed limits and occupancy counts alone do not show that every table
 was exhausted in a served boot.
 .It
-Commands cannot start programs; only a session's shell can
-.Pq Xr absd-sh 1 .
+Programs with a spawn right can start other programs within the session limits.
+File-transfer workers and package payloads cannot.
 When a session ends, its shell ends the commands it started.
 If the SSH server has to kill the shell instead
 .Pq Ql SSH SESSION END ... forced=true ,
@@ -573,21 +692,19 @@ that finds them after its wait bound stops with a named failure; a post-ready
 can escalate to a whole-machine recovery reset instead of a clean restart.
 Neither outcome proves process-tree reclamation or sync of unfinished writes.
 .It
-Twenty file-server channels in this boot: one worker control channel,
-one private logger channel, and eighteen channels reserved for ordinary
-sessions. Two local shells reserve six channels and four SSH shells reserve
-twelve, with one primary channel and two command spares per shell.
-These reservations do not add process slots or guarantee capacity for every
-concurrent command. See
-.Xr absd-sh 1 .
+The default accounted FSD profile allows six session accounts
+(two local and four SSH).
+Each has ceilings of eight processes, eight file-server leases and
+twenty-four pipes, with one start in progress at a time.
+A legacy image built with
+.Ev ABSD_FSD_ACCOUNTED=0
+uses reserved file-server channels and only the session shell can spawn.
+See
+.Xr process 7 .
 .It
-One CPU by default, one selected network card and one disk.
-The host's ABSD_OPERATOR_CPUS setting can select candidate two-, four-
-or six-CPU operator profiles with a matching image and launcher.
-They are separate from kernel-only AP fixtures; a result for one profile
-does not qualify another. See the platform
-.Pa docs/OPERATOR-RUNBOOK.md
-for construction and exact-profile evidence requirements.
+After guided setup, the normal boot selects eligible CPUs automatically.
+The separate single-processor entry is for diagnosis.
+The machine uses one selected network interface at a time.
 .El
 .Ss How the boot ends
 The boot runs until the operator asks for
@@ -603,9 +720,25 @@ synced may be lost or partially written, and a dirty writable image may
 refuse its next boot until offline recovery.
 .Pp
 Essential session-service or FSD failure triggers init's bounded cleanup.
-After readiness, the advertised recovery budget may permit a visible
-whole-machine reset of the same selected image. This does not replace a
-service in place or guarantee that writable startup will succeed.
+After readiness, the recovery budget allows up to three automatic
+whole-machine resets of the same selected image in a burst.
+After a ready boot reaches 600,000 delivered kernel timer ticks of uptime
+(about 600 seconds), FSD can clear the carried failure count by committing
+the update to disk and reporting it to init.
+Repeated failures just after that update can cause roughly one reset per
+600 seconds indefinitely, provided each boot passes writable admission and
+commits the update before failing.
+If short boots keep carrying the count, the fourth qualifying failure
+exhausts the budget.
+.Pp
+To pace automatic resets, init sleeps after cleanup and the
+.Ql SERVED RECOVERY RESET
+message.
+It suspends supervision for a requested 1,000, 2,000 or 4,000 delivered
+ticks at effective streak 0, 1 or 2, then requests the reset.
+The configured delay is capped at 4,000 ticks (about 4 seconds).
+Timer stalls or scheduling delay can extend the wait.
+.Pp
 Before readiness, on unknown or exhausted budget, or when reset is refused,
 a local-enabled image holds read-only kernel maintenance. An external
 operator reboot is required to leave that held state; dirty-image recovery
@@ -678,6 +811,7 @@ records; do not treat their absence on a managed terminal as missing capture.
 .Xr sshd.conf 5 ,
 .Xr filesystem 7 ,
 .Xr handles 7 ,
+.Xr hier 7 ,
 .Xr local-console 7 ,
 .Xr process 7 ,
 .Xr reboot 8 ,
@@ -690,7 +824,7 @@ The seed in
 .Pa /ssh
 is an ordinary file to anyone with the image.
 Building from source needs the platform and kernel sources and their pinned
-toolchains. A developer preview kit already includes boot media and a disk.
+toolchains.
 .Sh CONFIGURATION RECOVERY
 Use
 .Xr config 8

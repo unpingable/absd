@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd November 10, 2026
+.Dd December 22, 2026
 .Dt LOCAL-CONSOLE 7
 .Os ABSD
 .Sh NAME
@@ -18,14 +18,88 @@ After handoff, ordinary service output remains available through
 the raw serial worker capture is an incomplete startup prefix, without a
 complete-stream END record. Non-local boots retain full serial framing.
 .Pp
-At
+On a first-boot enrollment image, set and repeat a local password of
+15 to 128 printable ASCII characters including a non-space.
+Sign in again at the password prompt.
+The system stores a salted verifier.
+SSH enrollment remains separate.
+.Pp
+On a guided installation from local setup media, sign in with the password
+chosen in the installer.
+Remote sign-in (SSH) is off on fresh local setup.
+A startup line showing the configured SSH port can still appear.
+Local sign-in works while waiting for a DHCP lease.
+.Ss Everyday commands
+After signing in, type
+.Ic help
+and press Enter.
+.Bl -tag -width "cat notes.txt"
+.It Ic passwd
+Change your local sign-in password.
+.It Ic network
+Check your network connection.
+.It Ic ls
+List files in this folder.
+.It Ic cat Pa notes.txt
+Read a file. Use your file's name in place of
+.Pa notes.txt .
+.It Ic exit
+Sign out.
+.It Ic shutdown
+Turn off this computer.
+.It Ic reboot
+Restart this computer.
+.It Ic help shell
+Get more help with commands and scripts.
+.El
+File changes save automatically.
+To make sure your changes are on disk, type
+.Ic sync Fl v .
+It prints the commit number followed by
+.Ql Saved to disk.
+.Pp
+For the full shell manual, type
+.Ic man absd-sh .
+.Ss Changing the local password
+To change an enrolled password, run
+.Ic passwd
+at the active local prompt.
+Wait for each hidden prompt and enter the current password,
+then the new password twice under the same rules.
+Ctrl-C cancels the change.
+After success use
+.Ic exit
+to sign out and sign in with the new password.
+If the file server refuses the change and the current password is still
+verified, keep using that password.
+If storage cannot be verified, restart and complete disk recovery.
+Try the new password and then the old one if necessary.
+This command is unavailable over SSH and on token images.
+.Pp
+Use
+.Ic network
+for the current connection and pending settings.
+After an interrupted shutdown, a checked local disk may prompt for
+.Ql recover
+or
+.Ql stop
+before login.
+.Pp
+On a guided local setup installation, at
+.Ql Password:
+enter the password you chose during installation and press Enter.
+Spaces count.
+On systems set up with a token, at
 .Ql operator token:
 type the enrolled 32-character token and Enter.
+Spaces between token groups are ignored.
 Input is not echoed.
+Ctrl-C and Ctrl-U clear the entry.
+While the console checks a password, Ctrl-C cancels the check.
 Missing or malformed enrollment disables shell login; there is no default secret.
 .Pp
 A local login does not wait behind remote SSH logins.
-If another session's start is in progress when the token is accepted, the
+If another session's start is in progress when you sign in, the
 console prints
 .Dq Another session is starting; this console's session starts next.
 and its shell starts as soon as that one start finishes, ahead of every
@@ -63,7 +137,7 @@ cancelled by an ordinary byte, the literal prefix, l, and that byte are
 restored together. A second Ctrl-] during logout confirmation is also
 restored literally; it does not start another console prefix.
 At the login prompt, restoration does not apply: the pending prefix is
-dropped and only the current byte is processed as token input.
+dropped and only the current byte is processed as login input.
 .Pp
 Valid selectors still consume their byte even after a prefix received in an
 earlier input batch. For example, Ctrl-] followed by read consumes r to
@@ -116,7 +190,10 @@ The shell drains inherited input only while the producer has acknowledged a
 pause, and the producer rearms only after its pending input has been discarded.
 .Pp
 The local text terminal uses
-.Ev TERM=dumb .
+.Ev TERM=absd-xterm
+when its dimensions are known and
+.Ev TERM=dumb
+otherwise.
 Dimensions come from an actual renderer or serial-client observation;
 unknown dimensions remain unknown. A fixed framebuffer can report 80 by 25,
 but no such size is invented for an unmeasured serial terminal.
@@ -124,13 +201,63 @@ Use
 .Xr terminal-size 1
 to inspect the current size. COLUMNS and LINES are snapshots refreshed at
 shell prompts and native command startup when dimensions are known.
-There is no raw mode, process-group job control or detached-job support.
-Commands cannot change terminal modes; shell end resets the line discipline.
+Commands can change terminal input and output modes; shell end resets the
+line discipline. There is no process-group job control or detached-job support.
 .Sh RECOVERY
+.Ss Safe mode
+If a login script keeps ending your session, choose
+.Ql Safe mode (local login, network off)
+at the installed boot menu.
+This applies to one boot.
+Disk checks and local authentication still apply.
+Ethernet, remote login, graphics and automatic profile loading are skipped.
+Ordinary processor selection stays in effect. The one-processor entry
+is a separate diagnostic option.
+Older installations may retain a menu without safe mode after an upgrade.
+.Pp
+Sign in locally. Inspect the system and the login script with
+.Bd -literal -offset indent
+health
+config show
+cat /home/operator/.profile
+.Ed
+.Pp
+If the script is at fault, choose an unused destination for the saved copy.
+For example, after checking that the destination is free, run
+.Bd -literal -offset indent
+mv /home/operator/.profile /home/operator/profile.saved
+shutdown
+.Ed
+.Pp
+Start the computer normally and verify the repair before restoring
+any part of the saved script. File changes persist across boots.
+Safe mode cannot recover a lost password.
+.Ss Interrupted shutdown
+After a power cut an installed system may show
+.Ql recovery> .
+Type
+.Ic recover
+and press Enter within 60 seconds to resume from the last committed files.
+Unsynced changes may be lost.
+Type
+.Ic stop
+or wait for read-only diagnostics without writing to the disk.
+At
+.Ql diagnostics> ,
+type
+.Ic retry
+to bring back the offer, then
+.Ic recover
+at the new prompt.
+.Pp
 The kernel view requires no file server, logger, NIC, SSH listener or compositor.
 Physical Console possession grants only diagnostic reading, not a shell or reboot.
 Essential service failure triggers bounded cleanup. After readiness, the
-advertised recovery budget may permit a visible whole-machine reset.
+recovery budget may permit a visible whole-machine reset after a short
+delay in init.
+See
+.Xr afterboot 8
+for the recovery budget, its uptime-based reset rule, and the delay.
 Before readiness, on unknown or exhausted budget, or if reset is refused,
 a local-enabled image holds read-only maintenance.
 An external operator reboot is required to leave that held state;
@@ -181,8 +308,28 @@ SSH without a PTY instead discards until a fresh recovery code line; see absd-sh
 .Pp
 A forced session END can leave adopted processes whose filesystem binding
 has been revoked; this is not a process-tree termination guarantee.
-Physical Igner input and display operation require a separate observed hardware run.
+Physical input and display operation require a separate observed hardware run.
 Serial QEMU tests do not establish physical usability.
+.Sh RECOVERY PASSWORD
+At the local shell, use
+.Ic passwd recovery
+to set a separate repair password, or
+.Ic passwd revoke-recovery
+to revoke it.
+To disable a broken login profile, shut down cleanly and select
+.Dq Repair login profile (recovery password)
+from the installed boot menu or boot matching private rescue media.
+Read the inspection outcome, type
+.Ic repair
+and enter the recovery password at the hidden prompt.
+The repair renames
+.Pa /home/operator/.profile
+to
+.Pa /home/operator/.profile.rescue
+without overwriting an existing file.
+Boot normally and inspect that file before copying back any startup commands.
+No password reset, interactive maintenance shell or network login is granted.
+A dirty disk requires independent recovery first.
 .Sh SEE ALSO
 .Xr absd-sh 1 ,
 .Xr dmesg 1 ,

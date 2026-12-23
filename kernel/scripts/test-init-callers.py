@@ -4,8 +4,10 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -27,7 +29,7 @@ class Callers(unittest.TestCase):
     def kernel(self, name, tags):
         # Linked ELF fixture for the composition guard, not a runnable kernel.
         if 'ABSD_INIT_SCENARIO_TEST_V7' in tags:
-            tags = tags + ['SMP-LIFECYCLE', 'SMP-CREATED-STOP', 'AP claim callback missing', 'AP BSP-stop callback missing', 'SMP STOP phase=request pid=', 'unexpected lifecycle child publication', 'AP stop was not observed exactly once', 'AP departure was not acknowledged exactly once', 'Created spawner not CPU-owned', 'Created spawner stop was not committed', 'stopped-wake fixture spawn failed', 'fixture user stack not mapped', 'FUZZ status=', 'FUZZ FAILED', 'SPAWN HANDLE FUZZ OK', 'RIGHTS CHAIN FUZZ OK', 'FPU status=', 'FPU FAILED', 'peer_preempts=',
+            tags = tags + ['ABSD_TEST_SCENARIOS_V7', 'SMP-LIFECYCLE', 'SMP-CREATED-STOP', 'AP claim callback missing', 'AP BSP-stop callback missing', 'SMP STOP phase=request pid=', 'unexpected lifecycle child publication', 'AP stop was not observed exactly once', 'AP departure was not acknowledged exactly once', 'Created spawner not CPU-owned', 'Created spawner stop was not committed', 'stopped-wake fixture spawn failed', 'fixture user stack not mapped', 'FUZZ status=', 'FUZZ FAILED', 'SPAWN HANDLE FUZZ OK', 'RIGHTS CHAIN FUZZ OK', 'FPU status=', 'FPU FAILED', 'peer_preempts=',
                            'SMP LIFECYCLE PHASE ', 'Created stop returned to spawner',
                            'MACHINE RECOVER TEST handing recover-only handle',
                            'machine recover through a recover-only handle returned', 'init: spawning demonstration programs', 'machine handle took a right outside its kind', 'USER PROCESS SUITE FAILED', 'SUITE PREDICATES', 'BSP REFUSAL FIXTURE', 'HANDOFF NEGATIVE FIXTURE', 'SMP AP USER RETURN WAS NOT REFUSED', 'XHCI FAULT INJECTED short-read', 'XHCI FAULT INJECTED command-timeout', 'XHCI FAULT INJECTED early-reclaim', 'XHCI FIRMWARE MODEL behaviour=', 'source=device next=substituted']
@@ -36,6 +38,9 @@ class Callers(unittest.TestCase):
         source = self.root / (name + '.s')
         extra = (catalog_fixture.catalog_asm(profile) if 'ABSD_INIT_SCENARIO_TEST_V7' in tags
                  else catalog_fixture.production_asm(profile) if 'ABSD_INIT_PRODUCTION_V1' in tags else '')
+        if 'ABSD_TEST_SCENARIOS_V7' in tags:
+            tags = [tag for tag in tags if tag != 'ABSD_TEST_SCENARIOS_V7']
+            extra = '.section .absd_test_scenarios,"a"\n.asciz "ABSD_TEST_SCENARIOS_V7"\n' + extra
         source.write_text('.global _start\n.text\n_start: ret\n.section .rodata\n' +
                           ''.join(f'.asciz "{tag}"\n' for tag in tags) + extra)
         target = self.root / name
@@ -209,7 +214,7 @@ class Callers(unittest.TestCase):
         worker = source[source.index('fn spawn_worker_brokered('):]
         worker = worker[:worker.index('\nfn ', 1)]
         self.assertIn('let execute_memory = selected == program::EXTERNAL_WORKLOAD && input_bytes == b"exec-memory\\n";', external)
-        self.assertIn('local_writer,\n            execute_memory,', external)
+        self.assertIn('local_writer,\n            graphics,\n            execute_memory,', external)
         self.assertIn('execute_memory: bool,', worker)
         for body in (external, worker):
             console = body.index('SpawnHandleCopy::console(output_writer, RIGHT_WRITE);')
@@ -231,9 +236,21 @@ class Callers(unittest.TestCase):
                      'b"usb-keyboard-recovery-test="', 'b"usb-keyboard-fault="', 'b"xhci-fault="',
                      'b"xhci-firmware="', 'b"xhci-scratchpads="', 'b"xhci-pagesize="'):
             self.assertIn(word, body)
-        for entry in ('dma::snapshot_inherited()', 'block::probe(', 'probe_nic(ring_fault',
+        # rustfmt can wrap the NIC arguments. Check the first probe, so a
+        # later call with the expected argument cannot mask an early one.
+        nic = re.search(r'\bprobe_nic\s*\(', source)
+        self.assertIsNotNone(nic)
+        self.assertLess(call, nic.start(), 'probe_nic')
+        self.assertRegex(source[nic.end():], r'^\s*ring_fault\s*,')
+        for entry in ('dma::snapshot_inherited()', 'block::probe(',
                       'xhci::qualify(', 'xhci::initialize_keyboard('):
             self.assertLess(call, source.index(entry), entry)
+
+
+class DeadlinePropagation(unittest.TestCase):
+    def test_workload_and_fixture_deadlines(self):
+        subprocess.run([sys.executable, '-I', 'scripts/init-deadline-propagation.py'],
+                       cwd=ROOT, check=True, timeout=120)
 
 
 if __name__ == '__main__':

@@ -244,3 +244,41 @@ fn parameter_problem_for_tcp_refuses_an_opening_connection() {
     assert_eq!(e.tcp6().unwrap().error(h), Ok(None));
     assert_eq!(e.tcp6().unwrap().state(h), Ok(TcpState::SynSent));
 }
+
+#[test]
+fn ipv6_link_budget_caps_active_and_passive_tcp_before_peer_negotiation() {
+    for mtu in [0, 1279, 1501, usize::MAX] {
+        let mut e = super::support::engine();
+        assert!(e.configure_ipv6_tcp_mtu(config6(), 0, mtu).is_err());
+        assert!(e.ipv6_config().is_none() && e.transmit().is_none());
+        e.configure_ipv6(config6(), 0).unwrap();
+    }
+    for (mtu, peer, expected) in [(1280, 1440, 1220), (1400, 1440, 1340), (1500, 900, 900)] {
+        for passive in [false, true] {
+            let mut e = super::support::engine();
+            e.configure_ipv6_tcp_mtu(config6(), 0, mtu).unwrap();
+            assert!(e.configure_ipv6_tcp_mtu(config6(), 0, 1500).is_err());
+            let now = DAD_MS + 1;
+            e.tick(now);
+            while e.transmit().is_some() {}
+            learn_peer(&mut e, now);
+            let h = if passive {
+                let listener = e.tcp6_listen(22, 2).unwrap();
+                e.ingress(&tcp6_frame(PEER6, 40_000, 22, 1000, 0, S, Some(peer), b""), now);
+                let syn = drain_tcp6(&mut e);
+                assert_eq!(syn[0].mss, Some((mtu - 60) as u16));
+                e.ingress(&tcp6_frame(PEER6, 40_000, 22, 1001, syn[0].seq.wrapping_add(1), A, None, b""), now);
+                e.tcp6_accept(listener).unwrap().unwrap()
+            } else {
+                let h = e.tcp6_connect(50_000, PEER6, 80, now).unwrap();
+                let syn = drain_tcp6(&mut e);
+                assert_eq!(syn[0].mss, Some((mtu - 60) as u16));
+                e.ingress(&tcp6_frame(PEER6, 80, 50_000, 7000, syn[0].seq.wrapping_add(1), S | A, Some(peer), b""), now);
+                h
+            };
+            assert_eq!(e.tcp6_send(h, &[7; 4000], now + 1), Ok(4000));
+            let data = drain_tcp6(&mut e);
+            assert_eq!(data.iter().map(|s| s.payload.len()).max(), Some(expected));
+        }
+    }
+}

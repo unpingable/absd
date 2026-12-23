@@ -56,6 +56,7 @@ import zlib
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import media  # noqa: E402
+import operator_boot_binding as ob  # noqa: E402
 
 Refused = media.Refused
 PROFILE = media.PROFILES / "disk-install.toml"
@@ -84,17 +85,23 @@ ESP_NAME = "EFI System"
 ABSD_NAME = "ABSD"
 FAT_LABEL = "ABSDBOOT"
 
-SERIAL = re.compile(r"[A-Za-z0-9._-]{1,20}")
+SERIAL = ob.AHCI_SERIAL
 # Options the installer owns on the kernel line; the caller may not set them.
-OWNED_OPTIONS = ("block-partition=", "ahci-write=", "ahci-disk=", "nvme-write=", "nvme-disk=")
-DEFAULT_BOOT_OPTIONS = "durable=0 net fsd served"
+OWNED_OPTIONS = ob.DISK_OPTIONS
+DEFAULT_BOOT_OPTIONS = "durable=0 net fsd served smp-operator=auto"
 
 for _name, _package in (("mtype", "mtools"), ("mdir", "mtools")):
     media.TOOL_PACKAGES.setdefault(_name, _package)
 
 
-def load_profile():
-    return tomllib.loads(PROFILE.read_text())
+def load_profile(*, bios=False):
+    profile = tomllib.loads(PROFILE.read_text())
+    packages = profile['pins']['packages']
+    if not bios:
+        packages.pop('grub-pc-bin', None)
+    elif not packages.get('grub-pc-bin'):
+        raise Refused('missing GRUB PC package pin')
+    return profile
 
 
 # -- the target --------------------------------------------------------------------
@@ -594,6 +601,8 @@ def check_kernel(path, pinned, env):
     digest = media.sha(path)
     if pinned is not None and digest != pinned.lower():
         raise Refused(f"kernel_mismatch {path} sha256 {digest}, pinned {pinned}")
+    if b"TEST ONLY lifecycle-qemu-fixture enabled." in path.read_bytes():
+        raise Refused(f"kernel_refused {path} contains lifecycle-qemu-fixture")
     if subprocess.run([media.tool("grub-file"), "--is-x86-multiboot2", str(path)], env=env).returncode != 0:
         raise Refused(f"kernel_refused {path} is not a multiboot2 kernel")
     return {"sha256": digest, "bytes": path.stat().st_size}
@@ -620,7 +629,7 @@ def grub_config(profile, line):
     return profile["grub"]["config"].format(kernel_line=line)
 
 
-def build_esp(work, profile, kernel, config, fat_uuid, volume_id, install_json, epoch, env):
+def build_esp(work, profile, kernel, config, fat_uuid, volume_id, install_json, epoch, env, *, boot_expectation):
     """The whole ESP as a private 256 MiB image file in `work`: GRUB loader,
     kernel, config, made by mkfs.vfat and mtools on that file (never on the
     target), dates normalised, GRUB.CFG read back. Returns the image, the
@@ -635,6 +644,7 @@ def build_esp(work, profile, kernel, config, fat_uuid, volume_id, install_json, 
     early.write_text(profile["grub"]["early_cfg"].format(fat_uuid=fat_uuid))
     modules = profile["grub"]["modules"]
     subprocess.run([media.tool("grub-mkstandalone"), "-O", "x86_64-efi", "--fonts=", "--locales=", "--themes=",
+                    *(["--compress=no", "--core-compress=none"] if fat_uuid == "0000-0000" else []),
                     f"--install-modules={modules}", f"--modules={modules}",
                     "-o", str(stage_dir / "EFI/BOOT/BOOTX64.EFI"), f"boot/grub/grub.cfg={early}"],
                    check=True, capture_output=True, env=env)
@@ -651,11 +661,19 @@ def build_esp(work, profile, kernel, config, fat_uuid, volume_id, install_json, 
     media.fat_copy(esp, 0, stage_dir, order, env)
     media.normalize_fat_dates(esp, 0, epoch)
     read_cfg = subprocess.run([media.tool("mtype"), "-i", str(esp), "::/BOOT/GRUB.CFG"],
-                              capture_output=True, text=True, env=env, check=True).stdout
-    if read_cfg.replace("\r\n", "\n") != config:
+                              capture_output=True, env=env, check=True).stdout
+    try:
+        ob.validate_operator_grub(read_cfg, profile="installed-system", **boot_expectation)
+    except ob.BindingError as error:
+        raise Refused(f"esp_readback {error}") from error
+    if read_cfg.replace(b"\r\n", b"\n") != config.encode("ascii"):
         raise Refused("esp_readback GRUB.CFG in the ESP image differs from the one written")
     files = {str(p.relative_to(stage_dir)): {"sha256": media.sha(p), "bytes": p.stat().st_size}
              for p in sorted(stage_dir.rglob("*")) if p.is_file()}
+    installed = subprocess.run([media.tool("mtype"), "-i", str(esp), "::/BOOT/KERNEL.ELF"],
+                               capture_output=True, env=env, check=True).stdout
+    if ob.digest(installed) != files["BOOT/KERNEL.ELF"]:
+        raise Refused("esp_readback installed kernel differs from staged bytes")
     return esp, files, order
 
 
@@ -824,7 +842,8 @@ def install(args):
                               sort_keys=True) + "\n"
     work = pathlib.Path(tempfile.mkdtemp(prefix="absd-install-"))
     try:
-        esp, files, order = build_esp(work, profile, args.kernel, config, fat_uuid, volume_id, install_json, epoch, env)
+        esp, files, order = build_esp(work, profile, args.kernel, config, fat_uuid, volume_id, install_json, epoch, env,
+                                     boot_expectation={"options": words, "partition": absd_guid, "serial": args.serial})
         target = Target(args.target, writable=True)
         try:
             phase("opened", args.target)

@@ -28,9 +28,10 @@ spec.loader.exec_module(profile)
 
 
 def check(production, qualification, production_init, test_init, fixture, rt_fixture, hostile_fixture, fuzz_fixture, fault_qualification=None):
-    profile.check_kernel('production', production)
-    profile.check_kernel('test', qualification)
-    profile.check('production', production_init, None)
+    transport = profile.identity(production_init, '.absd_ssh_profile') == profile.SSH_TRANSPORT_PROFILE
+    profile.check_kernel('production', production, transport=transport)
+    profile.check_kernel('test', qualification, transport=transport)
+    profile.check('production', production_init, None, transport=transport)
     profile.check('test', test_init, fixture, rt_fixture, hostile_fixture, fuzz_fixture)
     children = [fixture, rt_fixture, hostile_fixture, fuzz_fixture]
     for index in range(4):
@@ -60,7 +61,6 @@ def check(production, qualification, production_init, test_init, fixture, rt_fix
                 *profile.SMP_SCENARIO, *profile.MACHINE_SCENARIO, *profile.SUITE_SCENARIO, *profile.CATALOG_SUITE_PROGRAMS, *profile.KERNEL_SUITE_VERDICT, *profile.C1_TRIGGERS, *profile.U1_FAULTS, *profile.FUZZ_VERDICT, *profile.SMP_STOPPED_WAKE_FIXTURE, *profile.SMP_CREATED_STOP_FIXTURE, *profile.SMP_LIFECYCLE_DRAIN_FIXTURE, *profile.SMP_LIFECYCLE_ASSEMBLY_FIXTURE, *profile.SMP_AP_BACKEND_FIXTURE, *profile.SMP_PRIVATE_VERDICT,
                 b'ABSD_FUZZ_FIXTURE_V1\0', *profile.FUZZ_SCENARIO):
         _require((tag not in ordinary), (f'production contains extracted test data: {tag!r}'))
-        _require((tag in test), (f'qualification missing extracted test data: {tag!r}'))
     # #188 slice 4: removed suite programs are in the test catalog only; the
     # four kept demonstrations are in both; the shell's USB console test mode
     # is in neither (only the fault-qualification build carries it).
@@ -71,7 +71,7 @@ def check(production, qualification, production_init, test_init, fixture, rt_fix
         _require((tag not in ordinary), (f'production contains shell USB console test mode: {tag!r}'))
         _require((tag not in test), (f'test-init contains shell USB console test mode: {tag!r}'))
     if fault_qualification is not None:
-        profile.check_kernel('fault-qualification', fault_qualification)
+        profile.check_kernel('fault-qualification', fault_qualification, transport=transport)
         faulted = fault_qualification.read_bytes()
         for tag in profile.USB_CONSOLE_TEST:
             _require((tag in faulted), (f'fault-qualification missing shell USB console test mode: {tag!r}'))
@@ -85,9 +85,13 @@ def check(production, qualification, production_init, test_init, fixture, rt_fix
     test_rows = profile.catalog_rows(test)
     _require((production_rows is not None and test_rows is not None), ('program catalog not located'))
     for name, offset, length, _ in production_rows:
-        _require(((offset is None) == (name in profile.SUITE_PROGRAMS or name in ('fuzz', 'hostile-probe', 'rt-probe', 'fpu-mxcsr'))), (f'production catalog row {name}'))
+        optional = name == 'ssh-transport' and not transport
+        _require(((offset is None) == (name in profile.SUITE_PROGRAMS or name in ('fuzz', 'hostile-probe', 'rt-probe', 'fpu-mxcsr') or optional)), (f'production catalog row {name}'))
     for name, offset, length, _ in test_rows:
-        _require((offset is not None and length > 0), (f'test catalog row {name} is empty'))
+        if name == 'ssh-transport' and not transport:
+            _require((offset is None), (f'test catalog row {name} unexpectedly populated'))
+        else:
+            _require((offset is not None and length > 0), (f'test catalog row {name} is empty'))
     _require((production_init.read_bytes() in ordinary), ('scripts/check-init-artifacts.py: production_init.read_bytes() in ordinary'))
     _require((test_init.read_bytes() in test and fixture.read_bytes() in test), ('scripts/check-init-artifacts.py: test_init.read_bytes() in test and fixture.read_bytes() in test'))
     _require((test_init.read_bytes() not in ordinary and fixture.read_bytes() not in ordinary), ('scripts/check-init-artifacts.py: test_init.read_bytes() not in ordinary and fixture.read_bytes() not in ordinary'))
@@ -104,7 +108,7 @@ def check(production, qualification, production_init, test_init, fixture, rt_fix
         hidden[entry:entry + 8] = bytes(8)
         (scratch / 'hidden.elf').write_bytes(hidden)
         try:
-            profile.check_kernel('production', scratch / 'hidden.elf')
+            profile.check_kernel('production', scratch / 'hidden.elf', transport=transport)
         except ValueError as error:
             _require(('catalog not found' in str(error)), (error))
         else:
@@ -118,9 +122,9 @@ def check(production, qualification, production_init, test_init, fixture, rt_fix
         subprocess.run(['objcopy', '--update-section', f'.absd_init_profile={tags}',
                         str(production_init), str(mixed)], check=True, capture_output=True)
         try:
-            profile.check('production', mixed, None)
-        except ValueError:
-            pass
+            profile.check('production', mixed, None, transport=transport)
+        except ValueError as error:
+            _require(('init artifact does not match selected profile' in str(error)), (error))
         else:
             raise AssertionError('contaminated production ELF accepted')
         # A valid init identity alone cannot authorize scenario code.
@@ -175,7 +179,7 @@ def check(production, qualification, production_init, test_init, fixture, rt_fix
                             '--set-section-flags', '.test_contamination=alloc,load,readonly,data,contents',
                             str(production), str(mixed_kernel)], check=True, capture_output=True)
             try:
-                profile.check_kernel('production', mixed_kernel)
+                profile.check_kernel('production', mixed_kernel, transport=transport)
             except ValueError as error:
                 _require((diagnostic in str(error)), (error))
             else:
@@ -191,7 +195,7 @@ def check(production, qualification, production_init, test_init, fixture, rt_fix
             changed[offset:offset + length] = bytes(length)
             erased.write_bytes(changed)
             try:
-                profile.check_kernel('test', erased)
+                profile.check_kernel('test', erased, transport=transport)
             except ValueError as error:
                 # An erased image no longer parses as a catalog row at all.
                 _require(('missing suite catalog program' in str(error) or 'catalog not found' in str(error)), (error))
@@ -203,7 +207,7 @@ def check(production, qualification, production_init, test_init, fixture, rt_fix
             short[entry + 24:entry + 32] = (1).to_bytes(8, 'little')
             erased.write_bytes(short)
             try:
-                profile.check_kernel('test', erased)
+                profile.check_kernel('test', erased, transport=transport)
             except ValueError as error:
                 _require(('missing suite catalog program' in str(error) or 'catalog not found' in str(error)), (error))
             else:
@@ -216,27 +220,71 @@ def check(production, qualification, production_init, test_init, fixture, rt_fix
                 stripped[offset:offset + length] = image.replace(marker, b'@' * len(marker))
                 erased.write_bytes(stripped)
                 try:
-                    profile.check_kernel('test', erased)
+                    profile.check_kernel('test', erased, transport=transport)
                 except ValueError as error:
                     _require(('missing suite catalog program' in str(error)), (error))
                 else:
                     raise AssertionError(f'{name} image without its marker accepted')
+        # Linked identities, not optimized output literals, select the scenario
+        # and transport profiles. Malformed and opposite selections are refused.
+        for label, option, payload in [
+                ('missing', '--remove-section', None),
+                ('wrong', '--update-section', b'ABSD_TEST_SCENARIOS_V6\0'),
+                ('duplicated', '--update-section', profile.TEST_SCENARIO_PROFILE * 2)]:
+            changed = temp / f'{label}-scenario.elf'
+            if payload is None:
+                section = temp / 'empty-scenario'
+                section.write_bytes(b'')
+                arguments = [option, '.absd_test_scenarios']
+            else:
+                section = temp / f'{label}-scenario-tag'
+                section.write_bytes(payload)
+                arguments = [option, f'.absd_test_scenarios={section}']
+            subprocess.run(['objcopy', *arguments, str(qualification), str(changed)],
+                           check=True, capture_output=True)
+            try:
+                profile.check_kernel('test', changed, transport=transport)
+            except ValueError as error:
+                _require(('test scenario profile' in str(error)), (error))
+            else:
+                raise AssertionError(f'{label} test scenario identity accepted')
+        scenario = temp / 'scenario-tag'
+        scenario.write_bytes(profile.TEST_SCENARIO_PROFILE)
+        contaminated = temp / 'production-scenario.elf'
+        subprocess.run(['objcopy', '--add-section', f'.absd_test_scenarios={scenario}',
+                        '--set-section-flags', '.absd_test_scenarios=alloc,load,readonly,data,contents',
+                        str(production), str(contaminated)], check=True, capture_output=True)
+        try:
+            profile.check_kernel('production', contaminated, transport=transport)
+        except ValueError as error:
+            _require(('test scenario profile' in str(error)), (error))
+        else:
+            raise AssertionError('production test scenario identity accepted')
+        unexpected = temp / 'unexpected-ssh.elf'
+        if transport:
+            subprocess.run(['objcopy', '--remove-section', '.absd_ssh_profile',
+                            str(production_init), str(unexpected)], check=True, capture_output=True)
+            diagnostic = 'init is missing SSH supervision'
+        else:
+            ssh = temp / 'ssh-tag'
+            ssh.write_bytes(profile.SSH_TRANSPORT_PROFILE)
+            headers = subprocess.check_output(['objdump', '-h', str(production_init)], text=True)
+            address = next(line.split()[3] for line in headers.splitlines()
+                           if '.absd_init_profile' in line.split())
+            subprocess.run(['objcopy', '--add-section', f'.absd_ssh_profile={ssh}',
+                            '--set-section-flags', '.absd_ssh_profile=alloc,load,readonly,data,contents',
+                            '--change-section-address', f'.absd_ssh_profile=0x{address}',
+                            str(production_init), str(unexpected)], check=True, capture_output=True)
+            diagnostic = 'SSH-absent init contains SSH supervision'
+        try:
+            profile.check('production', unexpected, None, transport=transport)
+        except ValueError as error:
+            _require((diagnostic in str(error)), (error))
+        else:
+            raise AssertionError('unexpected SSH identity accepted')
         # Same-length substitutions retain ELF structure and all other families.
         # These disposable inputs are inspected only, never booted.
-        for tags, diagnostic in [(profile.MACHINE_SCENARIO, 'missing machine scenario'),
-                                  (profile.SUITE_SCENARIO, 'missing suite scenario'),
-                                  (profile.KERNEL_SUITE_VERDICT, 'missing kernel suite verdict'),
-                                  (profile.C1_TRIGGERS, 'missing core negative trigger'),
-                                  (profile.U1_FAULTS, 'missing xHCI fault injection'),
-                                  (profile.FUZZ_SCENARIO, 'missing Fuzz scenario'),
-                                  (profile.FUZZ_VERDICT, 'missing Fuzz verdict'),
-                                  (profile.SMP_STOPPED_WAKE_FIXTURE, 'missing stopped-wake fixture'),
-                                  (profile.SMP_CREATED_STOP_FIXTURE, 'missing Created-stop fixture'),
-                                  (profile.SMP_LIFECYCLE_DRAIN_FIXTURE, 'missing lifecycle-drain fixture'),
-                                  (profile.SMP_LIFECYCLE_ASSEMBLY_FIXTURE, 'missing lifecycle assembly fixture'),
-                                  (profile.SMP_AP_BACKEND_FIXTURE, 'missing AP backend fixture'),
-                                  (profile.SMP_PRIVATE_VERDICT, 'missing private SMP verdict'),
-                                  (profile.CATALOG_SUITE_PROGRAMS, 'missing suite catalog program')]:
+        for tags, diagnostic in [(profile.CATALOG_SUITE_PROGRAMS, 'missing suite catalog program')]:
             for tag in tags:
                 _require((tag in test), ('scripts/check-init-artifacts.py: tag in test'))
                 missing = temp / 'missing-scenario.elf'
@@ -244,7 +292,7 @@ def check(production, qualification, production_init, test_init, fixture, rt_fix
                 _require((len(changed) == len(test)), ('scripts/check-init-artifacts.py: len(changed) == len(test)'))
                 missing.write_bytes(changed)
                 try:
-                    profile.check_kernel('test', missing)
+                    profile.check_kernel('test', missing, transport=transport)
                 except ValueError as error:
                     _require((diagnostic in str(error)), (error))
                 else:
@@ -256,9 +304,9 @@ def check(production, qualification, production_init, test_init, fixture, rt_fix
             debug_kernel = temp / 'fuzz-debug.elf'
             subprocess.run(['objcopy', '--add-section', f'.debug_fuzz_verdict={debug_bytes}',
                             str(production), str(debug_kernel)], check=True, capture_output=True)
-            profile.check_kernel('production', debug_kernel)
-    profile.check('production', production_init, None)
-    profile.check_kernel('production', production)
+            profile.check_kernel('production', debug_kernel, transport=transport)
+    profile.check('production', production_init, None, transport=transport)
+    profile.check_kernel('production', production, transport=transport)
 
 
 if __name__ == '__main__':

@@ -1,0 +1,26 @@
+.Dd December 21, 2026
+.Dt PING 1
+.Os ABSD
+.Sh NAME
+.Nm ping
+.Nd check one local IPv4 peer with ICMP echo
+.Sh SYNOPSIS
+.Nm net ping
+.Ar address
+.Sh DESCRIPTION
+From the local console, send one fixed request to a numeric private
+IPv4 address on the directly attached network.
+Use the gateway shown by
+.Xr net-status 1
+if it is on the same private subnet.
+The private development policy permits this with
+.Ql local-lan yes .
+Explicit address rules reserve their addresses and disable this shortcut.
+Remote sessions cannot request it.
+.Pp
+The two-second budget includes neighbor resolution.
+The displayed time starts at local submission and ends at a matching reply.
+A missing reply does not prove the peer is down.
+.Sh EXIT STATUS
+Exit 0 indicates a matching reply, 1 a timeout and 2 an invalid request,
+refusal or unavailable result.

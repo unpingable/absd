@@ -74,7 +74,7 @@ qualification durable worker), 16 and 17 (the platform's session control
 channels, written by sshd, never by init), 18 liveness (a served service's
 heartbeat cell, read and write rights; docs/service-lifecycle-20261008/
 LIVENESS.md), 25 maintenance target (init's one read-only maintenance
-target, docs/hardware/IGNER-CONTAINMENT.md, given to its private inspector
+target, the archived hardware observations, given to its private inspector
 alone; never a block device, so the holder's `std::fs` still goes through
 its file server channel). stdout is always the console. Every vector entry but the first
 (the startup pipe) and the last (the console) carries exactly one role;

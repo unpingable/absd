@@ -1118,3 +1118,46 @@ fn a_restart_over_the_same_ring_starts_from_clean_indices() {
     driver.read(2, &mut back).unwrap();
     assert_eq!(back, [3u8; SECTOR_BYTES]);
 }
+
+/// Codex bind-migrate r3 #5: an inherited master's Bus Master Enable is
+/// cleared only after its reset was acknowledged; a reset that never
+/// completes leaves it. At 6cb1e9d0 the probe cleared it right after the
+/// claim (`handoff` does not exist there).
+#[test]
+fn an_inherited_queue_is_reset_before_its_bus_mastering_is_cleared() {
+    let (mut sim, _ring) = device(Knobs::default());
+    let model = sim.0.clone();
+    let mut status_at_clear = None;
+    assert!(handoff(&mut sim, || status_at_clear = Some(model.borrow().status)));
+    assert_eq!(
+        status_at_clear,
+        Some(0),
+        "cleared before the reset completed"
+    );
+    let (mut stuck, _ring) = device(Knobs {
+        reset_stuck: true,
+        ..Knobs::default()
+    });
+    let mut cleared = false;
+    assert!(!handoff(&mut stuck, || cleared = true));
+    assert!(!cleared, "cleared without an acknowledged reset");
+}
+
+#[test]
+fn timeout_retains_the_first_reset_witness_for_the_pci_fence() {
+    for reset_stuck in [false, true] {
+        let (sim, ring) = device(Knobs {
+            lie: Lie::Silent,
+            ..Knobs::default()
+        });
+        let mut driver = Driver::start(sim.clone(), &ring).unwrap();
+        sim.0.borrow_mut().knobs.reset_stuck = reset_stuck;
+        assert_eq!(read8(&mut driver), Err(Error::Fault(Fault::Timeout)));
+        assert!(driver.failed());
+
+        // A later MMIO observation cannot replace the original reset result.
+        sim.0.borrow_mut().knobs.reset_stuck = !reset_stuck;
+        assert_eq!(driver.quarantine(), !reset_stuck);
+        assert_eq!(read8(&mut driver), Err(Error::Failed));
+    }
+}

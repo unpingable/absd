@@ -1,5 +1,5 @@
 #![feature(restricted_std)]
-//! One static routed UDP DNS invocation. No default route or DAD claim.
+//! One static routed UDP DNS invocation. Wait for DAD before testing the explicit route.
 #[path = "../ipv6_route_boundaries.rs"]
 mod boundaries;
 #[path = "../ipv6_route_fixture.rs"]
@@ -7,7 +7,7 @@ mod fixture;
 #[path = "../ipv6_route_guard.rs"]
 mod guarded;
 use absd_net::{
-    Config, NicLink, Stack,
+    Config, NicLink,
     ipv6::{
         self as v6,
         channel::{Channel, KernelPipe},
@@ -18,6 +18,9 @@ use absd_runtime::{
     process::{SPAWN_NO_SPAWN, spawn_image_raw},
 };
 use guarded::{BoundLink, BoundPipe, Guard};
+use absd_net::ipv6::Service as _;
+use absd_netstack::adapter::NativeStack as Stack;
+
 struct Handle(u64);
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -110,12 +113,13 @@ fn run() -> Result<(), String> {
     let guard = Guard::new(start, stop)?;
     empty_input(&guard)?;
     println!(
-        "ROUTE6 SELECTOR local=fd00:ab5d:1::15/64 router=fd00:ab5d:1::2 peer=fd00:ab5d:2::9 udp=42010 scope=1 dad=unrun"
+        "ROUTE6 SELECTOR local=fd00:ab5d:1::15/64 router=fd00:ab5d:1::2 peer=fd00:ab5d:2::9 udp=42010 scope=1 dad=required engine=native"
     );
     let before = census("before", &guard)?;
     let result = owned(&guard, start, stop);
     absd_runtime::heap_free_pooled_pages();
-    let after = census("after", &guard)?;
+    let after = census("after", &guard)
+        .map_err(|error| format!("after census failed: {error}; original={result:?}"))?;
     if before.processes != after.processes
         || before.handles != after.handles
         || before.pipes != after.pipes
@@ -128,7 +132,7 @@ fn run() -> Result<(), String> {
     println!("ROUTE6 SERVICE PASS child=exited sockets=0 resources=restored");
     Ok(())
 }
-// Fixed local VM fixture preparation, before any Stack poll can emit NS and
+// Fixed local VM fixture preparation, before address configuration can emit NS and
 // elicit an automatic Linux NA. This is not a driver readiness guarantee.
 fn prepare_rx(guard: &Guard) -> Result<(), String> {
     let start = absd_runtime::boot_millis();
@@ -164,7 +168,9 @@ fn owned(original: &Guard, start: u64, stop: u64) -> Result<(), String> {
     let link = NicLink::from_startup().map_err(|e| format!("NIC {e:?}"))?;
     original.check()?;
     let guard = original.with_nic(link.handle())?;
-    let mut stack = Stack::open(
+    // Configuration immediately transmits the DAD solicitation.
+    prepare_rx(&guard)?;
+    let mut stack = Stack::open_net(
         BoundLink {
             inner: link,
             guard: guard.clone(),
@@ -182,11 +188,13 @@ fn owned(original: &Guard, start: u64, stop: u64) -> Result<(), String> {
             scope: fixture::SCOPE,
         })
         .map_err(|e| format!("IPv6 {e:?}"))?;
+    boundaries::wait_preferred(&mut stack, &guard)?;
+    println!("ROUTE6 DAD state=preferred");
     let grant = v6::Grant {
         local_port: fixture::LOCAL_PORT,
         peer: peer(),
     };
-    if stack.ipv6_bind(grant) != Err(v6::Error::Denied) || stack.socket_count() != 0 {
+    if stack.ipv6_bind(grant) != Err(v6::Error::Denied) || !stack.service_resources_idle() {
         return Err("off-link grant accepted without route".into());
     }
     println!("ROUTE6 NO-ROUTE REFUSAL PASS bind=denied sockets=0");
@@ -201,21 +209,24 @@ fn owned(original: &Guard, start: u64, stop: u64) -> Result<(), String> {
     guard.check()?;
     boundaries::run_pipes(&mut stack, &guard)?;
     guard.check()?;
-    prepare_rx(&guard)?;
-    guard.check()?;
     let mut channel =
         Channel::grant(&mut stack, grant).map_err(|e| format!("delegated grant {e:?}"))?;
     let result = child(&mut stack, &mut channel, &guard, start, stop);
     channel.revoke(&mut stack);
     stack.ipv6_fence();
-    let remaining = stack.socket_count();
-    println!("ROUTE6 RETIRE sockets={remaining}");
+    let retired = stack.service_resources_idle();
+    let endpoints = stack.ipv6_endpoint_count();
     drop(channel);
     drop(stack);
-    guard.check()?;
-    if remaining != 0 {
-        return Err("retained socket".into());
+    // Keep the child, retirement and clock outcomes together even if
+    // dropping the stack consumed the last of the original budget.
+    let budget = guard.check();
+    if !retired || budget.is_err() {
+        return Err(format!(
+            "retirement idle={retired} UDP endpoints={endpoints}; child={result:?}; budget={budget:?}"
+        ));
     }
+    println!("ROUTE6 RETIRE sockets=0 engine=native");
     result
 }
 fn child(

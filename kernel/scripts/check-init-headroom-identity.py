@@ -13,8 +13,7 @@ a served image (DURABLE_OPTIONS=served) and for a non-served durable image
 them, the ABSD_FSD_ACCOUNTED modes; a platform that declares none falls back
 to build.rs's own default. CURRENT claims exactly this, for every entry: its
 census was measured on the same tracked kernel tree (but for the record
-itself) and tracked platform tree (as measured at the entry's commits), with
-the source-default features, in the entry's own mode, and its figures
+itself), with the source-default features, in the entry's own mode, and its figures
 (ram_mib, admitted_used, the three peaks, margin, headroom) and identity are
 the ones its cited census gives: the receipt at --evidence-root/evidence
 (default evidence) whose sha256 is evidence_sha256, and the two
@@ -23,13 +22,18 @@ directory, from which generate-init-headroom.py's own extraction must give
 back the receipt byte for byte and the entry's figures. The record is parsed
 at least as strictly as build.rs (figures bare integers, other values quoted
 strings); any format fault is record-wide: STALE, and no entry is reported
-CURRENT. The build
+CURRENT. A clean Platform checkout at the original measured revision may
+use that original evidence directly. For another revision, the pinned
+evidence set must hold a successful build-only replay of the measurement.
+Compare the resulting init and kernel ELFs, the census ISO staging inputs,
+and the path and content digest for every file in the image import manifest.
+The per-job enrollment files must have matching paths and lengths. The build
 environment is not judged: a build run with environment overrides may differ
 from this profile, and this check cannot see it. It assumes, without checking, the pinned dev-env toolchain
 image. It does not claim byte equality of served images (the census image
 carries the census feature and a lab interim record), of caller-supplied input
 bytes the platform embeds in init (EXTERNAL_INPUT: chosen per image build), of
-the platform's prebuilt ELFs, or of the toolchain. Image hashes must be
+the toolchain. Image hashes must be
 recorded and equal any --image given for that entry (a census rebuild at the
 candidate). STALE (exit 1) when one of these comparisons fails for any entry
 or a source-default mode has no entry; NOT JUDGED (exit 2)
@@ -56,7 +60,7 @@ RECORD = 'budgets/served-init-headroom.toml'
 CENSUS_ONLY = 'e24-init-census'
 COMMIT = re.compile(r'[0-9a-f]{40}')
 SHA = re.compile(r'[0-9a-f]{64}')
-
+ENROLLMENT_PATHS = {'/ssh/authorized_keys', '/ssh/local-login'}
 
 ENTRIES = {'0': 'legacy', '1': 'accounted'}
 # Every key an entry carries, as build.rs requires (no more, no fewer).
@@ -131,7 +135,7 @@ def generator():
     return module
 
 
-def check_receipt(r, evidence_root):
+def check_receipt(r, evidence_root, platform_head):
     """The entry against the census it cites, re-derived as the generator
     derives it: the receipt at evidence_root/evidence is the recorded
     evidence_sha256; beside it (under the receipt's directory) are the two
@@ -209,6 +213,29 @@ def check_receipt(r, evidence_root):
         if (validation.get('disposition') != 'validated-collection' or validation.get('serial_sha256') != digest
                 or validation.get('identity_sha256') != identity_sha256):
             return stale + [f'{serial} is not a validated collection of the receipt\'s identity ({validation_path})']
+        # The generator assumes 256 MiB. Check the validated launch itself
+        # before crediting its figures to that profile.
+        driver = serial.with_suffix('.driver.log')
+        results = serial.with_suffix('.results.json')
+        if outside(driver) or outside(results):
+            return stale + [f'{serial} driver or results resolve outside the evidence root']
+        try:
+            log = driver.read_bytes()
+            inputs = {'.serial': digest, '.driver.log': hashlib.sha256(log).hexdigest(),
+                      '.results.json': hashlib.sha256(results.read_bytes()).hexdigest()}
+        except OSError as error:
+            return stale + [f'{serial} missing driver or results: {error}']
+        if validation.get('inputs_sha256') != inputs:
+            return stale + [f'{serial} validation inputs_sha256 differs']
+        launches = [line.split() for line in log.splitlines() if line.startswith(b'argv ')]
+        prefix = [b'argv', b'nice', b'-n', b'10', b'qemu-system-x86_64']
+        if len(launches) != 1 or launches[0][:len(prefix)] != prefix:
+            return stale + [f'{driver} expected one census QEMU command']
+        args = launches[0][len(prefix):]
+        memory = [args[i:i+2] for i, arg in enumerate(args) if arg in (b'-m', b'--m')
+                  or arg.startswith((b'-m=', b'--m='))]
+        if memory != [[b'-m', b'256M']]:
+            return stale + [f'{driver} expected -m 256M exactly once']
         serials.append(serial)
     try:
         measured_identity = json.loads(identity_path.read_bytes())
@@ -223,7 +250,91 @@ def check_receipt(r, evidence_root):
     for key in FIGURES:
         if int(r[key]) != expected[key]:
             stale.append(f'{key} {r[key]} is not the census\'s {expected[key]}')
+    if not stale and platform_head != r['measured_platform']:
+        measured_manifest = identity_path.parent.parent / 'payload/files.tsv'
+        stale.extend(check_platform_rebuild(root, platform_head, r, measured_identity, measured_manifest))
     return stale
+
+
+def disk_manifest(path, expected, role):
+    """Read the importer's complete path-to-content map, sealed by its runner."""
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != expected:
+        raise ValueError(f'{role} disk manifest differs from its runner identity')
+    files = {}
+    for line in raw.decode().splitlines():
+        digest, tab, name = line.partition('\t')
+        guest = PurePosixPath(name)
+        if (not tab or not SHA.fullmatch(digest) or guest.root != '/' or guest.as_posix() != name
+                or len(guest.parts) < 2 or '..' in guest.parts or '\t' in name or '\0' in name or name in files):
+            raise ValueError(f'{role} disk manifest has a malformed or repeated path: {name!r}')
+        files[name] = digest
+    if not ENROLLMENT_PATHS < files.keys():
+        raise ValueError(f'{role} disk manifest lacks enrollment or workload files')
+    return files
+
+
+def check_platform_rebuild(root, head, entry, measured_identity, measured_manifest):
+    """Compare the admitted build-only replay with the sealed workload inputs."""
+    if not COMMIT.fullmatch(head) or not SHA.fullmatch(entry['identity_sha256']):
+        return ['cannot locate the Platform replay without a valid revision and runner identity']
+    matched_fields = ('lab_interim_sha256', 'utils', 'console_consumer_sha256',
+                      'validator_sha256', 'census_boot_inputs_sha256')
+    for key in (*matched_fields, 'disk_files_sha256'):
+        value = measured_identity.get(key)
+        pattern = COMMIT if key == 'utils' else SHA
+        if not isinstance(value, str) or not pattern.fullmatch(value):
+            return [f'measured identity lacks a valid {key} for build-only replay']
+    sizes = measured_identity.get('enrollment_file_sizes')
+    if (not isinstance(sizes, dict) or sizes.keys() != ENROLLMENT_PATHS
+            or any(type(size) is not int or size <= 0 for size in sizes.values())):
+        return ['measured identity lacks both enrollment file sizes for build-only replay']
+    prebuilt = measured_identity.get('prebuilt_platform_files')
+    importer = prebuilt.get('fixture-import.elf') if isinstance(prebuilt, dict) else None
+    if not isinstance(importer, str) or not SHA.fullmatch(importer):
+        return ['measured identity lacks the fixture-import ELF digest for build-only replay']
+    relative = Path('platform-rebuilds') / head / entry['identity_sha256']
+    build_path = root / relative / 'BUILD-COMPLETE.json'
+
+    def pinned_file(path):
+        if not path.resolve().is_relative_to(root):
+            raise ValueError(f'{path} resolves outside the evidence root {root}')
+        if not path.is_file():
+            raise ValueError(f'{path} is missing or is not a regular file')
+        return path
+
+    try:
+        build = json.loads(pinned_file(build_path).read_bytes())
+        if not isinstance(build, dict) or build.get('disposition') != 'PREPARED_NO_QEMU':
+            return ['Platform replay has no successful PREPARED_NO_QEMU build record']
+        identity = build.get('identity')
+        if not isinstance(identity, dict):
+            return ['Platform replay has no build identity']
+        for key, expected in (('platform', head), ('kernel', entry['measured_kernel']),
+                              ('features', entry['measured_features']), ('accounted_profile', entry['fsd_accounted'])):
+            if identity.get(key) != expected:
+                return [f'Platform replay identity {key} differs from the required identity']
+        stale = [f'Platform replay identity {key} differs from the required identity'
+                 for key in (*matched_fields, 'enrollment_file_sizes', 'prebuilt_platform_files')
+                 if identity.get(key) != measured_identity[key]]
+        for role, name in (('kernel', 'absd-kernel'), ('init', 'init.elf')):
+            key = f'{role}_elf_sha256'
+            with pinned_file(build_path.with_name(name)).open('rb') as elf:
+                actual = hashlib.file_digest(elf, 'sha256').hexdigest()
+            if actual != identity.get(key):
+                stale.append(f'replayed {role} ELF differs from the build record')
+            elif actual != entry[key]:
+                stale.append(f'replayed {role} ELF differs from the measured ELF '
+                             f'({actual[:12]} vs {entry[key][:12]})')
+        measured = disk_manifest(pinned_file(measured_manifest), measured_identity['disk_files_sha256'], 'measured')
+        replay = disk_manifest(pinned_file(build_path.with_name('files.tsv')), identity.get('disk_files_sha256'),
+                               'replay')
+        stale.extend(f'replayed disk file differs from the measurement: {name}'
+                     for name in sorted((measured.keys() | replay.keys()) - ENROLLMENT_PATHS)
+                     if measured.get(name) != replay.get(name))
+        return stale
+    except (OSError, ValueError, RuntimeError) as error:
+        return [f'Platform {head[:12]} requires a pinned build-only replay at {relative}: {error}']
 
 
 def git(tree, *args):
@@ -234,11 +345,11 @@ def features(text):
     return {name for name in re.split(r'[, \t]+', text) if name}
 
 
-CLAIM = ('source-default profile; build environment not judged; same tracked kernel and platform trees '
-         '(as measured at {entries}), an entry for every source-default mode, same served features, figures as '
+CLAIM = ('source-default profile; build environment not judged; same tracked kernel tree, same Platform census '
+         'build inputs by exact source or workload replay (measured at {entries}), '
+         'an entry for every source-default mode, same served features, figures as '
          'their cited census receipts; assumes the '
-         'pinned dev-env toolchain image; not claimed: served-image bytes, caller-supplied init input, platform ELF '
-         'bytes, the toolchain')
+         'pinned dev-env toolchain image; not claimed: served-image bytes, caller-supplied init input, the toolchain')
 # Best-effort diagnostic only: known channels that would make this process's
 # resolution differ from the source default. Set at all (even empty) counts.
 OVERRIDE_CHANNELS = ('ABSD_FSD_ACCOUNTED', 'EXTERNAL_KERNEL_FEATURES', 'MAKEFLAGS', 'MFLAGS', 'MAKEOVERRIDES',
@@ -299,13 +410,15 @@ def served_profile(platform, options=SERVED_OPTIONS):
     return found[0], (modes.pop() if modes else None)
 
 
-def check(kernel, platform, candidate_features, required, images, evidence_root=EVIDENCE_ROOT):
+def check(kernel, platform, platform_head, candidate_features, required, images, evidence_root=EVIDENCE_ROOT):
     """STALE reasons, each prefixed with its entry; `required` maps each
     source-default mode to where it came from. A record-wide format fault
     is reported alone: no entry is judged."""
     entries, faults = record(kernel / RECORD)
     if faults:
         return [f'record: {why}' for why in faults]
+    platform_diff = git(platform, 'diff', '--no-ext-diff', '--quiet', platform_head, '--')
+    platform_clean = (COMMIT.fullmatch(platform_head) and platform_diff.returncode == 0)
     stale = []
     for mode, source in sorted(required.items()):
         if mode not in entries:
@@ -315,13 +428,15 @@ def check(kernel, platform, candidate_features, required, images, evidence_root=
             stale.append(f'--image {name}: the record has no [{name.split(".")[0]}] entry')
     for mode, r in sorted(entries.items()):
         entry_images = {n.split('.', 1)[1]: p for n, p in images.items() if n.split('.')[0] == ENTRIES[mode]}
-        stale += [f'[{ENTRIES[mode]}]: {why}' for why in check_entry(kernel, platform, candidate_features, mode, r,
+        stale += [f'[{ENTRIES[mode]}]: {why}' for why in check_entry(kernel, candidate_features, mode, r,
                                                                        entry_images)]
-        stale += [f'[{ENTRIES[mode]}]: {why}' for why in check_receipt(r, evidence_root)]
+        if not platform_clean:
+            stale.append(f'[{ENTRIES[mode]}]: cannot confirm a clean tracked Platform tree at HEAD')
+        stale += [f'[{ENTRIES[mode]}]: {why}' for why in check_receipt(r, evidence_root, platform_head)]
     return stale
 
 
-def check_entry(kernel, platform, candidate_features, accounted, r, images):
+def check_entry(kernel, candidate_features, accounted, r, images):
     stale = []
     for key in ('measured_kernel', 'measured_platform'):
         if not COMMIT.fullmatch(r.get(key, '')):
@@ -341,11 +456,6 @@ def check_entry(kernel, platform, candidate_features, accounted, r, images):
         elif diff.stdout.strip():
             changed = diff.stdout.split()
             stale.append(f'kernel differs from measured {measured[:12]} in {len(changed)} file(s), e.g. {changed[0]}')
-    head = git(platform, 'rev-parse', 'HEAD').stdout.strip()
-    if head != r['measured_platform']:
-        stale.append(f'platform {head[:12] or "unknown"} is not measured {r["measured_platform"][:12]}')
-    elif git(platform, 'diff', '--quiet', 'HEAD', '--').returncode != 0:
-        stale.append('platform tree has tracked changes')
     measured_set = features(r.get('measured_features', ''))
     if CENSUS_ONLY not in measured_set:
         stale.append(f'measured_features lacks {CENSUS_ONLY}: not a census build')
@@ -402,18 +512,21 @@ def main(argv):
         return 2
     for mode, source in sorted(required.items()):
         print(f'SOURCE-DEFAULT PROFILE mode ABSD_FSD_ACCOUNTED={mode} ({source}) features={candidate}')
-    stale = check(a.kernel.resolve(), a.platform.resolve(), candidate, required, images, a.evidence_root)
+    platform_head = git(a.platform, 'rev-parse', 'HEAD').stdout.strip()
+    stale = check(a.kernel.resolve(), a.platform.resolve(), platform_head, candidate, required, images, a.evidence_root)
     for reason in stale:
         print('STALE', reason)
     entries, faults = record(a.kernel.resolve() / RECORD)
     for mode, r in sorted(entries.items()) if not faults else ():
         name = ENTRIES[mode]
         verdict = 'STALE' if any(why.startswith(f'[{name}]') for why in stale) else 'CURRENT'
+        method = ('; pinned workload replay matched'
+                  if verdict == 'CURRENT' and platform_head != r['measured_platform'] else '')
         print(f'ENTRY [{name}] ABSD_FSD_ACCOUNTED={mode} {verdict} (measured at '
-              f'{r.get("measured_kernel", "?")[:12]}/{r.get("measured_platform", "?")[:12]})')
+              f'{r.get("measured_kernel", "?")[:12]}/{r.get("measured_platform", "?")[:12]}{method})')
     claim = CLAIM.format(entries=', '.join(f'[{ENTRIES[m]}] {r.get("measured_kernel", "?")[:12]}/'
                                            f'{r.get("measured_platform", "?")[:12]}' for m, r in sorted(entries.items())))
-    print('INIT HEADROOM IDENTITY ' + ('STALE: run a fresh census at this pair' if stale else 'CURRENT') + f' (claim: {claim})')
+    print('INIT HEADROOM IDENTITY ' + ('STALE' if stale else 'CURRENT') + f' (claim: {claim})')
     return 1 if stale else 0
 
 

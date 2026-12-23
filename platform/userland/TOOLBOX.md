@@ -50,7 +50,7 @@ command discovery never grants wider inspection or resource management.
 | Operator question | Current operation and evidence | Minimum observer; refusal or unknown | Existing owner and disposition |
 | --- | --- | --- | --- |
 | Identify the boot, release and available resources | `release`, `uname`, `uptime`, `df`, `stat`, `sysinfo`; selected native C-kit rehearsals query `sysinfo` | Ordinary session for available facts; the capacity observation requires Diagnostics READ. `sysinfo` still prints `limits: unknown (kernel capacity query refused: -1)` and exits 1 when that query is refused. Reader acceptance is not a grant. CPU%, per-process RSS, pressure and unseen consumers must not be invented. | Existing; absd-coord #148, measurement #49; ordinary-session observation scope remains unresolved under #53/#235. |
-| Inspect work and explain an authority refusal | `ps`, `alibi`/`why`, `owe`, `effects` are cataloged native interfaces | Only the caller's granted query scope. Process identity, ancestry, service ownership and authority are different facts; handle counts do not establish a complete file/socket-holder inventory. | Existing bounded views and native candidates; [absd-utils #2](https://github.com/unpingable/absd-utils/issues/2), #134/#162/#163. |
+| Inspect work and explain an authority refusal | `ps`, `alibi`/`why`, `owe`, `effects` are cataloged native interfaces | Only the caller's granted query scope. Process identity, ancestry, service ownership and authority are different facts; handle counts do not establish a complete file/socket-holder inventory. | Existing bounded views and native candidates; the utility task inventory, #134/#162/#163. |
 | Read service activity and recent failure | `dmesg`, `logs`, retained `sshd`/`fsd` projections; native operator checks cover timestamps, rotation and persistence | Existing authorized journal view. Retention is bounded, gaps remain visible, and successful flush is needed for persistence. A retained line is not current readiness; complete fault or abrupt-loss history is not promised. | Existing; #145/#147/#148. The old blanket retained-log failure is historical. |
 | Read a long manual or file | `man`, `more`, and text slices are installed | Managed interactive foreground keys for paging; ordinary byte streams otherwise. [more(1)](../man/more.1) is forward-only Space/Enter/q, default 20 lines with size unknown, 80-column rendering and no retained page history. `-n` selects 1..64 lines. No backward search or full-screen `less` equivalence is claimed. | Existing bounded pager; absd-coord #76, #133/#148. Pager host controls do not establish a new exact-pair interactive trial. |
 | Move files over SSH | SSH streams and the `absd-sftp` server are present; [afterboot(8)](../man/afterboot.8) documents client OpenSSH `sftp` and default modern `scp` | Existing authenticated session and file mounts. Relative SFTP paths start in `/home/operator`; legacy `scp -O` and metadata preservation are unsupported. No native outgoing SSH/SCP/SFTP client follows from server support. | Existing server and workflow owner #148. The old no-subsystem assertion is superseded. |
@@ -138,7 +138,7 @@ observer/refusal sketches and existing-owner reconciliation are accepted.
 That is not graduation of the ordinary userland. The useful BSD/portable plus
 ABSD-native product remains visibly owned by Userland U1,
 absd-coord #148 and
-[absd-utils #2](https://github.com/unpingable/absd-utils/issues/2), with
+the utility task inventory, with
 absd-coord #76 owning references,
 #133 shell/terminal, #230 accounted spawn/build workflows, #197 private native
 C, #225 application network access and #158 familiar network operations.
@@ -191,7 +191,7 @@ Evidence retained by the integration steward and the producing lanes:
 
 - `toolbox-53-20261105/image-MANIFEST` and `image-contents.json`: read-only
   image declaration and independent filesystem read; all 51 actual release
-  binaries match their declared hashes. Acquired over established Servo SSH.
+  binaries match their declared hashes. Acquired over established test host SSH.
 - `operability-148-20261104/operator-trial149-evidence/`: actual interactive,
   reconnect and restart SSH transcripts and final black-box findings.
 - `operability-148-20261104/offline-diagnostics01.json`: actual device-down

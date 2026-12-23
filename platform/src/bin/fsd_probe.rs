@@ -73,7 +73,7 @@ fn run(policy: Option<ChildFs>, argv: &[String]) -> ! {
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
             fail(format!("spawn: {program}: permission denied"))
         }
-        Err(error) => fail(format!("spawn: {program}: {error}")),
+        Err(error) => fail(format!("spawn: {program}: {error} kind={:?} raw-code={:?}", error.kind(), error.raw_os_error())),
     }
 }
 

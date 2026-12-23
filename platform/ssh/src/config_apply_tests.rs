@@ -89,7 +89,7 @@ impl Store for RealStore {
 }
 pub(crate) fn valid() -> Snapshot {
     let key = base64::engine::general_purpose::STANDARD.encode(crate::keys::public_blob(&[7; 32]));
-    Snapshot::required([
+    Snapshot::ssh([
         b"address 10.0.2.15\nnetmask 255.255.255.0\n".to_vec(),
         b"port 22\n".to_vec(),
         format!("ssh-ed25519 {key}\n").into_bytes(),
@@ -651,7 +651,8 @@ pub(crate) mod net_access {
     fn the_component_is_the_policy_path_and_keeps_the_first_four_in_place() {
         assert_eq!(config::PATHS[NET_ACCESS], POLICY_PATH.as_bytes());
         assert_eq!(config::LABELS, ["network", "sshd", "authorized-keys", "hostname", "net-access"]);
-        assert_eq!(config::REQUIRED, 4);
+        assert_eq!(config::REQUIRED, 2);
+        assert_eq!(config::COMPONENTS.map(|c| c.optional), [false, true, true, false, true]);
     }
 
     #[test]

@@ -12,13 +12,13 @@ pub fn omit_last_window() {
     crate::serial::decimal(crate::cpu::count() as u64 - 1);
     crate::serial::write("\n");
 }
-static FIRST: [AtomicBool; 6] = [const { AtomicBool::new(false) }; 6];
-static WINDOWS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static FIRST: [AtomicBool; 7] = [const { AtomicBool::new(false) }; 7];
+static WINDOWS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 static mut PIDS: [u64; 10] = [0; 10];
 static mut FRAME_BASELINE: usize = 0;
-static mut WAIT_BEFORE: [[u64; crate::cpu::MAX_CPUS]; 6] = [[0; crate::cpu::MAX_CPUS]; 6];
-static CPU_WINDOWS: [[AtomicU64; crate::cpu::MAX_CPUS]; 6] =
-    [const { [const { AtomicU64::new(0) }; crate::cpu::MAX_CPUS] }; 6];
+static mut WAIT_BEFORE: [[u64; crate::cpu::MAX_CPUS]; 7] = [[0; crate::cpu::MAX_CPUS]; 7];
+static CPU_WINDOWS: [[AtomicU64; crate::cpu::MAX_CPUS]; 7] =
+    [const { [const { AtomicU64::new(0) }; crate::cpu::MAX_CPUS] }; 7];
 pub fn snapshot_before_wait(site: crate::kernel_lock::WaitSite) {
     if !active() || !crate::smp_app_pressure::startup_mode() {
         return;
@@ -123,7 +123,10 @@ pub fn first_poll(site: crate::kernel_lock::WaitSite) {
     }
     let before = crate::kernel_lock::wait_evidence(site);
     let calls = crate::smp_user::ap_calls();
-    crate::kernel_lock::wait_for_irq(site);
+    assert!(
+        crate::kernel_lock::poll_for_tick(site),
+        "device fixture clock stalled"
+    );
     let after = crate::kernel_lock::wait_evidence(site);
     assert!(crate::smp_user::ap_calls() > calls);
     assert_eq!(after.entered - before.entered, 1);
@@ -229,7 +232,7 @@ fn wait_for_departure() {
             unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start) < 1 << 34,
             "startup departure fence"
         );
-        crate::smp_user::idle_wait();
+        crate::smp_user::startup_pause();
     }
     crate::kernel_lock::assert_held(0);
     crate::smp_user::startup_assert_fence();

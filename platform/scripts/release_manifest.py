@@ -53,6 +53,7 @@ import tomllib
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import absd_inputs
 import restricted_input
+from operator_boot_binding import DURABLE_BLOCK_DEVICE
 from served_kernel import RELEASE_FEATURES as SERVED_KERNEL_FEATURES
 from served_kernel import FSD_PROFILE_VARIABLE, built_fsd_accounted
 from served_kernel import validate_kernel_features
@@ -88,8 +89,9 @@ STRIP = "llvm-strip-18"
 # of a served boot): `make durable-iso` with these variables. The ELF
 # variables name platform artifacts; EXTERNAL_INPUT is empty.
 KERNEL_MAKE = {"ABSD_LOCAL_CONSOLE": "1", "DURABLE_STEP": "0", "DURABLE_OPTIONS": "net fsd served", "EXTERNAL_USER_ELF": "sshd.elf",
+               "BLOCK_DEVICE": DURABLE_BLOCK_DEVICE,
                "FILE_SERVER_ELF": "absd-fsd.elf", "LOGD_ELF": "absd-logd.elf", "LOGD_FAULT": "0", "EXTERNAL_READER_ELF": "", "EXTERNAL_READER_INPUT": "",
-               "MAINTENANCE_INSPECTOR_ELF": "",
+               "MAINTENANCE_INSPECTOR_ELF": "", "SSH_TRANSPORT_ELF": "",
                "NET_WAIT_TICKS": "", "EXTERNAL_KERNEL_FEATURES": SERVED_KERNEL_FEATURES}
 KERNEL_NORMALIZATION = f"{STRIP} --strip-all, then the .note.gnu.build-id descriptor zeroed"
 HOST_TOOLS = {
@@ -228,6 +230,20 @@ def iso_contents(iso, strip=STRIP):
         kernel, cfg = iso_extract(iso, work)
         return {"boot/absd-kernel": sha256_file(kernel), "boot/grub/grub.cfg": sha256_file(cfg),
                 "kernel_normalized": kernel_normalized(kernel, strip)}
+
+
+def iso_member_records(release_dir, iso_bytes):
+    """artifacts.iso and artifacts.kernel from a private snapshot of the ISO
+    bytes already read (its sidecars copied beside it), never from the
+    release path again."""
+    import kernel_artifacts as artifacts
+    with tempfile.TemporaryDirectory(prefix="absd-release-iso-") as snapshot:
+        iso = pathlib.Path(snapshot) / ISO
+        iso.write_bytes(iso_bytes)
+        for source, dest in zip(artifacts.sidecars(release_dir / ISO), artifacts.sidecars(iso)):
+            if source.is_file():
+                shutil.copyfile(source, dest)
+        return iso_contents(iso), kernel_artifacts(iso)
 
 
 def kernel_artifacts(iso):
@@ -565,10 +581,25 @@ def origin_candidates(rel):
     return []
 
 
-def artifacts(release_dir, platform):
+def artifacts(release_dir, platform, validated=None):
+    """Each release file's record. A file the producer validated takes the
+    validated digest it carries (`validated`, name -> SHA-256), never a
+    fresh hash; it is admitted only while its bytes match that digest."""
+    validated = dict(validated or {})
     files = {}
-    for rel in release_files(release_dir):
-        digest = sha256_file(release_dir / rel)
+    names = release_files(release_dir)
+    missing = sorted(set(validated) - set(names))
+    if missing:
+        raise Failed(f"{release_dir}: validated artifacts absent: {', '.join(missing)}")
+    for rel in names:
+        if rel in validated:
+            digest = validated[rel]
+            if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise Failed(f"{rel}: malformed validated digest {digest!r}")
+            if sha256_file(release_dir / rel) != digest:
+                raise Failed(f"{release_dir / rel} is not the validated {digest}")
+        else:
+            digest = sha256_file(release_dir / rel)
         entry = {"sha256": digest, "bytes": (release_dir / rel).stat().st_size}
         if rel == ISO:
             entry["origin"] = "kernel make durable-iso (compared by contents: artifacts.iso)"
@@ -638,7 +669,7 @@ def expected_bin(platform, document=False):
 # -- build ---------------------------------------------------------------------------
 
 def build(release_dir, platform, kernel, rid=None, given=None, tarball=None, components=None, make_vars=None,
-          receipts=(), partial=False, built=None, toolchain=None):
+          receipts=(), partial=False, built=None, toolchain=None, validated=None):
     vars_ = dict(KERNEL_MAKE, **(make_vars or {}))
     validate_release_kernel_features(vars_["EXTERNAL_KERNEL_FEATURES"])
     release_dir, platform, kernel = (pathlib.Path(p).resolve() for p in (release_dir, platform, kernel))
@@ -656,8 +687,21 @@ def build(release_dir, platform, kernel, rid=None, given=None, tarball=None, com
         limitations.append(f"Partial manifest: identity fields unknown: {', '.join(missing)}.")
     if not (release_dir / ISO).is_file():
         raise Failed(f"{release_dir}: no {ISO}")
-    files = artifacts(release_dir, platform)
+    # One read of the boot ISO: its top-level record and its member records
+    # (artifacts.iso, artifacts.kernel) all come from these bytes. When the
+    # producer validated the ISO they must be those bytes; a by-hand build
+    # without --validated records exactly what it read, consistently.
+    iso_bytes = (release_dir / ISO).read_bytes()
+    iso_digest = sha256_bytes(iso_bytes)
+    validated = dict(validated or {})
+    if validated.setdefault(ISO, iso_digest) != iso_digest:
+        raise Failed(f"{release_dir / ISO} is not the validated {validated[ISO]}")
+    iso, kernel_record = iso_member_records(release_dir, iso_bytes)
+    files = artifacts(release_dir, platform, validated)
     document = document_configuration(platform, release_dir)
+    transport = vars_["SSH_TRANSPORT_ELF"]
+    if transport and (transport != "ssh-transport.elf" or transport not in files or vars_["EXTERNAL_READER_ELF"]):
+        raise Failed("SSH transport requires recorded ssh-transport.elf and no reader")
     native, ports = expected_bin(platform, document["enabled"])
     absent = [n for n in native + ports if f"tree/bin/{n}" not in files]
     if absent:
@@ -690,7 +734,6 @@ def build(release_dir, platform, kernel, rid=None, given=None, tarball=None, com
     platform_local, platform_remote = repository(platform)
     built = built or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     manual = release_dir / "tree" / "share" / "man"
-    iso = iso_contents(release_dir / ISO)
     doc = {"schema": SCHEMA}
     doc["release"] = {"id": rid, "built": built, "built_clock": "host (unsynchronized wall clock, UTC)"}
     doc["identity"] = dict({k: ident[k] for k in IDENTITY_KEYS if k in ident}, source=" + ".join(ident_sources))
@@ -715,9 +758,9 @@ def build(release_dir, platform, kernel, rid=None, given=None, tarball=None, com
     doc["build.targets"] = targets
     doc["build.kernel_image"] = kernel_image
     doc["artifacts.iso"] = dict(iso, kernel_normalization=KERNEL_NORMALIZATION,
-                                embedded_worker=vars_["EXTERNAL_USER_ELF"],
+                                embedded_transport=transport, embedded_worker=vars_["EXTERNAL_USER_ELF"],
                                 embedded_file_server=vars_["FILE_SERVER_ELF"])
-    doc["artifacts.kernel"] = kernel_artifacts(release_dir / ISO)
+    doc["artifacts.kernel"] = kernel_record
     doc["artifacts.files"] = dict(sorted(files.items()))
     doc["artifacts.summary"] = {"files": len(files),
                                 "manual_tree_sha256": dot_tree_hash(manual) if manual.is_dir() else "absent"}
@@ -745,6 +788,10 @@ def verify(release_dir, manifest=None):
     doc = load(manifest or release_dir / MANIFEST)
     problems = []
     files = table(doc, "artifacts.files")
+    transport = doc.get("build", {}).get("kernel_image", {}).get("SSH_TRANSPORT_ELF", "")
+    if (transport != table(doc, "artifacts.iso").get("embedded_transport", "") or
+            (transport and (transport != "ssh-transport.elf" or transport not in files))):
+        problems.append("inconsistent SSH transport selection")
     for rel, entry in sorted(files.items()):
         path = release_dir / rel
         if not path.is_file():
@@ -921,6 +968,8 @@ def main(argv=None):
     b.add_argument("--kernel-make-var", action="append", default=[], metavar="NAME=VALUE",
                    help="a make variable the ISO was built with that differs from operator_image.py's")
     b.add_argument("--receipt", action="append", default=[], help="a qualification receipt name")
+    b.add_argument("--validated", action="append", default=[], metavar="NAME=SHA256",
+                   help="a release file the producer validated, recorded under that digest only")
     b.add_argument("--partial", action="store_true",
                    help="record an incomplete release (missing identity or /bin entries) under limitations")
     b.add_argument("release_dir")
@@ -947,8 +996,9 @@ def main(argv=None):
             given = {k: getattr(args, k) for k in IDENTITY_KEYS}
             components = args.components or (
                 pathlib.Path(args.platform).resolve().parent / "absd-coord" / "absd-components.toml")
+            validated = dict(item.split("=", 1) for item in args.validated)
             build(args.release_dir, args.platform, args.kernel, args.release_id, given, args.rust_src_tarball,
-                  components, make_vars, args.receipt, args.partial)
+                  components, make_vars, args.receipt, args.partial, validated=validated)
             print(f"RELEASE MANIFEST WRITTEN {pathlib.Path(args.release_dir) / MANIFEST}")
         elif args.command == "verify":
             problems = verify(args.release_dir, args.manifest)

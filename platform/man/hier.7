@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd December 3, 2026
+.Dd December 22, 2026
 .Dt HIER 7
 .Os ABSD
 .Sh NAME
@@ -31,6 +31,17 @@ A workspace name is a label.
 .It Pa /var/log
 Service logs and evidence.
 Writer grants and retention follow service policy.
+.Pa /var/log/network-status
+is a binary sample displayed by
+.Xr net-status 1 .
+The fixed-size
+.Pa network-recovery
+and
+.Pa fsd-recovery
+records may contain NUL padding.
+Use
+.Xr health 1
+for the file server's recovery verdict.
 .It Pa /tmp
 Bounded scratch space.
 Stock operator sessions get separate writable subtrees.
@@ -41,12 +52,13 @@ holds the file server's recovery ledger and shutdown facts.
 It is not a session path: session views do not present it.
 Sessions read the projected copy under
 .Pa /var/log .
-.Ss Development-only path
-.Pa /share/gnu/bin
-is a GNU guest fixture staging path demonstrated in development.
-The stock image does not carry it.
-.Pa /env/gnu/bin
-is the planned independent GNU projection.
+.Ss Personal file history
+Fresh installations keep bounded file history in the operator home
+under
+.Pa Documents .
+See
+.Xr versions 1
+for limits and recovery.
 .Ss Reserved conventions
 .Bl -tag -width "/var/cache"
 .It Pa /lib
@@ -58,16 +70,6 @@ Keep authoritative data in durable custody.
 .It Pa /run
 Transient boot, session, or service-incarnation state.
 Reconstruct it under current authority.
-.It Pa /local
-Selected native optional software, exposed through
-.Pa bin ,
-.Pa lib ,
-and
-.Pa share
-as read-only projections in ordinary views.
-.It Pa /apps
-Selected application presentations.
-Place mutable application data in its authorized durable view.
 .It Pa /env
 Named environment presentations.
 .Pa gnu
@@ -82,6 +84,15 @@ Each has its own compatibility and authority boundaries.
 A conventional location for view-local attachments.
 The same pathname can resolve to different exports or grants.
 .El
+.Ss Optional software
+The stock operator view does not present
+.Pa /local
+or
+.Pa /apps .
+These names are reserved for future optional-software and application
+projections. See
+.Xr afterboot 8
+for running software from the operator workspace.
 .Sh REPLACEMENT
 Keep base releases, optional software, site configuration, and durable
 state in separate custody.
@@ -94,8 +105,12 @@ authorized recovery is available.
 Executable rollback does not rewind state or restore old grants.
 .Pp
 Invoke commands normally by name.
-Executable search uses
-.Ev PATH .
+For a bare command name,
+.Xr absd-sh 1
+searches
+.Ev PATH
+within the caller's filesystem view. The default is
+.Pa /bin .
 Profile selection chooses the presented artifacts and providers.
 Launch authority governs the resulting process.
 .Pp

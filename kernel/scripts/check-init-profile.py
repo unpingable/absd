@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Refuse mismatched init/fixture ELF identities before embedding them.
+"""Refuse mismatched init, fixture, scenario and transport ELF identities.
 
-This checks extracted FPU/MXCSR, RT, resource/lifecycle, SMP, machine-recovery and fuzz
-scenario families, not all legacy init tests.
-Binutils owns ELF decoding. The dedicated, allocated read-only section is
+Production contamination checks cover the legacy scenario families. Binutils
+owns ELF decoding. Each dedicated, allocated read-only identity section is
 retained by the linker and must contain exactly one expected identity.
 """
 from pathlib import Path
+import os
 import re
 import struct
 import subprocess
@@ -14,13 +14,15 @@ import sys
 import tempfile
 
 
-def identity(path):
+def identity(path, section='.absd_init_profile'):
     path = Path(path)
     headers = subprocess.run(['objdump', '-h', str(path)], capture_output=True, text=True)
     if headers.returncode:
         raise ValueError('cannot inspect init ELF')
     lines = headers.stdout.splitlines()
-    sections = [i for i, line in enumerate(lines) if '.absd_init_profile' in line.split()]
+    sections = [i for i, line in enumerate(lines) if section in line.split()]
+    if not sections:
+        return None
     if len(sections) != 1 or sections[0] + 1 >= len(lines):
         raise ValueError('missing or duplicate init profile section')
     flags = {x.strip() for x in lines[sections[0] + 1].split(',')}
@@ -29,19 +31,38 @@ def identity(path):
     with tempfile.TemporaryDirectory() as temp:
         output = Path(temp) / 'profile'
         result = subprocess.run(['objcopy', '--dump-section',
-                                 f'.absd_init_profile={output}', str(path), str(Path(temp) / 'copy')],
+                                 f'{section}={output}', str(path), str(Path(temp) / 'copy')],
                                 capture_output=True)
         if result.returncode or not output.exists():
             raise ValueError('cannot read init profile')
         return output.read_bytes()
 
 
-def check(mode, init, fixture, rt_fixture=None, hostile_fixture=None, fuzz_fixture=None):
+SSH_FAULT_HOOK = b'SSH TRANSPORT INJECTION '
+SSH_TRANSPORT_PROFILE = b'ABSD_SSH_TRANSPORT_V1\0'
+
+
+def check(mode, init, fixture, rt_fixture=None, hostile_fixture=None, fuzz_fixture=None, transport=None):
     expected = {'portability': b'ABSD_INIT_PORTABILITY_V1\0',
                 'production': b'ABSD_INIT_PRODUCTION_V1\0',
                 'test': b'ABSD_INIT_SCENARIO_TEST_V7\0'}
     if mode not in expected or identity(init) != expected[mode]:
         raise ValueError('init artifact does not match selected profile')
+    if mode == 'production':
+        # Check the linked supervisor independently of the page budget.
+        # The absent stub still implements "svc status sshd".
+        linked = identity(init, '.absd_ssh_profile')
+        image = loaded_bytes(init)
+        selected = (os.environ.get('ABSD_TRANSPORT_PRESENT') == '1'
+                    if transport is None else transport)
+        if selected:
+            if linked != SSH_TRANSPORT_PROFILE:
+                raise ValueError('init is missing SSH supervision')
+        elif linked is not None:
+            raise ValueError('SSH-absent init contains SSH supervision')
+        expects_fault = selected and os.environ.get('ABSD_USER_FAULT_QUAL') == '1'
+        if (SSH_FAULT_HOOK in image) != expects_fault:
+            raise ValueError('init SSH transport fault hook does not match build selection')
     if mode in ('production', 'portability'):
         if any(x is not None for x in (fixture, rt_fixture, hostile_fixture, fuzz_fixture)):
             raise ValueError('production profile cannot embed test fixtures')
@@ -70,6 +91,7 @@ def loaded_bytes(kernel):
         return output.read_bytes()
 
 
+TEST_SCENARIO_PROFILE = b'ABSD_TEST_SCENARIOS_V7\0'
 FPU_VERDICT = (b'FPU status=', b'FPU FAILED', b'peer_preempts=')
 RT_FIXTURE = (b'pending RT fixture slot reused', b'stale pending fixture PID',
               b'RT fixture clock exhausted')
@@ -178,7 +200,7 @@ def catalog_rows(data):
     """Locate the kernel's embedded program catalog and return its rows.
 
     Each row is (name, file_offset, length, entry_offset): length 0 for a slot
-    named "reserved"; entry_offset is the row's own place in the table. The table is the unique 45-row run of (name, image) pointer
+    named "reserved"; entry_offset is the row's own place in the table. The table is the unique full-length run of (name, image) pointer
     pairs in ABI order, found through the pointer to the "init" name; images
     must be ELF64. Returns None when no complete catalog is found."""
     names = abi_names()
@@ -231,8 +253,9 @@ def catalog_rows(data):
     return tables[0] if len(tables) == 1 else None
 
 
-# The production catalog's available slots; every other slot is reserved
-# and empty in an ordinary build (mirrored by the platform binder).
+# Production requires these consumers and permits only one additional
+# service slot. All suite-only slots remain reserved.
+OPTIONAL_PRODUCTION = ('ssh-transport',)
 PRODUCTION_CATALOG = ('init', 'hello-b', 'exit7', 'trap', 'sleeper', 'shell', 'external-workload',
                       'block-probe', 'external-reader', 'owner-1', 'owner-2', 'owner-3', 'owner-4',
                       'nic-probe', 'file-server', 'machine-probe', 'smp-user', 'logd',
@@ -241,7 +264,7 @@ PRODUCTION_CATALOG = ('init', 'hello-b', 'exit7', 'trap', 'sleeper', 'shell', 'e
                       'maintenance-inspector')
 
 
-def suite_catalog_problem(data, mode):
+def suite_catalog_problem(data, mode, transport=None):
     """The first suite-catalog fault of a kernel image, or None.
 
     Both profiles need the catalog located uniquely: a kernel whose catalog
@@ -257,16 +280,28 @@ def suite_catalog_problem(data, mode):
             marker = SUITE_PROGRAM_MARKERS[name]
             if not image or (marker and marker not in image):
                 return 'test kernel is missing suite catalog program'
-    else:
         for name, offset, _, _ in rows:
-            if name not in PRODUCTION_CATALOG and offset is not None:
+            if name == 'ssh-transport' and transport is True and offset is None:
+                return 'test kernel catalog lacks selected SSH transport'
+            if name == 'ssh-transport' and transport is False and offset is not None:
+                return 'test kernel contains unselected SSH transport'
+    else:
+        if transport is None:
+            allowed = PRODUCTION_CATALOG + OPTIONAL_PRODUCTION
+            required = PRODUCTION_CATALOG
+        elif transport:
+            allowed = required = PRODUCTION_CATALOG + OPTIONAL_PRODUCTION
+        else:
+            allowed = required = PRODUCTION_CATALOG
+        for name, offset, _, _ in rows:
+            if name not in allowed and offset is not None:
                 return 'production kernel contains suite catalog program'
-            if name in PRODUCTION_CATALOG and offset is None:
+            if name in required and offset is None:
                 return 'production kernel catalog lacks a required program'
     return None
 
 
-def check_kernel(mode, kernel):
+def check_kernel(mode, kernel, transport=None):
     """Guard runner composition by linked identities; not binary authenticity."""
     # The fault-qualification build is the production profile plus the
     # slice-3 hooks: every production rule applies, and the hooks are required.
@@ -298,45 +333,44 @@ def check_kernel(mode, kernel):
     if not valid:
         raise ValueError('kernel does not match selected init profile')
     loaded = loaded_bytes(kernel)
-    for label, missing, tags in [('FPU test verdict', 'FPU verdict', FPU_VERDICT),
-                                 ('RT fixture', 'RT fixture', RT_FIXTURE),
-                                 ('Fuzz test verdict', 'Fuzz verdict', FUZZ_VERDICT),
-                                 ('stopped-wake fixture', 'stopped-wake fixture', SMP_STOPPED_WAKE_FIXTURE),
-                                 ('Created-stop fixture', 'Created-stop fixture', SMP_CREATED_STOP_FIXTURE),
-                                 ('lifecycle-drain fixture', 'lifecycle-drain fixture', SMP_LIFECYCLE_DRAIN_FIXTURE),
-                                 ('lifecycle assembly fixture', 'lifecycle assembly fixture', SMP_LIFECYCLE_ASSEMBLY_FIXTURE),
-                                 ('AP backend fixture', 'AP backend fixture', SMP_AP_BACKEND_FIXTURE),
-                                 ('private SMP verdict', 'private SMP verdict', SMP_PRIVATE_VERDICT),
-                                 ('kernel suite verdict', 'kernel suite verdict', KERNEL_SUITE_VERDICT),
-                                 ('resource/lifecycle test verdict', 'resource/lifecycle test verdict', HOSTILE_VERDICT)]:
+    scenarios = identity(kernel, '.absd_test_scenarios')
+    if mode == 'production' and scenarios is not None:
+        raise ValueError('production kernel contains test scenario profile')
+    if mode == 'test' and scenarios != TEST_SCENARIO_PROFILE:
+        raise ValueError('test kernel is missing test scenario profile')
+    for label, tags in [('FPU test verdict', FPU_VERDICT),
+                        ('RT fixture', RT_FIXTURE),
+                        ('Fuzz test verdict', FUZZ_VERDICT),
+                        ('stopped-wake fixture', SMP_STOPPED_WAKE_FIXTURE),
+                        ('Created-stop fixture', SMP_CREATED_STOP_FIXTURE),
+                        ('lifecycle-drain fixture', SMP_LIFECYCLE_DRAIN_FIXTURE),
+                        ('lifecycle assembly fixture', SMP_LIFECYCLE_ASSEMBLY_FIXTURE),
+                        ('AP backend fixture', SMP_AP_BACKEND_FIXTURE),
+                        ('private SMP verdict', SMP_PRIVATE_VERDICT),
+                        ('kernel suite verdict', KERNEL_SUITE_VERDICT),
+                        ('resource/lifecycle test verdict', HOSTILE_VERDICT)]:
         if mode == 'production' and any(tag in loaded for tag in tags):
             raise ValueError(f'production kernel contains {label}')
-        if mode == 'test' and not all(tag in loaded for tag in tags):
-            raise ValueError(f'test kernel is missing {missing}')
     if mode == 'production' and any(tag in loaded for tag in SMP_SCENARIO):
         raise ValueError('production kernel contains SMP test scenario')
-    if mode == 'test' and not all(tag in loaded for tag in SMP_SCENARIO):
-        raise ValueError('test kernel is missing SMP scenario')
     if mode == 'production' and any(tag in loaded for tag in FUZZ_SCENARIO):
         raise ValueError('production kernel contains Fuzz test scenario')
-    if mode == 'test' and not all(tag in loaded for tag in FUZZ_SCENARIO):
-        raise ValueError('test kernel is missing Fuzz scenario')
     if mode == 'production' and any(tag in loaded for tag in MACHINE_SCENARIO):
         raise ValueError('production kernel contains machine test scenario')
-    if mode == 'test' and not all(tag in loaded for tag in MACHINE_SCENARIO):
-        raise ValueError('test kernel is missing machine scenario')
     if (mode == 'production' and PROTOTYPE_MARKER not in loaded
             and any(tag in loaded for tag in C1_TRIGGERS)):
         raise ValueError('production kernel contains core negative trigger')
-    if mode == 'test' and not all(tag in loaded for tag in C1_TRIGGERS):
-        raise ValueError('test kernel is missing core negative trigger')
     if mode == 'production' and not fault_qualification and any(tag in loaded for tag in FAULT_HOOKS):
         raise ValueError('production kernel contains NIC or USB-keyboard fault hook')
     if fault_qualification and not all(tag in loaded for tag in FAULT_HOOKS):
         raise ValueError('fault-qualification kernel is missing a fault hook')
+    if not fault_qualification and SSH_FAULT_HOOK in loaded:
+        raise ValueError('ordinary kernel contains SSH transport fault hook')
     if mode == 'production' and any(tag in loaded for tag in CATALOG_SUITE_PROGRAMS):
         raise ValueError('production kernel contains suite catalog program')
-    problem = suite_catalog_problem(data, mode)
+    if transport is None and 'ABSD_TRANSPORT_PRESENT' in os.environ:
+        transport = os.environ['ABSD_TRANSPORT_PRESENT'] == '1'
+    problem = suite_catalog_problem(data, mode, transport)
     if problem:
         raise ValueError(problem)
     if mode == 'production' and not fault_qualification and any(tag in loaded for tag in USB_CONSOLE_TEST):
@@ -345,12 +379,8 @@ def check_kernel(mode, kernel):
         raise ValueError('fault-qualification kernel is missing shell USB console test mode')
     if mode == 'production' and any(tag in loaded for tag in U1_FAULTS):
         raise ValueError('production kernel contains xHCI fault injection')
-    if mode == 'test' and not all(tag in loaded for tag in U1_FAULTS):
-        raise ValueError('test kernel is missing xHCI fault injection')
     if mode == 'production' and any(tag in loaded for tag in SUITE_SCENARIO):
         raise ValueError('production kernel contains suite test scenario')
-    if mode == 'test' and not all(tag in loaded for tag in SUITE_SCENARIO):
-        raise ValueError('test kernel is missing suite scenario')
 
 
 if __name__ == '__main__':

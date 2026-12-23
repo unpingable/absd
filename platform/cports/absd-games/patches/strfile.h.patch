@@ -1,0 +1,11 @@
+--- a/strfile.h
++++ b/strfile.h
+@@ -30,7 +30,7 @@
+  * SUCH DAMAGE.
+  */
+ 
+-#include <sys/types.h>
++#include <stdint.h>
+ 
+ #define	STR_ENDSTRING(line,tbl) \
+ 	(((unsigned char)(line)[0]) == (tbl).str_delim && (line)[1] == '\n')

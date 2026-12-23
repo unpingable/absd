@@ -1,4 +1,5 @@
 use super::*;
+use absd_user::child_guard::wait_probe;
 
 const AGAIN: i64 = -11;
 const SPIN: u64 = 20_000_000;
@@ -307,7 +308,7 @@ fn creator_scenario(out: &mut absd_user::Console, scenario: u64) -> Result<(), &
         absd_user::sleep(2);
         expect("inactive touch", creator.mapper.ask(b't')?, 0)?;
     }
-    match wait(Some(creator.child)).map_err(|_| "runtime creator wait")? {
+    match wait_probe(creator.child, 5_000).map_err(|_| "runtime creator wait or cleanup")? {
         Outcome::Exited(0) => {}
         _ => return Err("runtime creator outcome"),
     }

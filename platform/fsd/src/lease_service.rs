@@ -31,7 +31,7 @@ struct Pending {ticket:u64,channel:usize,seq:u64,constructor:u64,token:u64,cwd:O
 /// it survives the row's death and every pass until that cycle completes.
 /// `waiting`: management stopped short of retirement only for `ticket`;
 /// the first visit after that cycle completes takes this row out of turn.
-struct Entry {reference:Reservation,installed:bool,ends:[u64;4],finished:bool,dead:bool,ticket:Option<u64>,pending:Option<Pending>,waiting:bool,token:u64,root:bool}
+struct Entry {grant:Option<crate::session::Grant>,reference:Reservation,installed:bool,ends:[u64;4],finished:bool,dead:bool,ticket:Option<u64>,pending:Option<Pending>,waiting:bool,token:u64,root:bool}
 
 /// What a reserve request did. Returned once per reserve by value; the
 /// observation's size is the protocol's, so it is not boxed.
@@ -48,9 +48,15 @@ pub enum Reserve {
 pub fn reserve_reply(result:Result<LeaseStatus,i64>)->crate::proto::UnstampedFrame{
     match result{Ok(observation)=>Frame::reply(0).bytes(&observation.to_bytes()).finish_unstamped(),Err(code)=>Frame::reply(code).finish_unstamped()}
 }
-pub struct Registry<K:Kernel>{kernel:K,rows:[Option<Entry>;48],next:usize,closing:bool,violation:Option<Reservation>}
+mod settle;
+pub struct Registry<K:Kernel>{
+    // Retired before process settlement, at most one per physical row.
+    retired:Vec<crate::session::Grant>,
+    unknown:bool,
+    last_start:u64,
+    kernel:K,rows:[Option<Entry>;48],next:usize,closing:bool,violation:Option<Reservation>}
 impl<K:Kernel> Registry<K> {
-    pub fn new(kernel:K)->Self{Self{kernel,rows:core::array::from_fn(|_|None),next:0,closing:false,violation:None}}
+    pub fn new(kernel:K)->Self{Self{retired:Vec::new(),unknown:false,last_start:0,kernel,rows:core::array::from_fn(|_|None),next:0,closing:false,violation:None}}
     /// The row the kernel reported as fenced before commit (a kernel contract
     /// violation), for the caller to record. Never a normal state. Each
     /// `management` or `reserve` call observes at most one row, so the caller
@@ -164,35 +170,65 @@ impl<K:Kernel> Registry<K> {
     #[allow(clippy::type_complexity)]
     fn begin<D:Device>(&mut self,server:&mut Server<D>,channel:usize,body:&[u8])->Result<Result<((Reservation,usize),u64,u64,Option<Vec<u8>>),LeaseStatus>,i64>{
         if self.closing{return Err(status::DENIED);}
-        let (request,digest)=ReserveRequest::decode(body)?;
+        let (request,digest,start)=ReserveRequest::decode_scoped(body)?;
         let source=match &request.policy {
             Policy::Root(_) if channel==CONTROL=>None,
             Policy::Root(_)=>return Err(status::DENIED),
             _=>{let (reference,constructor)=server.lease_source(channel).ok_or(status::DENIED)?;
                 if constructor!=request.constructor{return Err(status::DENIED);}Some(reference)},
         };
+        // Only CONTROL may consume the provisional generation.
+        if start.is_some_and(|r|!server.admit_start(r)){return Err(status::DENIED);}
+        let parent=match source {
+            None=>None,
+            Some(reference)=>Some(self.rows[reference.words()[0] as usize].as_ref()
+                .filter(|e|e.reference==reference && !e.dead).and_then(|e|e.grant).ok_or(status::DENIED)?),
+        };
+        let scoped=start.is_some() || parent.is_some_and(|p|p.request.is_some());
+        if scoped && server.seal().is_some(){return Err(status::DENIED);}
         let (reference,fresh)=self.kernel.prepare(request.constructor,request.token,source,request.serial,&digest)?;
+        let row=reference.words()[0] as usize;
+        if fresh && let Some(at)=self.retired.iter().position(|g|g.member.reference.words()[0]==row as u64){
+            self.retired.swap_remove(at);
+            self.unknown=true;
+        }
         let observation=match self.observe(reference){
             // Defence only: a fresh row already reported fenced is cancelled
             // now rather than left to its deadline. It never gains custody.
             Err(crate::lease_status::PRE_COMMIT_FENCED) if fresh=>{
+                self.unknown|=scoped;
                 let _=self.kernel.cancel(reference);return Err(crate::lease_status::PRE_COMMIT_FENCED);
             },
-            other=>other?,
+            Err(error)=>{self.unknown|=scoped;return Err(error);}
+            Ok(value)=>value,
         };
+        if !fresh && scoped && self.rows[row].as_ref().is_none_or(|e|
+            e.reference!=reference || e.grant.and_then(|g|g.request)!=start.or(parent.and_then(|p|p.request))){
+            return Err(status::DENIED);
+        }
         if !fresh{return Ok(Err(observation));}
-        let row=reference.words()[0] as usize;
         if self.rows[row].is_some(){return Err(status::BUSY);}
         // Custody exists before even mount validation. Management can cancel
         // and settle a fresh row whose namespace installation never happened.
-        self.rows[row]=Some(Entry{reference,installed:false,ends:[0;4],finished:false,dead:false,ticket:None,pending:None,waiting:false,token:request.token,root:source.is_none()});
+        self.rows[row]=Some(Entry{grant:None,reference,installed:false,ends:[0;4],finished:false,dead:false,ticket:None,pending:None,waiting:false,token:request.token,root:source.is_none()});
         let installed=(||{
+            let grant=match parent {
+                Some(parent)=>parent.derive(observation)?,
+                None=>crate::session::Grant::root(start,observation)?,
+            };
+            if let Some(request)=start{
+                if request.id<=self.last_start{return Err(status::DENIED);}
+                self.last_start=request.id;
+            }
+            self.rows[row].as_mut().unwrap().grant=Some(grant);
             let mounts=server.lease_mounts(channel,source,&request.policy)?;
             server.install_lease(observation,mounts)?;
             self.rows[row].as_mut().unwrap().installed=true;
             Ok(())
         })();
-        if let Err(error)=installed{self.withdraw(server,row);let _=self.kernel.cancel(reference);return Err(error);}
+        if let Err(error)=installed{
+            self.unknown|=scoped && self.rows[row].as_ref().unwrap().grant.is_none();
+            self.withdraw(server,row);let _=self.kernel.cancel(reference);return Err(error);}
         Ok(Ok(((reference,row),request.constructor,request.token,request.cwd)))
     }
     /// The rest of a reserve once its scratch preparation is durable: the
@@ -265,11 +301,14 @@ impl<K:Kernel> Registry<K> {
         let completed=server.fs.cycles_completed();
         let due=self.rows.iter().position(|e|e.as_ref().is_some_and(|e|e.waiting&&e.ticket.is_some_and(|t|t<=completed)));
         let row=match due{Some(row)=>row,None=>{let row=self.next;self.next=(self.next+1)%48;row}};
+        self.check_process(server,row);
         if let Some(Some(entry))=self.rows.get_mut(row){entry.waiting=false;}
         let Some(entry)=self.rows[row].as_ref() else{return Ok(());};
         // A reserve still waiting for its effects' commit belongs to `advance`.
         if entry.pending.is_some(){return Ok(());}
         let reference=entry.reference;let dead=entry.dead;let installed=entry.installed;
+        let remote=entry.grant.filter(|grant|grant.request.is_some());
+        let sealing=remote.is_some() && server.seal().is_some();
         let observation=self.management_observe(server,row,refuse)?;let words=observation.words();
         let ended=dead || matches!(words[22],0|3|4);
         if observation.phase()==2 && words[19]==0 {
@@ -292,10 +331,14 @@ impl<K:Kernel> Registry<K> {
         if self.rows[row].as_ref().unwrap().ticket.is_some_and(|ticket|server.fs.cycles_completed()<ticket){
             self.rows[row].as_mut().unwrap().waiting=true;return Ok(());
         }
+        // Once sealed, preserve the exact status row until the process
+        // settles and deferred answers leave FSD custody.
+        if sealing && (!observation.process_settled() || server.reply_pending(row+1) || server.reply_pending(CONTROL)){return Ok(());}
         if observation.phase()!=4{self.kernel.retire(reference,true)?;}
         let retired=self.management_observe(server,row,refuse)?;
         if retired.phase()!=4{return Ok(());}
         if installed{server.forget_lease(retired)?;}
+        if let Some(grant)=remote{self.record(server,grant,retired)?;}
         self.rows[row]=None;Ok(())
     }
 }

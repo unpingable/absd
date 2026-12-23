@@ -31,7 +31,7 @@ expect_file_hash() {
 
 # The C port compiles this exact adaptation in its owned output tree.
 expect_file_hash \
-    f237a33bbe8cee44e186e141bcd638f98802d8f079d554fe70d184a128284427 \
+    b85fdc2268f9a6b1084311c225fb616767520fc7ce4203fc79563955dc86bd61 \
     "$root/patches/sqlite-3.54.0-clock.patch"
 
 # A file only the extended integration programs read: checked in the full
@@ -129,14 +129,17 @@ expect_file_hash \
     1ef64200d3d3b6f52b660924993c87eeb0ed9b79c3614e7721dac6e8fc06d21a \
     "$root/targets/x86_64-unknown-absd.json"
 expect_file_hash \
-    f5c59f42e35f4b906f5cc6857479421a493641bad6e12a5e14f5d12a952e72a1 \
+    613711718ccfde37a42451c3057b67fe6c629d49c03cbc5792d452b4af177b4b \
     "$root/.cargo/config.toml"
 expect_file_hash \
     0558296e4ed45bb5abf111de1dad31dd9874926ce12c21d2b5f6e09b5a8a0faa \
     "$root/user-linker.ld"
 expect_file_hash \
-    96fd40646f94da3205f22300b59e6a9e6d5555144cf0b13d998fac177dda2f57 \
+    83fd1ca8556bee103e4f5f8422693aad445a57574b1192d887831036722d1946 \
     "$root/scripts/rustc-staged.sh"
+expect_file_hash \
+    b29552b9c942eb577c21a2260161bb011b985158b20c983950ee7bc24ed48aba \
+    "$root/scripts/rustc-getrandom.py"
 expect_file_hash \
     ec8167b113f25659f879487cd5d7bef7edfdbba81386fc2a72d01808d320cf9e \
     "$root/pins/library.Cargo.lock"
@@ -189,22 +192,22 @@ expect_extended_file_hash \
     284a0b6aa50f2a43c52d01dad9778420f50adda90eeb0e174d67863342c39f29 \
     "$root/patches/ring-absd.patch"
 expect_extended_file_hash \
-    8fa2c9d25a2afb16403b8d0cfd19b26fdb083953f355d2544e435509330ab726 \
+    9f3cf7a163227f21e2bb19c13d4744920ba26d7c1a6034701d33b16a2148eaf2 \
     "$root/ag/Cargo.toml"
 expect_extended_file_hash \
     e1c4729f46ae1571820692ad7d1d514e6200e017b35dafec905688ea0182626e \
     "$root/pins/ag-absd.Cargo.lock"
 expect_file_hash \
-    70e6950db86e6f18ae7552acb65902704f575da7d1a739752b23f46dc2bc22eb \
+    416a23ae3510b93a3fa03cbbbcbafe8bab8d44cae2981cf7280c9bd6d28a56ea \
     "$root/Cargo.toml"
 expect_extended_file_hash \
-    046ad6a0afe080669291f969e863491d07f0dbc9d97305fe3180921acfa74ffc \
+    cc4031ce4300fa67b40087b177ca997e573a86ae5fa3f4515bb2f7318c6ca763 \
     "$root/integration/Cargo.toml"
 expect_extended_file_hash \
     20ba0e50941fab08fcd7cf49a48292222458cf11290c041984f4d6cf81e05eac \
     "$root/integration/Cargo.lock"
 expect_file_hash \
-    e9fe5c9929d1a37bf0abe066acbaabb64ece5e4809e4dab99958e9dd735862c5 \
+    324e48989a8f05f97574bef621ade0295b9ae7b3f8ef23596f2b19744752a2de \
     "$root/Cargo.lock"
 
 vendor_hash=$(
@@ -216,7 +219,7 @@ vendor_hash=$(
     printf '%s\n' "${tree_sum%% *}"
 ) || exit 1
 test "$vendor_hash" = \
-    8ec70009519257baf7c7985e0653dc37cbd9c9e1bc52a399cd0d4b3feb126e0a || \
+    8eda7fd8b024b8eb768926e583ecfc5440c057967d39444f0c8a4681241e9faf || \
     fail "vendored crates changed: $vendor_hash"
 
 target_spec=$(
@@ -343,16 +346,13 @@ else
     pulse_input=not-checked ag_input=not-checked nightshift_input=not-checked nq_input=not-checked
 fi
 
-# absd-net's smoltcp: the RFC 6528 ISN patch and the script that stages it
-# into every workspace that builds smoltcp (which checks the archive against
-# its crates.io checksum and the patch against its own pin).
+# The contract and native engine declare the optional and test-only reference inputs.
 expect_file_hash \
-    fdb0ea45c283a649d7c368d1b56da7d42f1b67a5263a8ae546a67a8e8fdd23ba \
-    "$root/patches/smoltcp-0.14-absd-isn.patch"
+    626519ecbbc458e8da08f8d39d8d6165833c9effc0d5b4f13d7d81b0980ea3d7 \
+    "$root/net/Cargo.toml"
 expect_file_hash \
-    fcf0b2556f47d853a91dc23cc3409324b64d7a6c6093b0161fc2d7ba9bb29f36 \
-    "$root/scripts/stage-smoltcp.sh"
-
+    34e70145c9f2753d49bb94ca7fd3a183eac8ed6d8100dceadef95a121137c24f \
+    "$root/netstack/Cargo.toml"
 # ripgrep's grep-cli stdin patch, applied by scripts/build-ports.sh (which
 # also checks the archive against the pinned lock's checksum).
 expect_file_hash \
@@ -372,10 +372,10 @@ expect_file_hash \
     61dc1293361186d564a6a49d07e7ea4379b2c9e72061b9d4cf9181c59c1f7746 \
     "$root/patches/sunset-pubkey-signature.patch"
 expect_file_hash \
-    d91f947853a5ec09a272f49a170efbc5d0dd7ab1ad3083f88c1d8281a231bc3d \
+    ce9610aafca12e4811f10ec0a90efe53f48cd564a7cc933adf9c6b005987d3aa \
     "$root/ssh/Cargo.toml"
 expect_file_hash \
-    e5ce160064f2997d226a21d70ae1ebf0cdaee150e21d8f0d1dfe5e9f3f978e3f \
+    8bf34692013937db81ee962969f1b8f0858bfbd279c02c06bba144421840d043 \
     "$root/ssh/Cargo.lock"
 # The workspace's two other members that declare registry dependencies:
 # their feature selections (absd-ssh-keys names sunset's) unify into the
@@ -383,19 +383,41 @@ expect_file_hash \
 # pinned like ssh/Cargo.toml. (absd-terminal is its own dependency-free
 # workspace: any dependency it gains changes ssh/Cargo.lock.)
 expect_file_hash \
-    84b7d8497e6cb943160183436257ab982006b5125ea1ee36f474f99e398d6c81 \
+    50469457e761531a3b7d7ee5c8ce51752266186d2f8872455f883d1b104dc58d \
     "$root/ssh/keys/Cargo.toml"
 expect_file_hash \
-    279497b9f652fbc7b5c2501cdbe7c1745d61159be070ddde02fc3ffaa1c9d4f4 \
+    4829af018056b2a25b038f1aff43f35722d6bb32caffa78675333a2801d0be06 \
     "$root/ssh/enroll/Cargo.toml"
+# Feature selections in the storage and runtime manifests are part of the
+# image contract as well as its dependency graph.
+expect_file_hash \
+    9baf8ce2959d5d34df2e55c222bf8eb03a3b3a50e05b08419bd8a76085274ace \
+    "$root/fsd/Cargo.toml"
+expect_file_hash \
+    70fc85c57565b18876ce53fea04a9efc40376338ce054c3b06a17f6252f36281 \
+    "$root/runtime/Cargo.toml"
+# The transport-neutral core and the worker have separate locks: neither is
+# allowed to change silently with the SSH frontend's dependency selection.
+expect_file_hash \
+    00717aff1ced03aefde905bd149bf9f2cf51df0be22af02d66f53a3e3ac99dee \
+    "$root/served-core/Cargo.toml"
+expect_file_hash \
+    e79db0b75992cb23527b8567c2193072f7ac9e92f0facd82dabb5b3b43ecb563 \
+    "$root/served-core/Cargo.lock"
+expect_file_hash \
+    a9c9ad689e6014a458c44ed0798e585db8f69b2e4becc858ad6961ecab9a5907 \
+    "$root/served/Cargo.toml"
+expect_file_hash \
+    aa9ddd50d8e370f510a5ad218d2a018eb7ce6e735afd0c87cb77ffe4107830ec \
+    "$root/served/Cargo.lock"
 
 # The TLS applications share the reviewed TLS lock. Its one package beyond
 # the TLS union is webpki-roots, https-fetch's root store (tls/src/roots.rs).
 expect_file_hash \
-    240af0d89907bb25910939c6acb53b5e076b6201cbc6bc0f7eb3bdaa98eaf052 \
+    137d15c1a619d5bec427d6d0bf6e0c8afe8380221b1b64e44b35c3044bc54b69 \
     "$root/tls/Cargo.toml"
 expect_file_hash \
-    a4923b656a517882dc32002b94d9a57f8175f64138650903ad6bf966fdb2141d \
+    3f28208aabb2d6d034a5bfba5b664101bd707bcce4b9b5334c66a0c15e664106 \
     "$root/tls/Cargo.lock"
 
 # The source-portability probe: its program list (registry archives are

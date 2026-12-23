@@ -5,30 +5,45 @@ console back from the screen alone.
 The machine has no serial port, no debug-exit device, and no legacy disk
 (profile `thinkpad`: q35, OVMF, the ISO as a USB stick on xHCI, NVMe
 namespaces, VGA). Evidence comes only from the display. The host polls
-QEMU screendumps (from the kernel's first line on, the guest is paused
-for each one and resumed for a bounded slice between them; it is never
-otherwise touched) and decodes every row, cell by cell, against glyphs
+QEMU screendumps with the guest paused, resuming it between samples.
+It requires two byte-identical samples to find the boot banner, then
+four for each changed screen. It decodes every row against glyphs
 read straight from the X11 PCF font (scripts/font-8x13.py): a cell whose
 pixels are not exactly one glyph in one of the two console colour pairs
 makes the screen "not a console" and it is skipped. Successive screens are merged by row
 overlap into a transcript, written where a serial log would go. A screen
-that does not overlap the transcript so far is a gap: rows scrolled past
-between two polls. Gaps are counted and reported, never papered over.
+that does not overlap the transcript so far is a gap. Missed rows and
+partial redraws can both cause gaps. Every gap fails the capture.
 Once the screen shows `ABSD HALT code=N` and stops changing, capture
 returns with the VM confirmed paused. The exact accepted PPM and its hash
 are retained beside LOG in LOG.capture; no resume or new dump replaces it.
 The accepted screen is checked pixel for pixel against the transcript by the oracle
 framebuffer-check.py uses.
 
+    # The ISO must select console-diag.
     laptop-boot.py --iso ISO --log TRANSCRIPT [--screen OUT.ppm]
         [--profile NAME] [--nvme IMAGE[:SERIAL]]... [--machine-extra OPTS]
         [--cpu MODEL] [--memory SIZE] [--timeout S] [--reset-boots N]
+        [--type 'ROW=TEXT' | --type-after 'ROW=TEXT']...
 
 Prints `LAPTOP BOOT <label> status=S halt=N lines=L gaps=G profile=P` per
 boot; S is what QEMU's debug-exit device would have returned (4 * code +
 3), or 124 when no halt appeared, so harnesses written against debug-exit
 can use it. `--reset-boots N` issues N warm resets (HMP system_reset)
 after each halt, writing each later boot's transcript to LOG.resetK.
+
+`--type ROW=TEXT` types TEXT on the machine's PS/2 keyboard (HMP `sendkey`,
+one key at a time, while the guest runs) once the newest row is exactly ROW,
+a regular expression: the current prompt. `--type-after ROW=TEXT` fires
+instead on a matching row anywhere among those that appeared after the row
+that was newest when the step before it fired (for a first step, anywhere in
+the boot's transcript), for a trigger that other output may follow before
+the next screen, such as the shell's read receipt with init's lines after
+it. Steps of both kinds fire in the order given, and a step after the first
+waits until the transcript has grown since the one before it, so a prompt
+that is still on screen is not answered twice. A backslash and `n` in TEXT
+are Enter. `LAPTOP TYPED steps=F/N` reports how many fired; fewer than all
+fails the run.
 """
 
 import argparse
@@ -145,10 +160,60 @@ def stop_and_confirm(monitor):
         raise RuntimeError(f"monitor did not confirm stopped VM: {status!r}")
 
 
-def run_slice(monitor, paused, pace):
-    """Explicit scheduling between observations, never exception cleanup."""
-    if paused:
-        monitor.command("cont")
+# HMP key names for the characters --type accepts.
+KEYS = {**{c: c for c in "abcdefghijklmnopqrstuvwxyz0123456789"},
+        "-": "minus", " ": "spc", "\n": "ret"}
+# Milliseconds of guest time a key is held, and again released, by sendkey.
+KEY_HOLD_MS = 20
+
+
+class Typing:
+    """The --type steps: which keys to send for the screen just decoded."""
+
+    def __init__(self, specs):
+        """specs: (after, 'ROW=TEXT') in order; after is true for --type-after."""
+        self.steps = []
+        for after, spec in specs:
+            row, separator, text = spec.rpartition("=")
+            text = text.replace("\\n", "\n")
+            if not separator or not row or not text:
+                fail(f"--type needs ROW=TEXT, got {spec!r}")
+            unknown = sorted(set(text) - set(KEYS))
+            if unknown:
+                fail(f"--type cannot type {unknown!r}")
+            self.steps.append((re.compile(row), after, [KEYS[c] for c in text]))
+        self.fired = 0
+        self.rows_at_fire = None
+
+    def due(self, newest_row, transcript):
+        """Keys for the next step if its row is showing (--type) or has
+        appeared since the step before (--type-after), else none.
+
+        The row newest when a step fired becomes transcript[rows_at_fire]
+        once complete; only rows after it can answer a --type-after step."""
+        if self.fired == len(self.steps):
+            return []
+        if self.rows_at_fire is not None and len(transcript) <= self.rows_at_fire:
+            return []
+        row, after, keys = self.steps[self.fired]
+        start = 0 if self.rows_at_fire is None else self.rows_at_fire + 1
+        candidates = transcript[start:] + [newest_row] if after else [newest_row]
+        if not any(row.fullmatch(seen) for seen in candidates):
+            return []
+        self.fired += 1
+        self.rows_at_fire = len(transcript)
+        return keys
+
+
+def run_slice(monitor, pace, keys=()):
+    """Explicit scheduling between observations, never exception cleanup.
+
+    Keys go in only after `cont`: QEMU drops input events while the machine
+    is stopped. Each sendkey queues behind the last on the guest's clock.
+    """
+    monitor.command("cont")
+    for key in keys:
+        monitor.command(f"sendkey {key} {KEY_HOLD_MS}")
     time.sleep(pace)
 
 
@@ -176,8 +241,8 @@ class Screen:
         if (width, height) != self.size:
             self.size = (width, height)
             self.scale = 2 if width >= 1600 else 1
-            self.columns = width // (8 * self.scale)
-            self.rows = min(height // (13 * self.scale), 256)
+            self.columns = min(width // (8 * self.scale), fbcheck.MAX_COLUMNS)
+            self.rows = min(height // (13 * self.scale), fbcheck.MAX_ROWS)
             self.table = {}
             cw, ch = 8 * self.scale, 13 * self.scale
             for colors in (fbcheck.NORMAL, fbcheck.FAULT):
@@ -212,23 +277,6 @@ class Screen:
         return rows
 
 
-def orderings(rows):
-    """Candidate oldest-to-newest orders: start after each blank row."""
-    blanks = [i for i, row in enumerate(rows) if not row.strip()]
-    if not blanks:
-        return [rows]
-    out = []
-    for b in blanks:
-        order = rows[b + 1 :] + rows[: b + 1]
-        while order and not order[-1].strip():
-            order.pop()
-        # Before the ring wraps the leading rows are the never-used blank tail.
-        while order and not order[0].strip():
-            order.pop(0)
-        out.append(order)
-    return out
-
-
 def overlap(transcript, shot):
     """Largest k with transcript[-k:] == shot[:k]."""
     for k in range(min(len(transcript), len(shot)), 0, -1):
@@ -237,7 +285,14 @@ def overlap(transcript, shot):
     return 0
 
 
-# Bounds, in seconds, of how long the guest runs between two screens.
+# Requested sleep durations in seconds between observations.
+# One short resume may leave a top-down repaint on exactly the same
+# glyph boundary. After boot, span three separate resumes before using
+# a changed frame. Their total requested sleep is still less than one
+# row at PEAK_FLOOR. Monitor latency and guest progress are not bounded
+# by sleep, so overlap remains mandatory even after these observations.
+RESAMPLE = 0.00005
+SCROLL_RESUMES = 3
 SLICE_MIN = 0.002
 SLICE_MAX = 0.02
 
@@ -251,15 +306,14 @@ def next_slice(peak, rows):
     """The next run slice: half a screen at the fastest scroll rate seen so far (never assumed below
     PEAK_FLOOR), within the bounds. The peak never decays, so a quiet stretch does not grow the slice back:
     a burst after it would otherwise scroll a whole screen past in one slice (merge73 deck r4: 0.02 s slices
-    against ~2700 boot rows lost rows). Rows are lost only by a burst more than twice that rate, and that is
-    detected as a gap."""
+    against ~2700 boot rows lost rows). This sizes the ordinary slice only.
+    A changing screen can take additional resumes to settle."""
     return min(max(max(rows // 2, 1) / max(peak, PEAK_FLOOR), SLICE_MIN), SLICE_MAX)
 
 
 def capture_failure(label, gaps):
-    """A gap means rows scrolled past between two screens: the transcript is incomplete. That is a failure of
-    the capture, never a guest verdict either way."""
-    return (f"LAPTOP CAPTURE FAILED {label}: {gaps} gap(s), rows scrolled past between screens; "
+    """Loss of overlap fails capture regardless of its cause."""
+    return (f"LAPTOP CAPTURE FAILED {label}: {gaps} gap(s), no overlap between screens; "
             f"the transcript is incomplete, so this is no guest verdict")
 
 
@@ -274,7 +328,7 @@ def retain_capture(work, label, transcript, code, gaps):
              accepted=str(accepted), sha256=digest), sort_keys=True))
 
 
-def capture(monitor, screen, work, deadline, label, stale=None):
+def capture(monitor, screen, work, deadline, label, stale=None, typing=None):
     """Polls screens until a halt notice holds still; returns rows, code, gaps.
 
     Once the kernel's first line is on screen the guest runs in slices: it
@@ -289,58 +343,84 @@ def capture(monitor, screen, work, deadline, label, stale=None):
     transcript = []
     gaps = 0
     last = None
+    previous = None
+    remaining = 0
     still = 0
     halted = re.compile(r"^ABSD HALT code=(\d+)$")
     started = False
     run = SLICE_MIN  # sized from the screen once one has been decoded
     peak = 0.0  # fastest observed scroll, rows per second of guest run
     while time.monotonic() < deadline:
-        paused = started
-        if paused:
-            stop_and_confirm(monitor)
+        stop_and_confirm(monitor)
         pace = run if started else 0.02
+        shot.unlink(missing_ok=True)
         monitor.command(f"screendump {shot}")
+        # Count only fresh dumps separated by cont/stop. Any changed
+        # byte restarts the whole observation window, including at halt.
+        pixels = shot.read_bytes()
+        if pixels != previous:
+            previous = pixels
+            remaining = SCROLL_RESUMES if started else 1
+            still = 0
+            last = None
+        if remaining:
+            remaining -= 1
+            run_slice(monitor, RESAMPLE)
+            continue
         try:
             rows = screen.decode(shot)
-        except (NotConsole, ValueError, FileNotFoundError):
+        except (NotConsole, ValueError):
             stale = None
-            run_slice(monitor, paused, pace)
+            run_slice(monitor, pace)
             continue
         if stale is not None:
             # The previous boot's screen survives a warm reset until the
             # firmware draws, and a deterministic boot can end on the very
             # same pixels: only screens after a non-console one count.
             pace = 0.05
-            run_slice(monitor, paused, pace)
+            run_slice(monitor, pace)
             continue
         shutil.copyfile(shot, work / f"{label}.accepted.ppm")
-        candidates = orderings(rows)
+        # Physical rows are already oldest to newest. Retain interior blanks
+        # because they occupy rows in the transcript used for overlap.
+        end = len(rows)
+        while end and not rows[end - 1].strip():
+            end -= 1
+        best = rows[:end]
+        # A nonzero HALT is followed by screen-only restart advice. Wait
+        # for the entire line and leave it to the independent pixel oracle.
+        final = halted.fullmatch(best[-1]) if best else None
+        if final and final.group(1) != "0":
+            final = None
+        if len(best) > 1 and best[-1] == "The system stopped after an error. Restart the computer.":
+            notice = halted.fullmatch(best[-2])
+            if notice and int(notice.group(1)) != 0:
+                final = notice
+                best = best[:-1]
         if not started:
-            order = candidates[0]
-            if not order or order[0] != "ABSD KERNEL BOOT":
-                run_slice(monitor, paused, pace)
+            if not best or best[0] != "ABSD KERNEL BOOT":
+                run_slice(monitor, pace)
                 continue
             started = True
             # The banner row is complete (the kernel ends it with a newline before anything else). It seeds
             # the transcript so the very next screen is checked for overlap: an empty transcript would let a
             # first slice that scrolls a whole screen go uncounted.
-            transcript = [order[0]]
-            best, k = order, 1
+            transcript = [best[0]]
+            k = 1
             run = next_slice(peak, screen.rows)
             pace = run  # the guest runs in sized slices from its first line on
         else:
-            best, k = max(((c, overlap(transcript, c)) for c in candidates), key=lambda p: p[1])
-            # Rows that appeared during the last slice (`pace` seconds of guest run) set its rate.
+            k = overlap(transcript, best)
+            # Charge even rows from extra resumes to the ordinary slice.
             scrolled = len(best) - k
             if k == 0 and best and transcript:
                 gaps += 1
-                scrolled = max(scrolled, screen.rows + 1)  # at least a screen went past unseen
+                scrolled = max(scrolled, screen.rows + 1)  # assume the worst for pacing
             peak = max(peak, scrolled / pace)
             run = next_slice(peak, screen.rows)
             pace = run
         # The newest row may still be growing; it is taken again next time
         # unless the console has halted.
-        final = bool(best) and halted.match(best[-1])
         new = best[k:] if final else best[k:-1] if len(best) > k else []
         transcript += new
         retain_capture(work, label, transcript, int(final.group(1)) if final else None, gaps)
@@ -353,7 +433,8 @@ def capture(monitor, screen, work, deadline, label, stale=None):
             else:
                 still = 0
         last = rows
-        run_slice(monitor, paused, pace)
+        keys = typing.due(best[-1] if best else "", transcript) if typing else []
+        run_slice(monitor, pace, keys)
     stop_and_confirm(monitor)
     retain_capture(work, label, transcript, None, gaps)
     return transcript, None, gaps, last
@@ -388,7 +469,16 @@ def main():
     parser.add_argument("--qemu", default="qemu-system-x86_64")
     parser.add_argument("--qemu-extra", action="append", default=[])
     parser.add_argument("--describe", help="write the command, HMP 'info qtree' and 'info chardev' here")
+    parser.add_argument("--type", action="append", dest="steps", default=[], metavar="ROW=TEXT",
+                        type=lambda spec: (False, spec),
+                        help="type TEXT once the newest row is exactly ROW (regex); steps in order")
+    parser.add_argument("--type-after", action="append", dest="steps", metavar="ROW=TEXT",
+                        type=lambda spec: (True, spec),
+                        help="type TEXT once a row exactly ROW has appeared since the step before; steps in order")
     args = parser.parse_args()
+    if args.steps and args.reset_boots:
+        fail("--type does not combine with --reset-boots")
+    typing = Typing(args.steps) if args.steps else None
     args.qemu_extra = [word for extra in args.qemu_extra for word in extra.split()]
 
     # The system temporary directory ($TMPDIR honoured): the monitor socket
@@ -432,7 +522,7 @@ def main():
             stale = None
             for boot in range(args.reset_boots + 1):
                 label = "boot" if boot == 0 else f"reset{boot}"
-                rows, code, gaps, final = capture(monitor, screen, captures, deadline, label, stale)
+                rows, code, gaps, final = capture(monitor, screen, captures, deadline, label, stale, typing)
                 if code is not None and args.screen:
                     target = args.screen if boot == 0 else f"{args.screen}.{label}.ppm"
                     accepted = captures / f"{label}.accepted.ppm"
@@ -490,6 +580,11 @@ def main():
                 ok = False
             else:
                 print(f"LAPTOP SCREEN OK {label} {reason}")
+    if typing:
+        print(f"LAPTOP TYPED steps={typing.fired}/{len(typing.steps)}")
+        if typing.fired != len(typing.steps):
+            print("LAPTOP TYPING FAILED: a --type row never appeared", file=sys.stderr)
+            ok = False
     return 0 if ok else 1
 
 

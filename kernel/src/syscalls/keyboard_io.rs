@@ -66,6 +66,16 @@ pub(super) fn read(current_pid: u64, handle: u64, address: u64, length: u64) -> 
     result
 }
 
+/// A second text keyboard may not inject text through an event focus.
+pub(crate) fn alternate_text() -> bool {
+    crate::kernel_lock::assert_held(crate::kernel_lock::BSP);
+    flush()
+        && unsafe { table() }
+            .keyboard
+            .as_ref()
+            .is_none_or(|a| a.seat.readiness().is_none())
+}
+
 /// Called only for a transport-validated current report. Physical/Caps state
 /// has progressed in Reports regardless of which route this observation takes.
 pub(crate) fn observe(observation: Result<ObservedReport, UsbError>, tick: u64) -> bool {
@@ -74,13 +84,7 @@ pub(crate) fn observe(observation: Result<ObservedReport, UsbError>, tick: u64) 
     let text = {
         let table = unsafe { table() };
         table.keyboard.as_mut().map_or_else(
-            || {
-                observation.is_ok()
-                    || matches!(
-                        observation,
-                        Err(UsbError::ReportReserved | UsbError::ReportUsage(_))
-                    )
-            },
+            || absd_kernel::keyboard_control::text_eligible(&observation),
             |a| a.observe(observation, tick),
         )
     };
@@ -89,11 +93,48 @@ pub(crate) fn observe(observation: Result<ObservedReport, UsbError>, tick: u64) 
     text
 }
 
+pub(crate) fn installed_report(
+    source: absd_kernel::console_input::Source,
+    report: Result<ObservedReport, UsbError>,
+    tick: u64,
+) -> bool {
+    crate::kernel_lock::assert_held(crate::kernel_lock::BSP);
+    assert!(flush());
+    let text = unsafe { table() }.keyboard.as_mut().map_or_else(
+        || absd_kernel::keyboard_control::text_eligible(&report),
+        |a| a.installed_report(source, report, tick),
+    );
+    assert!(flush());
+    text
+}
+
+pub(crate) fn reconcile_installed(ready: u64) {
+    crate::kernel_lock::assert_held(crate::kernel_lock::BSP);
+    if unsafe { table() }
+        .keyboard
+        .as_mut()
+        .is_some_and(|a| a.reconcile_installed(ready))
+    {
+        assert!(flush());
+        unsafe { wake_readable_waiters() };
+    }
+}
+
 /// Initial initialization precedes the process table and active BKL. Its
 /// actual terminal/running state is reconciled by the first scheduler pump.
 /// Recovery restores only source availability; an observed baseline and fresh
 /// designation/claim are still required. No GET_REPORT runs in this path.
 pub(crate) fn source_live(live: bool) {
+    reconcile_source(live, false);
+}
+
+/// Retire the primary raw event attachment without cutting the shared
+/// text stream. An actual focus transition still requires its purge.
+pub(crate) fn local_attachment(live: bool) {
+    reconcile_source(live, true);
+}
+
+fn reconcile_source(live: bool, shared_text: bool) {
     if !crate::kernel_lock::active() {
         return;
     }
@@ -104,7 +145,12 @@ pub(crate) fn source_live(live: bool) {
             if live && !a.seat.source_live() {
                 a.seat.recover_attachment().is_ok()
             } else if !live && a.seat.source_live() {
-                a.seat.source_fenced(LossReason::Unsupported);
+                if shared_text {
+                    a.seat
+                        .retire(absd_kernel::keyboard::RetireReason::SourceFence);
+                } else {
+                    a.seat.source_fenced(LossReason::Unsupported);
+                }
                 true
             } else {
                 false

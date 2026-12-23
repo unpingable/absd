@@ -155,7 +155,7 @@ fn validate_stored(snapshot: &Snapshot) -> Result<(), String> {
 }
 fn required_errors(snapshot: &Snapshot) -> Vec<String> {
     let mut errors = Vec::new();
-    if let Err(error) = etc::parse_network(&snapshot.0[0]) {
+    if let Err(error) = etc::addressing(&snapshot.0[0]) {
         errors.push(format!("network: {error}"));
     }
     if let Err(error) = etc::parse_sshd(&snapshot.0[1]) {
@@ -394,7 +394,7 @@ impl Owner {
 
     fn validate_transport(&self, snapshot: &Snapshot) -> Result<(), String> {
         if self.private_filter
-            && (etc::parse_network(&snapshot.0[0])? != etc::Network::DEFAULT
+            && (etc::addressing(&snapshot.0[0])? != etc::Addressing::Static(etc::Network::QEMU_PRIVATE)
                 || etc::parse_sshd(&snapshot.0[1])?.port != etc::Sshd::DEFAULT.port)
         {
             return Err("qemu-private-v1 requires the default QEMU address, gateway and SSH port".into());
@@ -497,7 +497,7 @@ impl Owner {
     // Unused in the Linux host build; used on ABSD or by other includers of this file.
     #[allow(dead_code)]
     pub fn transport_changes(&self, snapshot: &Snapshot) -> bool {
-        etc::parse_network(&snapshot.0[0]) != etc::parse_network(&self.active.0[0])
+        etc::addressing(&snapshot.0[0]) != etc::addressing(&self.active.0[0])
             || etc::parse_sshd(&snapshot.0[1]).map(|s| s.port)
                 != etc::parse_sshd(&self.active.0[1]).map(|s| s.port)
     }
@@ -547,7 +547,7 @@ impl Owner {
     #[allow(dead_code)]
     pub fn show(&self, component: Option<usize>, now: u64) -> String {
         let header = format!(
-            "configuration revision={} stored-good={} stored-pending={} previous={} observed-active={} runtime={} phase={:?} remaining-ms={} storage={}\n",
+            "configuration revision={} stored-good={} stored-pending={} previous={} observed-active={}{} phase={:?} remaining-ms={} storage={}\n{}",
             self.state.map_or(0, |s| s.revision),
             self.state.map_or(0, |s| s.good),
             self.state.map_or(0, |s| s.pending),
@@ -558,13 +558,18 @@ impl Owner {
                 "unavailable".into()
             },
             if self.runtime_available {
-                "live"
+                " runtime=live"
             } else {
-                "local-maintenance;next-boot-required"
+                ""
             },
             self.phase,
             self.deadline.map_or(0, |d| d.saturating_sub(now)),
-            self.error.as_deref().unwrap_or("ok")
+            self.error.as_deref().unwrap_or("ok"),
+            if self.runtime_available {
+                ""
+            } else {
+                "Local console only. Changes take effect at the next boot.\n"
+            }
         );
         match component {
             // "No policy" and "a policy that refuses" are different states,
@@ -750,10 +755,22 @@ impl Owner {
                 self.phase=if self.runtime_available {Phase::Apply} else {Phase::Stable};
                 self.error=None;self.validation_error=false;
                 self.remember_transport_reply(origin);
-                Ok(format!("{}configuration {} immediate apply committed basis={}; {}\n",
-                    if migrated {"net-access had no policy; the interactive default is installed\n"} else {""},state.next,
-                    if !self.runtime_available {"explicit-local-next-boot"} else if origin.local {"explicit-local-operator"} else {"explicit-ssh-session"},
-                    if self.runtime_available {"no timed trial or automatic rollback; runtime activation pending"} else {"NEXT BOOT required; observed runtime unavailable"}))
+                let notice = if migrated {
+                    "net-access had no policy; the interactive default is installed\n"
+                } else {
+                    ""
+                };
+                if !self.runtime_available {
+                    return Ok(format!(
+                        "{notice}configuration {} saved. Takes effect at the next boot.\n",
+                        state.next
+                    ));
+                }
+                // The selector is durable. Only applied() can report activation.
+                Ok(format!(
+                    "{notice}configuration {} immediate apply committed. Applying now without automatic rollback.\n",
+                    state.next
+                ))
             }
             Request::Confirm(id) => {
                 if !matches!(self.phase, Phase::Trial | Phase::NextBoot)
@@ -1040,13 +1057,27 @@ mod tests {
     }
     fn snapshot() -> Snapshot {
         let key = base64::engine::general_purpose::STANDARD.encode(keys::public_blob(&[7; 32]));
-        Snapshot::required([
+        Snapshot::ssh([
             b"address 10.0.2.15\nnetmask 255.255.255.0\n".to_vec(),
             b"port 22\n".to_vec(),
             format!("ssh-ed25519 {key}\n").into_bytes(),
             b"absd\n".to_vec(),
         ])
     }
+    #[test]
+    fn upgrade_without_a_network_file_keeps_networking_and_defers_to_stored_policy() {
+        let mut legacy = snapshot();
+        legacy.0[0] = etc::DEFAULT_NETWORK.to_vec();
+        assert_eq!(validate_stored(&legacy), Ok(()));
+        assert_eq!(etc::addressing(&legacy.0[0]), Ok(etc::Addressing::Dhcp));
+
+        let mut store = Memory::new();
+        let selected = store.good.clone();
+        let owner = Owner::open(&mut store, legacy);
+        assert_eq!(owner.active, selected);
+        assert_eq!(store.calls, 1);
+    }
+
     struct Memory {
         state: State,
         good: Snapshot,
@@ -1198,7 +1229,21 @@ mod tests {
         owner.runtime_available=false;owner.active_id=0;
         assert!(owner.request(&mut store,origin(1,false),apply_request(2,snapshot().0[2].clone()),0,false).is_err());
         let reply=owner.request(&mut store,origin(1,true),apply_request(2,snapshot().0[2].clone()),0,false).unwrap();
-        assert!(reply.contains("NEXT BOOT"));assert_eq!(owner.phase,Phase::Stable);assert_eq!(owner.active_id,0);assert!(!owner.runtime_available);assert!(owner.target().is_none());assert_eq!(store.state.good,2);assert_eq!(store.state.pending,0);
+        assert_eq!(
+            reply,
+            "configuration 2 saved. Takes effect at the next boot.\n"
+        );
+        let shown = owner.show(None, 0);
+        assert!(
+            shown.contains("Local console only") && !shown.contains("local-maintenance"),
+            "{shown}"
+        );
+        assert_eq!(owner.phase, Phase::Stable);
+        assert_eq!(owner.active_id, 0);
+        assert!(!owner.runtime_available);
+        assert!(owner.target().is_none());
+        assert_eq!(store.state.good, 2);
+        assert_eq!(store.state.pending, 0);
     }
     #[test]
     fn immediate_apply_capacity_policy_preserves_transport_and_unknown_foreign_selector_stays_fenced() {
@@ -1230,6 +1275,10 @@ mod tests {
             apply_request(0, b"address 10.0.2.16\nnetmask 255.255.255.0\ngateway 10.0.2.2\n".to_vec()),
             0,
             false,
+        );
+        assert!(refused.unwrap_err().contains("qemu-private-v1"));
+        let refused = owner.request(
+            &mut store, origin, apply_request(0, b"mode dhcp\n".to_vec()), 0, false,
         );
         assert!(refused.unwrap_err().contains("qemu-private-v1"));
         assert_eq!(store.calls, calls);
@@ -1414,7 +1463,10 @@ mod tests {
             let calls = store.calls;
             let reply = owner.request(&mut store, origin(1, local),
                 apply_request(3, b"new-host\n".to_vec()), 0, false).unwrap();
-            assert!(reply.contains("immediate apply committed"));
+            assert!(
+                reply.contains("Applying now") && !reply.contains("next boot"),
+                "{reply}"
+            );
             assert_eq!(store.calls, calls + 1);
             assert_eq!(store.state.pending, 0);
             assert_eq!(store.state.good, 2);
@@ -1566,6 +1618,7 @@ mod tests {
             fn send(&mut self, _: (), _: datagram::Address, _: &[u8]) -> Result<(), datagram::Error> { Ok(()) }
             fn receive(&mut self, _: (), _: &mut [u8]) -> Result<(usize, datagram::Address), datagram::Error> { Err(datagram::Error::Again) }
             fn close(&mut self, _: ()) {}
+            fn now_ms(&self) -> u64 { 0 }
             fn local(&self) -> Option<([u8; 4], u8)> { None }
         }
         let policy = || (Policy::parse(b"absd-net-access/1\nallow 10.0.2.2 8080\nlifetime-ms 60000\nscope-ms 600000\n").unwrap(), String::new());
@@ -1810,7 +1863,7 @@ mod cold_recovery_tests {
     }
     fn setup() -> (Owner, ColdStore) {
         let key = base64::engine::general_purpose::STANDARD.encode(keys::public_blob(&[7; 32]));
-        let snapshot = Snapshot::required([
+        let snapshot = Snapshot::ssh([
             b"address invalid\n".to_vec(),
             b"port 22\n".to_vec(),
             format!("ssh-ed25519 {key}\n").into_bytes(),

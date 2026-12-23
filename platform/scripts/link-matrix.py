@@ -16,6 +16,7 @@ spec.loader.exec_module(recovery)
 served, sm, ssh_absd = recovery.served, recovery.served.sm, recovery.served.ssh_absd
 from served_ram import served_qemu
 import storage_fence_guest as fence_guest
+import operator_boot_binding as ob
 
 NET = re.compile(r"(?m)^SSH NET link=(up|down|unknown) disabled=(0|1|unknown) rx_missed=(\d+) link_errors=(\d+)$")
 TX = re.compile(r"(?m)^SSH NET TX held=(0|1) no_carrier=(\d+)$")
@@ -23,6 +24,7 @@ FIXTURE = "NIC TX HOLD FIXTURE ARMED"
 CAPACITY = re.compile(r"(?m)^SERVED CAPACITY boot=[0-9a-f]{32} accepted_reclaimed=(\d+) slots=(\d+) pool=(\d+) "
                       r"net_sockets=(\d+) net_closing=(\d+) processes=(\d+) handles=(\d+) pipes=(\d+) cells=(\d+) "
                       r"frames=\d+ heap_pages_peak=\d+ link=(up|down|unknown)(?: heap_free_pages=\d+)?$")
+FINAL_LINE = re.compile(rb"(?m)^SERVED SHUTDOWN FINALIZED status=0\r?$")
 FAULT = "SERVED SERVICE FAULT component=sshd reason=nic_disabled"
 BEGIN = re.compile(r"(?m)^SERVED RECOVERY BEGIN reason=served worker fault file_server_status=(running|0)$")
 CASES = ("link-down-at-boot", "loss-after-ready", "flaps", "persistent-outage", "absent-nic",
@@ -102,7 +104,7 @@ class LinkMatrix(sm.Matrix):
         (self.work / name).mkdir()
         self.t.setup(self.work / name, self.op.with_suffix(".pub").read_text())
 
-    def boot(self, name, link_up=True, reboot="allow"):
+    def boot(self, name, link_up=True, reboot="allow", netdump=None):
         t = self.t
         self.fresh(name)
         qmp_dir = tempfile.mkdtemp(prefix="absd-qmp-")  # AF_UNIX path length limit
@@ -122,7 +124,7 @@ class LinkMatrix(sm.Matrix):
         os.environ["ABSD_QEMU_REBOOT"] = reboot
         try:
             info = t.start(qemu_extra=f"{t.qemu} -S -qmp unix:{path},server,nowait",
-                           expect_nic_fault=t.ring_fault)
+                           expect_nic_fault=t.ring_fault, netdump=netdump)
         finally:
             os.environ.pop("ABSD_QEMU_REBOOT", None)
             shutil.rmtree(qmp_dir, ignore_errors=True)
@@ -187,9 +189,22 @@ class LinkMatrix(sm.Matrix):
         self.check(what, rc == 0 and out == ssh_absd.MOTD, f"rc={rc} {err!r}")
 
     def halt(self, what):
+        before = self.t.serial().encode()
         rc, out, err = self.ssh("shutdown")
         status = self.t.status(served.SHUTDOWN_SECONDS) if rc == 0 else None
-        self.check(f"{what}: shutdown halts (status 3)", status == "3", f"rc={rc} status={status} {err!r}")
+        acpi = False
+        if status == "0":
+            serial = self.t.serial().encode()
+            s5 = ob.S5_LINE.search(serial, len(before))
+            final = FINAL_LINE.search(serial, len(before))
+            acpi = (serial.startswith(before)
+                    and serial.count(ob.BOOT_LINE) == before.count(ob.BOOT_LINE)
+                    and ob.orderly_end(0, serial) == "poweroff"
+                    and final is not None and s5 is not None
+                    and final.start() < s5.start()
+                    and serial[s5.end():] == b"\n")
+        self.check(f"{what}: shutdown halts (debug status 3 or ACPI S5 status 0)",
+                   status == "3" or (status == "0" and acpi), f"rc={rc} status={status} {err!r}")
 
     def streak_kept(self, name, runner_pid, fixture=False):
         """One boot, same QEMU, no recovery or disable; an orderly reboot then

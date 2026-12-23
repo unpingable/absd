@@ -359,6 +359,13 @@ fn main() {
             env::var(name).unwrap_or_default()
         );
     }
+    // The outer build validates the optional ELF and selects the same
+    // cfg for its catalog. Do not link this child's supervisor by default.
+    println!("cargo:rustc-check-cfg=cfg(absd_transport)");
+    println!("cargo:rerun-if-env-changed=ABSD_TRANSPORT_PRESENT");
+    if env::var("ABSD_TRANSPORT_PRESENT").as_deref() == Ok("1") {
+        println!("cargo:rustc-cfg=absd_transport");
+    }
     println!("cargo:rerun-if-env-changed=ABSD_LOGD_PRESENT");
     println!(
         "cargo:rustc-env=ABSD_LOGD_PRESENT={}",

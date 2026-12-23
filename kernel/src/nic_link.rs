@@ -44,6 +44,49 @@ pub fn link_line(last: u8, up: bool) -> Option<&'static str> {
     }
 }
 
+/// One synchronous TX ring can have at most one held descriptor. Poll
+/// for a late completion, even with no carrier or timer interrupts.
+pub fn try_drain(
+    mut pending: impl FnMut() -> bool,
+    mut cycles: impl FnMut() -> u64,
+    budget: u64,
+) -> bool {
+    let start = cycles();
+    while pending() {
+        if cycles().wrapping_sub(start) >= budget {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+    true
+}
+
+#[test]
+fn late_completion_and_permanently_held_tx_are_bounded() {
+    let mut calls = 0;
+    assert!(try_drain(
+        || {
+            calls += 1;
+            calls < 5000
+        },
+        || 1,
+        10
+    ));
+    assert_eq!(calls, 5000);
+    let mut clock = u64::MAX - 5;
+    assert!(!try_drain(
+        || true,
+        || {
+            clock = clock.wrapping_add(5);
+            clock
+        },
+        10
+    ));
+    assert_eq!(clock, 9);
+    assert!(!try_drain(|| true, || 0, 0));
+    assert!(try_drain(|| false, || 0, 0));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

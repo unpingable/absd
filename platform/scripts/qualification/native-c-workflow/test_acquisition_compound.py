@@ -210,7 +210,7 @@ INVOCATION = ('/build-root/control/native-c-mode1/workflow-driver', '/build-root
               '/build-root/job/runtime', 'a' * 64)
 
 
-# The integrated route on gojira (absd-run f6e958f0), checked read-only there; reuse-02 ran the older ea55fb39.
+# The integrated route on the build host (absd-run f6e958f0), checked read-only there; reuse-02 ran the older ea55fb39.
 ROUTE_SHA256 = 'f6e958f040424350dd4e4bd13c13b28964f05dbc635322cc5a14cdb205e513db'
 INNER_SHA256 = '9be40b5f62b8799cec1fa66a3a1082f3b995552ec1603df632854a14893520e2'
 IMAGE_SHA256 = 'f588ec32c45882bae99719b7c2c65b48cd10c8d2829f871f3623467ebb8f8d06'
@@ -222,7 +222,7 @@ def route_text(receipt, timeout=11700, command=None, extra=()):
     if command is None:
         command = ['env', f"ABSD_FSD_ACCOUNTED={receipt.get('mode')}", *receipt.get('invocation', [])]
     lines = ['route absd-run ' + ROUTE_SHA256, 'inner ' + INNER_SHA256, 'image ' + IMAGE_SHA256,
-             'host gojira', 'job /build-root/job', 'job.env ' + '0' * 64,
+             'host fixture-host', 'job /build-root/job', 'job.env ' + '0' * 64,
              f'mode run kvm=1 net=none mem=16G timeout={timeout}', 'command ' + ' '.join(command),
              'start 2026-12-05T00:00:00Z', 'end 2026-12-05T01:30:00Z', 'container-left none', 'rc 0', *extra]
     return '\n'.join(lines) + '\n'

@@ -1,5 +1,10 @@
 # Delegated MTU checker and genuine Linux fixture
 
+> Historical smoltcp experiment. Use platform revision
+> `b485456eecf54e082aac228af7ef05def2fc95ca` for the complete probe sources,
+> fixtures and commands below. Current [native TCP](NATIVE-NETSTACK-DIFFERENCES.md)
+> resends smaller segments on the same connection.
+
 This additive checker consumes the delegated native source at
 `757d99c417643f2cd2b46a5abd1254bcf305657a`, including the read-EOF/zero-write
 distinction and final phase-completion clock checks. Existing LocalPipe/router

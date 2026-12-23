@@ -1,4 +1,4 @@
-//! Fixed owner-written static-network sample. Bytes and common vectors are
+//! Fixed owner-written network sample. Bytes and common vectors are
 //! specified in docs/net-status/RECORD.md. This is not a kernel or config ABI.
 
 pub const PATH: &str = "/var/log/network-status";
@@ -18,20 +18,88 @@ pub enum Carrier {
 pub enum Origin {
     Defaults,
     File,
+    /// DHCP state and lease deadline in boot milliseconds, zero if unbound.
+    Dhcp(Dhcp, u64),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Dhcp {
+    Acquiring,
+    /// Version 4 samples have only the expiry deadline.
+    Bound,
+    BoundWithRenewal(u64),
+    Renewing,
+    Rebinding,
+    Expired,
+    LinkDown,
+    Conflict,
+    Nak,
+    TooShort(u32),
+}
+
+impl Dhcp {
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Acquiring => "acquiring",
+            Self::Bound | Self::BoundWithRenewal(_) => "bound",
+            Self::Renewing => "renewing",
+            Self::Rebinding => "rebinding",
+            Self::Expired => "expired, retrying",
+            Self::LinkDown => "waiting for link",
+            Self::Conflict => "address conflict, retrying",
+            Self::Nak => "lease refused, retrying",
+            Self::TooShort(_) => "lease too short to use",
+        }
+    }
+
+    fn wire(self) -> (u8, u64) {
+        match self {
+            Self::Acquiring => (1, 0),
+            Self::Bound => (2, 0),
+            Self::BoundWithRenewal(renew) => (2, renew),
+            Self::Renewing => (3, 0),
+            Self::Rebinding => (4, 0),
+            Self::Expired => (5, 0),
+            Self::LinkDown => (6, 0),
+            Self::Conflict => (7, 0),
+            Self::Nak => (8, 0),
+            Self::TooShort(seconds) => (9, u64::from(seconds)),
+        }
+    }
+
+    fn from_wire(code: u8, detail: u64) -> Option<Self> {
+        Some(match (code, detail) {
+            (1, 0) => Self::Acquiring,
+            (2, 0) => Self::Bound,
+            (2, renew) => Self::BoundWithRenewal(renew),
+            (3, 0) => Self::Renewing,
+            (4, 0) => Self::Rebinding,
+            (5, 0) => Self::Expired,
+            (6, 0) => Self::LinkDown,
+            (7, 0) => Self::Conflict,
+            (8, 0) => Self::Nak,
+            (9, seconds) => Self::TooShort(seconds.try_into().ok()?),
+            _ => return None,
+        })
+    }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Listener {
     Listening,
     Fault,
     Draining,
+    /// This worker has no remote transport listener.
+    Absent,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Ipv4Source {
     /// The v1 publisher copied parsed configuration rather than reading the engine.
     Requested,
-    /// Installed address and default route read by the NIC owner during the sample.
+    /// Installed static address and default route read by the NIC owner.
     Engine,
+    /// Installed address, default route and resolver learned through DHCP.
+    Dhcp,
     /// The owner could not establish an unambiguous IPv4 binding.
     Unknown,
 }
@@ -77,7 +145,7 @@ pub struct Record {
     pub origin: Origin,
     pub listener: Listener,
     pub port: u16,
-    /// Present in a version 3 record only, which is always an engine or
+    /// Present in a version 3, 4 or 5 record, which is always an engine or
     /// unknown IPv4 sample.
     pub appnet: Option<Appnet>,
 }
@@ -91,10 +159,20 @@ fn check(bytes: &[u8]) -> u64 {
 }
 
 impl Record {
+    // Older records identify the lease by source. Phase-aware records
+    // identify it by origin and report the engine's installed address.
+    fn leased(&self) -> bool {
+        self.ipv4_source == Ipv4Source::Dhcp || matches!(self.origin, Origin::Dhcp(..))
+    }
+
+    fn valid_prefix(&self) -> bool {
+        (1..=if self.leased() { 32 } else { 30 }).contains(&self.prefix)
+    }
+
     fn valid(&self) -> bool {
         if self.recovery == 0
             || self.start > self.end
-            || self.port == 0
+            || (self.listener == Listener::Absent) != (self.port == 0)
             || !self
                 .boot
                 .iter()
@@ -104,32 +182,49 @@ impl Record {
         {
             return false;
         }
+        if let Origin::Dhcp(phase, deadline) = self.origin {
+            let bound = matches!(
+                phase,
+                Dhcp::Bound | Dhcp::BoundWithRenewal(_) | Dhcp::Renewing | Dhcp::Rebinding
+            );
+            if self.ipv4_source == Ipv4Source::Requested
+                || bound != (self.ipv4_source == Ipv4Source::Engine)
+                || bound != (deadline != 0)
+                || (!bound && self.listener == Listener::Listening)
+                || matches!(phase, Dhcp::BoundWithRenewal(renew) if renew == 0 || renew >= deadline)
+                || matches!(phase, Dhcp::TooShort(0 | u32::MAX))
+            {
+                return false;
+            }
+        }
         if self.ipv4_source == Ipv4Source::Unknown {
             return self.address == [0; 4] && self.prefix == 0 && self.gateway.is_none();
         }
-        if !(1..=30).contains(&self.prefix) {
+        if !self.valid_prefix() {
             return false;
         }
-        // The exact static startup parser's usable-host and on-link rules.
+        // DHCP can install a host route to an off-link next hop. Only
+        // exclude network and broadcast addresses of the *local* subnet
+        // when that subnet has them. Static gateways must remain on-link.
         let mask = u32::MAX << (32 - self.prefix);
         let address = u32::from_be_bytes(self.address);
-        let host = address & !mask;
-        if host == 0 || host == !mask || matches!(self.address[0], 0 | 127 | 224..=255) {
-            return false;
-        }
-        self.gateway.is_none_or(|g| {
-            let gateway = u32::from_be_bytes(g);
-            gateway != address
-                && gateway & mask == address & mask
-                && gateway & !mask != 0
-                && gateway & !mask != !mask
+        let network = address & mask;
+        let usable = |ip: [u8; 4]| {
+            let value = u32::from_be_bytes(ip);
+            !matches!(ip[0], 0 | 127 | 224..=255)
+                && (self.prefix >= 31 || (value != network && value != (network | !mask)))
+        };
+        usable(self.address) && self.gateway.is_none_or(|g| {
+            g != self.address && usable(g) && (self.leased() || u32::from_be_bytes(g) & mask == network)
         })
     }
 
     /// The connected subnet implied by an observed address and prefix.
     /// A retained requested profile cannot establish an installed route.
     pub fn connected_network(&self) -> Option<[u8; 4]> {
-        if self.ipv4_source != Ipv4Source::Engine || !(1..=30).contains(&self.prefix) {
+        if !matches!(self.ipv4_source, Ipv4Source::Engine | Ipv4Source::Dhcp)
+            || !self.valid_prefix()
+        {
             return None;
         }
         let mask = u32::MAX << (32 - self.prefix);
@@ -143,12 +238,13 @@ impl Record {
         let mut out = [0u8; BYTES];
         match self.ipv4_source {
             Ipv4Source::Requested => out[..8].copy_from_slice(b"ABSDNET1"),
-            Ipv4Source::Engine | Ipv4Source::Unknown => {
+            Ipv4Source::Engine | Ipv4Source::Dhcp | Ipv4Source::Unknown => {
                 out[..8].copy_from_slice(if self.appnet.is_some() { b"ABSDNET3" } else { b"ABSDNET2" });
-                out[80] = if self.ipv4_source == Ipv4Source::Engine {
-                    1
-                } else {
-                    2
+                out[80] = match self.ipv4_source {
+                    Ipv4Source::Engine => 1,
+                    Ipv4Source::Unknown => 2,
+                    Ipv4Source::Dhcp => 3,
+                    Ipv4Source::Requested => unreachable!(),
                 };
             }
         }
@@ -186,11 +282,20 @@ impl Record {
         out[76] = match self.origin {
             Origin::Defaults => 0,
             Origin::File => 1,
+            Origin::Dhcp(phase, deadline) => {
+                let (code, detail) = phase.wire();
+                out[..8].copy_from_slice(if detail == 0 { b"ABSDNET4" } else { b"ABSDNET5" });
+                out[96] = code;
+                out[97..105].copy_from_slice(&deadline.to_le_bytes());
+                out[105..113].copy_from_slice(&detail.to_le_bytes());
+                2
+            }
         };
         out[77] = match self.listener {
             Listener::Listening => 0,
             Listener::Fault => 1,
             Listener::Draining => 2,
+            Listener::Absent => 3,
         };
         out[78..80].copy_from_slice(&self.port.to_le_bytes());
         let sum = check(&out[..CHECK]);
@@ -202,21 +307,35 @@ impl Record {
         let bytes: &[u8; BYTES] = bytes.try_into().ok()?;
         let ipv4_source = match (&bytes[..8], bytes[80]) {
             (b"ABSDNET1", 0) => Ipv4Source::Requested,
-            (b"ABSDNET2" | b"ABSDNET3", 1) => Ipv4Source::Engine,
-            (b"ABSDNET2" | b"ABSDNET3", 2) => Ipv4Source::Unknown,
+            (b"ABSDNET2" | b"ABSDNET3", 3) => Ipv4Source::Dhcp,
+            (b"ABSDNET2" | b"ABSDNET3" | b"ABSDNET4" | b"ABSDNET5", 1) => Ipv4Source::Engine,
+            (b"ABSDNET2" | b"ABSDNET3" | b"ABSDNET4" | b"ABSDNET5", 2) => Ipv4Source::Unknown,
             _ => return None,
         };
         let version3 = &bytes[..8] == b"ABSDNET3";
-        let reserved = if version3 { 96 } else { 81 };
+        let dhcp = matches!(&bytes[..8], b"ABSDNET4" | b"ABSDNET5");
+        let version5 = &bytes[..8] == b"ABSDNET5";
+        let reserved = if version5 {
+            113
+        } else if dhcp {
+            105
+        } else if version3 {
+            96
+        } else {
+            81
+        };
         if bytes[reserved..CHECK].iter().any(|&b| b != 0)
-            || (version3 && bytes[86..88] != [0; 2])
+            || ((version3 || dhcp) && bytes[86..88] != [0; 2])
+            || dhcp != (bytes[76] == 2)
+            || (dhcp && bytes[81] == 0 && bytes[82..96].iter().any(|&b| b != 0))
+            || (version5 && bytes[105..113] == [0; 8])
             || check(&bytes[..CHECK]).to_le_bytes() != bytes[CHECK..]
         {
             return None;
         }
         let u64_at =
             |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().expect("fixed interval"));
-        let appnet = if version3 {
+        let appnet = if version3 || (dhcp && bytes[81] != 0) {
             Some(Appnet {
                 policy: match bytes[81] {
                     1 => AppPolicy::Default,
@@ -261,12 +380,14 @@ impl Record {
             origin: match bytes[76] {
                 0 => Origin::Defaults,
                 1 => Origin::File,
+                2 => Origin::Dhcp(Dhcp::from_wire(bytes[96], u64_at(105))?, u64_at(97)),
                 _ => return None,
             },
             listener: match bytes[77] {
                 0 => Listener::Listening,
                 1 => Listener::Fault,
                 2 => Listener::Draining,
+                3 => Listener::Absent,
                 _ => return None,
             },
             port: u16::from_le_bytes(bytes[78..80].try_into().expect("fixed port")),
@@ -396,6 +517,12 @@ mod tests {
         assert_eq!(&sample.encode().unwrap()[..8], b"ABSDNET2");
         assert_eq!(Record::parse(&sample.encode().unwrap()), Some(sample));
         assert_eq!(sample.connected_network(), Some([10, 0, 2, 0]));
+        sample.ipv4_source = Ipv4Source::Dhcp;
+        let leased = sample.encode().unwrap();
+        assert_eq!(&leased[..8], b"ABSDNET2");
+        assert_eq!(leased[80], 3);
+        assert_eq!(Record::parse(&leased), Some(sample));
+        assert_eq!(sample.connected_network(), Some([10, 0, 2, 0]));
         sample.ipv4_source = Ipv4Source::Unknown;
         assert_eq!(sample.encode(), None);
         sample.address = [0; 4];
@@ -403,6 +530,71 @@ mod tests {
         sample.gateway = None;
         assert_eq!(Record::parse(&sample.encode().unwrap()), Some(sample));
         assert_eq!(sample.connected_network(), None);
+    }
+
+    #[test]
+    fn lease_geometry_is_not_static_configuration() {
+        for (source, origin) in [
+            (Ipv4Source::Engine, Origin::Dhcp(Dhcp::BoundWithRenewal(60), 120)),
+            (Ipv4Source::Dhcp, Origin::File),
+        ] {
+            for (prefix, last, via, network) in [
+                (24, 8, [192, 0, 2, 1], 0),
+                (31, 0, [10, 0, 2, 1], 0),
+                (31, 1, [10, 0, 2, 0], 0),
+                (32, 8, [10, 0, 2, 1], 8),
+            ] {
+                let mut r = record();
+                r.address[3] = last;
+                r.prefix = prefix;
+                r.gateway = Some(via);
+                r.ipv4_source = Ipv4Source::Engine;
+                assert!(r.encode().is_none());
+                r.ipv4_source = source;
+                r.origin = origin;
+                assert_eq!(Record::parse(&r.encode().unwrap()), Some(r));
+                assert_eq!(r.connected_network(), Some([10, 0, 2, network]));
+                for bad in [r.address, [127, 0, 0, 1], [224, 0, 0, 1], [0; 4]] {
+                    r.gateway = Some(bad);
+                    assert!(r.encode().is_none());
+                }
+            }
+            let mut r = record();
+            r.ipv4_source = source;
+            r.origin = origin;
+            for bad in [0, 255] {
+                r.gateway = Some([10, 0, 2, bad]);
+                assert!(r.encode().is_none());
+                r.gateway = None;
+                r.address[3] = bad;
+                assert!(r.encode().is_none());
+                r.address[3] = 15;
+            }
+            for bad in [0, 33] {
+                r.prefix = bad;
+                assert!(r.encode().is_none());
+                assert!(r.connected_network().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn dhcp_sample_binds_state_to_installed_address() {
+        let mut sample = record();
+        sample.origin = Origin::Dhcp(Dhcp::Renewing, 123456);
+        assert_eq!(sample.encode(), None);
+        sample.ipv4_source = Ipv4Source::Engine;
+        let bytes = sample.encode().unwrap();
+        assert_eq!(&bytes[..8], b"ABSDNET4");
+        assert_eq!(Record::parse(&bytes), Some(sample));
+        sample.origin = Origin::Dhcp(Dhcp::Expired, 0);
+        assert_eq!(sample.encode(), None);
+        sample.ipv4_source = Ipv4Source::Unknown;
+        sample.address = [0; 4];
+        sample.prefix = 0;
+        sample.gateway = None;
+        sample.listener = Listener::Fault;
+        assert_eq!(Record::parse(&sample.encode().unwrap()), Some(sample));
     }
 
     fn record() -> Record {
@@ -422,6 +614,21 @@ mod tests {
             port: 22,
             appnet: None,
         }
+    }
+
+    #[test]
+    fn absent_listener_is_the_only_zero_port_record() {
+        let mut sample = record();
+        sample.listener = Listener::Absent;
+        sample.port = 0;
+        let bytes = sample.encode().unwrap();
+        assert_eq!(bytes[77], 3);
+        assert_eq!(Record::parse(&bytes), Some(sample));
+        sample.port = 22;
+        assert_eq!(sample.encode(), None);
+        sample.listener = Listener::Listening;
+        sample.port = 0;
+        assert_eq!(sample.encode(), None);
     }
 
     #[test]

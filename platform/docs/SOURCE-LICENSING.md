@@ -10,6 +10,14 @@ projects (Pulse, AG, NQ, Nightshift) keep theirs. `provenance.toml` records
 the licence per file, the root `LICENSE` and `LICENSES/Apache-2.0.txt` carry
 the text, and one `REUSE.toml` annotation covers first-party files.
 
+Separately distributed optional applications keep their own licence
+obligations. Their source and recipes may live here under a package
+declaration. The permissive base policy covers base files and link inputs.
+Base eligibility, package eligibility and runtime authority are independent
+decisions. Runtime grants, mounts and device access follow the ordinary ABSD
+grant model. See the
+[optional application policy](PROVENANCE.md#separately-distributed-optional-applications).
+
 First-party files carry no header yet. Whether they carry a copyright line,
 and what it reads, is not decided; what copyright subsists in code written
 by AI systems is an open question the decision does not settle. Adding

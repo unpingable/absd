@@ -4,7 +4,10 @@
 use absd_native_tls_fixture::fixture_cases;
 use absd_native_tls_fixture::link_observer::{ObservedLink, Observer, WindowObservation};
 use absd_net::datagram::channel::KernelPipe;
-use absd_net::{Config, NicLink, Stack, datagram::Address, stream};
+use absd_net::{
+    Config, NicLink, datagram::Address, serve::Host as _, stream, stream::Service as _,
+};
+use absd_netstack::adapter::NativeStack as Stack;
 use absd_runtime::{
     RIGHT_READ, RIGHT_WRITE,
     process::{SPAWN_NO_SPAWN, spawn_image_raw},
@@ -487,18 +490,6 @@ impl<L: absd_net::Link> absd_net::Link for PreparationLink<L> {
     }
 }
 
-fn l05_arp_request(station: [u8; 6]) -> [u8; 60] {
-    let mut frame = [0; 60];
-    frame[..6].fill(255);
-    frame[6..12].copy_from_slice(&station);
-    frame[12..22].copy_from_slice(&[8, 6, 0, 1, 8, 0, 6, 4, 0, 1]);
-    frame[22..28].copy_from_slice(&station);
-    frame[28..32].copy_from_slice(&[10, 0, 2, 15]);
-    frame[32..38].fill(255);
-    frame[38..42].copy_from_slice(&[10, 0, 2, 2]);
-    frame
-}
-
 fn l05_arp_reply(frame: &[u8], station: [u8; 6]) -> Option<[u8; 6]> {
     if !matches!(frame.len(), 42 | 60)
         || frame[42..].iter().any(|b| *b != 0)
@@ -528,7 +519,7 @@ fn prepare_l05<L: absd_net::Link>(
     let reading = stack
         .read_link()
         .ok_or("preparation initial link unknown")?;
-    let station = stack.mac();
+    let station = stack.link().mac();
     let link_errors = stack.stats().link_errors;
     if readiness.0.get().attempted
         || stack.socket_count() != 0
@@ -559,9 +550,9 @@ fn prepare_l05<L: absd_net::Link>(
     let result = (|| {
         check(stack)?;
         // One submission only. Err may already have a first effect; no retry.
-        stack
-            .raw_send(&l05_arp_request(station))
-            .map_err(|e| format!("preparation send {e:?}"))?;
+        if !stack.prepare_neighbor([10, 0, 2, 2], until) {
+            return Err("preparation refused".into());
+        }
         check(stack)?;
         for _ in 0..L05_PREP_POLLS {
             check(stack)?;
@@ -569,8 +560,9 @@ fn prepare_l05<L: absd_net::Link>(
             check(stack)?;
             let state = readiness.0.get();
             if let Some((peer_mac, received_ms)) = state.reply {
-                // wait() can retain a reply, but only this completed poll
-                // allows the pinned process_arp path to fill this same cache.
+                if !stack.neighbor_matches([10, 0, 2, 2], peer_mac) {
+                    return Err("preparation reply was not learned".into());
+                }
                 if stack.socket_count() != 0 {
                     return Err("preparation socket appeared".into());
                 }
@@ -872,7 +864,7 @@ fn run() -> Result<(), String> {
     };
     let (link, observer) = ObservedLink::new(link, case.local_port);
     let mut stack =
-        Stack::open(link, Config::qemu_user()).map_err(|error| format!("stack {error:?}"))?;
+        Stack::open_net(link, Config::qemu_user()).map_err(|error| format!("stack {error:?}"))?;
     let result = selected_case(
         &mut stack,
         case,

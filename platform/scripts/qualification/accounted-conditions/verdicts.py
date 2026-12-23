@@ -182,7 +182,7 @@ def queued_cancel(lines, command, action):
     client transport was closed while it was still queued, and sshd
     dequeued it, settled it cancelled with queued=true and retired the
     pending start; nothing else happened on that connection. A port of the
-    independently accepted R2 adjudicator (crow-accounted-queued-cancel-stock-02)
+    independently accepted R2 adjudicator (archived development run)
     from J1 tuples to the route's combined worker rows.
 
     `lines`: the cell window's rows (from the attempt's mark). `action`:

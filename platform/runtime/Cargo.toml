@@ -11,15 +11,18 @@ doctest = false
 [dependencies]
 absd-broker = { path = "../broker" }
 absd-fs = { path = "../fs" }
-absd-fsd = { path = "../fsd" }
+absd-fsd = { path = "../fsd", default-features = false }
 absd-release = { path = "../release" }
 
 [features]
+ssh = ["absd-fsd/ssh"]
+no-ssh = ["absd-fsd/no-ssh"]
 # The C kit's entry: route `main` through a C-defined `__absd_program_main`
 # with a NULL-terminated envp. Off for every Rust executable.
 c-entry = []
+dosbox-graphics = []
+# sshd settlement qualification only. No change to ordinary transports.
+fault-qualification = []
 
-native-pcm-experiment = ["absd-broker/native-pcm-experiment"]
-
-# Private SSH demo: one exact Doom child may receive the boot grant.
-native-pcm-delegate = ["native-pcm-experiment"]
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("absd"))'] }

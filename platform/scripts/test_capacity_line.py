@@ -172,7 +172,7 @@ def producer_line(path, prefix, values, positional):
 for free, settlement in ((0, "unobserved"), (123, "unobserved"),
                          (0, "legacy-pool"), (123, "legacy-pool")):
     common = dict(boot=BOOT, heap_free_pages=free, fs_settlement=settlement)
-    ssh_line = producer_line(here.parent / "ssh/src/absd.rs", "SERVED",
+    ssh_line = producer_line(here.parent / "served/src/absd.rs", "SERVED",
                             dict(common, accepted_reclaimed=4, slots=0, pool=0),
                             (4, 0, 3, 58, 24, 1, 635, 254, "down"))
     assert contain.capacity_record(ssh_line)["heap_free_pages"] == free

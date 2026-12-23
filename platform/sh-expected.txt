@@ -11,7 +11,7 @@ uname
 absd$ Welcome to ABSD.
 absd$ hi
 absd$ quoted  words
-absd$ absd-sh: nosuch: not found
+absd$ absd-sh: nosuch: not found (PATH=/bin)
 absd$ cat: /nosuch: ABSD path not found
 absd-sh: cat: exit status 1
 absd$ 1
@@ -23,7 +23,7 @@ absd$ COUNT bytes=20000 sum=1752600
 absd$ HEAD 8 bytes=[0, 1, 2, 3, 4, 5, 6, 7]
 sh-probe flood: write failed: BrokenPipe; still running, exiting 3
 absd$ 0
-absd$ absd-sh: nosuch: not found
+absd$ absd-sh: nosuch: not found (PATH=/bin)
 absd$ 0
 absd$ a | b < >
 absd$ absd-sh: /etc/nosuch: not found

@@ -3,8 +3,7 @@
    time/read refusals; raw RTC fallback only on civil-info ENOSYS), times from ticks
    (about 1 kHz), clock from the same ticks scaled to CLOCKS_PER_SEC (ruling
    R12, so Picolibc's unscaled clock() never links), getentropy from RDRAND, getpid. sbrk is refused: there
-   is no brk and exactly one allocator (malloc.c). isatty is always false:
-   a console is not a terminal. raise/kill: there is no signal delivery;
+   is no brk and exactly one allocator (malloc.c). raise/kill: there is no signal delivery;
    raise(SIGABRT), abort's call, ends the process with status 134; signal 0
    and out-of-range numbers are EINVAL, every other signal ENOSYS.
    Sleeps go to the kernel sleep call in whole ticks (1 tick = 1 ms, rounded
@@ -52,12 +51,9 @@ clock_t clock(void) {
 }
 
 int getentropy(void *buffer, size_t length) {
-    if (length > 256) { errno = EIO; return -1; }
-    unsigned char *out = buffer;
-    for (size_t i = 0; i < length; ) {
-        unsigned long long value; int tries = 0;
-        while (!__builtin_ia32_rdrand64_step(&value)) { if (++tries > 100) { errno = EIO; return -1; } }
-        for (int b = 0; b < 8 && i < length; b++, i++) out[i] = (unsigned char)(value >> (8 * b));
+    if (length > 256 || __absd_random_fill(buffer, length) != 0) {
+        errno = EIO;
+        return -1;
     }
     return 0;
 }
@@ -65,8 +61,6 @@ int getentropy(void *buffer, size_t length) {
 pid_t getpid(void) { return (pid_t)__absd_std_getpid(); }
 
 void *sbrk(intptr_t increment) { (void)increment; errno = ENOMEM; return (void *)-1; }
-
-int isatty(int fd) { (void)fd; errno = ENOTTY; return 0; }
 
 int raise(int sig) {
     if (sig == SIGABRT) _exit(134);        /* abort(): 128 + SIGABRT, as a host shell reports it */

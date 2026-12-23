@@ -81,6 +81,28 @@ fn a_terminal_intent_is_copied_and_no_terminal_means_no_role() {
     assert_eq!(copies_without.len() + 1, copies_with.len());
 }
 
+/// Package children suppress diagnostics and can inspect the exact remaining startup roles.
+#[test]
+fn diagnostic_suppression_leaves_only_stdio_terminal_and_console_roles() {
+    let (a, e) = (args(), env());
+    let mut c = captured(&a, &e, 0, false);
+    c.control = false;
+    c.foreground = false;
+    c.live_diagnostics = 0;
+    let layout = layout(&c).unwrap();
+    let mut m = made(&[], false);
+    m.control = None;
+    m.foreground = None;
+    let copies = copies(&layout, &m).unwrap();
+    let startup = parse_startup(&layout.record, layout.vector).unwrap();
+    let expected = (1 << absd_broker::role::STDIN) | (1 << absd_broker::role::STDOUT)
+        | (1 << absd_broker::role::STDERR) | (1 << absd_broker::role::TERMINAL);
+    assert_eq!(startup.role_mask(), expected);
+    assert_eq!(startup.diagnostics, None);
+    assert!(!copies.iter().any(|copy| copy[0] == LIVE_DIAGNOSTICS));
+    assert_eq!(copies.last().unwrap(), &[0x102, RIGHT_WRITE, COPY_CONSOLE]);
+}
+
 /// An escrow child's vector reserves its two FSD positions (construct inserts them before the console).
 #[test]
 fn an_escrow_vector_counts_its_two_reserved_positions() {

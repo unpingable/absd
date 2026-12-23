@@ -18,7 +18,7 @@ def main():
  def source(name):
   text=(ROOT/name).read_text()
   hashes[name]=hashlib.sha256(text.encode()).hexdigest();return text
- for name,dest in [('src/fsd_escrow.rs','fsd_escrow.rs'),('src/object.rs','object.rs'),('src/handle.rs','handle.rs'),('abi/src/syscall.rs','abi.rs'),('abi/src/program.rs','program.rs')]: (work/dest).write_text(source(name))
+ for name,dest in [('src/fsd_escrow.rs','fsd_escrow.rs'),('src/object.rs','object.rs'),('src/handle.rs','handle.rs'),('abi/src/syscall.rs','abi.rs'),('abi/src/program.rs','program.rs'),('abi/src/restart_budget.rs','restart_budget.rs')]: (work/dest).write_text(source(name))
  sched=source('src/sched.rs');catalog=source('src/user_program.rs');calls=source('src/syscalls.rs');suite=source('user/src/init_suite.rs');hostile=source('user/src/test_init/hostile_probe.rs');multi=source('user/src/bin/multi_handle.rs');fuzz=source('user/src/test_init/fuzz.rs');cell=source('user/src/bin/cell.rs')
  # Transfer is owned by HandleTable now: import the real type rather than
  # extracting a second layout from the scheduler's historical location.

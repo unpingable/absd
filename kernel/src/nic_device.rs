@@ -1,12 +1,12 @@
-//! One boot-selected NIC: existing 82540 by default, opt-in SPT I219-LM
-//! (`net-i219`) or opt-in RTL8125B (`net-rtl8125`, docs/RTL8125.md).
+//! One boot-selected Ethernet controller. The planner discovers the driver
+//! unless the operator has requested a specific family.
 //! This is a closed three-controller dispatch, not a driver registry or new ABI.
 use crate::{e1000, i219_device, rtl8125_device};
 use absd_kernel::nic::NicInfo;
 pub use absd_kernel::nic_link::Backend;
 pub use e1000::{Identity, SendError};
 
-static mut BACKEND: Backend = Backend::Legacy;
+static mut BACKEND: Option<Backend> = None;
 static mut IDENTITY: Option<Identity> = None;
 pub enum NicError {
     Absent,
@@ -29,17 +29,63 @@ impl core::fmt::Debug for NicError {
     }
 }
 
+pub fn discover(
+    info: *const u8,
+    total_size: usize,
+    selected: impl Fn(&[u8]) -> bool,
+) -> Result<Backend, &'static str> {
+    if !selected(b"net") && !selected(b"net-probe") {
+        return Err("network not requested");
+    }
+    // A contained boot may have skipped ordinary quiescence. Collect
+    // once on demand. A missing snapshot is not an empty PCI bus.
+    let functions = crate::bind::collect(info, total_size).functions;
+    if functions.len() != crate::bind::seen() {
+        return Err("incomplete PCI census");
+    }
+    let explicit = absd_kernel::bind_plan::requested_network_backend(&selected)?.is_some();
+    // An installed boot without a remapper has already granted one port. Its
+    // driver is the backend, whatever other ports there are.
+    let granted = crate::bind::network_port().filter(|_| !explicit);
+    let sole = absd_kernel::bind_plan::network_backend(functions, selected);
+    let backend = match granted
+        .and_then(|port| functions.iter().find(|f| f.at == port.at))
+        .and_then(absd_kernel::bind_plan::ethernet_backend)
+    {
+        Some(backend) => backend,
+        None => sole?,
+    };
+    let family = match backend {
+        Backend::Legacy => "82540EM",
+        Backend::I219 => "I219",
+        Backend::Rtl8125 => "RTL8125",
+    };
+    let reason = if explicit {
+        "explicit family request"
+    } else if sole.is_err() {
+        "one of several Ethernet controllers"
+    } else {
+        "only supported Ethernet controller"
+    };
+    crate::serial::write_now(format_args!("NIC SELECT {family} reason={reason}\n"));
+    Ok(backend)
+}
+
 /// Called once before probing, with AP device paths excluded by native probe.
-/// Normal `net` keeps the existing 82540 implementation unchanged.
 pub fn select(backend: Backend) {
     crate::kernel_lock::assert_bsp_device_access();
     unsafe {
-        *core::ptr::addr_of_mut!(BACKEND) = backend;
+        *core::ptr::addr_of_mut!(BACKEND) = Some(backend);
     }
 }
-fn backend() -> Backend {
+fn selected_backend() -> Option<Backend> {
     crate::kernel_lock::assert_bsp_device_access();
     unsafe { *core::ptr::addr_of!(BACKEND) }
+}
+// Before selection the legacy driver's empty state answers readiness
+// queries. No probe or reported driver identity follows from that state.
+fn backend() -> Backend {
+    selected_backend().unwrap_or(Backend::Legacy)
 }
 /// Ring geometry for the probe report: (rx descriptors, tx descriptors,
 /// buffer bytes). The 82540 and the I219 share e1000_ring's.
@@ -54,7 +100,7 @@ pub fn geometry() -> (usize, usize, usize) {
     }
 }
 pub fn probe() -> Result<Identity, NicError> {
-    let result = match backend() {
+    let result = match selected_backend().ok_or(NicError::Absent)? {
         Backend::I219 => i219_device::probe().map_err(|e| match e {
             i219_device::Error::Absent => NicError::Absent,
             e => NicError::I219(e),
@@ -81,7 +127,8 @@ pub fn probe() -> Result<Identity, NicError> {
 pub fn observation() -> [u8; absd_kernel::observation::BYTES] {
     crate::kernel_lock::assert_bsp_device_access();
     let before = crate::sched::now();
-    let driver = u64::from(backend().tag());
+    let driver =
+        u64::from(selected_backend().map_or(absd_kernel::nic::NIC_BACKEND_UNKNOWN, Backend::tag));
     let initialized = present();
     let identity = unsafe { *core::ptr::addr_of!(IDENTITY) }.map(|identity| {
         (
@@ -92,14 +139,18 @@ pub fn observation() -> [u8; absd_kernel::observation::BYTES] {
         )
     });
     let info = info();
-    absd_kernel::observation::nic_record(
+    let mut record = absd_kernel::observation::nic_record(
         driver,
         initialized,
         identity,
         info,
         before,
         crate::sched::now(),
-    )
+    );
+    if matches!(selected_backend(), Some(Backend::Rtl8125)) && initialized {
+        rtl8125_device::describe_stop(&mut record);
+    }
+    record
 }
 
 /// Read-only PCI Ethernet census. Physical jack mapping remains unknown.
@@ -132,6 +183,36 @@ pub fn candidate_observation(index: usize) -> Option<[u8; absd_kernel::observati
         count += 1;
     });
     found
+}
+
+// Exit can run with interrupts masked. Use the boot PIT calibration
+// for a ten millisecond TSC budget. Without calibration, sample once.
+static DRAIN_CYCLES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub fn set_drain_clock(cycles_per_tick: u64) {
+    DRAIN_CYCLES.store(
+        cycles_per_tick
+            .saturating_mul(10)
+            .min(crate::TIMER_TSC_BOUND),
+        core::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// After the last producer and before containment closes the ring.
+pub fn drain_at_exit() {
+    crate::contain::poll();
+    let pending = match backend() {
+        Backend::Legacy => e1000::tx_pending,
+        Backend::I219 => i219_device::tx_pending,
+        Backend::Rtl8125 => rtl8125_device::tx_pending,
+    };
+    if !absd_kernel::nic_link::try_drain(
+        pending,
+        crate::kernel_lock::cycles,
+        DRAIN_CYCLES.load(core::sync::atomic::Ordering::Relaxed),
+    ) {
+        crate::serial::write("NIC exit drain expired. Abandoning held transmit descriptor.\n");
+    }
 }
 
 pub fn present() -> bool {

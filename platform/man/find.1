@@ -34,16 +34,35 @@ Each directory's listing is a snapshot that holds no handle, so depth
 costs memory, not one of the 64 open files.
 Output order is the file server's listing order, not sorted.
 .Pp
-What ABSD cannot do is refused while the expression is parsed, before any
-path is visited, so nothing is printed first.
+.Ss Running commands
+.Ic -exec Ar command Op Ar argument ... Li {} \e;
+runs the command for each match and substitutes the matched pathname for
+each argument equal to
+.Li {} .
+The primary is true when the child exits zero.
+.Ic -exec Ar command Op Ar argument ... Li {} +
+passes matching pathnames in batches, within the runtime's argument and
+startup-record limits.
+The primary is true and any failed batch makes
+.Nm
+exit nonzero.
+.Ic -ok Ar command Op Ar argument ... Li \e;
+asks before each invocation and runs the child with empty standard input
+when the answer begins with y or Y.
+.Pp
+For a bare command name these primaries search
+.Ev PATH
+as
+.Xr env 1
+does, including support for ABSD shell shebangs.
+They require the accounted FSD profile and a session spawn right
+.Pq Xr process 7 .
+A failure to start or supervise a child stops traversal and reports the cause.
+Under the legacy profile, use an accounted session or run the command
+directly on paths listed by
+.Nm .
 .Sh UNSUPPORTED ON ABSD
 .Bl -tag -width Ds
-.It Ic -exec , Ic -ok
-status 1,
-.Ql find: -exec: cannot run commands on this system: Function not implemented ,
-before any output
-.Pq Ic -ok No likewise ;
-commands cannot spawn.
 .It Ic -atime , Ic -ctime , Ic -mtime , Ic -newer
 status 1,
 .Ql find: -atime/-ctime/-mtime/-newer: file times are not available on this system ,
@@ -89,4 +108,5 @@ absd$ find . -name 'ed.*' -type f
 .Xr grep 1 ,
 .Xr intro 1 ,
 .Xr filesystem 7 ,
+.Xr process 7 ,
 .Xr sbase 7

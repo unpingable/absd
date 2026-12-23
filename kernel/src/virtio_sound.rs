@@ -1,4 +1,4 @@
-//! Experimental, BSP-only VirtIO Sound driver. Static buffers are pinned for
+//! BSP-only VirtIO Sound playback for a foreground graphical lease. Static buffers are pinned for
 //! the boot; a failed device is quarantined, never recycled on a timeout.
 //! Initialization/control waits are bounded. Ordinary PCM submission only polls
 //! already-completed entries and never waits for the device to consume audio.
@@ -12,16 +12,9 @@ use absd_kernel::{
 use core::fmt::Write;
 use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Error {
-    Absent,
-    Unsupported,
-    Device,
-    Timeout,
-    Full,
-    Invalid,
-    Retired,
-}
+use absd_kernel::pcm_output::{Backend, Error, Retirement};
+
+#[cfg(feature = "native-pcm-experiment")]
 #[derive(Clone, Copy, Debug)]
 pub struct Status {
     pub submitted_frames: u64,
@@ -57,8 +50,10 @@ struct Driver {
     notify: [u64; 4],
     lengths: [u32; SLOTS],
     stream: u32,
-    attempted: bool,
+    foreground: Option<u64>,
+    retirement: Retirement,
     running: bool,
+    #[cfg(feature = "native-pcm-experiment")]
     stopping: bool,
     failed: bool,
     submitted: u64,
@@ -71,8 +66,10 @@ static mut DRIVER: Driver = Driver {
     notify: [0; 4],
     lengths: [0; SLOTS],
     stream: 0,
-    attempted: false,
+    foreground: None,
+    retirement: Retirement::new(),
     running: false,
+    #[cfg(feature = "native-pcm-experiment")]
     stopping: false,
     failed: false,
     submitted: 0,
@@ -131,8 +128,12 @@ fn bounded(mut ready: impl FnMut() -> Result<bool, Error>) -> Result<(), Error> 
     Err(Error::Timeout)
 }
 impl Driver {
-    fn discover(&mut self) -> Result<(), Error> {
-        let f = pci::find_id(0x1af4, 0x1059).ok_or(Error::Absent)?;
+    fn discover(&mut self, f: pci::Function) -> Result<(), Error> {
+        // A VirtIO ID alone does not authorize arm. The binding planner
+        // requires the virtual development envelope.
+        if !crate::bind::permit(dma_policy::VIRTIO_SOUND.owner, f) {
+            return Err(Error::Device);
+        }
         pci::claim(f, "virtio-sound").map_err(|_| Error::Device)?;
         self.function = Some(f);
         crate::serial::write("PCM PCI CLAIMED\n");
@@ -226,6 +227,20 @@ impl Driver {
             }
         }
         self.stream = chosen.ok_or(Error::Unsupported)?;
+        Ok(())
+    }
+    fn ready(&self) -> Result<(), Error> {
+        if self.failed {
+            return Err(Error::Device);
+        }
+        let caps = self.caps.ok_or(Error::Absent)?;
+        if r8(caps.common.address + 20) & 0xcf != 15 {
+            return Err(Error::Device);
+        }
+        Ok(())
+    }
+    fn start(&mut self) -> Result<(), Error> {
+        self.ready()?;
         self.control(&wire::params(self.stream), 4)?;
         self.control(&wire::command(wire::PREPARE, self.stream), 4)?;
         self.control(&wire::command(wire::START, self.stream), 4)?;
@@ -273,7 +288,7 @@ impl Driver {
                     writable: true,
                 },
             ])
-            .map_err(queue_error)?;
+            .map_err(|_| Error::Device)?;
         w16(self.notify[0], 0);
         bounded(|| match queue(0).poll().map_err(queue_error)? {
             None => Ok(false),
@@ -284,7 +299,7 @@ impl Driver {
                         reply_len as u32,
                         n,
                         &self.response(),
-                        cfg!(feature = "native-pcm-qemu82"),
+                        true, // QEMU 8.2 PCM_INFO used-length compatibility.
                     ) =>
             {
                 Ok(true)
@@ -307,15 +322,9 @@ impl Driver {
         wire::status(&response).map_err(|_| Error::Device)
     }
     fn poll(&mut self) -> Result<(), Error> {
-        if self.failed {
-            return Err(Error::Device);
-        }
+        self.ready()?;
         if !self.running {
             return Err(Error::Retired);
-        }
-        let caps = self.caps.ok_or(Error::Absent)?;
-        if r8(caps.common.address + 20) & 0xcf != 15 {
-            return Err(Error::Device);
         }
         for _ in 0..SLOTS {
             let Some((head, n)) = queue(2).poll().map_err(queue_error)? else {
@@ -332,10 +341,11 @@ impl Driver {
             self.completed += self.lengths[slot] as u64 / 4;
         }
         // Acknowledge any legacy status even though PCI INTx is masked.
-        let _ = r8(caps.isr.address);
+        let _ = r8(self.caps.ok_or(Error::Absent)?.isr.address);
         Ok(())
     }
     fn submit(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        #[cfg(feature = "native-pcm-experiment")]
         if self.stopping {
             return Err(Error::Retired);
         }
@@ -381,16 +391,27 @@ impl Driver {
         w16(self.notify[2], 2);
         Ok(())
     }
-    fn quarantine(&mut self) {
+    fn quarantine(&mut self, error: Error) {
+        if self.failed {
+            return;
+        }
         self.failed = true;
+        let _ = writeln!(crate::serial::Serial, "PCM DEVICE QUARANTINED {error:?}");
         self.running = false;
-        if let Some(caps) = self.caps {
-            w8(caps.common.address + 20, 0);
-        }
+        let reset_confirmed = self.caps.is_some_and(|caps| {
+            let status = caps.common.address + 20;
+            w8(status, 0);
+            bounded(|| Ok(r8(status) == 0)).is_ok()
+        });
         if let Some(f) = self.function {
-            pci::disable_dma(f);
+            crate::contain::fence(
+                absd_kernel::stop_authority::Path::SoundStop,
+                f,
+                reset_confirmed,
+            );
         }
-        // No reuse, even if reset later completes. Keep every buffer pinned.
+        // A confirmed reset is a device stop witness. Keep every buffer
+        // pinned and preserve the original operation's error.
     }
 }
 fn with_driver<T>(f: impl FnOnce(&mut Driver) -> Result<T, Error>) -> Result<T, Error> {
@@ -398,28 +419,97 @@ fn with_driver<T>(f: impl FnOnce(&mut Driver) -> Result<T, Error>) -> Result<T, 
     // Same serialized BSP entry discipline as the existing PCI drivers.
     let d = unsafe { &mut *addr_of_mut!(DRIVER) };
     let result = f(d);
-    if matches!(
-        result,
-        Err(Error::Device | Error::Timeout | Error::Unsupported)
-    ) {
-        d.quarantine();
+    if let Err(error @ (Error::Device | Error::Timeout | Error::Unsupported)) = result {
+        d.quarantine(error);
     }
     result
 }
-pub fn init() -> Result<(), Error> {
+pub static BACKEND: Backend = Backend {
+    init: |function| with_driver(|driver| driver.discover(function)),
+    ready,
+    underruns: || None,
+    submit_foreground,
+    retire_foreground,
+};
+
+#[cfg(feature = "native-pcm-experiment")]
+pub fn init_fixture() -> Result<(), Error> {
+    let function = pci::find_id(0x1af4, 0x1059).ok_or(Error::Absent)?;
     with_driver(|d| {
-        if d.attempted {
-            return Err(Error::Retired);
-        }
-        d.attempted = true;
-        d.discover()
+        d.discover(function)?;
+        d.start()
     })
 }
+
+pub fn ready() -> Result<(), Error> {
+    crate::kernel_lock::assert_bsp_device_access();
+    // Inspection is serialized with effects and has no device writes.
+    let d = unsafe { &*addr_of!(DRIVER) };
+    if d.running && d.foreground.is_none() {
+        return Err(Error::Retired);
+    }
+    d.ready()
+}
+
+pub fn submit_foreground(generation: u64, bytes: &[u8]) -> Result<(), Error> {
+    with_driver(|d| {
+        if d.failed {
+            return Err(Error::Device);
+        }
+        d.retirement.check(generation)?;
+        if d.foreground != Some(generation) {
+            if d.running || d.foreground.is_some() {
+                return Err(Error::Retired);
+            }
+            d.start()?;
+            d.submitted = 0;
+            d.completed = 0;
+            d.latency = 0;
+            d.foreground = Some(generation);
+            let _ = writeln!(
+                crate::serial::Serial,
+                "PCM STREAM ACTIVE generation={generation}"
+            );
+        }
+        d.submit(bytes)
+    })
+}
+
+/// Called with the kernel lock after the display controller invalidates the
+/// generation. STOP mutes the stream and RELEASE returns its queued buffers.
+/// A successor can start only after we have accounted for every TX descriptor.
+pub fn retire_foreground(generation: u64, forced: bool) {
+    let _ = with_driver(|d| {
+        d.retirement.retire(generation);
+        if d.foreground != Some(generation) || d.failed {
+            return Ok(());
+        }
+        d.control(&wire::command(wire::STOP, d.stream), 4)?;
+        d.control(&wire::command(wire::RELEASE, d.stream), 4)?;
+        d.poll()?;
+        queue(2).require_idle().map_err(queue_error)?;
+        d.running = false;
+        d.foreground = None;
+        let reason = if forced { "revoked" } else { "lease-ended" };
+        let _ = writeln!(
+            crate::serial::Serial,
+            "PCM STREAM IDLE generation={generation} reason={reason} submitted_frames={}",
+            d.submitted
+        );
+        Ok(())
+    });
+}
+
+#[cfg(feature = "native-pcm-experiment")]
 pub fn submit(bytes: &[u8]) -> Result<(), Error> {
     with_driver(|d| d.submit(bytes))
 }
+#[cfg(feature = "native-pcm-experiment")]
 pub fn status() -> Result<Status, Error> {
     with_driver(|d| {
+        if d.foreground.is_some() {
+            return Err(Error::Retired);
+        }
         d.poll()?;
         Ok(Status {
             submitted_frames: d.submitted,
@@ -434,6 +524,7 @@ pub fn status() -> Result<Status, Error> {
 /// The first request disables submission, including when pending TX returns Full.
 /// A caller polls completion and retries to finish the clean device withdrawal.
 /// Failure always quarantines the whole boot's static DMA storage.
+#[cfg(feature = "native-pcm-experiment")]
 pub fn stop() -> Result<(), Error> {
     with_driver(|d| {
         d.stopping = true;
@@ -446,15 +537,24 @@ pub fn stop() -> Result<(), Error> {
         let c = d.caps.ok_or(Error::Absent)?.common.address;
         w8(c + 20, 0);
         bounded(|| Ok(r8(c + 20) == 0))?;
-        pci::disable_dma(d.function.ok_or(Error::Absent)?);
+        // The reset read back 0: the device's stop is confirmed.
+        crate::contain::fence(
+            absd_kernel::stop_authority::Path::SoundStop,
+            d.function.ok_or(Error::Absent)?,
+            true,
+        );
         d.running = false;
+        d.caps = None;
         Ok(())
     })
 }
 /// Producer withdrawal is cancellation, not a successful drain.
+#[cfg(feature = "native-pcm-experiment")]
 pub fn cancel() {
     let _ = with_driver(|d| {
-        d.quarantine();
+        if d.running {
+            d.quarantine(Error::Retired);
+        }
         Ok(())
     });
 }

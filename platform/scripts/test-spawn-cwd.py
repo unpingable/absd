@@ -56,7 +56,7 @@ COUNTERFACTUALS = [
 def fixture_for(process, fsd_path):
     server = (ROOT / 'ssh/src/fsd_server.rs').read_text()
     storage = (ROOT / 'runtime/src/storage.rs').read_text()
-    ssh = (ROOT / 'ssh/src/absd.rs').read_text()
+    ssh = (ROOT / 'served/src/absd.rs').read_text()
     host = (ROOT / 'src/sh_host.rs').read_text()
     command_begin = host.find('            let narrowed_mounts =')
     if command_begin < 0:
@@ -75,8 +75,10 @@ def fixture_for(process, fsd_path):
     # The explicit cwd is checked before the plan derives a channel.
     assert cwd_begin < check < begin < staged_spawn
     assert 'stat_kind' not in process[cwd_begin:begin]
-    control_begin = server.index('    let control = vec![')
-    control_end = server.index('];', control_begin) + 2
+    # 7737b8c91 appends the enrollment file only while enrollment is pending.
+    # This fixture exercises the ordinary, already enrolled control mounts.
+    control_begin = server.index('    let mut control = vec![')
+    control_end = server.index('    if write_guard::enrollment_pending', control_begin)
     fixture = (ROOT / 'scripts/fixtures/spawn-cwd.rs').read_text()
     fixture = fixture.replace('#[path = "@ROOT@/runtime/src/fsd.rs"]', f'#[path = "{fsd_path}"]')
     replacements = {
@@ -84,12 +86,14 @@ def fixture_for(process, fsd_path):
         # The wrapper's start-pipe wait (F3) names these constants.
         '@NOTDIR@': '\n'.join(re.search(rf'(?:pub )?const {name}[^;]+;', process)[0] for name in
                               ('SPAWN_NOT_A_DIRECTORY', 'SPAWN_SESSION_START_BUSY', 'START_RETRY_TICKS', 'START_RETRY_LIMIT')),
-        '@CONTROL@': server[control_begin:control_end],
+        '@CONTROL@': server[control_begin:control_end].replace('#[cfg(feature="ssh")]', ''),
         '@SESSION@': item(ssh, 'fn session_mounts('),
         '@STAT@': item(storage, 'pub(crate) fn stat_kind('),
         '@ERRNO@': item(storage, 'fn errno('),
         '@VALIDATE@': item(process, 'fn validate_child_cwd('),
         '@WRAPPER@': item(process, 'pub unsafe extern "C" fn __absd_std_process_spawn_image('),
+        '@DIAGNOSTICS@': re.search(r'^static OMIT_DIAGNOSTICS_NEXT[^;]+;', process, re.M)[0]
+        + '\n' + item(process, 'pub(crate) fn take_diagnostics_for_child('),
         '@CWDCHECK@': process[check:check_end],
         '@PREPARE@': process[begin:end],
         '@SH_COMMAND@': host[command_begin:command_end],

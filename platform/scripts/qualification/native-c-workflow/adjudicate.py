@@ -24,7 +24,7 @@ LIVE = {"running", "runnable", "waiting"}
 # acquisition constants cannot move them (test_timeout_headroom.py ties them to the derivation).
 REQUIRED_WINDOW_SECONDS = 456
 REQUIRED_ROUTE_TIMEOUT_SECONDS = 11700
-# The integrated container route on gojira (activation-durable-02): absd-run, its inner.sh and image pin,
+# The integrated container route on the build host (activation-durable-02): absd-run, its inner.sh and image pin,
 # as absd-run's own receipt records them. The launcher checks the same three before it starts the route.
 REQUIRED_ROUTE = {
     "route": "absd-run f6e958f040424350dd4e4bd13c13b28964f05dbc635322cc5a14cdb205e513db",

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Host controls for informational pages in the actual rendered manual payload."""
+from itertools import product
 from pathlib import Path
 import sys
 import unittest
@@ -33,12 +34,17 @@ class RenderedCatalogTests(unittest.TestCase):
             with self.subTest(command=name):
                 page = self.lookup(name)
                 self.assertIsNotNone(page, f'man {name} found no shipped page')
-                for heading in ('STATUS', 'WHY', 'CURRENTLY AVAILABLE', 'PLANNED', 'SEE ALSO'):
+                for heading in ('STATUS', 'WHY', 'CURRENTLY AVAILABLE', 'SEE ALSO'):
                     self.assertIn(heading, page)
                 self.assertIn('Not provided as an ABSD executable.', page)
                 self.assertIn('FSD', page)
-                self.assertIn('planned', page)
-                self.assertRegex(page, r'not\s+currently\s+available')
+                self.assertIn('access show', page)
+                self.assertIn('access run', page)
+                self.assertNotIn('PLANNED', page)
+                if name == 'chown':
+                    self.assertIn('LIMITS', page)
+                    self.assertIn('FILE ACCESS', page)
+                    self.assertIn('Neither command transfers ownership.', ' '.join(page.split()))
 
     def test_snapshot_alternatives_resolve_without_executables(self):
         for name, reference in (('free', 'sysinfo(1)'),):
@@ -63,7 +69,7 @@ class RenderedCatalogTests(unittest.TestCase):
             'chown': ('ro and nofs', 'transfer custody'),
             'free': ('memory: unknown', 'status 1'),
             'top': ('ps(1)', 'CPU time'),
-            'ps': ('/bin/ps', 'earlier rows may already have been printed'),
+            'ps': ('/bin/ps', "Check the command's exit status before using its output as a census."),
         }
         for name, phrases in guidance.items():
             with self.subTest(page=name):
@@ -73,6 +79,19 @@ class RenderedCatalogTests(unittest.TestCase):
                 for phrase in phrases:
                     self.assertIn(phrase, text)
                 self.assertTrue(any(line.startswith(f'{name}(1) - ') for line in self.index))
+
+    def test_software_guide_matches_the_selected_image(self):
+        for ssh, native, fetch in product((False, True), repeat=3):
+            with self.subTest(ssh=ssh, native=native, fetch=fetch):
+                files = dict(ssh_absd.manual(ROOT, native_c=native, private_https_fetch=fetch, ssh=ssh))
+                self.assertIn(b'software(7) - ', files['/share/man/whatis'])
+                guide = files['/share/man/cat7/software.0']
+                for command in (b'which cc', b'man porting', b'net https-fetch URL sample.c',
+                                b'sha256sum sample.c', b'/bin/cc sample.c -o sample && ./sample',
+                                b'pkg list', b'pkg inspect', b'pkg rollback NAME'):
+                    self.assertIn(command, guide)
+                self.assertEqual('/share/man/cat1/cc.0' in files, native)
+                self.assertEqual('/share/man/cat1/https-fetch.0' in files, fetch)
 
     def test_unknown_command_has_no_manual_or_reverse_lookup(self):
         self.assertIsNone(self.lookup('absd-no-such-command'))

@@ -41,7 +41,8 @@ def inspect_iso(data, releases):
     prefix=['insmod all_video','set timeout=0','menuentry "ABSD durable step" {']
     ba.need(lines[:3]==prefix and lines[-2:]==['boot','}'] and len(lines)==6,
             'P2 ISO has noncanonical GRUB commands')
-    importer=re.fullmatch(r'multiboot2 /boot/absd-kernel durable=([1-5])  nvme-write=absd',lines[3])
+    # The importer line literally, from the one definition (empty options).
+    importer=lines[3] in [ob.durable_boot_line(step,'') for step in range(1,6)]
     if not importer:
         ob.validate_operator_grub(grub)
     matches=[]

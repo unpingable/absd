@@ -21,7 +21,7 @@ use absd_fsd::{
 use std::{
     cell::RefCell,
     collections::{BTreeMap, VecDeque},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 static CLOCK: AtomicU64 = AtomicU64::new(1);
 fn ticks() -> u64 {
@@ -209,12 +209,18 @@ mod netchan {
         None
     }
 }
+mod graphics {
+    pub fn take_next_display() -> Option<(u64, u32)> {
+        None
+    }
+}
 unsafe fn spawn(
     _: &RawSpawn,
     _: Option<&mut session::ChildEnds>,
     _: Option<&mut terminal::Child>,
     _: Option<&mut foreground::ChildEnds>,
     _: Option<&mut netchan::ChildEnds>,
+    _: (Option<(u64, u32)>, u64),
     _: u64,
 ) -> Result<[u64; 5], i64> {
     Err(-2)
@@ -229,6 +235,9 @@ mod construction {
 // #234: no resumable construction exists in this host fixture.
 fn resumable_outstanding() -> bool { false }
 @WRAPPER@
+@DIAGNOSTICS@
+fn diagnostics_handle() -> u64 { 0 }
+
 fn prepare(directory: &[u8], explicit: bool) -> Result<fsd::Plan, i64> {
     let child_cwd = directory;
     let request = RawSpawn {
@@ -455,20 +464,22 @@ fn main() {
     fsd::child_failed(&plan);
     println!("legacy access run hidden and visible cwd controls pass; explicit hidden cwd still refuses");
     setup(false, true);
+    // The staging mounts expose their ancestors, but no sibling subtree.
+    assert!(fsd::stat(b"/home/operator").is_ok());
     assert_eq!(
-        fsd::stat(b"/home/operator"),
+        fsd::stat(b"/home/operator/cports"),
         Err(-2),
         "parent CONTROL must stay narrow"
     );
     slot();
-    let p = prepare(b"/home/operator", true).expect("actual delegated home must start shell");
+    let p = prepare(b"/home/operator/cports", true).expect("actual delegated home must start shell");
     assert!(matches!(p, fsd::Plan::Slot(_)));
     fsd::child_failed(&p);
     assert_eq!(underives(), 0, "caller owns Slot RELEASE");
     assert_eq!(
         dispatch(
             1,
-            Frame::request(op::STAT).bytes(b"/home/operator").finish()
+            Frame::request(op::STAT).bytes(b"/home/operator/cports").finish()
         ),
         0
     );
@@ -479,7 +490,7 @@ fn main() {
     assert_ne!(
         dispatch(
             1,
-            Frame::request(op::STAT).bytes(b"/home/operator").finish()
+            Frame::request(op::STAT).bytes(b"/home/operator/cports").finish()
         ),
         0
     );
@@ -613,7 +624,7 @@ fn main() {
         before
     );
     assert!(matches!(prepare(b"/", true).unwrap(), fsd::Plan::NoFs));
-    assert_eq!(prepare(b"/home/operator", true).err(), Some(-2));
+    assert_eq!(prepare(b"/home/operator/cports", true).err(), Some(-2));
     println!("NoFs inherited label unchanged; legacy explicit fallback grants no filesystem");
     fsd::install(&[]);
     fsd::set_default_child(fsd::ChildFs::Inherit);

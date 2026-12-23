@@ -21,7 +21,7 @@ ENTRIES = {
     "minigzip": ("zlib", "zlib.LICENSE", "C ports runtime fixture, staged by the collection"),
     "lua": ("lua", "lua.LICENSE", "C ports runtime fixture, staged by the collection"),
     "neatvi": ("neatvi", "neatvi.LICENSE", "private managed-terminal editor"),
-    "awk": ("awk", "awk.LICENSE", "private staged One True Awk"),
+    "awk": ("awk", "awk.LICENSE", "stock image input and standalone One True Awk"),
     "cal": ("sbase", "sbase.LICENSE", "standalone staged calendar utility"),
     "tsort": ("sbase", "sbase.LICENSE", "standalone staged dependency sorter"),
     "fold": ("sbase", "sbase.LICENSE", "standalone staged text folder"),
@@ -32,8 +32,10 @@ ENTRIES = {
     "basename": ("sbase", "sbase.LICENSE", "standalone sbase pathname component utility"),
     "sha512sum": ("sbase", "sbase.LICENSE", "standalone staged SHA-512 checksum utility"),
     "yes": ("sbase", "sbase.LICENSE", "standalone staged repeated line producer"),
+    "dd": ("sbase", "sbase.LICENSE", "standalone staged block copy utility"),
+    "sha1sum": ("sbase", "sbase.LICENSE", "standalone staged SHA-1 interoperability utility"),
 }
-SBASE_SINGLE = {"cal", "tsort", "fold", "cols", "rev", "mktemp", "pathchk", "basename", "sha512sum", "yes"}
+SBASE_SINGLE = {"cal", "tsort", "fold", "cols", "rev", "mktemp", "pathchk", "basename", "sha512sum", "yes", "dd", "sha1sum"}
 COMMON_NOTICES = ("Apache-2.0.txt", "COPYING.picolibc", "llvm-project.LICENSE")
 MANIFEST = "ARTIFACT.json"
 SCHEMA_VERSION = 1
@@ -111,6 +113,14 @@ def run(argv, env, capture=False):
     ).stdout
 
 
+def apply_zlib_variant(args, env):
+    if args.zlib_fastest and args.entry != "minigzip":
+        raise Refused("--zlib-fastest is only valid for minigzip")
+    if args.zlib_fastest:
+        env["ZLIB_EXTRA_FLAGS"] = "-DFASTEST"
+    return "fastest" if args.zlib_fastest else "stock"
+
+
 def python_script(name, *args):
     return [sys.executable, "-B", "-I", ROOT / "scripts" / name, *args]
 
@@ -183,6 +193,8 @@ def verify(path, expected):
             or record.get("target") != TARGET or not isinstance(record.get("entry"), str)
             or record["entry"] not in ENTRIES or not isinstance(record.get("files"), dict)):
         raise Refused("invalid artifact manifest")
+    if record["entry"] == "minigzip" and record.get("build_variant") not in {"stock", "fastest"}:
+        raise Refused("invalid minigzip build variant")
     layout = artifact_layout(record["entry"])
     if {item.name for item in path.iterdir()} != {*layout, MANIFEST}:
         raise Refused("artifact directory contains unexpected or missing entries")
@@ -201,6 +213,7 @@ def verify(path, expected):
 
 
 def build(args):
+    build_variant = apply_zlib_variant(args, {})
     # Both legacy builders use unquoted Make/shell path expansions.
     out = args.output.parent.resolve(strict=True) / args.output.name
     kit = args.kit.resolve()  # Distfile corruption is diagnosed before kit use.
@@ -229,6 +242,7 @@ def build(args):
             "ABSD_USERLAND_UPSTREAM": str(upstream), "ABSD_CPORTS_UPSTREAM": str(upstream),
             "ABSD_PORTS_REQUIRE_BUILT": "1",
         }
+        apply_zlib_variant(args, env)
         source_command = python_script("c_kit_source.py", "source", ROOT)
         source = source_record(source_command, env)
         if source["dirty"] != "no":
@@ -317,7 +331,8 @@ def build(args):
                       for tool in ("gcc", "make")}
         host_tools["python3"] = sys.version.split()[0]
         host_tools["llvm-strip-18"] = run(["llvm-strip-18", "--version"], env, capture=True).strip()
-        if name == "awk":
+        if name in {"awk", "sponge"}:
+            # The stock userland build used by sponge also builds Awk.
             # The parser generator; its version line starts with the host path.
             host_tools["byacc"] = run(["byacc", "-V"], env, capture=True).strip().rpartition(" - ")[2]
         if source_record(source_command, env) != source:
@@ -332,6 +347,7 @@ def build(args):
             "kit": context, "host_tools": host_tools, "target_tools": target_tools,
             "posix_sha256": describe(cports / "lib/libabsd-posix.a")["sha256"],
             "gated_elf_sha256": gated, "matching_clean_target_rounds": 2,
+            **({"build_variant": build_variant} if name == "minigzip" else {}),
             "files": {f"{directory}/{filename}": describe(stage / directory / filename)
                       for directory, entries in artifact_layout(name).items() for filename in entries},
         }
@@ -357,6 +373,7 @@ def main():
     builder = commands.add_parser("build")
     builder.add_argument("entry", choices=ENTRIES)
     builder.add_argument("--target", choices=[TARGET], required=True)
+    builder.add_argument("--zlib-fastest", action="store_true")
     for flag in ("--distfiles", "--kit", "--output"):
         builder.add_argument(flag, type=Path, required=True)
     checker = commands.add_parser("verify")

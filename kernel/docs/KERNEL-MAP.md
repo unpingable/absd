@@ -48,6 +48,7 @@ This is the whole set of entry points an interrupt, exception, `int` or SYSCALL 
 | `serial_stub` | bootstrap serial interrupt | first | no |
 | `block_stub` | bootstrap block-device interrupt | first | no |
 | `xhci_interrupt_stub` | bootstrap xHCI interrupt | first | no |
+| `ps2_keyboard_stub` | bootstrap i8042 keyboard interrupt (`ps2-keyboard`) | first | no |
 | `bsp_ap_ack_stub` | bootstrap inter-processor acknowledgement | first | no |
 | `bsp_user_stop_stub` | bootstrap task inter-processor interrupt (wake and stop), always installed | first | no |
 | `udev_interrupt_stub` | bootstrap delegated-device interrupt (`udev-experiment`) | first | no |

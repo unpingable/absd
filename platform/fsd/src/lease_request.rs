@@ -1,6 +1,7 @@
 //! Versioned reservation request syntax; role, source, target and mount
 //! authority are checked by the existing FSD/kernel paths, not this codec.
 use alloc::vec::Vec;
+use crate::generation::Request;
 use sha2::{Digest,Sha256};
 use crate::proto::{Frame,Mount,Reader,MAX_MOUNTS,MAX_PATH,MAX_BODY,derive,normalize,op,status};
 const VERSION:u8=1;
@@ -37,6 +38,11 @@ impl ReserveRequest {
 
     /// Builds a reserve request so the transport can assign its sequence.
     pub fn build_frame(&self)->Result<Frame,i64> {
+        self.scoped_frame(None)
+    }
+    /// Only the root constructor can attach a start. Descendants inherit
+    /// their scope from the exact source row on the server.
+    pub fn scoped_frame(&self,start:Option<Request>)->Result<Frame,i64> {
         self.validate_syntax()?;
         let (operation,how)=match &self.policy {
             Policy::Same=>(op::LEASE_CHILD,derive::SAME),
@@ -44,7 +50,12 @@ impl ReserveRequest {
             Policy::Mounts(_)=>(op::LEASE_CHILD,derive::LIST),
             Policy::Root(_)=>(op::LEASE_ROOT,derive::LIST),
         };
-        let mut frame=Frame::request(operation).u8(VERSION).u64(self.constructor).u64(self.token).u64(self.serial).u8(how);
+        let prefix=match start {
+            Some(request) if operation==op::LEASE_ROOT=>Frame::request(operation).u8(2).bytes(&request.encode()),
+            Some(_)=>return Err(status::INVALID),
+            None=>Frame::request(operation).u8(VERSION),
+        };
+        let mut frame=prefix.u64(self.constructor).u64(self.token).u64(self.serial).u8(how);
         if let Policy::Mounts(mounts)|Policy::Root(mounts)=&self.policy{frame=frame.mounts(mounts);}
         frame=match &self.cwd {None=>frame.u8(0),Some(cwd)=>frame.u8(1).u16(cwd.len() as u16).bytes(cwd)};
         Ok(frame)
@@ -52,11 +63,18 @@ impl ReserveRequest {
     /// Decode a complete body, excluding framing. The exact body digest is
     /// the first-request identity passed to kernel PREPARE, not a grant.
     pub fn decode(body:&[u8])->Result<(Self,[u8;32]),i64> {
+        Self::decode_scoped(body).map(|(r,d,_)|(r,d))
+    }
+    pub fn decode_scoped(body:&[u8])->Result<(Self,[u8;32],Option<Request>),i64> {
         if body.len()>MAX_BODY{return Err(status::INVALID);}
         let mut reader=Reader(body);
         let operation=reader.u8().ok_or(status::INVALID)?;
         if !matches!(operation,op::LEASE_CHILD|op::LEASE_ROOT){return Err(status::UNSUPPORTED);}
-        if reader.u8().ok_or(status::INVALID)?!=VERSION{return Err(status::UNSUPPORTED);}
+        let start=match reader.u8().ok_or(status::INVALID)? {
+            VERSION=>None,
+            2 if operation==op::LEASE_ROOT=>Some(Request::decode(reader.take(56).ok_or(status::INVALID)?).ok_or(status::INVALID)?),
+            _=>return Err(status::UNSUPPORTED),
+        };
         let constructor=reader.u64().ok_or(status::INVALID)?;
         let token=reader.u64().ok_or(status::INVALID)?;
         let serial=reader.u64().ok_or(status::INVALID)?;
@@ -77,6 +95,6 @@ impl ReserveRequest {
         };
         if !reader.0.is_empty(){return Err(status::INVALID);}
         let request=Self{constructor,token,serial,policy,cwd};request.validate_syntax()?;
-        Ok((request,Sha256::digest(body).into()))
+        Ok((request,Sha256::digest(body).into(),start))
     }
 }

@@ -7,6 +7,7 @@
      kill:N     killed, detail N         refuse:N  spawn_image returns -N
                                          (a runtime number, never a host macro)
      finish:N   construction_finish returns -N after a started child
+     wait:N     wait_outcome returns -N during supervision and cleanup
    and, first, optionally account:N (account mode N), then inherit:N (the
    crash-record INHERIT hook's answer; default 1). Spawns past the list
    exit 0. Every ABI call is logged to MOCK_LOG, one line each; a spawn line
@@ -135,6 +136,8 @@ int64_t __absd_std_process_wait_outcome(uint64_t t, uint64_t nonblocking, int64_
     fprintf(log_file, "wait\n");
     if (t != token || nonblocking != 1)
         abort();
+    if (!strcmp(kind, "wait"))
+        return -value;
     memset(*out, 0, sizeof(*out));
     (*out)[0] = !strcmp(kind, "fault") ? 2 : !strcmp(kind, "kill") ? 3 : 1;
     (*out)[1] = (uint64_t)value;

@@ -70,6 +70,13 @@ completion wins. An indefinite wait containing a current Console READ or a live
 keyboard READ owned by that process keeps the boot alive. Pipe-only and invalid
 keyboard sets do not acquire input liveness. Finite/poll behavior is unchanged.
 
+In the installed USB text console, hold a single printable character or
+Backspace/Delete for half a second to repeat at up to 25 per second.
+Shift is supported. Changing modifiers may require a fresh press.
+A busy reader skips repeats. Enter, control chords, raw keyboard events
+and the installer get no software repeat. Focus changes, loss of the
+input channel or an unavailable repeat clock require a new press.
+
 The native xHCI path feeds only matching, validated current interrupt reports
 through the shared physical/Caps translator. Text and event focus are exclusive:
 UART always remains Console input, while keyboard text is suppressed during an
@@ -110,6 +117,14 @@ validation and commit/refusal. No state export, automatic downgrade or
 post-effect rollback claim is made by this source integration. Host tests and
 source checks do not qualify runtime cross-table enrollment, hardware input,
 SMP routing, wait completion or live kernel replacement.
+
+## PS/2 source
+
+The opt-in boot word `ps2-keyboard` feeds this seat and the Console FIFO
+from an i8042 keyboard instead of a USB one, through the same translator.
+[PS2-KEYBOARD.md](PS2-KEYBOARD.md) states what that source can and cannot
+report (baseline, attachment, loss, repeat) and that it is host-tested
+only. The two words are refused together.
 
 ## Init-selected userspace consumer
 

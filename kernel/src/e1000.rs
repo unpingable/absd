@@ -37,10 +37,11 @@ use absd_kernel::nic::{NIC_FLAG_DISABLED, NIC_FLAG_LINK_UP, NicInfo};
 
 use crate::{mmio, pci, serial};
 use absd_kernel::dma_policy;
+use absd_kernel::stop_authority::Path;
 
 const VENDOR_INTEL: u16 = 0x8086;
 const DEVICE_82540EM: u16 = 0x100e;
-const REGISTER_BYTES: u64 = 0x2_0000;
+pub(crate) const REGISTER_BYTES: u64 = 0x2_0000;
 
 const CTRL: u64 = 0x0000;
 const STATUS: u64 = 0x0008;
@@ -69,12 +70,13 @@ const CTRL_SLU: u32 = 1 << 6;
 const CTRL_RST: u32 = 1 << 26;
 const STATUS_LU: u32 = 1 << 1;
 const RAH_AV: u32 = 1 << 31;
+const RCTL_EN: u32 = 1 << 1;
 /// Receiver enabled, broadcast accepted, CRC stripped; BSIZE 0 is 2048
 /// bytes; long packets, promiscuous modes, and bad packets stay off.
-const RCTL_VALUE: u32 = (1 << 1) | (1 << 15) | (1 << 26);
+const RCTL_VALUE: u32 = RCTL_EN | (1 << 15) | (1 << 26);
 /// Transmitter enabled, short packets padded, collision threshold 0x10,
 /// collision distance 0x40 (full duplex).
-const TCTL_VALUE: u32 = (1 << 1) | (1 << 3) | (0x10 << 4) | (0x40 << 12);
+const TCTL_VALUE: u32 = TCTL_EN | (1 << 3) | (0x10 << 4) | (0x40 << 12);
 /// IPGT 10, IPGR1 8, IPGR2 6: the 82540EM manual's values for copper.
 const TIPG_VALUE: u32 = 10 | (8 << 10) | (6 << 20);
 /// TCTL.EN: the transmitter runs. Cleared only by the qualification
@@ -103,6 +105,9 @@ pub enum NicError {
     NoMacAddress,
     /// The DMA seam refused bus mastering.
     Dma(crate::dma::Refused),
+    /// The binding planner binds no 82540 in this boot (`bind::choose`
+    /// printed why); nothing was claimed or touched.
+    Binding,
     /// Inherited state could not be fenced or stopped; no DMA was armed.
     Handoff(&'static str),
 }
@@ -110,9 +115,12 @@ pub enum NicError {
 /// Why a probed NIC was turned off.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Disabled {
+    RxEnable,
     RxHead(u32),
     TxHead(u32),
     TxTimeout,
+    /// The kernel is exiting (`exit_qemu`).
+    Exit,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -154,8 +162,10 @@ pub struct Identity {
 
 #[derive(Clone, Copy, Debug)]
 struct Nic {
+    bar: u64,
     registers: u64,
     identity: Identity,
+    rx_enabled: bool,
     rx_next: usize,
     tx: TxSlots,
     /// Qualification fixture state ([`TxHold`]): the transmitter is paused
@@ -266,7 +276,7 @@ fn stop_inherited(function: pci::Function, registers: u64) -> Result<(), NicErro
             read32(registers, CTRL) & CTRL_RST == 0
         })
         .map_err(|_| "reset-timeout")?;
-        if read32(registers, RCTL) & (1 << 1) != 0 || read32(registers, TCTL) & TCTL_EN != 0 {
+        if read32(registers, RCTL) & RCTL_EN != 0 || read32(registers, TCTL) & TCTL_EN != 0 {
             return Err("rings-active");
         }
         write32(registers, IMC, u32::MAX);
@@ -309,9 +319,21 @@ pub fn prepare_qualification_mapping() -> Result<(), NicError> {
 /// Driver ownership and device initialization still begin at this claim.
 pub fn probe() -> Result<Identity, NicError> {
     crate::kernel_lock::assert_bsp_device_access();
-    let function = pci::find_id(VENDOR_INTEL, DEVICE_82540EM).ok_or(NicError::Absent)?;
+    // The planner names the function before anything is claimed: the QEMU
+    // development profile, or this device's own selection inside the
+    // experimental profile, including the exact installed selection
+    // when the census establishes remapper absence.
+    let function = match crate::bind::choose(dma_policy::E1000.owner) {
+        absd_kernel::bind_admit::Choice::Today => {
+            pci::find_id(VENDOR_INTEL, DEVICE_82540EM).ok_or(NicError::Absent)?
+        }
+        absd_kernel::bind_admit::Choice::Bind(function) => function,
+        absd_kernel::bind_admit::Choice::Absent => return Err(NicError::Absent),
+        absd_kernel::bind_admit::Choice::Refused => return Err(NicError::Binding),
+    };
     pci::claim(function, "e1000").map_err(NicError::Claim)?;
-    let bar = pci::memory_bar(function, 0).map_err(NicError::Bar)?;
+    // An unassigned BAR may be given an address; any refusal below undoes it.
+    let (bar, assigned) = pci::memory_bar_or_assign(function, 0, "e1000").map_err(NicError::Bar)?;
     let registers = mmio::map(bar, REGISTER_BYTES, mmio::Cache::Uncached)
         .map_err(|error| NicError::Map { error, bar })?;
     stop_inherited(function, registers)?;
@@ -365,7 +387,7 @@ pub fn probe() -> Result<Identity, NicError> {
     let _ = read32(registers, STATUS);
     crate::dma::arm(function, &dma_policy::E1000).map_err(NicError::Dma)?;
     write32(registers, TCTL, TCTL_VALUE);
-    write32(registers, RCTL, RCTL_VALUE);
+    // stop_inherited confirmed RX off. Leave it off across link setup.
     write32(
         registers,
         CTRL,
@@ -383,10 +405,15 @@ pub fn probe() -> Result<Identity, NicError> {
     let _ = read32(registers, MPC);
 
     let identity = Identity { pci: function, mac };
+    if let Some(assigned) = assigned {
+        assigned.keep();
+    }
     unsafe {
         *core::ptr::addr_of_mut!(NIC) = Some(Nic {
+            bar,
             registers,
             identity,
+            rx_enabled: false,
             rx_next: 0,
             tx: TxSlots::new(),
             tx_paused: false,
@@ -426,12 +453,44 @@ pub fn disabled() -> bool {
 
 impl Nic {
     fn disable(&mut self, reason: Disabled) {
-        write32(self.registers, RCTL, 0);
-        write32(self.registers, TCTL, 0);
-        write32(self.registers, IMC, u32::MAX);
-        if self.disabled.is_none() {
+        if self.disabled.replace(reason).is_none() {
+            use crate::contain::Halt;
+            let path = if reason == Disabled::Exit {
+                Path::E1000Exit
+            } else {
+                Path::E1000Disable
+            };
+            let function = self.identity.pci;
+            let registers = self.registers;
+            let mut requested = false;
+            if let Ok(token) = crate::contain::stop(path, function) {
+                crate::contain::run_halt(token, function, || {
+                    if pci::ids(function) != (VENDOR_INTEL, DEVICE_82540EM)
+                        || pci::memory_bar(function, 0) != Ok(self.bar)
+                        || !pci::memory_enabled(function)
+                    {
+                        return Halt::Reported(None);
+                    }
+                    requested = true;
+                    write32(registers, RCTL, 0);
+                    write32(registers, TCTL, 0);
+                    write32(registers, IMC, u32::MAX);
+                    // Intel 8254x SDM §§13.4.2 (STATUS), 13.4.22 (RCTL.EN)
+                    // and 13.4.33 (TCTL.EN). Flush posted writes, then sample
+                    // both enables once. None acknowledges a DMA drain.
+                    if read32(registers, STATUS) != u32::MAX
+                        && read32(registers, RCTL) & RCTL_EN == 0
+                        && read32(registers, TCTL) & TCTL_EN == 0
+                    {
+                        Halt::E1000ControlsOff
+                    } else {
+                        Halt::Reported(Some(false))
+                    }
+                });
+            }
             serial::write("NIC DISABLED reason=");
             match reason {
+                Disabled::RxEnable => serial::write("rx-enable-readback"),
                 Disabled::RxHead(head) => {
                     serial::write("rx-head-outside-ring head=");
                     serial::decimal(u64::from(head));
@@ -441,10 +500,23 @@ impl Nic {
                     serial::decimal(u64::from(head));
                 }
                 Disabled::TxTimeout => serial::write("tx-timeout"),
+                Disabled::Exit => serial::write("exit"),
+            }
+            serial::write(" latch=software-disabled");
+            serial::write(if requested {
+                " rx-tx-stop=requested"
+            } else {
+                " rx-tx-stop=not-requested"
+            });
+            serial::write(" ");
+            serial::write(absd_kernel::stop_authority::bme_readback_word(
+                pci::bus_master(self.identity.pci),
+            ));
+            if reason == Disabled::TxTimeout || self.tx.held().is_some() {
+                serial::write(" tx=outcome-unknown");
             }
             serial::write("\n");
         }
-        self.disabled = Some(reason);
     }
 
     /// A head outside its ring disables the NIC, whichever read found it.
@@ -457,6 +529,21 @@ impl Nic {
             self.disable(reason);
             reason
         })
+    }
+
+    /// Only after checking heads on a receive or length-valid send.
+    /// Open before posting TX so the first reply has somewhere to go.
+    fn start_rx(&mut self) -> Result<(), Disabled> {
+        if !self.rx_enabled {
+            write32(self.registers, RCTL, RCTL_VALUE);
+            let observed = read32(self.registers, RCTL);
+            if observed == u32::MAX || observed & RCTL_VALUE != RCTL_VALUE {
+                self.disable(Disabled::RxEnable);
+                return Err(Disabled::RxEnable);
+            }
+            self.rx_enabled = true;
+        }
+        Ok(())
     }
 
     /// Reads both heads now. Every caller-driven path uses this.
@@ -529,6 +616,7 @@ pub fn take_frame(deliver: impl FnOnce(&[u8]) -> bool) -> Result<Option<usize>, 
         return Ok(None);
     };
     nic.check_heads()?;
+    nic.start_rx()?;
     scan(nic, Heads::Checked, deliver)
 }
 
@@ -541,7 +629,13 @@ pub fn poll_frame(deliver: impl FnOnce(&[u8]) -> bool) -> Result<Option<usize>, 
     let Some(nic) = nic() else {
         return Ok(None);
     };
-    let heads = nic.pass_heads()?;
+    let heads = if nic.rx_enabled {
+        nic.pass_heads()?
+    } else {
+        nic.check_heads()?;
+        nic.start_rx()?;
+        Heads::Checked
+    };
     scan(nic, heads, deliver)
 }
 
@@ -740,6 +834,7 @@ pub fn send(length: u64, fill: impl FnOnce(&mut [u8]) -> bool) -> Result<(), Sen
         nic.info.tx_refused += 1;
         return Err(SendError::Length);
     };
+    nic.start_rx().map_err(|_| SendError::Disabled)?;
     let mut counters = TxCounters {
         frames: nic.info.tx_frames,
         errors: nic.info.tx_errors,
@@ -812,4 +907,24 @@ pub fn inject_rx_head_fault() -> Option<u32> {
     let head = (RX_DESCRIPTORS + 3) as u32;
     write32(nic.registers, RDH, head);
     Some(head)
+}
+
+/// Poll only a descriptor still held by a live transmitter.
+pub fn tx_pending() -> bool {
+    let Some(n) = nic() else { return false };
+    if n.disabled.is_some() || n.tx.held().is_none() {
+        return false;
+    }
+    n.reap_held();
+    n.disabled.is_none() && n.tx.held().is_some()
+}
+
+/// The exit stop (`exit_qemu`, audit #9): an enabled NIC is disabled through
+/// the one stop authority, like any other end.
+pub fn shutdown() {
+    if let Some(found) = nic()
+        && found.disabled.is_none()
+    {
+        found.disable(Disabled::Exit);
+    }
 }

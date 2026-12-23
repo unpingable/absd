@@ -19,6 +19,21 @@ pub const CONSOLE_QUEUE: usize = 2048;
 /// COM1 counts as stalled once it has taken nothing for this many ticks with
 /// bytes pending; console writes then stop waiting for its queue room.
 pub const STALL_TICKS: u64 = 100;
+/// Bound one write's total backpressure, including a continuously
+/// draining queue whose small progress can keep its stall timer live.
+const WRITE_RETRY_TICKS: u64 = 1_000;
+
+pub fn write_deadline(now: u64, timeout: u64, pending: Option<u64>) -> u64 {
+    pending.unwrap_or_else(|| {
+        let ticks = if timeout == 0 {
+            WRITE_RETRY_TICKS
+        } else {
+            timeout.saturating_add(1).min(WRITE_RETRY_TICKS)
+        };
+        now.saturating_add(ticks)
+    })
+}
+
 /// The pacing balance in TSC cycles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Balance {
@@ -171,7 +186,7 @@ pub struct Rendered {
     pub com1_tried: bool,
 }
 
-/// One burst: what one room observation allows (at most 16 bytes).
+/// One burst: what one room observation allows (at most 16 bytes for COM1).
 fn burst(queue: &mut crate::serial_tx::Tx, uart: &mut impl crate::serial_tx::Uart) -> usize {
     let mut once = true;
     queue.pump_while(uart, || core::mem::take(&mut once))

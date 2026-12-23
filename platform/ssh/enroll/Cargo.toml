@@ -18,9 +18,9 @@ sha2 = "0.11"
 
 # The tree's crates through ssh/tree/ links, as for sshd (ssh/Cargo.toml).
 [target.'cfg(target_os = "absd")'.dependencies]
-absd-runtime = { path = "../tree/runtime" }
-absd-fs = { path = "../tree/fs" }
-absd-fsd = { path = "../tree/fsd" }
+absd-runtime = { path = "../../tree/runtime" }
+absd-fs = { path = "../../tree/fs" }
+absd-fsd = { path = "../../tree/fsd" }
 
 [dev-dependencies]
 base64 = "0.22"

@@ -102,7 +102,7 @@ def build_iso(kernel, elf, work):
     (tree / "boot" / "absd-kernel").write_bytes(kernel_bytes)
     (grub / "grub.cfg").write_text('insmod all_video\nset timeout=0\n'
         'menuentry "ABSD native IPv6" {\n'
-        '  multiboot2 /boot/absd-kernel durable=1 net nvme-write=absd\n  boot\n}\n')
+        '  multiboot2 /boot/absd-kernel durable=1 net dev-vm\n  boot\n}\n')
     iso = work / "native-ipv6.iso"
     with (work / "iso-build.log").open("wb") as log:
         subprocess.run(["grub-mkrescue", "-o", str(iso), str(tree)],
@@ -223,6 +223,13 @@ def guest(args, work):
         checked(["ip", "-n", namespace, "link", "set", "lo", "up"])
         checked(["ip", "-n", namespace, "tuntap", "add", "dev", tap, "mode", "tap"])
         checked(["ip", "-n", namespace, "link", "set", tap, "address", HOST_MAC])
+        # Keep Linux MLDv2 reports off this point-to-point fixture. The NIC
+        # correctly filters their multicast group. Keep the zero-refusal bar
+        # for the test traffic, including solicited-node multicast and DAD.
+        checked(["ip", "netns", "exec", namespace, "tc", "qdisc", "add", "dev", tap, "clsact"])
+        checked(["ip", "netns", "exec", namespace, "tc", "filter", "add", "dev", tap,
+                 "egress", "protocol", "ipv6", "flower", "dst_ip", "ff02::16/128",
+                 "action", "drop"])
         checked(["ip", "-n", namespace, "link", "set", tap, "up"])
         checked(["ip", "-n", namespace, "-6", "addr", "add", "fd00:ab5d::2/64", "dev", tap, "nodad"])
         peer_log = (work / "peer.log").open("wb")
@@ -256,7 +263,7 @@ def guest(args, work):
             "kernel": identity(args.kernel_elf), "probe": identity(args.elf), "iso": identity(iso),
             "runner": identity(Path(__file__)), "peer": identity(Path(peer.__file__)),
             "boot_helper": identity(Path(n.__file__)), "timeout_seconds": args.timeout,
-            "bootline": "durable=1 net nvme-write=absd", "execution": "QEMU TCG single CPU with RDRAND",
+            "bootline": "durable=1 net dev-vm", "execution": "QEMU TCG single CPU with RDRAND",
             "retirement": "terminate exact peer/QEMU and delete exact owned namespace at terminal outcome"})
         deadline = time.monotonic() + args.timeout
         while qemu.poll() is None:
@@ -276,7 +283,7 @@ def guest(args, work):
         for expected in ("IPV6 CLIENT AUTHORITY PASS scope-and-peer-refused no-nic",
                          "IPV6 DNS A PASS address=192.0.2.9",
                          "IPV6 DNS AAAA PASS address=2001:db8::9",
-                         "IPV6 BOUNDARIES PASS malformed=9 denied=3 oversize=1 queue=4 endpoints=8 stale=2 sockets=0 queued-test-wire=0",
+                         "IPV6 BOUNDARIES PASS malformed=9 denied=3 oversize=1 nd-held=2 retry=1 endpoints=8 stale=2 sockets=0 tx=1",
                          "IPV6 PIPE BOUNDARIES PASS eof=1 partial-expiry=1 port-reuse=2"):
             _oracle_require((expected in output), lambda: ((expected, output)))
         _oracle_require(("IPV6 SERVICE ERROR" not in output and "IPV6 CLIENT ERROR" not in output))
@@ -296,10 +303,10 @@ def guest(args, work):
                   "capture_result": capture_result,
                   "authority": "native wrong-scope/wrong-port requests denied; Linux wrong-port socket silent",
                   "native_api_controls": {"malformed_messages": 9, "denied": 3,
-                      "oversize": 1, "queue_capacity": 4, "endpoint_capacity": 8,
-                      "stale_after_reuse": 2, "temporary_test_frames": 0},
+                      "oversize": 1, "unresolved_neighbor_capacity": 2, "retry": 1, "endpoint_capacity": 8,
+                      "stale_after_reuse": 2, "boundary_submissions": 1},
                   "native_pipe_controls": {"EOF_revokes": 1, "partial_expiry": 1, "port_reuse": 2},
-                  "control_limits": "API/pipe controls execute in native ABSD; they are distinct from independent Linux ND/UDP and from malformed on-wire packet injection."}
+                  "control_limits": "retry counts Again responses, not successful retries. Linux MLDv2 to ff02::16 suppressed on the TAP. API/pipe controls execute in native ABSD; they are distinct from independent Linux ND/UDP and from malformed on-wire packet injection."}
         return result
     finally:
         for process, label in ((qemu, "qemu"), (fixture, "peer")):

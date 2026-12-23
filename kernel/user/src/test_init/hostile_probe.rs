@@ -18,6 +18,7 @@ use absd_abi::syscall::{
     ERROR_TOO_MANY_HANDLES, MAX_MAP_PAGES, SYS_DUPLICATE, SYS_INFO, SYS_KILL, SYS_MAP, SYS_READ,
     SYS_SPAWN, SYS_TRANSFER, SYS_UNMAP, SYS_WRITE, SpawnImageRequest, TRANSFER_READ,
 };
+use absd_user::child_guard::wait_probe;
 use absd_user::{
     Cell, Child, Console, Error, Outcome, Pipe, SpawnHandleCopy, Start, close, duplicate,
     frame_stats, frame_stats_raw, kill, map, pipe_info, program, resource_census, spawn_image_raw,
@@ -547,7 +548,7 @@ fn state_handles(console: Console) -> i32 {
     if unsafe { syscall3(SYS_SPAWN, program::EXIT7, child.raw(), 0) } != ERROR_BAD_HANDLE {
         return 41;
     }
-    match wait(Some(child)) {
+    match wait_probe(child, 5_000) {
         Ok(Outcome::Exited(7)) => {}
         _ => return 42,
     }

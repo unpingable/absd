@@ -760,7 +760,7 @@ fn a_thirty_second_storage_outage_reaches_healing_without_charging_a_crash() {
         let mut attempts = 0;
         loop {
             assert!(policy.begin(now));
-            policy.spawned();
+            policy.spawned(now);
             attempts += 1;
             let result = client_startup::check(b"logd", false, |_, budget| {
                 assert_eq!(budget, version::ANSWER_TICKS);

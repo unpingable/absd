@@ -1,18 +1,58 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd November 27, 2026
+.Dd December 19, 2026
 .Dt NET-STATUS 1
 .Os ABSD
 .Sh NAME
 .Nm net-status
-.Nd inspect the SSH owner's retained network sample
+.Nd inspect the retained network sample
 .Sh SYNOPSIS
 .Nm
+.Op Fl v | Fl Fl verbose | Fl Fl json | Fl Fl report
 .Sh DESCRIPTION
+On a terminal the summary starts with the last sampled address or request, followed by interface and listener state and the sample age.
+Use
+.Fl v
+for detailed diagnostics, also the default when redirected.
+.Fl Fl json
+prints a version 1 summary with sample age in ticks.
+The source field distinguishes requested configuration from an observed address.
+Unavailable records include an unavailable reason.
+.Pp
+.Fl Fl report
+prints a short local troubleshooting note.
+It omits addresses, ports, boot identifiers, keys and log contents.
+Save a copy with
+.Dl net-status --report > network.txt
+Review that exact file with
+.Ic cat network.txt
+before sharing it.
+The command sends nothing and tests no remote connection.
+.Pp
+In detail mode,
 .Nm
-shows the SSH NIC owner's retained installed IPv4 address, connected subnet
+shows the NIC owner's retained installed IPv4 address, connected subnet
 and default gateway at sample time. It also shows the SSH port and input
 origin, device carrier and disabled reading, and local listener state.
-A version 3 sample adds two lines for the application network: where the
+The SSH-enabled worker reports DHCPv4 state and the time remaining until
+the recorded lease expiry. The local-only worker reports the address
+without DHCP phase or deadlines.
+A bound sample with a renewal deadline also shows when renewal
+is due. Both countdowns use the current boot clock. Check the sample age.
+A later renewal or loss of carrier may have changed the deadlines.
+DHCP can supply a /31 or /32 prefix or a gateway outside the connected
+subnet. The summary shows the connected prefix and default gateway.
+It does not list individual host routes to gateways.
+If acquisition refused a short lease, the sample shows its duration.
+The listener waits for an installed lease.
+A bound lease can coexist with an offline SSH service.
+If the listener is inactive, inspect
+.Ic svc status sshd .
+A retry may be pending or recovery may be held.
+Only start an offline generation from the enrolled local console.
+See
+.Xr svc 8
+for start and recovery instructions.
+A sample with application information adds two lines for the application network: where the
 policy in force came from, and how many application grants were live at
 the sample against the most the issuer admits at once.
 The policy line says
@@ -59,7 +99,7 @@ An unknown device read never repeats an older up indication.
 A retained sample is not proof that its service is alive now, that a remote
 peer is reachable or that every network event was retained.
 The command neither probes a peer nor changes the network.
-It does not report DHCP, IPv6 or DAD probe state.
+It does not report IPv6 or DAD probe state.
 The existing file server call can stall; a caller needs its own acquisition
 timeout.
 .Pp
@@ -90,7 +130,7 @@ This does not establish a latest live server identity.
 .Sh EXIT STATUS
 .Ex -std
 Status 1 means that the sample or boot/recovery binding is unavailable,
-the device reading is unknown, or a version 2 sample explicitly reports
+the device reading is unknown, or a sample explicitly reports
 unknown IPv4 state.
 A valid version 1 sample with a known device reading keeps status 0 and
 reports requested configuration only. Its installed IPv4 state is unknown.

@@ -98,6 +98,17 @@ class ReceiptTests(unittest.TestCase):
             m.finish(self.root, self.receipt)
         self.assertFalse(self.receipt.exists())
 
+    def test_mwm_stale_bytes_are_removed_and_fresh_hash_is_bound(self):
+        app = self.root / 'commands/mwm'
+        app.parent.mkdir()
+        app.write_bytes(b'stale mwm')
+        self.begin()
+        self.assertFalse(app.exists())
+        self.outputs()
+        m.finish(self.root, self.receipt)
+        result = json.loads(self.receipt.read_text())
+        self.assertEqual(result['outputs']['commands/mwm']['sha256'], m.digest(app))
+
     def test_document_selection_requires_fresh_output(self):
         app = self.root / 'commands/https-document'
         app.parent.mkdir()

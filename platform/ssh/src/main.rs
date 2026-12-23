@@ -25,6 +25,17 @@ macro_rules! info {
 mod admission;
 mod power_button;
 mod conn;
+#[cfg(any(test,target_os="absd"))]
+#[cfg_attr(test,allow(dead_code))]
+mod split;
+#[cfg(any(test,target_os="absd"))]
+#[cfg_attr(test,allow(dead_code))]
+mod ssh_bridge;
+#[cfg(test)]
+mod engine;
+#[cfg(any(test,target_os="absd"))]
+#[cfg_attr(test,allow(dead_code))]
+mod transport_wire;
 // Used by the ABSD accept loop; the Linux reference backend has no management class.
 #[cfg_attr(not(target_os = "absd"), allow(dead_code))]
 mod capacity;
@@ -34,6 +45,8 @@ mod management;
 mod owner_readiness;
 #[cfg(any(target_os = "absd", test))]
 mod start_owner;
+#[cfg(any(target_os = "absd",test))]
+mod session_owner;
 #[cfg(test)]
 extern crate alloc;
 #[cfg(test)]
@@ -45,8 +58,7 @@ mod start_owner_tests;
 // absd-sh's words for a child's fault record, shared so both say the same.
 #[path = "../../sh/src/fault.rs"]
 mod fault;
-#[path = "../../runtime/src/keyboard_wire.rs"]
-mod keyboard_wire;
+use absd_served_core::keyboard_wire;
 mod foreground;
 #[cfg(any(target_os = "absd", test))]
 mod pipe_write;
@@ -61,6 +73,8 @@ mod document_tests;
 #[cfg_attr(not(target_os = "absd"), allow(dead_code))]
 mod etc;
 mod oplog;
+#[path = "../../src/stderr_line.rs"]
+mod stderr_line;
 // The session control protocol; only the ABSD backend has the channel.
 #[cfg_attr(not(target_os = "absd"), allow(dead_code))]
 mod control;
@@ -75,6 +89,7 @@ mod motd;
 mod local_console;
 #[cfg_attr(not(target_os = "absd"), allow(dead_code))]
 mod session_pool;
+#[cfg_attr(not(target_os = "absd"), allow(dead_code))]
 mod local_auth;
 
 // absd-coord #288: a session child's spawn right and control role, decided once.
@@ -92,6 +107,8 @@ mod appnet_session;
 mod absd_nagle_tests;
 #[cfg(target_os = "absd")]
 mod net_diagnostics;
+#[cfg(any(target_os = "absd", test))]
+mod network;
 #[cfg(target_os="absd")]
 mod time_owner;
 #[cfg(any(target_os="absd",test))]
@@ -132,6 +149,13 @@ pub struct Config {
     /// shell without End) and `qualification-sshd-exit` (exit at once with
     /// sessions running). The installed sshd never has it.
     pub qualification_controls: bool,
+}
+
+fn package_launch_exec(text: &str) -> bool {
+    let mut words = text.split_ascii_whitespace();
+    matches!(words.next(), Some("pkg" | "/bin/pkg"))
+        && words.next() == Some("run")
+        && words.next().is_some()
 }
 
 impl Config {
@@ -217,7 +241,7 @@ impl Config {
             conn::Command::Shell => true,
             conn::Command::Sftp => false,
             conn::Command::Exec(text) => {
-                self.exec_mode == ExecMode::Shell || shell_syntax(text) || !self.direct(text)
+                self.exec_mode == ExecMode::Shell || package_launch_exec(text) || shell_syntax(text) || !self.direct(text)
             }
         }
     }
@@ -254,6 +278,23 @@ impl Config {
             .unwrap_or_else(|| conn::program_name(command))
     }
 
+    /// Native SSH and local console sessions share this startup policy.
+    #[cfg(any(target_os = "absd", test))]
+    pub(crate) fn session_argv(
+        &self,
+        command: &conn::Command,
+        has_terminal: bool,
+    ) -> Result<Vec<String>, String> {
+        let mut argv = self.argv(command)?;
+        if has_terminal
+            && matches!(command, conn::Command::Shell)
+            && matches!(argv[0].as_str(), "/bin/absd-sh" | "/bin/sh")
+        {
+            argv.push("-l".into());
+        }
+        Ok(argv)
+    }
+
     /// The program and arguments a session command runs.
     pub fn argv(&self, command: &conn::Command) -> Result<Vec<String>, String> {
         let shell = self.shell.to_string_lossy().into_owned();
@@ -261,7 +302,7 @@ impl Config {
             (conn::Command::Shell, _) => Ok(vec![shell]),
             (conn::Command::Sftp, _) => Ok(vec![self.bin_dir.join("absd-sftp").to_string_lossy().into_owned()]),
             (conn::Command::Exec(text), ExecMode::Shell) => Ok(vec![shell, "-c".into(), text.clone()]),
-            (conn::Command::Exec(text), ExecMode::Argv) if shell_syntax(text) || !self.direct(text) => {
+            (conn::Command::Exec(text), ExecMode::Argv) if package_launch_exec(text) || shell_syntax(text) || !self.direct(text) => {
                 Ok(vec![shell, "-c".into(), text.clone()])
             }
             (conn::Command::Exec(text), ExecMode::Argv) => {
@@ -286,7 +327,7 @@ fn shell_syntax(text: &str) -> bool {
     if matches!(first, "cc" | "/bin/cc") || (first == "access" && words.next() == Some("run")) { return true; }
     first.contains('=') || matches!(first,
         "sh" | "/bin/sh" | "absd-sh" | "/bin/absd-sh" | "cd" | "exit" |
-        "status" | "help" | "authpath" | "/bin/authpath" | "clock" | "config" | "svc" | "true" | "false" | ":" | "export" | "unset" |
+        "status" | "help" | "network" | "passwd" | "authpath" | "/bin/authpath" | "clock" | "config" | "svc" | "true" | "false" | ":" | "export" | "unset" | "alias" | "unalias" |
         "set" | "shift" | "break" | "continue" | "." | "if" | "for" |
         "while" | "until" | "case" | "!" | "ro" | "nofs" | "net" | "shutdown" | "reboot")
 }
@@ -297,7 +338,7 @@ fn main() {
     let config = match Config::parse(std::env::args().skip(1)) {
         Ok(config) => config,
         Err(message) => {
-            eprintln!("sshd: {message}");
+            say!("sshd: {message}");
             std::process::exit(2);
         }
     };
@@ -314,6 +355,38 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{Config, ExecMode, conn::Command};
+
+    #[test]
+    fn r2_session_login_flag_is_only_for_the_native_interactive_shell() {
+        let mut config = Config::defaults();
+        for path in ["/bin/absd-sh", "/bin/sh", "/bin/custom-shell"] {
+            config.shell = path.into();
+            for exec_mode in [ExecMode::Argv, ExecMode::Shell] {
+                config.exec_mode = exec_mode;
+                let expected = if path == "/bin/custom-shell" {
+                    vec![path]
+                } else {
+                    vec![path, "-l"]
+                };
+                assert_eq!(
+                    config.session_argv(&Command::Shell, true).unwrap(),
+                    expected
+                );
+                assert_eq!(config.session_argv(&Command::Shell, false).unwrap(), [path]);
+                let command = Command::Exec("echo $PATH".into());
+                for has_terminal in [true, false] {
+                    assert_eq!(
+                        config.session_argv(&command, has_terminal).unwrap(),
+                        [path, "-c", "echo $PATH"]
+                    );
+                    assert_eq!(
+                        config.session_argv(&Command::Sftp, has_terminal).unwrap(),
+                        ["/bin/absd-sftp"]
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn shell_requests_start_in_home_while_exec_keeps_root() {
@@ -353,6 +426,13 @@ mod tests {
             assert!(config.runs_shell(&exec(text)), "{text}");
         }
         assert!(config.runs_shell(&Command::Shell));
+        for text in ["pkg run minigzip", "/bin/pkg run minigzip --", "/bin/pkg run pkg-authority-witness"] {
+            assert_eq!(config.argv(&exec(text)).unwrap(), ["/bin/absd-sh", "-c", text], "{text}");
+            assert!(config.runs_shell(&exec(text)), "{text}");
+        }
+        for text in ["pkg install archive digest", "/bin/pkg list", "/bin/pkg-runner run minigzip"] {
+            assert!(!config.runs_shell(&exec(text)), "{text}");
+        }
     }
 
     #[test]
@@ -410,7 +490,7 @@ mod tests {
         let mut config = Config::defaults();
         config.exec_mode = ExecMode::Argv;
         config.shell = "/bin/absd-sh".into();
-        for text in ["svc status", "svc stop logd@1"] {
+        for text in ["svc status", "svc stop logd@1", "network", "passwd"] {
             let command = Command::Exec(text.into());
             assert!(config.runs_shell(&command), "{text}");
             assert_eq!(config.argv(&command).unwrap(), ["/bin/absd-sh", "-c", text], "{text}");

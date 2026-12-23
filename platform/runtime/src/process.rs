@@ -102,13 +102,23 @@ pub const SPAWN_NO_SPAWN: u64 = 1 << 33;
 
 /// Flags this process passes to staged spawn for every `Command` child.
 static CHILD_FLAGS: AtomicU64 = AtomicU64::new(0);
+static RETAIN_SPAWN_NEXT: AtomicBool = AtomicBool::new(false);
+
+/// Keep this process's spawn right for exactly the next direct child, even
+/// when its ordinary descendants are narrowed. Both successful and refused
+/// starts consume the exception.
+pub fn retain_spawn_next_child() {
+    RETAIN_SPAWN_NEXT.store(true, Ordering::Relaxed);
+}
 
 /// Personality policy: when `deny` is set, children `std::process` starts
 /// from now on get no spawn right (the kernel's `SPAWN_NO_SPAWN`), so they
 /// and their descendants cannot start programs at all. The right only
-/// narrows; clearing this affects later children only.
-pub fn deny_spawn_to_children(deny: bool) {
-    CHILD_FLAGS.store(if deny { SPAWN_NO_SPAWN } else { 0 }, Ordering::Relaxed);
+/// narrows; clearing this affects later children only. Returns the previous
+/// policy so a shell can scope the narrowing to one direct spawn.
+pub fn deny_spawn_to_children(deny: bool) -> bool {
+    let next = if deny { SPAWN_NO_SPAWN } else { 0 };
+    CHILD_FLAGS.swap(next, Ordering::Relaxed) & SPAWN_NO_SPAWN != 0
 }
 
 /// Accounted descendants retain only the caller's existing kernel spawn
@@ -172,7 +182,9 @@ pub fn last_crash_record() -> Option<crate::crash_record::CrashRecord> {
     crate::crash_record::LAST.get()
 }
 fn take_child_flags() -> u64 {
-    CHILD_FLAGS.load(Ordering::Relaxed) | NEXT_ROOT.swap(0,Ordering::Relaxed)
+    let retained = RETAIN_SPAWN_NEXT.swap(false, Ordering::Relaxed);
+    let ordinary = CHILD_FLAGS.load(Ordering::Relaxed);
+    (if retained { ordinary & !SPAWN_NO_SPAWN } else { ordinary }) | NEXT_ROOT.swap(0,Ordering::Relaxed)
         | if NEXT_PARENT_BOUND.swap(false, Ordering::Relaxed) { SPAWN_PARENT_BOUND_V1 } else { 0 }
         | crash_record_child_flag()
 }
@@ -200,6 +212,22 @@ static MERGE_OUTPUT: AtomicBool = AtomicBool::new(false);
 /// for PTY sessions.
 pub fn merge_output_for_children(merge: bool) {
     MERGE_OUTPUT.store(merge, Ordering::Relaxed);
+}
+
+static OMIT_DIAGNOSTICS_NEXT: AtomicBool = AtomicBool::new(false);
+/// Do not give the next child this process's read-only diagnostics handle.
+pub fn omit_diagnostics_next_child() {
+    OMIT_DIAGNOSTICS_NEXT.store(true, Ordering::Relaxed);
+}
+pub fn cancel_omit_diagnostics_next_child() {
+    OMIT_DIAGNOSTICS_NEXT.store(false, Ordering::Relaxed);
+}
+pub(crate) fn take_diagnostics_for_child() -> u64 {
+    if OMIT_DIAGNOSTICS_NEXT.swap(false, Ordering::Relaxed) {
+        0
+    } else {
+        crate::diagnostics_handle()
+    }
 }
 
 /// The raw `spawn_image(request, flags, reserved)` syscall, for callers
@@ -275,9 +303,9 @@ impl Created {
 impl Drop for Created {fn drop(&mut self){self.abort();}}
 
 /// COMMIT checks the spawn right before its second reserved word.
-/// A refused legacy BEGIN has already cleared the slot that COMMIT clears
-/// on refusal.
-fn lacks_spawn_right() -> bool {
+/// The refusal clears this caller's staging. Call only before staging or
+/// after a refused BEGIN that has already cleared it.
+pub fn lacks_spawn_right() -> bool {
     let probe = unsafe { syscall3(SYS_SPAWN_COMMIT, 0, 1, 0) };
     probe == -1
 }
@@ -475,13 +503,12 @@ fn own_output(stream: u32) -> u64 {
 /// and so the startup record's size, before any handle exists.
 #[derive(Clone, Copy)]
 struct VectorShape {
+    display: bool,
     view: bool,
     channels: usize,
     control: bool,
     foreground: bool,
     terminal: bool,
-    #[cfg(feature = "native-pcm-delegate")]
-    playback: bool,
     nets: usize,
     diagnostics: bool,
     escrow: bool,
@@ -502,10 +529,9 @@ impl VectorShape {
         if self.view { put(&mut roles, role::FS); }
         for _ in 0..self.channels { put(&mut roles, role::FS_REQUEST); put(&mut roles, role::FS_REPLY); }
         if self.control { put(&mut roles, role::SESSION_EVENTS); put(&mut roles, role::SESSION_REQUESTS); }
+        if self.display { put(&mut roles, role::DISPLAY); }
         if self.foreground { put(&mut roles, role::FOREGROUND_EVENTS); put(&mut roles, role::FOREGROUND_REQUESTS); }
         if self.terminal { put(&mut roles, role::TERMINAL); }
-        #[cfg(feature = "native-pcm-delegate")]
-        if self.playback { put(&mut roles, role::PLAYBACK); }
         for _ in 0..self.nets { put(&mut roles, role::NET_REQUESTS); put(&mut roles, role::NET_REPLIES); }
         if self.diagnostics { put(&mut roles, role::DIAGNOSTICS); }
         let console = at;
@@ -562,6 +588,8 @@ fn preflight(request: &RawSpawn, shape: &VectorShape, args: &[&[u8]], env: &[&[u
 pub unsafe extern "C" fn __absd_std_process_spawn_image(request: *const RawSpawn, out: *mut [u64; 5]) -> i64 {
     // Spend before argument/file validation, including every early refusal.
     let flags = take_child_flags();
+    let display = crate::graphics::take_next_display();
+    let diagnostics = take_diagnostics_for_child();
     let request = unsafe { &*request };
     // A session control channel armed for this child is spent by this
     // spawn whatever its outcome; its drop closes this process's copies of
@@ -583,7 +611,7 @@ pub unsafe extern "C" fn __absd_std_process_spawn_image(request: *const RawSpawn
     let mut tries = 0;
     let spawned = loop {
         let attempt = match crate::construction::admit().and_then(|()| if resumable_outstanding() { Err(-11) } else { Ok(()) }) {
-            Ok(()) => unsafe { spawn(request, control.as_mut(), terminal.as_mut(), foreground.as_mut(), net.as_mut(), flags) },
+            Ok(()) => unsafe { spawn(request, control.as_mut(), terminal.as_mut(), foreground.as_mut(), net.as_mut(), (display, diagnostics), flags) },
             Err(code) => Err(code),
         };
         match attempt {
@@ -609,7 +637,7 @@ pub unsafe extern "C" fn __absd_std_process_spawn_image(request: *const RawSpawn
     }
 }
 
-unsafe fn spawn(request: &RawSpawn, mut control: Option<&mut crate::session::ChildEnds>, terminal: Option<&mut crate::terminal::Child>, mut foreground: Option<&mut crate::foreground::ChildEnds>, mut net: Option<&mut crate::netchan::ChildEnds>, flags: u64) -> Result<[u64; 5], i64> {
+unsafe fn spawn(request: &RawSpawn, mut control: Option<&mut crate::session::ChildEnds>, terminal: Option<&mut crate::terminal::Child>, mut foreground: Option<&mut crate::foreground::ChildEnds>, mut net: Option<&mut crate::netchan::ChildEnds>, (display, diagnostics): (Option<(u64, u32)>, u64), flags: u64) -> Result<[u64; 5], i64> {
     let path = unsafe { bytes(request.path, request.path_length) };
     if path.is_empty() || path.contains(&0) {
         return Err(SPAWN_INVALID);
@@ -641,21 +669,19 @@ unsafe fn spawn(request: &RawSpawn, mut control: Option<&mut crate::session::Chi
     let accounted_plan=if accounted{Some(crate::fsd::plan_accounted_child(root,(request.cwd_length!=0).then_some(child_cwd.as_slice()))?)}else{None};
     let nofs=matches!(accounted_plan,Some(crate::fsd::Plan::NoFs));
     if accounted && (control.as_ref().is_some_and(|control|!control.is_deferred()) || foreground.as_ref().is_some_and(|foreground|!foreground.is_deferred()) || net.as_ref().is_some_and(|net|!net.can_attach_accounted())
-        || terminal.as_ref().is_some_and(|terminal|!terminal.is_deferred()) || cfg!(feature="native-pcm-delegate")
+        || terminal.as_ref().is_some_and(|terminal|!terminal.is_deferred())
         || (!nofs && BLOCK.load(Ordering::Relaxed)!=0)){return Err(-38);}
     let flags=if accounted && nofs{flags|(1<<37)}else{flags};
     let mut terminal_handle = terminal.as_ref().map(|t| t.handle).unwrap_or_else(|| {
         if request.stdio.iter().any(|mode| matches!(*mode, STDIO_INHERIT | STDIO_PARENT_STDOUT | STDIO_PARENT_STDERR)) { crate::terminal::handle() } else { 0 }
     });
-    let diagnostics=crate::diagnostics_handle();
     // The accounted plan is already chosen; the legacy plan is read without
     // asking the server. An accounted child never gets the read-only view.
     let (planned_nofs,planned_channels)=match &accounted_plan{Some(_)=>(nofs,0),None=>crate::fsd::peek_child_ends()};
     let predicted=VectorShape{
+        display: display.is_some(),
         view:!accounted && !planned_nofs && BLOCK.load(Ordering::Relaxed)!=0,channels:planned_channels,
         control:control.is_some(),foreground:foreground.is_some(),terminal:terminal.is_some() || terminal_handle!=0,
-        #[cfg(feature = "native-pcm-delegate")]
-        playback:crate::playback_grant::available(&crate::PLAYBACK, path),
         nets:net.as_ref().map_or(0,|net|net.pairs().len()),diagnostics:diagnostics!=0,
         escrow:matches!(accounted_plan,Some(crate::fsd::Plan::Escrow(_))),
     };
@@ -671,7 +697,7 @@ unsafe fn spawn(request: &RawSpawn, mut control: Option<&mut crate::session::Chi
     let label = label_record.as_ref().map_or(0, |record| record.as_ptr() as u64);
 
     let prefix=if accounted{Some(crate::staged_image::ImagePrefix::read(&mut image).map_err(image_error)?)}else{None};
-    let count=5+usize::from(terminal.is_some() || terminal_handle!=0)+usize::from(diagnostics!=0)+2*usize::from(control.is_some())+2*usize::from(foreground.is_some())+2*net.as_ref().map_or(0,|net|net.pairs().len());
+    let count=5+usize::from(display.is_some())+usize::from(terminal.is_some() || terminal_handle!=0)+usize::from(diagnostics!=0)+2*usize::from(control.is_some())+2*usize::from(foreground.is_some())+2*net.as_ref().map_or(0,|net|net.pairs().len());
     let constructed=prefix.as_ref().map(|prefix|Created::begin(prefix.header(),prefix.length(),count,flags,label,rights).map_err(image_error)).transpose()?;
     let mut owned = Owned(Vec::new());
     let (startup_reader, startup_writer) = pipe(&mut owned,constructed.as_ref(),1)?;
@@ -742,13 +768,10 @@ unsafe fn spawn(request: &RawSpawn, mut control: Option<&mut crate::session::Chi
         0
     };
 
-    #[cfg(feature = "native-pcm-delegate")]
-    let playback = crate::playback_grant::claim(&crate::PLAYBACK, path);
     let escrow=match &plan{crate::fsd::Plan::Escrow(selection)=>Some(selection),_=>None};
     let shape=VectorShape{
+        display: display.is_some(),
         view:view!=0,channels:channel_ends.len(),control:control.is_some(),foreground:foreground.is_some(),terminal:terminal_handle!=0,
-        #[cfg(feature = "native-pcm-delegate")]
-        playback:playback.is_some(),
         nets:net.as_ref().map_or(0,|net|net.pairs().len()),diagnostics:diagnostics!=0,escrow:escrow.is_some(),
     };
     let mut copies: Vec<[u64; 3]> = Vec::with_capacity(6);
@@ -767,6 +790,9 @@ unsafe fn spawn(request: &RawSpawn, mut control: Option<&mut crate::session::Chi
         copies.push([control.events, RIGHT_READ, 0]);
         copies.push([control.requests, RIGHT_WRITE, 0]);
     }
+    if let Some((handle, rights)) = display {
+        copies.push([handle, u64::from(rights), 0]);
+    }
     // Restricted foreground endpoints are delegated only by an explicit
     // one-spawn arm; OWN is never consulted here.
     if let Some(foreground) = foreground {
@@ -776,10 +802,6 @@ unsafe fn spawn(request: &RawSpawn, mut control: Option<&mut crate::session::Chi
 
     if terminal_handle != 0 {
         copies.push([terminal_handle, RIGHT_READ, 0]);
-    }
-    #[cfg(feature = "native-pcm-delegate")]
-    if let Some(lease) = playback.as_ref() {
-        copies.push([lease.handle(), RIGHT_READ | RIGHT_WRITE, 0]);
     }
     // Clock-owner authority is deliberately not inherited; only root init
     // delegates role22 to the exact trusted owner.
@@ -827,17 +849,6 @@ unsafe fn spawn(request: &RawSpawn, mut control: Option<&mut crate::session::Chi
         }
     };
     drop(image);
-    // Spend at kernel spawn, before startup delivery: after this point the
-    // child may act, so a later startup failure must never restore the grant.
-    #[cfg(feature = "native-pcm-delegate")]
-    if let Some(lease) = playback {
-        let handle = lease.commit();
-        let closed = unsafe { syscall3(SYS_CLOSE, handle, 0, 0) };
-        // A valid owned handle must close. Do not continue serving with an
-        // unaccounted writer if that invariant fails: the kernel releases the
-        // handle when it reaps the aborted server, not at the instant it dies.
-        assert!(closed == 0, "experimental playback parent close");
-    }
     // The child holds this copy now. Free it before FSD records its WAIT
     // holder: successful spawn needed one slot and used it for `child`,
     // so this guarantees another slot in the single-threaded runtime.

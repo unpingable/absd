@@ -69,6 +69,8 @@ pub const TFD_BSY: u32 = 1 << 7;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Selection<'a> {
     pub serial: &'a [u8],
+    /// Request a transition for an installed partition. Never evidence.
+    pub installed: bool,
     pub writable: bool,
 }
 
@@ -96,10 +98,12 @@ pub fn select<'a>(
         (None, None) => Ok(None),
         (Some(a), Some(b)) if a != b => Err(SelectionError::Conflict),
         (_, Some(serial)) => Ok(Some(Selection {
+            installed: false,
             serial,
             writable: writes_built,
         })),
         (Some(serial), None) => Ok(Some(Selection {
+            installed: false,
             serial,
             writable: false,
         })),
@@ -125,6 +129,13 @@ pub fn trim(field: &[u8]) -> &[u8] {
 pub fn serial_matches(identified: &[u8], selected: &[u8]) -> bool {
     let identified = trim(identified);
     !identified.is_empty() && identified == trim(selected)
+}
+
+/// Compare a second IDENTIFY with the selected (serial, model, sectors).
+/// Only the newly decoded serial can still have leading ATA padding.
+pub fn same_disk(selected: (&[u8], &[u8], u64), current: (&[u8], &[u8], u64)) -> bool {
+    let (serial, model, sectors) = current;
+    (trim(serial), model, sectors) == selected
 }
 
 /// Why an identified ATA device cannot be the block device.
@@ -347,6 +358,262 @@ pub fn recover(completion: Completion, stop: Stop, tfd_after_stop: u32) -> Recov
     }
 }
 
+/// What a failed command's recovery does first (Codex review r1 #2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryPlan {
+    /// Under enforcement: the port retires and the stop authority's token
+    /// is asked for before PxCMD is written; the engines stop only inside
+    /// its closure. A command error that would have restarted the engine
+    /// retires the port instead.
+    RetireUnderToken,
+    /// No enforcement in the boot: the engine stops, then [`recover`]
+    /// judges (and may restart it).
+    StopThenJudge,
+}
+
+pub fn recovery_plan(enforced: bool) -> RecoveryPlan {
+    // Mutant: the engine is stopped before the token, as at 8f187308.
+    if enforced && !cfg!(absd_mutant_ahci_stop_before_token) {
+        RecoveryPlan::RetireUnderToken
+    } else {
+        RecoveryPlan::StopThenJudge
+    }
+}
+
+/// Pages in one port's buffer set: command list, received FIS, command
+/// table, bounce page (`amdvi::AHCI_ROLES` order).
+pub const SET_PAGES: usize = 4;
+const _: () = assert!(SET_PAGES == crate::amdvi::AHCI_ROLES.len());
+
+/// The most candidate ports one controller's grant can give a set of their
+/// own: the AHCI grant's page limit over a set's pages (8 with 32-page
+/// grants). A bound from the grant's capacity, not from a port count.
+pub const PORT_SETS: usize = if crate::amdvi::MAX_GRANT < crate::amdvi::MAX_TARGET_GRANT {
+    crate::amdvi::MAX_GRANT
+} else {
+    crate::amdvi::MAX_TARGET_GRANT
+} / SET_PAGES;
+
+/// Four separate static sets for unenforced probes across the entire boot.
+pub const UNENFORCED_PORT_SETS: usize = 4;
+
+/// Latch the serving-port buffers out of reuse when settlement is absent.
+pub fn retain_unsettled(
+    retired: &core::sync::atomic::AtomicBool,
+    outcome: crate::stop_authority::Outcome,
+) {
+    if !outcome.pages_reusable() {
+        retired.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The buffer set one candidate port is given.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PortSet {
+    /// Under enforcement: the `n`th candidate's own set, granted with the
+    /// controller and never given to another port. A port that is not kept
+    /// is stopped on it and the set stays retained for the boot.
+    Own(usize),
+    /// A never-exposed set from the unenforced boot budget. Reserved for
+    /// the rest of the boot once issued, even if the command completed.
+    Unenforced(usize),
+    /// No fresh set is left for this port. It is not tried.
+    Exhausted,
+}
+
+/// The page plan for a controller's probe.
+pub enum PortSets<'a> {
+    /// Each port gets its own set within the enforced grant.
+    Enforced { granted: usize, given: usize },
+    /// A monotonic reservation count shared by all unenforced walks this boot.
+    Unenforced(&'a core::sync::atomic::AtomicUsize),
+}
+
+impl PortSets<'_> {
+    /// `candidates` ports with an ATA signature; `capacity` sets the grant
+    /// can hold ([`PORT_SETS`] when the probe builds the grant itself, 1
+    /// when another session's grant holds only the probe's set).
+    pub fn enforced(candidates: usize, capacity: usize) -> Self {
+        Self::Enforced {
+            granted: candidates.clamp(1, capacity.max(1)),
+            given: 0,
+        }
+    }
+
+    /// Sets to grant with the controller.
+    pub fn granted(&self) -> usize {
+        match self {
+            Self::Enforced { granted, .. } => *granted,
+            Self::Unenforced(_) => 0,
+        }
+    }
+
+    /// The next candidate port's set.
+    pub fn give(&mut self) -> PortSet {
+        let (granted, given) = match self {
+            Self::Enforced { granted, given } => (granted, given),
+            Self::Unenforced(reserved) => {
+                use core::sync::atomic::Ordering::Relaxed;
+
+                return reserved
+                    .fetch_update(Relaxed, Relaxed, |n| {
+                        (n < UNENFORCED_PORT_SETS).then(|| n + 1)
+                    })
+                    .map_or(PortSet::Exhausted, PortSet::Unenforced);
+            }
+        };
+        // Mutant: every later port is pointed at the first port's pages.
+        if cfg!(absd_mutant_ahci_probe_reuses_pages) && *given > 0 {
+            return PortSet::Own(0);
+        }
+        if *given < *granted {
+            let set = PortSet::Own(*given);
+            *given += 1;
+            set
+        } else {
+            PortSet::Exhausted
+        }
+    }
+}
+
+/// Permission to stop one candidate port that is not kept, with the
+/// controller still granted: only a port that ran on its own set (which
+/// stays granted and retained for the boot, and is never given to another
+/// port) gets one. Not a function-level stop: the next port runs on its own
+/// set, so no page reaches two ports without a `Stopped` decision.
+#[derive(Debug, Eq, PartialEq)]
+#[must_use = "a candidate release is consumed by the release it authorizes"]
+pub struct CandidateRelease {
+    set: usize,
+}
+
+impl CandidateRelease {
+    pub fn set(&self) -> usize {
+        self.set
+    }
+}
+
+/// The only source of a [`CandidateRelease`]: a port on its own set.
+pub fn candidate_release(set: PortSet) -> Option<CandidateRelease> {
+    match set {
+        PortSet::Own(set) => Some(CandidateRelease { set }),
+        PortSet::Unenforced(_) | PortSet::Exhausted => None,
+    }
+}
+
+/// What `acquire` does with a port's command register as it finds it
+/// (Codex review r2 (b), C20).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AcquirePlan {
+    /// No enforcement: stop the engines (ST, then FRE), then take the port.
+    StopThenTake,
+    /// Under enforcement, every engine bit clear (the takeover stopped them
+    /// before the arm): take the port with no stop write.
+    Take,
+    /// Under enforcement an engine bit is set after the arm: no bare stop
+    /// is written; the probe ends through the stop authority.
+    Refuse,
+}
+
+pub fn acquire_plan(enforced: bool, cmd: u32) -> AcquirePlan {
+    let running = cmd & (CMD_ST | CMD_FRE | CMD_FR | CMD_CR) != 0;
+    match (enforced, running) {
+        (false, _) => AcquirePlan::StopThenTake,
+        (true, false) => AcquirePlan::Take,
+        // Mutant: the post-arm stop is written bare (C20 at 88062b62).
+        (true, true) if cfg!(absd_mutant_ahci_acquire_bare_stop) => AcquirePlan::StopThenTake,
+        (true, true) => AcquirePlan::Refuse,
+    }
+}
+
+/// The failed-stage record's Bus Master Enable words, from the bit as read
+/// back after the fence (Codex review r2 (e): before, "bus mastering off"
+/// was printed whatever the fence left).
+pub fn fence_record(bus_master: bool) -> &'static str {
+    // Mutant: the record assumes the fence cleared the bit.
+    if bus_master && !cfg!(absd_mutant_ahci_fence_record_assumed_off) {
+        ": bus mastering on"
+    } else {
+        ": bus mastering off"
+    }
+}
+
+/// Whether a candidate port is recorded RELEASED: only when its engines
+/// were confirmed stopped under the port permit (Codex review r2 (e):
+/// before, a failed stop printed `RELEASED ... stop=failed`).
+pub fn release_recorded(confirmed: bool) -> bool {
+    // Mutant: a failed stop is still recorded released.
+    confirmed || cfg!(absd_mutant_ahci_release_recorded_unconfirmed)
+}
+
+/// The NOT-RELEASED record's words after the stop under the port permit
+/// (Codex review r3, the (e) wording): what the engines and the bases are
+/// now. A confirmed stop restored the firmware's bases (`release`), so a
+/// port whose next step the custody re-check then refused no longer has
+/// its bases on its own set; only a stop that was not confirmed leaves
+/// them there.
+pub fn not_released_words(halted: bool) -> &'static str {
+    // Mutant: the record says the bases stayed on the set whatever the
+    // stop did (3a7a253c).
+    if halted && !cfg!(absd_mutant_ahci_bases_word_assumed) {
+        "stop=confirmed custody=not-held bases=restored"
+    } else {
+        "stop=unconfirmed bases=on-own-set"
+    }
+}
+
+/// What trying one candidate port on its set left.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PortTry {
+    /// The selected disk: the probe keeps the port.
+    Kept,
+    /// Not the selected disk, released with its engines shown stopped (on
+    /// its own set under enforcement, which stays retained).
+    Released,
+    /// The probe ends here (a refusal, a failed stop, a fence).
+    Ended,
+}
+
+/// How a controller's port walk ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Walk {
+    Kept {
+        port: u8,
+        set: PortSet,
+    },
+    /// No set was left for `port`: it and every later port were not tried.
+    Exhausted {
+        port: u8,
+    },
+    Ended {
+        port: u8,
+    },
+    /// Every candidate was released: no selected disk on this controller.
+    NoneKept,
+}
+
+/// The probe's walk over candidate `ports` in order: each is tried on the
+/// set [`PortSets::give`] gives it, and the walk ends at the first port
+/// kept or ended, or when no set is left.
+pub fn walk(
+    ports: impl IntoIterator<Item = u8>,
+    sets: &mut PortSets<'_>,
+    mut try_port: impl FnMut(u8, PortSet) -> PortTry,
+) -> Walk {
+    for port in ports {
+        let set = sets.give();
+        if set == PortSet::Exhausted {
+            return Walk::Exhausted { port };
+        }
+        match try_port(port, set) {
+            PortTry::Kept => return Walk::Kept { port, set },
+            PortTry::Released => {}
+            PortTry::Ended => return Walk::Ended { port },
+        }
+    }
+    Walk::NoneKept
+}
+
 /// What a port's firmware state allows before the controller's bus
 /// mastering is armed, from PxCMD, PxCI and PxSACT.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -354,9 +621,9 @@ pub enum PortState {
     /// Command engine and FIS receive off, nothing issued.
     Idle,
     /// An engine (command list or FIS receive) left running with nothing
-    /// issued: idle, so safely relinquished. Stopped once the whole
-    /// controller is shown eligible, with bus mastering off, and left
-    /// stopped (its command list and FIS area are firmware memory).
+    /// issued according to PxCI and PxSACT. After eligibility, takeover
+    /// requests BME clear and then requests the engine stops. CR and FR
+    /// report the device's engine state.
     Running,
     /// A command issued (PxCI) or queued (PxSACT): not idle, so the whole
     /// controller is refused before anything controller-wide is written.
@@ -378,8 +645,75 @@ pub fn port_state(cmd: u32, ci: u32, sact: u32) -> PortState {
     }
 }
 
-/// QEMU's emulated ICH9 AHCI controller: vendor:device 8086:2922 with
-/// QEMU's subsystem (PCI 0x2c = 0x11001af4: 1af4:1100).
+/// A pending signature or ATAPI link may receive a fresh FIS in the
+/// contained inventory. This predicate never authorizes a command.
+pub fn probe_link(ssts: u32, switching: bool, signature: u32, allow_pending: bool) -> bool {
+    ssts & 0xf0f == 0x103
+        && !switching
+        && (signature == 0x101 || (allow_pending && matches!(signature, u32::MAX | 0xeb140101)))
+}
+
+/// After initial FIS reception, before ST. A port without a usable
+/// signature may release only through the ordinary checked stop path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InitialFis {
+    Identify,
+    Release,
+}
+
+pub fn initial_fis(ssts: u32, switching: bool, signature: u32) -> InitialFis {
+    if probe_link(ssts, switching, signature, false) {
+        InitialFis::Identify
+    } else {
+        InitialFis::Release
+    }
+}
+
+/// R4 must see the original set of ports, each with both engines off.
+pub fn inventory_idle(
+    expected: u32,
+    live: u32,
+    mut read: impl FnMut(u32) -> (u32, u32, u32),
+) -> bool {
+    expected != 0
+        && live == expected
+        && (0..32).filter(|i| expected & (1 << i) != 0).all(|i| {
+            let (cmd, ci, sact) = read(i);
+            port_state(cmd, ci, sact) == PortState::Idle
+        })
+}
+
+/// Diagnostic only. Intel VMD device numbers also cover firmware that
+/// does not advertise RAID class. Never infer a usable AHCI path here.
+pub fn intel_raid(vendor: u16, device: u16, class: u32) -> bool {
+    vendor == 0x8086
+        && (class >> 8 == 0x0104
+            || RST_RAID_IDS.contains(&(vendor, device))
+            || matches!(
+                device,
+                0x201d
+                    | 0x28c0
+                    | 0x28c1
+                    | 0x467f
+                    | 0x4c3d
+                    | 0xa77f
+                    | 0x7d0b
+                    | 0xad0b
+                    | 0x9a0b
+                    | 0xb60b
+                    | 0xb06f
+                    | 0xb07f
+                    | 0xd70b
+                    | 0xd73b
+            ))
+}
+
+/// Intel Rapid Storage RAID-mode device ids: refused by id as well as by
+/// class, in case a firmware setting presents one as 01.06. Firmware RAID
+/// owns these disks: no driver takes the controller, and the conditional
+/// quiesce never stops it (`bind_plan::stop_sequence`).
+pub const RST_RAID_IDS: [(u16, u16); 3] = [(0x8086, 0x2822), (0x8086, 0x282a), (0x8086, 0x2826)];
+
 pub const EMULATED_CONTROLLER: (u16, u16, u32) = (0x8086, 0x2922, 0x1100_1af4);
 /// The model QEMU's `ide-hd` reports.
 pub const EMULATED_MODEL: &[u8] = b"QEMU HARDDISK";
@@ -407,9 +741,80 @@ pub fn write_admitted(model: &[u8], contained: bool) -> bool {
     emulated_disk(model) || contained || cfg!(absd_mutant_ahci_write_uncontained)
 }
 
+/// Whether a failed contained probe clears the controller's Bus Master
+/// Enable (Codex bind-migrate r4, high 4): only when the driver could have
+/// set it itself, that is the surface was exposed (an arm needs the live
+/// registration) or the bit was clear as found and is set now. A controller
+/// refused by the ownership checks (BOHC.BOS, GHC.AE, pending commands)
+/// before any write keeps it as found: cleanup is not exempt from the
+/// checks that refused the takeover.
+pub fn contained_cleanup_clears(as_found: bool, exposed: bool, now: bool) -> bool {
+    // Mutant: the error path clears whatever it finds.
+    now && (exposed || !as_found || cfg!(absd_mutant_bind_cleanup_clears_refused))
+}
+
+/// Keep both sides of COMRESET observable. The only acknowledgement is
+/// inside the reset sequence itself. In particular the arm has no W1C step.
+pub fn reactivate<T>(
+    session: &core::sync::atomic::AtomicU8,
+    changed: impl Fn() -> bool,
+    acquire: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    use core::sync::atomic::Ordering::Relaxed;
+    if session.load(Relaxed) != 0 || changed() {
+        return None;
+    }
+    let result = acquire()?;
+    if changed() || session.compare_exchange(0, 1, Relaxed, Relaxed).is_err() {
+        return None;
+    }
+    Some(result)
+}
+
+#[test]
+fn scanned_arm_never_clears_pre_reset_or_late_phyrdy_latches() {
+    use core::{cell::Cell, sync::atomic::AtomicU8};
+    for (before, after) in [(true, false), (false, true), (false, false)] {
+        let session = AtomicU8::new(0);
+        let reset = Cell::new(false);
+        let changed = || {
+            let latched = if reset.get() { after } else { before };
+            link_changed(0, if latched { SERR_DIAG_N } else { 0 }, 3)
+        };
+        let armed = reactivate(&session, changed, || {
+            reset.set(true);
+            Some(())
+        });
+        assert_eq!(reset.get(), !before);
+        assert_eq!(armed.is_some(), !before && !after);
+        if armed.is_some() {
+            assert_eq!(
+                reactivate(&session, changed, || panic!("second reset")),
+                None::<()>
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate std;
+    use std::vec::Vec;
+
+    /// Codex r4 high 4: a named AHCI target that reports BOHC.BOS is left
+    /// as found, Bus Master Enable included; one the driver armed is
+    /// cleared.
+    #[test]
+    fn a_refused_contained_controller_keeps_its_bus_mastering() {
+        // BIOS-owned, refused before any write: firmware's bit stays.
+        assert!(!contained_cleanup_clears(true, false, true));
+        // Armed inside the domain, then failed: cleared.
+        assert!(contained_cleanup_clears(true, true, true));
+        assert!(contained_cleanup_clears(false, false, true));
+        // Nothing set: nothing to clear.
+        assert!(!contained_cleanup_clears(true, true, false));
+    }
 
     #[test]
     fn an_armed_session_never_restarts_the_engine() {
@@ -453,6 +858,7 @@ mod tests {
         assert_eq!(
             select(Some(b"absd"), None, true),
             Ok(Some(Selection {
+                installed: false,
                 serial: b"absd",
                 writable: false
             }))
@@ -460,6 +866,7 @@ mod tests {
         assert_eq!(
             select(None, Some(b"absd"), true),
             Ok(Some(Selection {
+                installed: false,
                 serial: b"absd",
                 writable: true
             }))
@@ -467,6 +874,7 @@ mod tests {
         assert_eq!(
             select(Some(b"absd"), Some(b" absd "), true),
             Ok(Some(Selection {
+                installed: false,
                 serial: b"absd",
                 writable: true
             }))
@@ -475,6 +883,7 @@ mod tests {
         assert_eq!(
             select(None, Some(b"absd"), false),
             Ok(Some(Selection {
+                installed: false,
                 serial: b"absd",
                 writable: false
             }))
@@ -740,5 +1149,251 @@ mod tests {
                 }
             );
         }
+    }
+
+    /// Codex review r1 #2: under enforcement a failed command's recovery
+    /// writes no engine register before the stop authority's token, and a
+    /// released port's pages are not reused for another port (C19 below).
+    /// Does not compile at 8f187308.
+    #[test]
+    fn under_enforcement_no_engine_stop_precedes_the_token_and_no_page_is_reused() {
+        assert_eq!(recovery_plan(true), RecoveryPlan::RetireUnderToken);
+        assert_eq!(recovery_plan(false), RecoveryPlan::StopThenJudge);
+    }
+
+    /// C19 (the coordinator's ruling on 893c7a0c): under enforcement the
+    /// selected disk on port 2 of 2 is found, each port runs on its own set,
+    /// and no set is given twice. Fails at 9e9a81f3, where the first port
+    /// decided and the probe ended (`probe_next_port`).
+    #[test]
+    fn the_selected_disk_on_the_second_port_is_found_on_its_own_pages() {
+        let mut sets = PortSets::enforced(2, PORT_SETS);
+        assert_eq!(sets.granted(), 2);
+        let mut tried = Vec::new();
+        let walk = walk([0u8, 1], &mut sets, |port, set| {
+            tried.push((port, set));
+            if port == 1 {
+                PortTry::Kept
+            } else {
+                PortTry::Released
+            }
+        });
+        assert_eq!(
+            walk,
+            Walk::Kept {
+                port: 1,
+                set: PortSet::Own(1)
+            }
+        );
+        assert_eq!(tried, [(0, PortSet::Own(0)), (1, PortSet::Own(1))]);
+    }
+
+    /// Past the grant's capacity a port is not tried, and nothing is
+    /// reused. A session whose grant holds one set gives only the first port one.
+    #[test]
+    fn a_port_with_no_set_left_is_refused_not_given_another_ports_pages() {
+        assert_eq!(PORT_SETS, 8);
+        let mut sets = PortSets::enforced(PORT_SETS + 1, PORT_SETS);
+        assert_eq!(sets.granted(), PORT_SETS);
+        let mut given = Vec::new();
+        let ports: Vec<u8> = (0..=PORT_SETS as u8).collect();
+        let end = walk(ports, &mut sets, |_, set| {
+            given.push(set);
+            PortTry::Released
+        });
+        assert_eq!(
+            end,
+            Walk::Exhausted {
+                port: PORT_SETS as u8
+            }
+        );
+        let own: Vec<PortSet> = (0..PORT_SETS).map(PortSet::Own).collect();
+        assert_eq!(given, own);
+        let mut one = PortSets::enforced(3, 1);
+        assert_eq!(
+            walk([0u8, 2], &mut one, |_, _| PortTry::Released),
+            Walk::Exhausted { port: 2 }
+        );
+        assert_eq!(PortSets::enforced(0, PORT_SETS).granted(), 1);
+        assert_eq!(candidate_release(PortSet::Own(3)).map(|r| r.set()), Some(3));
+        assert_eq!(candidate_release(PortSet::Unenforced(0)), None);
+        assert_eq!(candidate_release(PortSet::Exhausted), None);
+    }
+
+    #[test]
+    fn device_reported_retirement_latches_ahci_buffers() {
+        use crate::stop_authority::{self, Custody, Outcome, Path, Settled};
+        use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+        let retired = AtomicBool::new(false);
+        let enforced = Custody::Enforced(Settled {
+            exposed: true,
+            unit_usable: true,
+            dte_blocked: true,
+        });
+        let stopped = stop_authority::authorize(Path::AhciRetire, 0, enforced)
+            .unwrap()
+            .finish(true, true, enforced)
+            .0;
+        retain_unsettled(&retired, stopped);
+        assert!(!retired.load(Relaxed));
+
+        let unenforced = Custody::Unenforced;
+        let reported = stop_authority::authorize(Path::AhciRetire, 0, unenforced)
+            .unwrap()
+            .finish(true, true, unenforced)
+            .0;
+        assert_eq!(reported, Outcome::StoppedDeviceReported);
+        retain_unsettled(&retired, reported);
+        assert!(retired.load(Relaxed));
+    }
+
+    #[test]
+    fn an_unsettled_probe_never_passes_its_set_to_the_next_candidate() {
+        use core::sync::atomic::AtomicUsize;
+
+        let reserved = AtomicUsize::new(0);
+        let mut sets = PortSets::Unenforced(&reserved);
+        let mut tried = Vec::new();
+        let result = walk([0, 1], &mut sets, |port, set| {
+            tried.push(set);
+            if port == 0 {
+                // The IDENTIFY did not finish, but the device reported its
+                // engines stopped. The walk may advance on fresh pages.
+                PortTry::Released
+            } else {
+                PortTry::Kept
+            }
+        });
+        assert_eq!(tried, [PortSet::Unenforced(0), PortSet::Unenforced(1)]);
+        assert_eq!(
+            result,
+            Walk::Kept {
+                port: 1,
+                set: PortSet::Unenforced(1),
+            }
+        );
+    }
+
+    #[test]
+    fn unenforced_probe_budget_exhausts_across_controller_walks() {
+        use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        let reserved = AtomicUsize::new(0);
+        let ports = 0..UNENFORCED_PORT_SETS as u8;
+        let first = walk(
+            ports.clone(),
+            &mut PortSets::Unenforced(&reserved),
+            |port, set| {
+                assert_eq!(set, PortSet::Unenforced(port.into()));
+                PortTry::Released
+            },
+        );
+        assert_eq!(first, Walk::NoneKept);
+        assert_eq!(
+            walk([0], &mut PortSets::Unenforced(&reserved), |_, _| {
+                panic!("exhausted walk must not touch a candidate");
+            }),
+            Walk::Exhausted { port: 0 }
+        );
+        assert_eq!(reserved.load(Relaxed), UNENFORCED_PORT_SETS);
+    }
+
+    /// Codex review r2 (b), C20: under enforcement `acquire` writes no
+    /// stop; a port whose engine bits are set after the arm is refused,
+    /// and one with every bit clear is taken without a PxCMD stop write.
+    /// Does not compile at 88062b62 (`acquire` always stopped first).
+    #[test]
+    fn records_say_what_the_readback_and_the_stop_showed() {
+        assert_eq!(fence_record(true), ": bus mastering on");
+        assert_eq!(fence_record(false), ": bus mastering off");
+        assert!(release_recorded(true));
+        assert!(!release_recorded(false));
+    }
+
+    /// Codex review r3, (e) wording: a confirmed stop whose custody
+    /// re-check failed is not recorded as leaving the bases on the set.
+    /// Does not compile at 3a7a253c (no `not_released_words`).
+    #[test]
+    fn a_stop_refused_only_by_custody_says_the_bases_were_restored() {
+        assert_eq!(
+            not_released_words(true),
+            "stop=confirmed custody=not-held bases=restored"
+        );
+        assert_eq!(
+            not_released_words(false),
+            "stop=unconfirmed bases=on-own-set"
+        );
+    }
+
+    #[test]
+    fn under_enforcement_acquire_writes_no_bare_stop() {
+        for bit in [CMD_ST, CMD_FRE, CMD_FR, CMD_CR] {
+            assert_eq!(acquire_plan(true, bit), AcquirePlan::Refuse);
+            assert_eq!(acquire_plan(false, bit), AcquirePlan::StopThenTake);
+        }
+        assert_eq!(acquire_plan(true, 0), AcquirePlan::Take);
+        assert_eq!(acquire_plan(true, 1 << 2), AcquirePlan::Take);
+        assert_eq!(acquire_plan(false, 0), AcquirePlan::StopThenTake);
+    }
+}
+
+#[cfg(test)]
+mod inventory_tests {
+    use super::*;
+
+    #[test]
+    fn inventory_pending_signature_allows_receive_but_never_identify() {
+        assert!(probe_link(0x113, false, u32::MAX, true));
+        assert!(!probe_link(0x113, false, u32::MAX, false));
+        assert!(!probe_link(0x113, true, u32::MAX, true));
+        assert!(!probe_link(0, false, u32::MAX, true));
+        assert!(probe_link(0x113, false, 0xeb140101, true));
+        assert!(!probe_link(0x113, false, 0xeb140101, false));
+        assert!(probe_link(0x123, false, 0x101, false));
+    }
+
+    #[test]
+    fn unusable_initial_fis_releases_only_its_port() {
+        for sig in [u32::MAX, 0x96690101, 0xc33c0101, 0xeb140101, 0] {
+            assert_eq!(initial_fis(0x113, false, sig), InitialFis::Release);
+        }
+        assert_eq!(initial_fis(0x113, false, 0x101), InitialFis::Identify);
+        assert_eq!(initial_fis(0, false, 0x101), InitialFis::Release);
+        assert_eq!(initial_fis(0x113, true, 0x101), InitialFis::Release);
+    }
+
+    #[test]
+    fn inventory_stop_checks_every_implemented_port() {
+        for (cmd, ci, sact) in [
+            (CMD_CR, 0, 0),
+            (CMD_FR, 0, 0),
+            (CMD_FRE, 0, 0),
+            (CMD_ST, 0, 0),
+            (0, 1, 0),
+            (0, 0, 1),
+            (u32::MAX, 0, 0),
+        ] {
+            assert!(!inventory_idle(5, 5, |i| if i == 2 {
+                (cmd, ci, sact)
+            } else {
+                (0, 0, 0)
+            }));
+        }
+        assert!(!inventory_idle(5, 1, |_| (0, 0, 0)));
+        assert!(!inventory_idle(0, 0, |_| (0, 0, 0)));
+        assert!(inventory_idle(5, 5, |i| {
+            assert!(i == 0 || i == 2);
+            (0, 0, 0)
+        }));
+    }
+
+    #[test]
+    fn report_intel_raid_and_vmd_without_calling_ahci_raid() {
+        assert!(intel_raid(0x8086, 0x1234, 0x010400));
+        assert!(intel_raid(0x8086, 0x9a0b, 0x088000));
+        assert!(intel_raid(0x8086, 0x2822, 0x010601));
+        assert!(!intel_raid(0x8086, 0x2922, 0x010601));
+        assert!(!intel_raid(0x1022, 0x9a0b, 0x010400));
     }
 }

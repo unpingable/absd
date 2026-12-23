@@ -15,6 +15,7 @@ pub mod layout;
 pub mod memory;
 pub mod nic;
 pub mod program;
+pub mod status;
 pub mod syscall;
 
 /// The generation of the kernel syscall ABI: the numbers, argument

@@ -1,4 +1,4 @@
-.Dd November 11, 2026
+.Dd December 22, 2026
 .Dt PORTING 7
 .Os ABSD
 .Sh NAME
@@ -17,26 +17,32 @@ See
 and
 .Xr process 7 .
 .Pp
-Development runs on an Ubuntu 24.04 x86-64 host using the matching staged
-SDK and host clang/LLVM prerequisites.
-There is no compiler, assembler, linker, development-header or library
-installation in the ordinary operator image.
-The separate private native C development image adds a resident
-.Xr cc 1
-on ABSD; that route is described there, not here.
+For native development, try
+.Ic which cc .
+On images with the resident toolchain, see
+.Ic man cc
+and
+.Xr software 7
+for compiling and running programs on this computer.
+The following host route requires separate materials.
+.Pp
+For cross-development, use the matching staged SDK and clang/LLVM
+prerequisites on an Ubuntu 24.04 x86-64 host.
 No tested general Rust application recipe is supplied here.
-The SDK is a local engineering candidate: full archive/header licence
-qualification and public distribution remain owner-held.
-Do not infer a download or stable ABI promise from this reference.
+The host SDK is a local engineering candidate.
+Archive and header license review is pending.
+No public SDK distribution is approved.
+The installed compiler has its own release record.
 .Ss Input, output and status
 Use main's argc/argv or open named files for C input.
-The cited #121 SDK examples exercise arguments and named files, not C
-standard input.
+For a stream filter, check the result of getchar and test ferror on stdin.
 At the descriptor layer, an open descriptor 0 delegates reads to the
 runtime's startup input stream; no input handle yields end of file, and a
 closed descriptor or invalid handle can yield EBADF.
-The earlier Develop report's stdin EBADF finding is not a blanket adapter
-refusal or qualification of other startup-stream arrangements.
+The host SDK example below exercises named files and arguments.
+It does not test redirected input.
+For the installed compiler, see the line-length filter in the operator
+handbook and check its result and exit status before relying on the stream.
 C standard output and standard error use the granted output streams.
 Return main's status to report success or failure; check library errors
 rather than interpreting partial output as success.
@@ -123,16 +129,6 @@ for the supported requests, remaining limits and refusal semantics.
 Direct absolute-path execution works on the compatible development pair.
 Change the program, rebuild, check, upload and rerun to confirm the new
 output; retain actual status and pair identities on failure.
-.Ss Existing execution evidence
-The independently reviewed #121 outsider proof on November 3, 2026 used
-runtime source c940d162c73dbce842ac37180940f14bc5e03a01 and kernel
-deb92457144cbe7ea1a12e768bfba2e9c83a6fb9.
-Its independent Ubuntu 24.04 write/build/upload/run/edit/rerun workflow
-recorded eight exact Linux/guest comparisons across C and C++0, with
-historical C++0 checked separately.
-The engineering handoff for that evidence is tracked as absd-coord #121.
-This is evidence for those programs and that pair, not a rerun of this
-manual or a public SDK distribution acceptance.
 .Sh SEE ALSO
 .Xr absd-sh 1 ,
 .Xr cat 1 ,

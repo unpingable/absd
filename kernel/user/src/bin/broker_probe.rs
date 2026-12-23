@@ -308,19 +308,22 @@ fn reply_flood(console: Console, channel: &Channel) -> i32 {
     // bytes hold 42), then ask once more.
     let idle = Pipe::from_raw(channel.slots[0].1);
     let _ = idle.read_timeout(&mut [0u8; 1], 200);
+    let deadline = absd_user::time().saturating_add(1_001);
     let mut whole = 0;
     while whole < 42
         && matches!(
-            channel.next_reply(),
+            channel.next_reply_until(deadline),
             Ok((REPLY_REFUSED, 9, REFUSED_SLOT, 0))
         )
     {
         whole += 1;
     }
     let _ = channel.send(9, b"/x", &[]);
-    let _ = idle.read_timeout(&mut [0u8; 1], 200);
+    if let Ok(ticks) = absd_user::timeout_before(deadline) {
+        let _ = idle.read_timeout(&mut [0u8; 1], ticks.min(200));
+    }
     let end = loop {
-        match channel.next_reply() {
+        match channel.next_reply_until(deadline) {
             Ok((REPLY_REFUSED, 9, REFUSED_SLOT, 0)) => whole += 1,
             Ok(_) | Err(Error::Invalid) => break "torn",
             Err(Error::BrokenPipe) => break "closed",
@@ -328,7 +331,7 @@ fn reply_flood(console: Console, channel: &Channel) -> i32 {
         }
     };
     let _ = absd_user::cprintln!(console, "BROKER PROBE reply-flood whole={whole} end={end}");
-    0
+    if end == "closed" { 0 } else { 82 }
 }
 
 /// Bounded broker-started holders leave enough handles in this process to reach

@@ -1,5 +1,5 @@
 //! Bounded A/AAAA stub resolver over delegated datagram authority.
-//! Optional explicitly granted TCP fallback; no cache, ambient NIC or smoltcp public types.
+//! Optional explicitly granted TCP fallback; no cache, ambient NIC or engine-specific public types.
 //! The requested record family does not select or enlarge transport authority.
 use crate::datagram::{
     self as d, Address,
@@ -600,6 +600,13 @@ impl<T: Transport> Resolver<T> {
                         Ok(()) => {
                             sent += 1;
                             retry = now.checked_add(RETRY_MS).ok_or(Error::Clock)?;
+                        }
+                        // No admission yet: there is no outstanding question
+                        // for this ID. A blocked retransmit is different, since
+                        // the first send may still get a response.
+                        Err(Error::Transport(d::Error::Again)) if sent == 0 => {
+                            self.transport.pause(5);
+                            continue;
                         }
                         Err(Error::Transport(d::Error::Again)) => {}
                         Err(e) => return Err(e),

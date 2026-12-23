@@ -628,6 +628,7 @@ pub(crate) fn run_application<P: Pipe>(
     hooks: Hooks,
     document: &DocumentSettings<'_>,
     body_limit: usize,
+    location: bool,
     sink: &mut dyn Write,
 ) -> Report {
     let mut buffered = BufWriter::with_capacity(FETCH_OUTPUT_BUFFER_BYTES, sink);
@@ -636,7 +637,7 @@ pub(crate) fn run_application<P: Pipe>(
         settings,
         hooks,
         Some(document),
-        Some((body_limit, &mut buffered)),
+        Some((body_limit, location, &mut buffered)),
         |deadline| {
             NativeTransport::new_application(
                 client,
@@ -657,7 +658,7 @@ fn run_over<P: Pipe>(
     settings: Settings,
     hooks: Hooks,
     document: Option<&DocumentSettings<'_>>,
-    mut streaming: Option<(usize, &mut dyn Write)>,
+    mut streaming: Option<(usize, bool, &mut dyn Write)>,
     transport: impl FnOnce(u64) -> NativeTransport<P>,
 ) -> Report {
     let mut report = Report::new();
@@ -684,8 +685,12 @@ fn run_over<P: Pipe>(
             return report;
         }
     };
-    if let Some((limit, _)) = streaming.as_ref() {
-        parser = ResponseParser::streaming(*limit);
+    if let Some((limit, location, _)) = streaming.as_ref() {
+        parser = if *location {
+            ResponseParser::location()
+        } else {
+            ResponseParser::streaming(*limit)
+        };
     }
     let mut transport = transport(deadline);
     let mut gate = Gate::new();
@@ -886,7 +891,7 @@ fn run_over<P: Pipe>(
                                 break 'pump;
                             }
                             let parsed = match &mut streaming {
-                                Some((_, sink)) => parser.feed_to(&scratch[..n], *sink),
+                                Some((_, _, sink)) => parser.feed_to(&scratch[..n], *sink),
                                 None => parser.feed(&scratch[..n]),
                             };
                             if let Err(e) = parsed {
@@ -966,7 +971,7 @@ fn run_over<P: Pipe>(
                 .terminal_check()
                 .and_then(|_| verified_coverage.ok_or(Outcome::Certificate))
                 .and_then(|coverage| {
-                    if let Some((_, sink)) = &mut streaming {
+                    if let Some((_, _, sink)) = &mut streaming {
                         within_coverage(document, coverage)?;
                         sink.flush().map_err(|_| Outcome::Output)?;
                     }

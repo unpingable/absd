@@ -1,0 +1,113 @@
+--- a/src/gui/sdlmain.cpp
++++ b/src/gui/sdlmain.cpp
+@@ -1622,7 +1622,11 @@
+ 	vsprintf(buf,format,msg);
+         strcat(buf,"\n");
+ 	va_end(msg);
++#if defined(ABSD_DOS0_FIXTURE) || defined(ABSD_DOS1_FIXTURE)
++	ABSD_DOS0_Log(buf);
++#else
+ 	if(!no_stdout) printf("%s",buf); //Else buf is parsed again.
++#endif
+ }
+ 
+ 
+@@ -1756,7 +1760,11 @@
+ 	}*/
+ 	std::string edit;
+ 	while(control->cmdline->FindString("-editconf",edit,true)) //Loop until one succeeds
++#if defined(ABSD_DOS0_FIXTURE) || defined(ABSD_DOS1_FIXTURE)
++		ABSD_DOS0_RefuseExec(edit.c_str(),edit.c_str(),path.c_str());
++#else
+ 		execlp(edit.c_str(),edit.c_str(),path.c_str(),(char*) 0);
++#endif
+ 	//if you get here the launching failed!
+ 	printf("can't find editor(s) specified at the command line.\n");
+ 	exit(1);
+@@ -1782,7 +1790,11 @@
+ 		exit(1);
+ 	}*/
+ 
++#if defined(ABSD_DOS0_FIXTURE) || defined(ABSD_DOS1_FIXTURE)
++	ABSD_DOS0_RefuseExec(edit.c_str(),edit.c_str(),path.c_str());
++#else
+ 	execlp(edit.c_str(),edit.c_str(),path.c_str(),(char*) 0);
++#endif
+ 	//if you get here the launching failed!
+ 	printf("can't find filemanager %s\n",edit.c_str());
+ 	exit(1);
+@@ -2031,4 +2043,7 @@
+ #if (ENVIRON_LINKED)
++#if defined(ABSD_DOS0_FIXTURE) || defined(ABSD_DOS1_FIXTURE)
++	extern char **environ;
++#endif
+ 		control->ParseEnv(environ);
+ #endif
+ 
+@@ -2050,6 +2065,10 @@
+ 		/* Shutdown everything */
+ 	} catch (char * error) {
+ 		GFX_ShowMsg("Exit to error: %s",error);
++#if defined(ABSD_DOS0_FIXTURE) || defined(ABSD_DOS1_FIXTURE)
++		ABSD_DOS0_Fail();
++		ABSD_DOS0_FlushLogs();
++#endif
+ 		fflush(NULL);
+ 		if(sdl.wait_on_error) {
+ 			//TODO Maybe look for some way to show message in linux?
+--- a/src/misc/setup.cpp
++++ b/src/misc/setup.cpp
+@@ -23,5 +23,8 @@
+ #include "control.h"
+ #include "support.h"
++#if defined(ABSD_DOS0_FIXTURE) || defined(ABSD_DOS1_FIXTURE)
++#include "config_file_absd.h"
++#endif
+ #include <fstream>
+ #include <string>
+ #include <sstream>
+@@ -772,5 +775,9 @@
+ bool Config::ParseConfigFile(char const * const configfilename){
+ 	static bool first_configfile = true;
++#if defined(ABSD_DOS0_FIXTURE) || defined(ABSD_DOS1_FIXTURE)
++	ABSD_ConfigFile in(configfilename);
++#else
+ 	ifstream in(configfilename);
++#endif
+ 	if (!in) return false;
+ 	const char * settings_type = first_configfile?"primary":"additional";
+@@ -786,6 +793,10 @@
+ 	string gegevens;
+ 	Section* currentsection = NULL;
+ 	Section* testsec = NULL;
++#if defined(ABSD_DOS0_FIXTURE) || defined(ABSD_DOS1_FIXTURE)
++	while (in.ReadLine(gegevens)) {
++#else
+ 	while (getline(in,gegevens)) {
++#endif
+ 		
+ 		/* strip leading/trailing whitespace */
+@@ -821,6 +832,9 @@
+ 			break;
+ 		}
+ 	}
++#if defined(ABSD_DOS0_FIXTURE) || defined(ABSD_DOS1_FIXTURE)
++	if (in.Failed()) { current_config_dir.clear(); return false; }
++#endif
+ 	current_config_dir.clear();//So internal changes don't use the path information
+ 	return true;
+ }
+--- a/src/gui/sdl_mapper.cpp
++++ b/src/gui/sdl_mapper.cpp
+@@ -418 +418 @@
+-#if !defined (WIN32) && !defined (MACOSX) && !defined(OS2)
++#if !defined (WIN32) && !defined (MACOSX) && !defined(OS2) && !defined(ABSD_DOS0_FIXTURE) && !defined(ABSD_DOS1_FIXTURE)
+--- a/src/dosbox.cpp
++++ b/src/dosbox.cpp
+@@ -428 +428,5 @@
+-	Pint = secprop->Add_int("memsize", Property::Changeable::WhenIdle,16);
++#if defined(ABSD_DOS0_FIXTURE) && !defined(ABSD_DOS1_FIXTURE)
++	Pint = secprop->Add_int("memsize", Property::Changeable::WhenIdle,1);
++#else
++	Pint = secprop->Add_int("memsize", Property::Changeable::WhenIdle,16);
++#endif

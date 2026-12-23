@@ -66,6 +66,9 @@ grep_cli_patch_sum=9efa1ae3adeec5b5423660251479c649f99116b90f44c1c68c0e04ab26f7b
 # crate-version:bin, each a "run" row of compat/programs.tsv.
 ports="uu_basename-0.12.0:basename uu_seq-0.12.0:seq uu_cut-0.12.0:cut uu_fold-0.12.0:fold
 uu_nl-0.12.0:nl uu_uniq-0.12.0:uniq uu_base64-0.12.0:base64 ripgrep-15.2.0:rg"
+link_driver=$root/scripts/base_link.py
+clang=$(command -v clang)
+clang_include=$("$clang" -print-resource-dir)/include
 test -d "$sysroot/lib/rustlib/src/rust/library"
 "$root/scripts/stage-compat.sh"
 rm -rf "${stage:?}/target-ports" "${stage:?}/cargo-home-ports" "${partial:?}"
@@ -172,7 +175,10 @@ PY
         RUST_TARGET_PATH=$root/targets \
         ABSD_RESTRICTED_STD_ALL=1 \
         CARGO_TARGET_DIR=$stage/target-ports/$tree \
-        CARGO_TARGET_X86_64_UNKNOWN_ABSD_RUSTFLAGS="-C link-arg=-T$root/user-linker.ld -C link-arg=--gc-sections --cfg getrandom_backend=\"rdrand\" --remap-path-prefix=$home=/absd/cargo-home --remap-path-prefix=$root=/absd --remap-path-prefix=$physical_root=/absd" \
+        ABSD_LINK_DRIVER=$link_driver ABSD_LINK_CC=$clang ABSD_LINK_RESOURCE=$clang_include \
+        ABSD_LINK_NATIVE=$stage/target-ports/$tree/base-native \
+        CC_x86_64_unknown_absd=$link_driver CARGO_TARGET_X86_64_UNKNOWN_ABSD_LINKER=$link_driver \
+        CARGO_TARGET_X86_64_UNKNOWN_ABSD_RUSTFLAGS="-C link-arg=-T$root/user-linker.ld -C link-arg=--gc-sections --remap-path-prefix=$home=/absd/cargo-home --remap-path-prefix=$root=/absd --remap-path-prefix=$physical_root=/absd" \
         CARGO_PROFILE_RELEASE_PANIC=abort \
         CARGO_PROFILE_RELEASE_LTO=true \
         CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
@@ -183,6 +189,7 @@ PY
         >"$stage/logs/$tree.ports.log" 2>&1 ||
         { tail -40 "$stage/logs/$tree.ports.log" >&2; echo "build-ports: $tree does not build" >&2; exit 1; }
     llvm-strip-18 -o "$partial/$bin" "$stage/target-ports/$tree/x86_64-unknown-absd/release/$bin"
+    "$link_driver" copy "$stage/target-ports/$tree/x86_64-unknown-absd/release/$bin" "$partial/$bin"
     printf '%s\n' "PORT BUILT $tree $bin $(stat -c %s "$partial/$bin")"
 done
 ABSD_PORTS_DIR=$partial sh "$root/scripts/install-userland-ports.sh"

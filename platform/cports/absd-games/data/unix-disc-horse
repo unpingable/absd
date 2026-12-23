@@ -1,0 +1,196 @@
+The vi user made the same edit in forty files without touching a
+mouse. The Emacs user made it in forty-one, counting the function
+that did it.
+%
+KDE remembered where I put every window except the window in which
+I asked it to remember.
+%
+The unit wants network-online.target. What it actually wants is for
+a particular printer in Accounts to be plugged back in.
+%
+The package manager marked the window manager as automatically
+installed. It had never seen me spend a Saturday on it.
+%
+The alert resolved itself at 03:14. At 09:00 we learned that 03:14
+was when the disk containing the alerts filled up.
+%
+We found DO NOT REMOVE in three configuration files. In the oldest
+it referred to a line that had already been removed.
+%
+The timer's memory use is impressive for a program whose only
+obligation is to become less interesting once a second.
+%
+The output is machine-readable unless the command has something
+important to say.
+%
+Two agents followed the repository instructions. Each found the
+other's worktree and filed it as an unexplained local change.
+%
+At the install party we got sound working on a laptop. No one
+remembers whose laptop it was. We all remember the chipset.
+%
+In 2011 I disabled a GNOME feature. I learned its name when the
+preference to disable it disappeared.
+%
+Slackware left dependency tracking to me. After a year I had three
+index cards and a policy of never throwing away a library.
+%
+The new dashboard starts timing requests when they leave the queue.
+The queue has been congratulated on the improvement.
+%
+The second monitor was to the left of the first until I rotated it.
+It is now to the left according to the desk.
+%
+The runbook said to wait for the light to go green. Whoever moved
+the service to the cloud kept the sentence out of respect.
+%
+The package is named libwidget2 because libwidget3 was briefly
+considered a different project.
+%
+Emacs can tell me what a key does. I would also like to know why I
+taught it to do that.
+%
+We declared the release reproducible. The one machine that could
+reproduce it was immediately taken out of rotation for safekeeping.
+%
+The dependency was eleven lines long. The meeting about removing it
+ran over by eleven minutes.
+%
+The agent found a comment that explained the maintainer's intent.
+The maintainer had written it to make the linter stop talking.
+%
+In the old rc script we put the sleep after the daemon. In the new
+unit we put it before. The daemon has enjoyed two generations of
+excellent childcare.
+%
+The shell history has an exact record of the recovery, except for
+the bit we did from the other terminal.
+%
+The tiling window manager gave the volume applet a quarter of the
+screen. I can now adjust the volume from across the room.
+%
+The dependency solver has found a solution. We may keep the scanner
+if we agree that this machine is a print server.
+%
+The restore drill took twenty minutes once we found someone who
+could approve the login to the password vault.
+%
+The manual says to uncomment the following line. The line has been
+uncommented since 2008. What else can we offer it?
+%
+The pager opened an empty file and still gave me something to quit.
+There is a kind of hospitality in that.
+%
+The client-side and server-side teams both removed their copy of
+the check in the same release. Each commit thanked the other team.
+%
+The agent asked a second agent for an independent reading of the
+test results. It attached the conclusions in case the logs were long.
+%
+A tilde at the end of a filename means the editor kept a copy.
+Six tildes means someone has been keeping copies of the editor's
+copy by hand.
+%
+The distribution has a stable branch and a rolling branch. My
+machine follows the branch where the network card works.
+%
+The screenshot button opens a permission dialog. The dialog is
+exactly what I wanted to take a screenshot of.
+%
+The daemon has a clean shutdown routine. So far it has only been
+called by the test for the clean shutdown routine.
+%
+The package owns the empty directory. The administrator owns the
+reason it isn't empty.
+%
+The outage report lists fourteen minutes of customer impact. The
+customer who was on hold for forty minutes has requested the same
+clock.
+%
+The example uses localhost. On the web server, the worker and my
+laptop, three different people can demonstrate that it works.
+%
+We kept the parser small by asking the caller to normalize the
+input. The caller is now available as a separate distribution.
+%
+It was a dark theme. The preferences window remained white so that
+people could find the setting again.
+%
+The agent added a retry. The test whose job was to see the first
+failure now exercises the second attempt.
+%
+There were two styles of indentation in the file. The third style
+was introduced to mark the boundary between them.
+%
+The init scripts are easy to read in boot order. I keep a note of
+the order in which I should read the scripts.
+%
+The package put the old file beside the new one with a suffix. The
+next administrator took the suffix to be part of the project's
+naming convention.
+%
+We fitted the editor into a recovery image. Syntax highlighting
+arrives at roughly the point where the recovery is over.
+%
+The on-call handover said the disk was quiet. The outgoing operator
+meant that the clicking had stopped.
+%
+Our architecture has no policy in the kernel. The three people
+deciding which process starts first meet on Thursdays.
+%
+I set the default application for PDFs. The browser sent its
+regards.
+%
+The old build took four minutes and an internet connection.
+The offline build takes four minutes and a colleague who still
+has last Tuesday's cache.
+%
+The agent finished the cleanup by deleting a workaround from the
+documentation. The hardware continued to require it in silence.
+%
+A single portable sed command was agreed upon after both camps
+had fetched a third sed.
+%
+The terminal profile called Default has a green cursor because a
+person named Ruth once needed the green cursor.
+%
+Our service manager knows every process in the group. The one that
+matters is the grandchild that printed its PID and left.
+%
+The mirror was up to date with everything except the file that
+listed how up to date it was.
+%
+I changed one setting with the graphical tool. The diff is very
+thorough about the order in which it found the other settings.
+%
+The status page stayed green because the status page was reachable.
+We had paid extra to put it in a separate region.
+%
+A microkernel can move the driver into user space. Someone still has
+to go downstairs and see whether the cable got pulled.
+%
+The clipboard manager asked whether to discard its history. I had
+copied the command for restoring it.
+%
+The installer offers a minimal system. To learn which one of its
+components supplies the shell, install the documentation set.
+%
+The agent wrote a migration for the new format. The fixture was
+already in the new format by the time the migration test got it.
+%
+The cron job has survived three migrations. The person receiving
+its mail has survived two companies and a change of surname.
+%
+I still keep a copy of the manual page that got me home on a
+machine with no network. The command is long gone. The page
+has never needed an update.
+%
+The configuration file is self-documenting, provided you already know what it means.
+%
+The service is stateless. Its state is maintained by three other services.
+%
+The migration was seamless. We kept the old system to interpret the new system.
+%
+The release engineer was waiting for the steward.
+The steward was waiting for the release engineer.
+Both reported that integration was underway.

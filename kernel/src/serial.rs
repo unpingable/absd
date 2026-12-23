@@ -1,6 +1,7 @@
-//! COM1 diagnostics, mirrored to the framebuffer console when one exists.
+//! COM1, retained records, and the local framebuffer presentation.
 
 use absd_kernel::console_input::{Input, Source};
+use absd_kernel::console_presentation::Output;
 use absd_kernel::serial_tx::{CAPACITY as TX_CAPACITY, Ending, Tx, Uart};
 use core::arch::asm;
 use core::fmt;
@@ -46,6 +47,44 @@ fn tx() -> &'static mut Tx {
     unsafe { &mut *core::ptr::addr_of_mut!(TX) }
 }
 
+// Set by the BSP before framebuffer initialization and AP startup.
+static CONSOLE_DIAG: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_diagnostics_visible(enabled: bool) {
+    CONSOLE_DIAG.store(enabled, Ordering::Relaxed);
+}
+
+/// Set by the BSP while it parses an installed disk's boot line.
+static INSTALLED_MENU: AtomicBool = AtomicBool::new(false);
+
+/// This boot came from the installed disk's own boot menu.
+pub(crate) fn note_installed_menu() {
+    INSTALLED_MENU.store(true, Ordering::Relaxed);
+}
+
+/// Serialized like `TX`. Written before and during a fatal end; every
+/// access stays within the fixed record.
+static mut HIDDEN: absd_kernel::stop_reason::Hidden = absd_kernel::stop_reason::Hidden::EMPTY;
+
+fn hidden() -> &'static mut absd_kernel::stop_reason::Hidden {
+    unsafe { &mut *core::ptr::addr_of_mut!(HIDDEN) }
+}
+
+/// A failed boot is ending. Keep the record that says why, ahead of the
+/// records device shutdown is about to write.
+pub(crate) fn hold_stop_reason() {
+    hidden().hold();
+}
+
+/// The screen already explains the stop.
+pub(crate) fn stop_reason_shown() {
+    hidden().shown();
+}
+
+pub(crate) fn diagnostics_visible() -> bool {
+    CONSOLE_DIAG.load(Ordering::Relaxed)
+}
+
 // Only root init can request managed ownership. Retention remains independent.
 static MANAGED_PRESENTATION: AtomicBool = AtomicBool::new(false);
 
@@ -58,10 +97,23 @@ pub(crate) fn presentation_request(
     mode: u64,
     reserved: u64,
 ) -> Result<(), absd_kernel::console_presentation::RequestError> {
-    let managed = absd_kernel::console_presentation::request(
+    use absd_kernel::console_presentation::Request;
+    let request = absd_kernel::console_presentation::request(
         pid, parent, program, handles, console, mode, reserved,
     )?;
     let was = MANAGED_PRESENTATION.load(Ordering::Acquire);
+    let Request::Managed(managed) = request else {
+        if let Request::Foreground(active) = request
+            && was
+        {
+            // Init decoded a control from the dedicated local presenter.
+            // Render the preceding spell before applying the lease cut.
+            screen_queue().pump(&mut Screen);
+            purge_keyboard_input();
+            crate::framebuffer::terminal_foreground(active);
+        }
+        return Ok(());
+    };
     if managed && !was {
         // Old queued diagnostics stay ahead of the UI's bytes in the same
         // FIFO. A request for the current mode changes nothing, so it cannot
@@ -70,11 +122,28 @@ pub(crate) fn presentation_request(
     }
     if !managed && was {
         abandon_screen_backlog();
+        crate::framebuffer::terminal_foreground(false);
     }
     if managed != was {
         pacing_transition();
+        crate::framebuffer::managed_terminal(managed);
     }
     MANAGED_PRESENTATION.store(managed, Ordering::Release);
+    if !managed && was && crate::framebuffer::MEASURE_MANAGED_DRAWING {
+        record_only(|| {
+            write("TERMINAL MANAGED cache=");
+            write(if crate::mmio::framebuffer_wc_active() {
+                "wc"
+            } else {
+                "uc-"
+            });
+            write(" max_irq_cycles=");
+            decimal(crate::framebuffer::managed_irq_cycles());
+            write(" total_draw_cycles=");
+            decimal(crate::framebuffer::managed_draw_cycles());
+            write("\n");
+        });
+    }
     Ok(())
 }
 
@@ -93,6 +162,7 @@ fn pacing_transition() {
 pub(crate) fn emergency_presentation() {
     abandon_screen_backlog();
     pacing_transition();
+    crate::framebuffer::managed_terminal(false);
     MANAGED_PRESENTATION.store(false, Ordering::Release);
 }
 
@@ -101,7 +171,7 @@ pub(crate) fn emergency_presentation() {
 /// paced screen backlog dropped, before its first byte.
 pub(crate) fn emergency_line(text: &str) {
     emergency_presentation();
-    write(text);
+    user_line(text);
 }
 
 pub(crate) fn presenter_ended(pid: u64, parent: u64, program: usize) {
@@ -171,7 +241,7 @@ pub(crate) fn pump() {
 // synchronously with interrupts off: 37 ms on average, up to 358 ms, half
 // the machine during a flood, which starved fsd and sshd. While paced, a
 // console write only queues its bytes (COM1 queue and screen queue), and
-// pumps render them in bursts of at most 16 bytes each, every burst charged
+// pumps render bursts (COM1 up to 16, plain screen text up to 256), charged
 // to a TSC balance that allows console rendering `serial_pace::SHARE` (3/4)
 // of the time (`absd_kernel::serial_pace::render`). A real 16550A takes a
 // 16-byte burst in a few microseconds, so this never limits its line rate.
@@ -198,11 +268,29 @@ fn screen_queue() -> &'static mut Tx {
 struct Screen;
 
 impl Uart for Screen {
+    fn burst_room(&mut self, pending: &[u8]) -> usize {
+        if crate::framebuffer::managed_drawing() {
+            absd_kernel::serial_tx::screen_burst(pending)
+        } else {
+            self.room()
+        }
+    }
+
     fn room(&mut self) -> usize {
         16
     }
     fn put(&mut self, byte: u8) {
         screen(byte);
+    }
+
+    fn put_slice(&mut self, bytes: &[u8]) {
+        if unsafe { SCREEN_MUTED || SCREEN_DEFERRED } {
+            for &byte in bytes {
+                self.put(byte);
+            }
+        } else {
+            crate::framebuffer::write(bytes, true);
+        }
     }
 }
 
@@ -225,7 +313,11 @@ fn pacing() -> bool {
 /// bytes are never drawn behind or inside newer records. The screen backlog
 /// does not contribute to COM1 loss accounting.
 fn abandon_screen_backlog() {
-    screen_queue().abandon();
+    // A fault in the renderer can leave the screen burst borrowing the
+    // queue on the abandoned stack. Fatal output uses COM1 directly.
+    if !(ENDING.fatal() && crate::framebuffer::draw_failed()) {
+        screen_queue().abandon();
+    }
 }
 
 /// Whether the last pump was paced, to reset COM1's stall clock on entry.
@@ -273,32 +365,45 @@ fn paced_pump() -> usize {
 /// observed busy for `serial_pace::STALL_TICKS` with bytes pending, its
 /// queue no longer holds writes back, and bytes it cannot hold are refused
 /// and counted, as before. Unpaced (early boot, other boots, terminal
-/// paths): every byte through [`display_byte_out`], as before.
-pub fn console_write(bytes: &[u8]) -> Option<usize> {
+/// paths): every byte through [`publish_byte`], as before.
+pub fn console_write(bytes: &[u8], diagnostic: bool) -> Option<usize> {
     use absd_kernel::serial_pace::{Admit, admit};
+    // Hex receipts were already excluded even on the legacy screen.
+    let draw = !(absd_kernel::console_presentation::receipt(bytes)
+        || diagnostic && !diagnostics_visible());
     if !pacing() {
-        for &byte in bytes {
-            display_byte_out(byte);
+        if ENDING.running() && MANAGED_PRESENTATION.load(Ordering::Acquire) {
+            // Init can claim the framebuffer before the pacing clock has
+            // calibrated. Keep COM1 ordering and draw the complete write
+            // under one framebuffer guard and WC fence.
+            for &byte in bytes {
+                begin_display_byte(byte);
+                unpaced_com1(byte);
+            }
+            if draw {
+                Screen.put_slice(bytes);
+            }
+        } else {
+            for &byte in bytes {
+                publish_byte(byte, draw);
+            }
         }
         return Some(bytes.len());
     }
     assert_tx_owner();
     paced_pump();
     let stalled = stall().stalled(tx().pending(), crate::sched::now());
-    if admit(
-        tx().pending(),
-        screen_queue().pending(),
-        bytes.len(),
-        stalled,
-    ) == Admit::Retry
-    {
+    let screen_pending = if draw { screen_queue().pending() } else { 0 };
+    if admit(tx().pending(), screen_pending, bytes.len(), stalled) == Admit::Retry {
         report_loss();
         return None;
     }
     for &byte in bytes {
         digest(byte);
         tx().enqueue(byte);
-        screen_queue().enqueue(byte);
+        if draw {
+            screen_queue().enqueue(byte);
+        }
     }
     report_loss();
     Some(bytes.len())
@@ -313,12 +418,10 @@ fn digest(byte: u8) {
 }
 
 fn screen(byte: u8) {
-    if !unsafe { core::ptr::read_volatile(core::ptr::addr_of!(SCREEN_MUTED)) } {
-        if unsafe { core::ptr::read_volatile(core::ptr::addr_of!(SCREEN_DEFERRED)) } {
-            unsafe { (*core::ptr::addr_of_mut!(DEFERRED)).push(byte) };
-        } else {
-            crate::framebuffer::put(byte);
-        }
+    if unsafe { core::ptr::read_volatile(core::ptr::addr_of!(SCREEN_DEFERRED)) } {
+        unsafe { (*core::ptr::addr_of_mut!(DEFERRED)).push(byte) };
+    } else {
+        crate::framebuffer::put(byte);
     }
 }
 
@@ -341,7 +444,7 @@ fn report_loss() {
 }
 
 /// No-UART evidence (docs/hardware/NO-UART-EVIDENCE.md): a running
-/// FNV-1a-64 digest and count of bytes passed to [`display_byte_out`], in
+/// FNV-1a-64 digest and count of bytes passed to [`publish_byte`], in
 /// order, from the first byte of the boot. Retained-only diagnostics during
 /// managed presentation are excluded; userspace display bytes are included.
 /// A host recomputes it over the captured serial log; a screen photograph of the line that prints it
@@ -385,6 +488,22 @@ pub fn init() {
         if inb(COM1 + 2) & 0xc0 == 0xc0 {
             TX_BURST.store(16, Ordering::Relaxed);
         }
+    }
+}
+
+/// Whether a UART answers at COM1: one read of the line status register,
+/// which reads 0xff when nothing decodes the port (as `init` relies on).
+pub fn uart_present() -> bool {
+    unsafe { inb(COM1 + 5) != 0xff }
+}
+
+/// One byte polled straight from COM1 once the kernel has stopped
+/// (interrupts off, so the IRQ4 drain no longer runs); None when no UART
+/// answers or nothing waits.
+pub fn take_stopped_byte() -> Option<u8> {
+    unsafe {
+        let status = inb(COM1 + 5);
+        (status != 0xff && status & 0x01 != 0).then(|| inb(COM1))
     }
 }
 
@@ -438,8 +557,24 @@ pub fn take_input(buffer: &mut [u8]) -> usize {
     }
 }
 
+pub fn take_installer_input() -> Option<(Source, u8)> {
+    unsafe {
+        let ring = &mut *core::ptr::addr_of_mut!(INPUT);
+        ring.report_loss(crate::sched::now(), &absd_kernel::kernel_log::LOG);
+        let item = ring.take_one();
+        INPUT_READABLE.store(ring.available() != 0, core::sync::atomic::Ordering::Release);
+        item
+    }
+}
+
 pub fn input_available() -> usize {
     unsafe { (*core::ptr::addr_of!(INPUT)).available() }
+}
+
+/// Evidence that COM1 has delivered a byte, including discarded typeahead.
+/// Like the installer FIFO, this is sampled on the BSP with IF clear.
+pub fn installer_serial_received() -> bool {
+    unsafe { (*core::ptr::addr_of!(INPUT)).accepted(Source::Serial) != 0 }
 }
 
 /// Bytes discarded because the ring was full.
@@ -449,19 +584,85 @@ pub fn input_dropped() -> u64 {
 
 /// One report's translated bytes. The small ISR never enters this path.
 pub fn keyboard_input(bytes: &[u8]) -> usize {
+    keyboard_from(Source::Keyboard, bytes)
+}
+
+static LOCAL_SOURCES: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+pub fn separate_commands() {
+    LOCAL_SOURCES.store(1, Ordering::Relaxed);
     crate::debug_assert_interrupts_disabled();
+    unsafe { (*core::ptr::addr_of_mut!(INPUT)).separate_commands() };
+}
+
+pub fn keyboard_input_from(source: Source, bytes: &[u8]) -> usize {
+    crate::debug_assert_interrupts_disabled();
+    // Setting up one keyboard can consume a peer's report in a command
+    // wait. Nothing typed before the console starts may reach it.
+    if !crate::kernel_lock::active() {
+        return 0;
+    }
     crate::kernel_lock::assert_bsp_device_access();
-    crate::kernel_lock::assert_held(crate::kernel_lock::BSP);
-    assert!(bytes.len() <= 6);
+    // The BSP owns the input FIFO while interrupts are disabled.
     unsafe {
         let ring = &mut *core::ptr::addr_of_mut!(INPUT);
-        let count = bytes
-            .iter()
-            .filter(|&&byte| ring.push(Source::Keyboard, byte))
-            .count();
-        INPUT_READABLE.store(ring.available() != 0, core::sync::atomic::Ordering::Release);
+        let count = ring.push_report(source, bytes);
+        INPUT_READABLE.store(ring.available() != 0, Ordering::Release);
         count
     }
+}
+pub(crate) fn observe_hold(source: Source, key: Option<(u8, u8)>, fresh: bool, now: u64) {
+    crate::debug_assert_interrupts_disabled();
+    crate::kernel_lock::assert_bsp_device_access();
+    unsafe {
+        (*core::ptr::addr_of_mut!(INPUT)).observe_hold(source, key, fresh, now);
+    }
+}
+
+pub(crate) fn repeat_held(now: u64, ready: u64) {
+    crate::debug_assert_interrupts_disabled();
+    crate::kernel_lock::assert_bsp_device_access();
+    if unsafe { (*core::ptr::addr_of_mut!(INPUT)).repeat_due(now, ready) } {
+        INPUT_READABLE.store(true, Ordering::Release);
+    }
+}
+
+pub fn keyboard_from(source: Source, bytes: &[u8]) -> usize {
+    keyboard_channel(source, 0, bytes)
+}
+
+pub fn local_keyboard(channel: u8, bytes: &[u8]) -> usize {
+    keyboard_channel(Source::Keyboard, channel, bytes)
+}
+
+fn keyboard_channel(source: Source, _channel: u8, bytes: &[u8]) -> usize {
+    crate::debug_assert_interrupts_disabled();
+    // USB command waits can consume peer events during initial posting.
+    // The PS/2 BSP pump also runs on boots that never activate the lock.
+    if source != Source::Ps2 && !crate::kernel_lock::active() {
+        return 0;
+    }
+    crate::kernel_lock::assert_bsp_device_access();
+    crate::kernel_lock::assert_held(crate::kernel_lock::BSP);
+    assert!(bytes.len() <= 128);
+    let count = unsafe {
+        let ring = &mut *core::ptr::addr_of_mut!(INPUT);
+        // A short enqueue would turn a cursor key into a partial escape.
+        let count = ring.push_report(source, bytes);
+        INPUT_READABLE.store(ring.available() != 0, core::sync::atomic::Ordering::Release);
+        count
+    };
+    let bit = if source == Source::Ps2 { 4 } else { 2 };
+    if count != 0
+        && LOCAL_SOURCES.load(Ordering::Relaxed) != 0
+        && LOCAL_SOURCES.fetch_or(bit, Ordering::Relaxed) & bit == 0
+    {
+        user_line(if source == Source::Ps2 {
+            "Input received from PS/2 keyboard.\n"
+        } else {
+            "Input received from USB keyboard.\n"
+        });
+    }
+    count
 }
 
 /// Remove pending keyboard text at an event-routing focus cut. UART bytes
@@ -477,11 +678,44 @@ pub fn purge_keyboard_input() -> usize {
     }
 }
 
+pub fn purge_installer_input(lost: u64) {
+    crate::debug_assert_interrupts_disabled();
+    crate::kernel_lock::assert_held(crate::kernel_lock::BSP);
+    unsafe {
+        let ring = &mut *core::ptr::addr_of_mut!(INPUT);
+        ring.purge_usb(lost);
+        INPUT_READABLE.store(ring.available() != 0, core::sync::atomic::Ordering::Release);
+    }
+}
+
 pub fn input_counts(source: Source) -> (u64, u64) {
     unsafe {
         let ring = &*core::ptr::addr_of!(INPUT);
         (ring.accepted(source), ring.dropped(source))
     }
+}
+
+// These fixed notices are operator UI even after init claims the terminal.
+// Retain once, then use the same paced display path as Console writes if
+// byte_out suppressed physical presentation. Never replay diagnostic text.
+fn keyboard_notice(line: &'static str) {
+    user_line(line);
+    if MANAGED_PRESENTATION.load(Ordering::Acquire) {
+        line.bytes()
+            .for_each(|byte| display_byte_out(byte, Output::User));
+    }
+}
+
+pub fn report_keyboard_loss(ready: u64) {
+    keyboard_notice(if ready == 0 {
+        "\nUSB keyboard input stopped responding. Restart the computer if the keyboard does not come back.\n"
+    } else {
+        "\nA USB keyboard stopped responding. Another USB keyboard is available. Keep using it. Restart the computer if the keyboard that stopped does not come back.\n"
+    });
+}
+
+pub fn report_keyboard_gain() {
+    keyboard_notice("\nUSB keyboard input is available.\n");
 }
 
 pub fn write(s: &str) {
@@ -504,15 +738,18 @@ pub fn log_only(s: &str) {
     }
 }
 
-/// Last-resort operator refusal only: caller is the BSP with IF clear and
-/// must halt afterward. BKL may be retained by a failed AP. No ownership
-/// assertions, framebuffer, digest state, allocation or unbounded UART wait.
-/// Busy reads spend the boot-wide terminal budget; a stall of
-/// `serial_tx::STALL_POLLS` or an empty budget leaves one readiness check per byte.
-/// It bypasses the pending FIFO (another CPU may own it), so bytes queued
-/// before the fault can appear after this text, or be counted lost by the
-/// final drain.
+/// Last-resort BSP refusal. UART and logging do not acquire the kernel
+/// lock. The screen uses its own nonblocking ownership guard.
 pub(crate) fn fatal_raw(bytes: &[u8]) {
+    fatal_uart(bytes);
+    crate::framebuffer::fatal_text(&bytes[..bytes.len().min(1024)]);
+}
+
+/// Raw UART and emergency log for a failed CPU, including an AP that
+/// cannot safely access the write-combining framebuffer. Bypasses the pending
+/// FIFO, whose older bytes can follow this report or be lost at final drain.
+/// Waits are bounded by the boot-wide terminal budget and stall limit.
+pub(crate) fn fatal_uart(bytes: &[u8]) {
     enter_fatal();
     absd_kernel::kernel_log::LOG.emit(b"fatal", 2, None, bytes, absd_kernel::kernel_log::EMERGENCY);
     // Absolute per-call work bound, including a failed UART.
@@ -526,16 +763,32 @@ pub(crate) fn fatal_raw(bytes: &[u8]) {
 /// Set while a serial-only record is written (`record_only`).
 static mut SCREEN_MUTED: bool = false;
 
-/// One console byte: COM1 first, then the framebuffer console when one is
-/// active. A machine without a UART reads the line status as 0xff, so the
-/// wait falls through and only the framebuffer shows the byte.
+/// Kernel record fragments go through the same log and COM1 paths.
 pub fn byte_out(byte: u8) {
+    byte_out_with(byte, Output::Diagnostic);
+}
+
+pub(crate) fn user_line(text: &str) {
+    for byte in text.bytes() {
+        user_byte(byte);
+    }
+}
+
+pub(crate) fn user_byte(byte: u8) {
+    byte_out_with(byte, Output::User);
+}
+
+fn byte_out_with(byte: u8, output: Output) {
+    match output {
+        Output::User => hidden().shown(),
+        Output::Diagnostic => hidden().push(byte),
+    }
     absd_kernel::kernel_log::LOG.byte(
         byte,
         absd_kernel::kernel_log::timestamp(crate::sched::now()),
     );
     if !MANAGED_PRESENTATION.load(Ordering::Acquire) {
-        display_byte_out(byte);
+        display_byte_out(byte, output);
     }
 }
 
@@ -551,13 +804,17 @@ pub fn com1_write(s: &str) {
     for byte in s.bytes() {
         byte_out(byte);
         if MANAGED_PRESENTATION.load(Ordering::Acquire) {
-            display_byte_out(byte);
+            display_byte_out(byte, Output::Diagnostic);
         }
     }
 }
 
-/// Console userspace output is a display consumer, never a kernel producer.
-pub fn display_byte_out(byte: u8) {
+fn display_byte_out(byte: u8, output: Output) {
+    let muted = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(SCREEN_MUTED)) };
+    publish_byte(byte, !muted && output.visible(diagnostics_visible()));
+}
+
+fn publish_byte(byte: u8, draw: bool) {
     // Qualification TX shares the BKL; RX IRQ ownership remains BSP.
     assert_tx_owner();
     // The load/store relies on ordinary nonfatal caller serialization,
@@ -571,17 +828,36 @@ pub fn display_byte_out(byte: u8) {
     // While paced, both queues drain within the pacing balance.
     if pacing() {
         tx().enqueue(byte);
-        screen_queue().enqueue(byte);
+        if draw {
+            screen_queue().enqueue(byte);
+        }
         paced_pump();
         report_loss();
         return;
     }
+    unpaced_com1(byte);
+    if draw {
+        screen(byte);
+    }
+}
+
+fn begin_display_byte(byte: u8) {
+    // Qualification TX shares the BKL; RX IRQ ownership remains BSP.
+    assert_tx_owner();
+    // The load/store relies on ordinary nonfatal caller serialization,
+    // as does the FIFO; complete NMI, kernel-fault and panic traces are not promised.
+    digest(byte);
+    if tx().pending() == TX_CAPACITY {
+        terminal_wait();
+    }
+}
+
+fn unpaced_com1(byte: u8) {
     // COM1 first, as before; a paced screen backlog never delays it.
     tx().push(byte, &mut Com1);
     terminal_wait();
     report_loss();
     abandon_screen_backlog();
-    screen(byte);
 }
 
 /// While set, screen bytes wait in [`DEFERRED`]. Set before the IOMMU comes up in
@@ -614,12 +890,102 @@ pub fn flush_screen() {
     }
 }
 
+/// A record whose legacy screen mirror precedes the deferred framebuffer
+/// backlog (for example, the PCI selection made before device containment).
+pub fn write_now(args: core::fmt::Arguments<'_>) {
+    immediate(args, false, Output::Diagnostic);
+}
+
+/// Plain operator output that must appear before deferred screen output.
+pub fn user_line_now(args: core::fmt::Arguments<'_>) {
+    immediate(args, false, Output::User);
+}
+
+/// A screen-only explanation for a diagnostic that retains its exact COM1
+/// and log bytes. It never changes managed ownership or serial accounting.
+pub fn quiet_notice(text: &str) {
+    quiet_notice_fmt(format_args!("{text}"));
+}
+
+pub(crate) const RESTART_AFTER_ERROR: &str =
+    "The system stopped after an error. Restart the computer.\n";
+
+/// A processor failed, while starting or later. Its record is already drawn.
+pub(crate) fn fatal_processor_advice() {
+    if INSTALLED_MENU.load(Ordering::Relaxed) {
+        crate::framebuffer::fatal_text(absd_kernel::stop_reason::PROCESSOR_FAILED.as_bytes());
+    }
+}
+
+pub(crate) fn fatal_restart_advice() {
+    let menu = INSTALLED_MENU.load(Ordering::Relaxed);
+    if (menu || !diagnostics_visible())
+        && let Some(record) = hidden().held()
+    {
+        let [sentence, label] = absd_kernel::stop_reason::explain(record, menu);
+        for text in [sentence.as_bytes(), label.as_bytes(), record, b"\n"] {
+            crate::framebuffer::fatal_text(text);
+        }
+    }
+    crate::framebuffer::fatal_text(RESTART_AFTER_ERROR.as_bytes());
+}
+
+pub fn quiet_notice_fmt(args: fmt::Arguments<'_>) {
+    if !diagnostics_visible() {
+        let _ = fmt::Write::write_fmt(&mut ScreenText, args);
+        stop_reason_shown();
+    }
+}
+
+/// A hardware failure can itself prevent the session from presenting its
+/// journal. Draw this notice without waiting for a session or changing
+/// ownership of subsequent console output.
+pub fn hardware_notice(args: core::fmt::Arguments<'_>) {
+    immediate(args, true, Output::User);
+}
+
+pub fn hardware_diagnostic(args: fmt::Arguments<'_>, notice: &str) {
+    immediate(args, true, Output::Diagnostic);
+    quiet_notice(notice);
+}
+
+/// A quiet boot milestone is neither a diagnostic nor a stop reason.
+/// Only advance when the boot thread reaches the next stage.
+pub(crate) fn boot_step(stage: &str) {
+    if !diagnostics_visible() {
+        let _ = fmt::Write::write_fmt(&mut ScreenText, format_args!("{stage}\n"));
+    }
+}
+
+struct ScreenText;
+
+impl fmt::Write for ScreenText {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        s.bytes().for_each(crate::framebuffer::put);
+        Ok(())
+    }
+}
+
+fn immediate(args: core::fmt::Arguments<'_>, required: bool, output: Output) {
+    record_only(|| {
+        let _ = core::fmt::Write::write_fmt(&mut Serial, args);
+    });
+    if output.visible(diagnostics_visible())
+        && (required || !MANAGED_PRESENTATION.load(Ordering::Acquire))
+    {
+        let _ = core::fmt::Write::write_fmt(&mut ScreenText, args);
+        if matches!(output, Output::User) {
+            stop_reason_shown();
+        }
+    }
+}
+
 /// Runs `write` with the framebuffer muted: its bytes reach COM1 only.
 /// Used for whole `RECORD ...` lines, which the screen oracles skip.
 pub fn record_only(write: impl FnOnce()) {
-    unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!(SCREEN_MUTED), true) };
+    let previous = unsafe { core::ptr::replace(core::ptr::addr_of_mut!(SCREEN_MUTED), true) };
     write();
-    unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!(SCREEN_MUTED), false) };
+    unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!(SCREEN_MUTED), previous) };
 }
 
 pub fn hex(value: u64) {
@@ -659,6 +1025,17 @@ pub fn signed(value: i32) {
         decimal(value.unsigned_abs() as u64);
     } else {
         decimal(value as u64);
+    }
+}
+
+/// Formatted operator output uses the same log and COM1 path as diagnostics,
+/// and remains visible on a quiet framebuffer unless inside `record_only`.
+pub(crate) struct UserText;
+
+impl fmt::Write for UserText {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        user_line(s);
+        Ok(())
     }
 }
 

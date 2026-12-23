@@ -122,15 +122,11 @@ fn attach_with_receivers(
     {
         return Err(AttachError::Invalid);
     }
-    let mut requested = [(Object::None, 0); MAX_SPAWN_HANDLES];
-    for (out, transfer) in requested.iter_mut().zip(transfers) {
-        *out = (transfer.object, transfer.rights);
-    }
     let mut issued = [0; MAX_SPAWN_HANDLES];
     table
-        .attach_spawn_transfers(
+        .attach_spawn_transfers_from(
             default_console,
-            &requested[..n],
+            transfers.iter().map(|t| (t.object, t.rights)),
             &mut issued[..n],
             |issued| {
                 let mut vector = [0; MAX_SPAWN_HANDLES];

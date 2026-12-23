@@ -40,6 +40,9 @@ MUTANTS = (
     ("vector-check-dropped",
      [("    if copies.len() + if made.escrow { 2 } else { 0 } != layout.vector { return Err(SPAWN_INVALID); }\n", "")],
      "an_escrow_vector_counts_its_two_reserved_positions"),
+    ("diagnostic-suppression-ignored",
+     [("diagnostics: captured.live_diagnostics != 0", "diagnostics: true")],
+     "diagnostic_suppression_leaves_only_stdio_terminal_and_console_roles"),
 )
 
 

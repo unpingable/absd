@@ -6,7 +6,7 @@ seeded diff -> patch round trips (forward and -R, with and without final
 newlines), a symlink target, a multi-file patch where one file fails, the
 input size bound, --dry-run leaving the tree unchanged, and that no
 .patch-XXXXXX temporary survives success or failure."""
-import argparse, os, pathlib, random, shutil, subprocess
+import argparse, os, pathlib, random, shutil, stat, subprocess, tempfile
 
 p = argparse.ArgumentParser()
 p.add_argument('--out', required=True)
@@ -19,6 +19,8 @@ if out.exists() and any(out.iterdir()):
 out.mkdir(parents=True, exist_ok=True)
 here = pathlib.Path(__file__).resolve().parent
 checks = 0
+# LeakSanitizer requires ptrace; the controls exercise ASan and UBSan.
+sanitizer_env = {'ASAN_OPTIONS': 'detect_leaks=0', 'PATH': os.environ.get('PATH', '/usr/bin:/bin')}
 
 
 def compile(name, source):
@@ -33,11 +35,11 @@ PATCH = compile('patch', here / 'patch.c')
 DIFF = compile('diff', here.parent / 'diff' / 'diff.c')
 
 
-def run(args, cwd, stdin=b''):
+def run(args, cwd, stdin=b'', stage=None):
     global checks
-    # Process-lifetime tables are released by exit; leak reports are off,
-    # every other ASan/UBSan finding is fatal.
-    env = {'ASAN_OPTIONS': 'detect_leaks=0', 'PATH': os.environ.get('PATH', '/usr/bin:/bin')}
+    env = sanitizer_env.copy()
+    if stage is not None:
+        env['ABSD_PATCH_STAGE'] = os.fspath(stage)
     r = subprocess.run([str(PATCH), *args], cwd=cwd, input=stdin, capture_output=True, timeout=20, env=env)
     assert b'runtime error' not in r.stderr and b'AddressSanitizer' not in r.stderr, r.stderr
     checks += 1
@@ -60,7 +62,8 @@ def make_diff(d, old, new):
     (d / 'new').mkdir(exist_ok=True)
     (d / 'old' / 'f.txt').write_bytes(old)
     (d / 'new' / 'f.txt').write_bytes(new)
-    r = subprocess.run([str(DIFF), '-u', 'old/f.txt', 'new/f.txt'], cwd=d, capture_output=True, timeout=20)
+    r = subprocess.run([str(DIFF), '-u', 'old/f.txt', 'new/f.txt'], cwd=d, capture_output=True, timeout=20, env=sanitizer_env)
+    assert not r.stderr, r
     assert r.returncode in (0, 1), r
     return r.returncode, r.stdout
 
@@ -189,5 +192,64 @@ os.link(d / 'f.txt', d / 'g.txt')
 before = snapshot(d)
 r = run(['-p0', '-i', 'p.diff'], d)
 assert r.returncode == 2 and b'same file' in r.stderr and snapshot(d) == before, r
+
+# 10. An explicit stage is absolute and private, and validation precedes writes.
+d = fresh('private-stage')
+target = d / 'f.txt'
+target.write_bytes(b'a\n')
+target.chmod(0o640)
+stage = fresh('scratch')
+stage.chmod(0o700)
+link = d / 'link'
+link.symlink_to(stage, target_is_directory=True)
+patch = b'--- f.txt\n+++ f.txt\n@@ -1 +1 @@\n-a\n+b\n'
+before = snapshot(d)
+shared = fresh('shared')
+shared.chmod(0o755)
+for invalid in ('', '.', d / 'absent', link, str(link) + '/', target, shared, '/' + 's' * 4096):
+    r = run(['-d', str(d)], out, patch, stage=invalid)
+    assert r.returncode == 2 and b'ABSD_PATCH_STAGE' in r.stderr, (invalid, r)
+    assert snapshot(d) == before and not list(stage.iterdir()) and not list(shared.iterdir()), invalid
+
+r = run(['-d', str(d)], out, patch, stage=stage)
+assert r.returncode == 0 and target.read_bytes() == b'b\n', r
+assert stat.S_IMODE(target.stat().st_mode) == 0o640
+assert not list(stage.iterdir()) and not list(d.glob('.patch-*'))
+
+# A stage on a different device must cause the real rename to fail, with no
+# fallback in the target directory and no leftover in the stage.
+for other in (pathlib.Path('/dev/shm'), pathlib.Path('/tmp')):
+    if other.is_dir() and os.access(other, os.W_OK | os.X_OK) and other.stat().st_dev != d.stat().st_dev:
+        with tempfile.TemporaryDirectory(prefix='patch-test-', dir=other) as foreign:
+            before = snapshot(d)
+            r = run(['-R'], d, patch, stage=foreign)
+            assert r.returncode == 2 and b'cannot replace' in r.stderr, r
+            assert snapshot(d) == before and not list(pathlib.Path(foreign).iterdir())
+        break
+else:
+    print('PATCH HOST CONTROL SKIP cross-device stage: no second writable filesystem')
+
+# A target lookup that fails for any reason but absence is reported as that
+# error, never as "cannot find" and never as a creation.
+d = fresh('lookup-error')
+(d / 'plain').write_bytes(b'not a directory\n')
+for body in (b'--- a/plain/x\n+++ b/plain/x\n@@ -1 +1 @@\n-a\n+b\n',
+             b'--- /dev/null\n+++ b/plain/x\n@@ -0,0 +1 @@\n+b\n'):
+    before = snapshot(d)
+    r = run(['-p1'], d, body)
+    assert r.returncode == 2 and b'plain/x: Not a directory' in r.stderr and b'cannot find' not in r.stderr, r
+    assert snapshot(d) == before, r
+# The same error on a later target refuses the whole patch in preflight: the
+# first target, which would apply, is not written.
+d = fresh('lookup-error-preflight')
+(d / 'plain').write_bytes(b'not a directory\n')
+(d / 'ok').write_bytes(b'a\n')
+before = snapshot(d)
+r = run(['-p1'], d, b'--- a/ok\n+++ b/ok\n@@ -1 +1 @@\n-a\n+b\n--- a/plain/x\n+++ b/plain/x\n@@ -1 +1 @@\n-a\n+b\n')
+assert r.returncode == 2 and b'plain/x: Not a directory' in r.stderr and not r.stdout, r
+assert snapshot(d) == before, r
+d = fresh('lookup-missing')
+r = run([], d, b'--- a/gone\n+++ b/gone\n@@ -1 +1 @@\n-a\n+b\n')
+assert r.returncode == 1 and b'cannot find "gone"' in r.stderr, r
 
 print(f'PATCH HOST CONTROLS OK checks={checks} round_trips={trips} seed={a.seed}')

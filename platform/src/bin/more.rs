@@ -53,10 +53,7 @@ fn options(args: &[String]) -> Result<Options, String> {
 }
 
 fn pager_for<K: pager::Keys>(keys: &mut K, budget: Option<usize>) -> Pager<'_, K> {
-    match budget {
-        Some(budget) => Pager::new(keys, budget),
-        None => Pager::unknown(keys),
-    }
+    Pager::sized(keys, absd_runtime::terminal::size().map(|s| (s.columns, s.rows)), budget)
 }
 
 fn fail(message: impl std::fmt::Display) -> ! {

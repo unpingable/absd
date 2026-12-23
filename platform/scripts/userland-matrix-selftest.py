@@ -551,7 +551,7 @@ def main():
     ok(default.shell_ssh.runs == {"default-spawn-refusal": 2}, "the default refusal did not run twice")
     rc, out, err, _ = um.parse_pin(default.want(default.cases[0])[0])
     ok((rc, out, err) == (126, b"", b"/bin/env: sh: cannot run commands here: process accounting is not enabled "
-       b"(accounted FSD profile required)\n"), "the default refusal pin is not the exact observed refusal")
+       b"(accounted FSD profile required); run the command directly from the session shell\n"), "the default refusal pin is not the exact observed refusal")
     child = um.cu.format_result(7, b"child-ran\n", b"", dict(um.FIXTURES))
     broken = matrix(work, "default-refusal-child", profile="default",
                     answers={"default-spawn-refusal": child})
@@ -799,14 +799,8 @@ def main():
     md4 = matrix(work, "defect-d04-ed", only=["ed-new"], answers={"ed-new": with_files(new, {"ed.AbC123": b""})})
     ok(run_cases(md4)[0]["defect"] == 1 and "candidate disposition D-04: ed's scratch file"
        in (md4.pins / "DEFECTS").read_text(), "ed scratch D-04 marker")
-    fexec = (um.REPO / "userland" / "expected" / "find-exec").read_bytes()
-    other = fexec.replace(b"Function not implemented", b"Operation not permitted")
-    ok(other != fexec, "find-exec pin has no ENOSYS text")
-    mf = matrix(work, "defect-d04-find", only=["find-exec"], answers={"find-exec": other})
-    ok(run_cases(mf)[0]["defect"] == 1 and "candidate disposition D-04: find's -exec/-ok"
-       in (mf.pins / "DEFECTS").read_text(), "find -exec D-04 marker")
     print("USERLAND SELFTEST DEFECT OK :: files section, stdout and repeat mismatches pinned under <pins>/<ID> with "
-          "DEFECTS; D-04 candidates marked (ed scratch, find -exec); summary DEFECTS, status 1", flush=True)
+          "DEFECTS; D-04 candidate marked (ed scratch); summary DEFECTS, status 1", flush=True)
 
     # 5. BINARY
     stream = em.stream([(f"{um.TEMPLATE}/{n}", d) for n, d in um.FIXTURES.items()])

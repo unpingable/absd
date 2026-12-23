@@ -42,7 +42,12 @@ pub struct Refused {
     pub reason: Refusal,
 }
 
-const MAX_RECORDS: usize = 8;
+// Only one backend operates in a boot. Cover its retained slots too.
+pub(crate) const MAX_RECORDS: usize = {
+    let amd = absd_kernel::amdvi::OPERATOR_TARGETS;
+    let intel = absd_kernel::vtd::select::MAX_TARGETS;
+    if intel > amd { intel } else { amd }
+};
 
 #[derive(Clone, Copy)]
 struct Record {
@@ -186,6 +191,11 @@ pub fn enforce() {
     ENFORCED.store(true, Ordering::Release);
 }
 
+/// Whether this boot arms only inside a live domain (`Enforced`).
+pub fn enforced() -> bool {
+    ENFORCED.load(Ordering::Acquire)
+}
+
 /// The boot's profile: `Recording` unless the enforce-test boot chose
 /// `Enforced`.
 fn profile() -> Profile {
@@ -238,11 +248,10 @@ impl core::fmt::Display for Arms {
 /// `arm` decides on the declaration's state unless the function is here
 /// (`dma_policy::effective_state`). Abstraction leak L4: declarations are
 /// static, containment is a run-time fact of one boot.
-static mut LIVE_DOMAINS: dma_policy::LiveDomains<Function, { absd_kernel::amdvi::MAX_TARGETS }> =
+static mut LIVE_DOMAINS: dma_policy::LiveDomains<Function, MAX_RECORDS> =
     dma_policy::LiveDomains::EMPTY;
 
-fn live_domains()
--> &'static mut dma_policy::LiveDomains<Function, { absd_kernel::amdvi::MAX_TARGETS }> {
+fn live_domains() -> &'static mut dma_policy::LiveDomains<Function, MAX_RECORDS> {
     // One mutable reference per call; no caller holds it across another.
     unsafe { &mut *core::ptr::addr_of_mut!(LIVE_DOMAINS) }
 }
@@ -272,15 +281,23 @@ pub fn contained(function: Function) -> Option<u16> {
 static CONTAIN_MODE: AtomicBool = AtomicBool::new(false);
 static CONTAIN_FAILED: AtomicBool = AtomicBool::new(false);
 
+/// Serializes the protected AHCI PxCI store with software domain withdrawal.
+/// The installer owns the BSP with IRQs masked at submission. No poll,
+/// recovery or wait may run with the fence held.
+static CONTAIN_SUBMISSION: absd_kernel::owner_lock::OwnerLock =
+    absd_kernel::owner_lock::OwnerLock::new();
+
+pub(crate) fn with_contain_submission<R>(operation: impl FnOnce() -> R) -> R {
+    crate::kernel_lock::assert_bsp_device_access();
+    CONTAIN_SUBMISSION.with(0, operation)
+}
+
 /// `dma-contain` targets with a live domain (design section 4), one grant per
 /// function per boot. Only `contain::contain_target` registers.
-static mut CONTAIN_REGISTRY: dma_policy::ContainRegistry<
-    Function,
-    { absd_kernel::amdvi::MAX_TARGETS },
-> = dma_policy::ContainRegistry::EMPTY;
+static mut CONTAIN_REGISTRY: dma_policy::ContainRegistry<Function, MAX_RECORDS> =
+    dma_policy::ContainRegistry::EMPTY;
 
-fn contain_registry()
--> &'static mut dma_policy::ContainRegistry<Function, { absd_kernel::amdvi::MAX_TARGETS }> {
+fn contain_registry() -> &'static mut dma_policy::ContainRegistry<Function, MAX_RECORDS> {
     // One mutable reference per call; no caller holds it across another.
     unsafe { &mut *core::ptr::addr_of_mut!(CONTAIN_REGISTRY) }
 }
@@ -294,8 +311,16 @@ pub fn enter_contain_mode() {
 /// The terminal transition's first step: no more arms and no more domains
 /// this boot, and every registration gone.
 pub fn latch_contain_failed() {
+    with_contain_submission(|| {
+        CONTAIN_FAILED.store(true, Ordering::Release);
+        contain_registry().release_all();
+    });
+}
+
+/// The non-returning fatal path can interrupt the fence owner. Leave its
+/// registry alone and withdraw the entire registry from use atomically.
+pub fn latch_contain_fatal() {
     CONTAIN_FAILED.store(true, Ordering::Release);
-    contain_registry().release_all();
 }
 
 fn contain_mode() -> bool {
@@ -313,18 +338,33 @@ pub(crate) fn register_contain_target(
     owner: &'static str,
     domain: u16,
 ) -> bool {
-    !contain_latched() && contain_registry().register(function, owner, domain)
+    with_contain_submission(|| {
+        !contain_latched() && contain_registry().register(function, owner, domain)
+    })
+}
+
+/// How many functions a live ABSD domain contains now (contain mode).
+pub fn contained_live() -> usize {
+    if contain_latched() {
+        0
+    } else {
+        contain_registry().live()
+    }
 }
 
 /// A contained target's domain is no longer live (revoked).
 pub(crate) fn release_contain_target(function: Function) {
-    contain_registry().release(function);
+    with_contain_submission(|| contain_registry().release(function));
 }
 
 /// The domain the seam would use for this function and owner, in either mode.
 fn registered(function: Function, owner: &str) -> Option<u16> {
     if contain_mode() {
-        contain_registry().domain(function, owner)
+        if contain_latched() {
+            None
+        } else {
+            contain_registry().domain(function, owner)
+        }
     } else {
         contained(function)
     }
@@ -344,21 +384,77 @@ fn gate(function: Function, owner: &str) -> Result<(), Refusal> {
     )
 }
 
+/// The binding planner's part of the decision (docs/GENERIC-X86.md,
+/// "Migration"). Under `Recording`, a driver whose table row is migrated
+/// arms only when the planner binds it to this function; a row not yet
+/// migrated is not asked. An `Enforced` boot already arms only inside a
+/// live domain and is not asked either. The planner removes arms; the
+/// rules after it still apply.
+fn plan_gate(function: Function, owner: &'static str, policy: Profile) -> Result<(), Refusal> {
+    if policy == Profile::Enforced {
+        return Ok(());
+    }
+    match crate::bind::gate(function, owner, registered(function, owner).is_some()) {
+        absd_kernel::bind_admit::Gate::Today | absd_kernel::bind_admit::Gate::Arm(_) => Ok(()),
+        absd_kernel::bind_admit::Gate::Refuse(why) => {
+            crate::bind::refuse_line(owner, function, why);
+            Err(Refusal::Plan(why))
+        }
+    }
+}
+
 fn admit(
     function: Function,
     declaration: &'static Declaration,
     witness: Option<&VmEnvelopeObserved>,
 ) -> Result<Armed, Refused> {
     let effective = Declaration {
-        state: dma_policy::effective_state(
-            declaration.state,
-            registered(function, declaration.owner),
-        ),
+        // Direct 82540 bindings have no host isolation assumption.
+        state: if declaration.owner == dma_policy::E1000.owner
+            && !crate::bind::development_profile()
+        {
+            State::Unavailable(dma_policy::Unavailability::NoBackend)
+        } else {
+            dma_policy::effective_state(declaration.state, registered(function, declaration.owner))
+        },
         ..*declaration
     };
-    let decision = gate(function, declaration.owner)
-        .and_then(|()| dma_policy::admit(profile(), &effective, witness));
-    report(function, declaration.owner, effective.state, decision)
+    // A failed AMD entry still enforces the named-driver gate. Only
+    // the discovered polled keyboard can use the recording policy, and
+    // only while the unit still reads disabled. Never synthesize a domain.
+    if declaration.witness == dma_policy::Witness::ContainMode && !contain_mode() {
+        return report(
+            function,
+            declaration.owner,
+            effective.state,
+            Err(Refusal::WitnessMissing),
+            profile(),
+        );
+    }
+    let direct =
+        declaration.owner == dma_policy::XHCI.owner && crate::contain::bare_keyboard(function);
+    let policy = if direct {
+        Profile::Recording
+    } else {
+        profile()
+    };
+    let decision = if direct && !contain_latched() && crate::contain::keyboard_holds(function) {
+        Ok(())
+    } else if direct {
+        Err(Refusal::Hold("keyboard-translation-unknown"))
+    } else {
+        gate(function, declaration.owner)
+    }
+    .and_then(|()| crate::contain::arm_check(function).map_err(Refusal::Hold))
+    .and_then(|()| plan_gate(function, declaration.owner, policy))
+    .and_then(|()| dma_policy::admit(policy, &effective, witness));
+    report(
+        function,
+        declaration.owner,
+        effective.state,
+        decision,
+        policy,
+    )
 }
 
 fn admit_state(function: Function, owner: &'static str, state: State) -> Result<Armed, Refused> {
@@ -367,7 +463,42 @@ fn admit_state(function: Function, owner: &'static str, state: State) -> Result<
             dma_policy::Decision::Arm => Ok(()),
             dma_policy::Decision::Refuse => Err(Refusal::Profile),
         });
-    report(function, owner, state, decision)
+    report(function, owner, state, decision, profile())
+}
+
+/// The `decision=` word of a seam report.
+fn decision_word(decision: Result<(), Refusal>) -> &'static str {
+    match decision {
+        Ok(()) => "arm",
+        Err(Refusal::Profile) => "refuse",
+        Err(Refusal::WitnessMissing) => "refuse-witness-missing",
+        Err(Refusal::NotRegistered) => "refuse-not-registered",
+        Err(Refusal::Latched) => "refuse-latched",
+        Err(Refusal::Hold(_) | Refusal::Plan(_)) => "refuse-plan",
+    }
+}
+
+/// The contain gate ([`gate`]), asked before `owner`'s driver claims
+/// `function` (D2, `bind_admit::contain_boot_starts`): every arm's first
+/// check, answered for a driver the operator holds no target for while it
+/// has claimed and written nothing yet. A refusal is reported in the seam's
+/// words with `dma-report` (`stage=before-claim`); nothing is armed or
+/// recorded either way.
+pub fn contain_gate_admits(function: Function, owner: &'static str, report: bool) -> bool {
+    let decision = gate(function, owner);
+    if report && decision.is_err() && REPORT.load(Ordering::Acquire) {
+        let _ = writeln!(
+            Serial,
+            "DMA ARM pci={:02x}:{:02x}.{} owner={} stage=before-claim profile={} decision={} containment=uncontained arms=none",
+            function.bus,
+            function.device,
+            function.function,
+            owner,
+            profile().name(),
+            decision_word(decision),
+        );
+    }
+    decision.is_ok()
 }
 
 fn report(
@@ -375,8 +506,8 @@ fn report(
     owner: &'static str,
     state: State,
     decision: Result<(), Refusal>,
+    profile: Profile,
 ) -> Result<Armed, Refused> {
-    let profile = profile();
     let arms = record(function, owner);
     if REPORT.load(Ordering::Acquire) {
         let _ = writeln!(
@@ -388,13 +519,7 @@ fn report(
             owner,
             state.name(),
             profile.name(),
-            match decision {
-                Ok(()) => "arm",
-                Err(Refusal::Profile) => "refuse",
-                Err(Refusal::WitnessMissing) => "refuse-witness-missing",
-                Err(Refusal::NotRegistered) => "refuse-not-registered",
-                Err(Refusal::Latched) => "refuse-latched",
-            },
+            decision_word(decision),
             if matches!(state, State::Contained { .. }) {
                 "contained"
             } else {
@@ -459,6 +584,28 @@ pub fn arm_contained(
     let state = if domain.devid() == devid {
         State::Contained {
             unit: 0,
+            domain: domain.domain(),
+        }
+    } else {
+        State::Unavailable(dma_policy::Unavailability::GroupUnverified)
+    };
+    let armed = admit_state(function, owner, state)?;
+    pci::set_polled_dma(armed);
+    Ok(())
+}
+
+/// The closed Q35 VT-d test uses the same policy and function-bound BME
+/// token as AMD-Vi, with an Intel proof made only after completed table
+/// publication. It never registers an AMD domain or upgrades a VM assumption.
+#[cfg(any(test, feature = "contain-qemu-fixture"))]
+pub fn arm_vtd_contained(
+    function: Function,
+    owner: &'static str,
+    domain: &crate::vtd_hw::Contained,
+) -> Result<(), Refused> {
+    let state = if domain.function() == function {
+        State::Contained {
+            unit: domain.unit(),
             domain: domain.domain(),
         }
     } else {

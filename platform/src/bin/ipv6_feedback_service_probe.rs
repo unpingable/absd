@@ -1,8 +1,10 @@
 #![feature(restricted_std)]
 //! Opt-in owner for DNS closed-port ICMPv6 feedback through one exact UDP grant.
 //! This diagnostic uses existing pipes/spawn/NIC calls, without an ABI change.
+use absd_netstack::{adapter::NativeStack as Stack, engine::AddressState};
+use absd_net::ipv6::Service as _;
 use absd_net::{
-    Config, NicLink, Stack,
+    Config, NicLink,
     ipv6::{
         self as v6,
         channel::{Channel, KernelPipe},
@@ -55,7 +57,7 @@ fn run() -> Result<(), String> {
     let until = start.checked_add(8000).ok_or("budget overflow")?;
     absd_runtime::link_anchor();
     let link = NicLink::from_startup().map_err(|e| format!("NIC {e:?}"))?;
-    let mut stack = Stack::open(link, Config::qemu_user()).map_err(|e| format!("stack {e:?}"))?;
+    let mut stack = Stack::open_net(link, Config::qemu_user()).map_err(|e| format!("stack {e:?}"))?;
     // fd00:ab5d::15/64 and fd00:ab5d::2 are fixture-owned static addresses.
     let mut local = [0; 16];
     local[..4].copy_from_slice(&[0xfd, 0, 0xab, 0x5d]);
@@ -69,6 +71,22 @@ fn run() -> Result<(), String> {
             scope: 1,
         })
         .map_err(|e| format!("IPv6 config {e:?}"))?;
+    // Address validation consumes the original owner budget. Never grant
+    // the child a tentative source or reset its deadline after DAD.
+    let mut last = start;
+    loop {
+        stack.poll();
+        let now = absd_runtime::boot_millis();
+        if now < last || now >= until {
+            return Err("original address validation budget".into());
+        }
+        last = now;
+        match stack.engine().ipv6_state() {
+            Some(AddressState::Preferred) => break,
+            Some(AddressState::Tentative) => stack.wait(1),
+            state => return Err(format!("IPv6 address unavailable {state:?}")),
+        }
+    }
     let peer = v6::Address {
         ip: peer_ip,
         port: 42019,
@@ -82,17 +100,17 @@ fn run() -> Result<(), String> {
         },
     )
     .map_err(|e| format!("grant {e:?}"))?;
-    let result = run_child(&mut stack, &mut channel, peer, until, start);
+    let result = run_child(&mut stack, &mut channel, peer, until, last);
     channel.revoke(&mut stack);
     let last = result?;
     let observed = absd_runtime::boot_millis();
     if observed < last || observed >= until {
         return Err("original owner budget after cleanup".into());
     }
-    if stack.socket_count() != 0 {
+    if !stack.service_resources_idle() {
         return Err("retained socket".into());
     }
-    println!("IPV6 FEEDBACK SERVICE PASS child=exited sockets=0");
+    println!("IPV6 FEEDBACK SERVICE PASS engine=absd-netstack child=exited grants=0 udp=0 live-tcp=0 listeners=0");
     Ok(())
 }
 

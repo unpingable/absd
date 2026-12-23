@@ -86,7 +86,10 @@ if a.mutants:
   ('waits-for-process-reap','let ended=dead || matches!(words[22],0|3|4);','if !observation.process_settled(){return Ok(());}let ended=dead || matches!(words[22],0|3|4);','fsd/src/lease_service.rs'),
   ('accepts-bad-exact-frame','if !proto::verify(&self.input[..total]){return Err(-74);}','if false && !proto::verify(&self.input[..total]){return Err(-74);}','fsd/src/inbox.rs'),
   ('forgets-partial-request-offset','let deadline=wire.ticks().saturating_add(budget);self.drive(wire,deadline)','self.pending.as_mut().unwrap().written=0;let deadline=wire.ticks().saturating_add(budget);self.drive(wire,deadline)','fsd/src/exact_exchange.rs'),
-  ('forgets-timeout-conversation','Err(TIMEOUT|AGAIN)=>{if let Some(pending)=self.pending.as_mut(){pending.live=false;}},','Err(TIMEOUT|AGAIN)=>{self.pending=None;},','fsd/src/exact_exchange.rs'),
+  # 4af483bd8 handles successors separately. Drop a partial conversation
+  # where drive would retain its exact offsets for reconciliation.
+  ('forgets-timeout-conversation','                        pending.live = false;', '                        self.pending = None;',
+   'fsd/src/exact_exchange.rs','lease_exact_client_partial_request_timeout_retains_exact_offset_and_refuses_new_work'),
   ('scans-private-reply-payload','match pending.inbox.take_exact()? {','pending.inbox.idle();match pending.inbox.take_exact()? {','fsd/src/exact_exchange.rs'),
   ('keeps-serving-without-status','let _=self.close_ends(server,row,refuse);\n            if installed{let (_,ticket)=server.fence_lease_deferred(reference);self.keep_ticket(row,ticket);}Err(error)','Err(error)','fsd/src/lease_service.rs'),
   ('shutdown-accepts-new-reservation','if self.closing{return Err(status::DENIED);}','if false && self.closing{return Err(status::DENIED);}','fsd/src/lease_service.rs'),

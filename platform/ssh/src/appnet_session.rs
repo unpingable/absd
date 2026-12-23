@@ -88,6 +88,8 @@ pub trait Nic {
     fn send(&mut self, endpoint: Self::Datagram, peer: Address, bytes: &[u8]) -> Result<(), datagram::Error>;
     fn receive(&mut self, endpoint: Self::Datagram, bytes: &mut [u8]) -> Result<(usize, Address), datagram::Error>;
     fn close(&mut self, endpoint: Self::Datagram);
+    /// The NIC monotonic clock used by the engine's grant deadlines.
+    fn now_ms(&self) -> u64;
     /// The NIC holder's own on-link network.
     fn local(&self) -> Option<([u8; 4], u8)>;
 }
@@ -103,6 +105,9 @@ impl<N: Nic> Engine for AsEngine<'_, N> {
     }
     fn revoke(&mut self, e: &mut N::Stream) {
         self.0.revoke(e)
+    }
+    fn now_ms(&self) -> u64 {
+        self.0.now_ms()
     }
 }
 
@@ -148,6 +153,9 @@ where
     }
     fn close(&mut self, e: datagram::Endpoint) {
         let _ = self.stack.datagram_close(e);
+    }
+    fn now_ms(&self) -> u64 {
+        absd_net::serve::Host::now_ms(self.stack)
     }
     fn local(&self) -> Option<([u8; 4], u8)> {
         let config = absd_net::serve::Host::config(self.stack);
@@ -301,6 +309,7 @@ pub struct Issuer<C, S, D> {
     /// The configuration owner's count of policy changes, as last seen.
     policy_epoch: Option<u64>,
     policy_changed: bool,
+    lease_resolver: Option<[u8; 4]>,
     /// Answers `appnet::TRUST`. `None`: no statement, the request is refused.
     trust: fn() -> Option<appnet::Trust>,
 }
@@ -407,6 +416,14 @@ pub fn administrative_drain(shutdown: bool, restart_requested: bool, owner_admit
     shutdown || restart_requested || !owner_admits
 }
 
+pub fn machine_default(network: &[u8], resolver: Option<[u8; 4]>) -> String {
+    if crate::etc::addressing(network) == Ok(crate::etc::Addressing::Dhcp) {
+        appnet::interactive_default_dhcp()
+    } else {
+        appnet::interactive_default(resolver)
+    }
+}
+
 /// The policy a scope begins under, from the configuration owner's active
 /// `net-access` component. Empty is absent: a machine whose configuration
 /// has no such component, or a peer that never sent one. Absent and invalid
@@ -467,6 +484,7 @@ impl<C: Channel, S, D: Copy> Issuer<C, S, D> {
             engine_busy: false,
             policy_epoch: None,
             policy_changed: false,
+            lease_resolver: None,
             trust: || None,
         }
     }
@@ -485,6 +503,15 @@ impl<C: Channel, S, D: Copy> Issuer<C, S, D> {
             self.policy_epoch = Some(epoch);
         } else if self.policy_epoch != Some(epoch) {
             self.policy_epoch = Some(epoch);
+            self.policy_changed = true;
+        }
+    }
+
+    /// A scope retains the resolver it began with. Retire it before
+    /// servicing another request if the lease withdrew or replaced DNS.
+    pub fn set_lease_resolver(&mut self, resolver: Option<[u8; 4]>) {
+        if self.lease_resolver != resolver {
+            self.lease_resolver = resolver;
             self.policy_changed = true;
         }
     }
@@ -549,6 +576,13 @@ impl<C: Channel, S, D: Copy> Issuer<C, S, D> {
         if std::mem::take(&mut self.policy_changed) {
             moved = true;
             self.broker.retire(&mut AsEngine(nic));
+            self.finish_lookup(nic, Err(None));
+            while let Some((lease, channel, scope, name, _)) = self.waiting.pop_front() {
+                if self.lookup_live(lease, channel, scope) {
+                    let reply = self.broker.resolved(scope, &name, Err(None), now, None);
+                    self.deliver(lease, channel, reply);
+                }
+            }
             info!("APPNET FENCE reason=policy");
         }
         if !link_ok || !self.nic {
@@ -638,7 +672,9 @@ impl<C: Channel, S, D: Copy> Issuer<C, S, D> {
                 channel.trust_stated = false;
                 let (policy, note) = policy();
                 let installed = policy.installed();
-                let scope = self.broker.begin(principal, policy, now);
+                let scope =
+                    self.broker
+                        .begin(principal, policy.bind_lease(self.lease_resolver), now);
                 info!(
                     "APPNET SCOPE begin policy={} admitted={}{}",
                     if installed { "installed" } else { "deny-all" },
@@ -799,7 +835,7 @@ impl<C: Channel, S, D: Copy> Issuer<C, S, D> {
                 // One outstanding lookup per command (its channel waits for the
                 // answer), so at most two per session; the queue is bounded.
                 // A per-session limit of one refused the second command of an
-                // ordinary `net a | net b` pipeline (larry, appnet225-m54fix-1).
+                // ordinary `net a | net b` pipeline (test host, appnet225-m54fix-1).
                 let busy = self.waiting.len() >= MAX_WAITING;
                 if busy {
                     let refused = appnet::encode(appnet::Header { op: appnet::RESOLVE, status: Refusal::Quota as u8, slot: 0, generation: 0 }, &[]);

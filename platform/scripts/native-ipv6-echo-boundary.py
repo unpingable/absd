@@ -49,7 +49,7 @@ KERNEL = "2775bbaf6c1b8ebbaec66579b39d1fd78d71e57b"
 KERNEL_TREE = "8763f164ddfed11aa2f55626bd8e85123c595a08"
 KERNEL_ARCHIVE = "fbfff7902d7bf6334b0c2d141558ef8cbdb23d56ce3db0c81dd32ebfb81be224"
 KERNEL_BYTES = 12574720
-PROFILE_NAME = "ipv6-echo-responder-boundary-v1"
+PROFILE_NAME = "ipv6-echo-responder-boundary-v2"
 NIC_READY = b"NETWORK LINK OK rx_descriptors=32 tx_descriptors=16 buffer_bytes=2048\n"
 SERVED_WRAPPER = "e3822e288d37e49a4efff2e30e35178d4c895c944ce43b4b690179565c6d51d2"
 HELPER = "native-ipv6-accounting.py"
@@ -216,7 +216,7 @@ def boundary_frames():
                 struct.pack("!HBB",len(body),58,hop)+source+destination+body)
     bad=bytearray(packet(HOST,GUEST,struct.pack("!BBHHH",128,0,0,0xb001,1)));bad[56]^=1
     return {"warm-ns":packet(OTHER,SOL,b"\x87\0"+bytes(6)+GUEST+b"\x01\x01"+HOST_MAC,dstmac=bytes.fromhex("3333ff000015"),hop=255),
-            "warm-na":packet(GUEST,OTHER,b"\x88\0"+bytes(2)+bytes.fromhex("40000000")+GUEST+b"\x02\x01"+GUEST_MAC,True,hop=255),
+            "warm-na":packet(GUEST,OTHER,b"\x88\0"+bytes(2)+bytes.fromhex("60000000")+GUEST+b"\x02\x01"+GUEST_MAC,True,hop=255),
             "bad-checksum":bytes(bad),"short-icmp":packet(HOST,GUEST,bytes.fromhex("80000000b00201")),
             "wrong-code":packet(HOST,GUEST,struct.pack("!BBHHH",128,1,0,0xb003,3)),
             "wrong-peer":packet(OTHER,GUEST,struct.pack("!BBHHH",128,0,0,0xb004,4))}

@@ -280,7 +280,7 @@ def native_boundary_output(raw, exit_status):
     return observation
 
 
-def inspect(path, observation, *, directional=False):
+def inspect(path, observation, *, directional=False, native_arp=False):
     capture, frames = packet_records(path)
     requests, replies, arp, census = [], [], [], []
     for index, timestamp, frame in frames:
@@ -297,7 +297,9 @@ def inspect(path, observation, *, directional=False):
             _oracle_require(((sender, target) == ((GUEST, HOST) if outgoing else (HOST, GUEST))), lambda: ("unrelated ARP tuple"))
             peer_mac = HOST_MAC if outgoing else GUEST_MAC
             if operation == 1:
-                if directional and outgoing:
+                if native_arp and outgoing:
+                    _oracle_require((target_mac == bytes([255])*6 and target_hw == bytes(6)), lambda: ("native guest ARP"))
+                elif directional and outgoing:
                     # The accepted pinned-smoltcp path broadcasts both fields.
                     _oracle_require((target_mac == target_hw == b"\xff" * 6), lambda: ("guest ARP request destination/target hardware"))
                 else:

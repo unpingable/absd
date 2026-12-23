@@ -86,7 +86,7 @@ to infer them from silence.
 - **Retention.** The ring retains 128 records. A collector that starts late,
   or falls behind a burst, sees an exact `gap`. The export does not recover
   overwritten records. To minimise gaps, start the collector early:
-  `dmesg --frames -w` from boot or from `SPAWN EXHAUSTION OK`. Records
+  `dmesg --frames -w` as soon as the shell is available. Records
   overwritten before it starts appear as one `gap` from sequence 1 (or from
   `--since`).
 - **Rate.** A follow reader reads one record per call and sleeps 100 ticks

@@ -479,3 +479,191 @@ fn ipv6_channel_replies_and_feedback_guard_match_on_both_engines() {
         }
     }
 }
+
+#[test]
+fn feedback_cleanup_is_idempotent_and_stale_revoke_preserves_successor() {
+    let link = wire();
+    let mut stack = native6(&link);
+    let grant = Grant { local_port: 7002, peer: PEER };
+    assert!(stack.service_resources_idle());
+    let mut first = Channel::grant(&mut stack, grant).unwrap();
+    assert!(!stack.service_resources_idle());
+    first.revoke(&mut stack);
+    assert!(stack.service_resources_idle());
+    let mut second = Channel::grant(&mut stack, grant).unwrap();
+    first.revoke(&mut stack);
+    assert_eq!(stack.ipv6_endpoint_count(), 1);
+    assert!(!stack.service_resources_idle());
+    second.revoke(&mut stack);
+    second.revoke(&mut stack);
+    assert!(stack.service_resources_idle());
+}
+
+#[test]
+fn dad_submission_failure_keeps_address_unavailable_until_fresh_probe() {
+    let wire = wire();
+    let mut stack = super::contract::native(&wire, 24, None);
+    wire.borrow_mut().refuse_send = true;
+    assert_eq!(stack.configure_ipv6(config()), Err(ipv6::Error::Again));
+    wire.borrow_mut().now_ms += DAD_MS + 1;
+    stack.poll();
+    assert_eq!(stack.engine().ipv6_state(), None);
+    wire.borrow_mut().refuse_send = false;
+    stack.configure_ipv6(config()).unwrap();
+    assert_eq!(stack.engine().ipv6_state(), Some(crate::AddressState::Tentative));
+    wire.borrow_mut().now_ms += DAD_MS;
+    stack.poll();
+    assert_eq!(stack.engine().ipv6_state(), Some(crate::AddressState::Preferred));
+}
+
+#[test]
+fn dad_submission_tracks_the_solicitation_independently_of_queued_arp() {
+    use super::support::{OUR_IP, PEER_IP, arp_request};
+    for refused in [0x0806, 0x86dd] {
+        let wire = wire();
+        let mut stack = super::contract::native(&wire, 24, None);
+        stack.engine_for_tests().ingress(&arp_request(PEER_MAC, PEER_IP, OUR_IP), 0);
+        assert_eq!(stack.engine().tx_queued(), 1);
+        wire.borrow_mut().refuse_ethertype = Some(refused);
+        let result = stack.configure_ipv6(config());
+        let w = wire.borrow();
+        assert_eq!(w.captured.len(), 1);
+        if refused == 0x0806 {
+            assert_eq!(result, Ok(()));
+            assert_eq!(&w.captured[0][12..14], &[0x86, 0xdd]);
+        } else {
+            assert_eq!(result, Err(ipv6::Error::Again));
+            assert_eq!(&w.captured[0][12..14], &[8, 6]);
+        }
+    }
+}
+
+#[test]
+fn dad_submission_requires_carrier_and_a_fresh_window_after_loss() {
+    let wire = wire();
+    let mut stack = super::contract::native(&wire, 24, None);
+    wire.borrow_mut().link_up = false;
+    assert_eq!(stack.configure_ipv6(config()), Err(ipv6::Error::LinkDown));
+    assert_eq!(stack.engine().ipv6_state(), None);
+    wire.borrow_mut().link_up = true;
+    stack.configure_ipv6(config()).unwrap();
+    wire.borrow_mut().link_up = false;
+    wire.borrow_mut().now_ms += DAD_MS + 1;
+    stack.poll();
+    assert_eq!(stack.engine().ipv6_state(), Some(crate::AddressState::Tentative));
+    wire.borrow_mut().link_up = true;
+    wire.borrow_mut().refuse_send = true;
+    stack.poll();
+    wire.borrow_mut().refuse_send = false;
+    stack.poll();
+    assert_eq!(wire.borrow().captured.len(), 1);
+    wire.borrow_mut().now_ms += DAD_MS;
+    stack.poll();
+    assert_eq!(wire.borrow().captured.len(), 2);
+    wire.borrow_mut().now_ms += DAD_MS - 1;
+    stack.poll();
+    assert_eq!(stack.engine().ipv6_state(), Some(crate::AddressState::Tentative));
+    wire.borrow_mut().now_ms += 1;
+    stack.poll();
+    assert_eq!(stack.engine().ipv6_state(), Some(crate::AddressState::Preferred));
+}
+
+#[test]
+fn dad_submission_wait_observations_invalidate_the_old_deadline() {
+    use super::support::{OUR_IP, PEER_IP, arp_request};
+    for case in ["send", "receive", "down"] {
+        let wire = wire();
+        let mut stack = native6(&wire);
+        match case {
+            "send" => {
+                stack.engine_for_tests().ingress(&arp_request(PEER_MAC, PEER_IP, OUR_IP), 0);
+                wire.borrow_mut().refuse_send = true;
+            }
+            "receive" => wire.borrow_mut().disabled = true,
+            _ => wire.borrow_mut().link_up = false,
+        }
+        stack.wait(1);
+        {
+            let mut w = wire.borrow_mut();
+            w.disabled = false;
+            w.link_up = true;
+            w.refuse_send = false;
+            w.now_ms += DAD_MS + 1;
+        }
+        stack.poll();
+        assert_eq!(stack.engine().ipv6_state(), Some(crate::AddressState::Tentative), "{case}");
+        wire.borrow_mut().now_ms += DAD_MS;
+        stack.poll();
+        assert_eq!(stack.engine().ipv6_state(), Some(crate::AddressState::Preferred), "{case}");
+    }
+}
+
+#[test]
+fn dad_observation_drains_a_queued_conflict_before_using_the_address() {
+    for conflict in [true, false] {
+        let wire = wire();
+        let mut stack = native6(&wire);
+        {
+            let mut w = wire.borrow_mut();
+            w.now_ms += DAD_MS;
+            for _ in 0..crate::adapter::RX_BUDGET {
+                w.queues[0].push_back(std::vec![0; 60]);
+            }
+            if conflict {
+                w.queues[0].push_back(na(OTHER_MAC, OUR6, ALL_NODES, OUR6, false, true, Some(OTHER_MAC)));
+            }
+        }
+        stack.poll();
+        assert_eq!(stack.engine().ipv6_state(), Some(crate::AddressState::Tentative));
+        stack.poll();
+        let expected = if conflict { crate::AddressState::Duplicate } else { crate::AddressState::Preferred };
+        assert_eq!(stack.engine().ipv6_state(), Some(expected));
+    }
+}
+
+#[test]
+fn dad_observation_restarts_on_new_misses_or_counter_reset_only() {
+    for next in [9, 0, 8] {
+        let wire = wire();
+        wire.borrow_mut().rx_missed = 8;
+        let mut stack = native6(&wire);
+        wire.borrow_mut().rx_missed = next;
+        wire.borrow_mut().now_ms += DAD_MS;
+        stack.poll();
+        if next != 8 {
+            assert_eq!(stack.engine().ipv6_state(), Some(crate::AddressState::Tentative));
+            assert_eq!(wire.borrow().captured.len(), 2);
+            wire.borrow_mut().now_ms += DAD_MS;
+            stack.poll();
+        }
+        assert_eq!(stack.engine().ipv6_state(), Some(crate::AddressState::Preferred));
+    }
+}
+
+#[test]
+fn dad_observation_requires_readable_counters_across_each_submission() {
+    let wire = wire();
+    let mut stack = super::contract::native(&wire, 24, None);
+    wire.borrow_mut().refuse_read = true;
+    assert_eq!(stack.configure_ipv6(config()), Err(ipv6::Error::LinkUnknown));
+    wire.borrow_mut().refuse_read = false;
+    wire.borrow_mut().miss_on_send = true;
+    assert_eq!(stack.configure_ipv6(config()), Err(ipv6::Error::Again));
+    assert_eq!(stack.engine().ipv6_state(), None);
+    wire.borrow_mut().miss_on_send = false;
+    stack.configure_ipv6(config()).unwrap();
+    wire.borrow_mut().refuse_read = true;
+    wire.borrow_mut().now_ms += DAD_MS;
+    stack.poll();
+    assert_eq!(stack.engine().ipv6_state(), Some(crate::AddressState::Tentative));
+    wire.borrow_mut().refuse_read = false;
+    wire.borrow_mut().miss_on_send = true;
+    stack.poll();
+    wire.borrow_mut().miss_on_send = false;
+    wire.borrow_mut().now_ms += DAD_MS;
+    stack.poll();
+    assert_eq!(stack.engine().ipv6_state(), Some(crate::AddressState::Tentative));
+    wire.borrow_mut().now_ms += DAD_MS;
+    stack.poll();
+    assert_eq!(stack.engine().ipv6_state(), Some(crate::AddressState::Preferred));
+}

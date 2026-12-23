@@ -12,7 +12,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 source = (ROOT / "src/sh_host.rs").read_text()
 feed_source = source[source.index("struct Feed {"):source.index("enum Pipe {")]
-step_source = source[source.index("impl Feed {"):source.index("fn exit_of(")]
+step_source = source[source.index("impl Feed {"):source.index("struct Background {")]
 start = source.index("feeds.push(Feed {")
 constructor = source[start:source.index("});", start) + 3]
 harness = r'''

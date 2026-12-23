@@ -17,6 +17,7 @@ pub mod pipe_ready;
 pub mod layout;
 mod ledger;
 mod random;
+pub use random::__absd_random_fill;
 mod staged_image;
 // #234: only the native resumable spawn uses it (host: tests/runtime_spawn_stages.rs).
 #[cfg(not(target_os = "linux"))]
@@ -27,11 +28,10 @@ mod startup_layout;
 mod startup_delivery;
 mod construction;
 pub mod child_endpoints;
+pub use absd_broker::role as startup_role;
 pub mod process;
 pub mod process_profile;
 pub mod observation;
-#[cfg(feature = "native-pcm-delegate")]
-mod playback_grant;
 pub mod session;
 pub mod keyboard_wire;
 pub mod foreground;
@@ -119,12 +119,6 @@ static OUTPUT: AtomicU64 = AtomicU64::new(0);
 /// Output explicitly named by a validated startup record, without console fallback.
 static STARTUP_OUTPUT: AtomicU64 = AtomicU64::new(0);
 static STARTUP_OUTPUT_IS_PIPE: AtomicBool = AtomicBool::new(false);
-#[cfg(feature = "native-pcm-experiment")]
-static PLAYBACK: AtomicU64 = AtomicU64::new(0);
-
-/// Borrow the explicitly delegated experimental PCM handle, or zero if absent.
-#[cfg(feature = "native-pcm-experiment")]
-pub fn playback_handle() -> u64 { PLAYBACK.load(Ordering::Relaxed) }
 /// Standard error when the startup record names one; else the console.
 static ERROR: AtomicU64 = AtomicU64::new(0);
 static ERROR_IS_PIPE: AtomicBool = AtomicBool::new(false);
@@ -152,11 +146,33 @@ static NIC: AtomicU64 = AtomicU64::new(0);
 static MACHINE: AtomicU64 = AtomicU64::new(0);
 /// Explicitly delegated, read-only diagnostic grant (startup role20).
 static DIAGNOSTICS: AtomicU64 = AtomicU64::new(0);
+static STARTUP_ROLE_MASK: AtomicU64 = AtomicU64::new(0);
+static STARTUP_RECORD: AtomicBool = AtomicBool::new(false);
+/// Standard startup-role presence bits already validated by the broker parser.
+pub fn startup_role_mask() -> u64 {
+    STARTUP_ROLE_MASK.load(Ordering::Relaxed)
+}
+/// Every record-started process has the final console duplicate of stdout.
+pub fn startup_console_present() -> bool {
+    STARTUP_RECORD.load(Ordering::Relaxed)
+}
+/// Whether the startup record conferred a graphical capability.
+pub fn startup_display_present() -> bool {
+    graphics::startup_handle() != 0
+}
 /// Init's read-only maintenance target (startup role 25): the inspector's
 /// alone, distinct from the block device so `std::fs` stays on the channel.
 static MAINTENANCE: AtomicU64 = AtomicU64::new(0);
 pub fn maintenance_handle() -> u64 {
     MAINTENANCE.load(Ordering::Relaxed)
+}
+static SSH_COMMANDS: AtomicU64 = AtomicU64::new(0);
+static SSH_EVENTS: AtomicU64 = AtomicU64::new(0);
+static TRANSPORT: AtomicBool = AtomicBool::new(false);
+/// (command pipe, event pipe) for exactly this side of the private pair.
+pub fn ssh_pipes(transport: bool) -> Option<(u64,u64)> {
+    let pair = (SSH_COMMANDS.load(Ordering::Relaxed), SSH_EVENTS.load(Ordering::Relaxed));
+    (TRANSPORT.load(Ordering::Relaxed)==transport && pair.0!=0 && pair.1!=0).then_some(pair)
 }
 static CLOCK_OWNER:AtomicU64=AtomicU64::new(0);
 /// Init's operator service-control channel (startup roles 28 and 29): the
@@ -458,7 +474,13 @@ pub fn liveness_beat() -> bool {
             LIVENESS_KNOWN.store(true, Ordering::Relaxed);
         }
         let version = LIVENESS_VERSION.load(Ordering::Relaxed);
-        let value = LIVENESS_VALUE.load(Ordering::Relaxed).wrapping_add(1);
+        let previous = LIVENESS_VALUE.load(Ordering::Relaxed);
+        // Init requests a cooperative transport stop on its private cell.
+        // The version check below preserves a racing request on retry.
+        if TRANSPORT.load(Ordering::Relaxed) && previous == u64::MAX {
+            return false;
+        }
+        let value = previous.wrapping_add(1);
         let result = unsafe { syscall3(SYS_CELL_TRANSITION, cell, version, value) };
         if result >= 0 {
             LIVENESS_VERSION.store(result as u64, Ordering::Relaxed);
@@ -924,6 +946,25 @@ fn read_step(cell: u64) -> u64 {
     record[1]
 }
 
+#[cfg(feature = "dosbox-graphics")]
+static DOSBOX_STARTUP_ALLOWED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "dosbox-graphics")]
+static DOSBOX_ROLES: core::sync::atomic::AtomicPtr<u8> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Whether the launch carried only the roles used by the managed DOSBox client.
+#[cfg(feature = "dosbox-graphics")]
+pub fn dosbox_startup_allowed() -> bool {
+    DOSBOX_STARTUP_ALLOWED.load(Ordering::Relaxed)
+}
+
+/// The roles the launch carried, as a NUL-terminated string (empty when unknown).
+#[cfg(feature = "dosbox-graphics")]
+pub fn dosbox_startup_roles() -> *const u8 {
+    let text = DOSBOX_ROLES.load(Ordering::Relaxed);
+    if text.is_null() { b"\0".as_ptr() } else { text }
+}
+
 /// The record shape: everything on `handles[0]` until end-of-file is the
 /// startup record (kernel `docs/BROKER.md`). Any read failure, an oversized
 /// or malformed record, or a vector that does not match it exits 102.
@@ -956,14 +997,23 @@ fn start_from_record(
     let Ok(startup) = absd_broker::parse_startup(record, handles.len()) else {
         __absd_std_exit(102);
     };
+    STARTUP_ROLE_MASK.store(startup.role_mask(), Ordering::Relaxed);
+    STARTUP_RECORD.store(true, Ordering::Relaxed);
+    #[cfg(feature = "dosbox-graphics")]
+    {
+        use core::fmt::Write;
+        DOSBOX_STARTUP_ALLOWED.store(startup.is_managed_graphics_client(handles.len()), Ordering::Relaxed);
+        let mut text = alloc::string::String::new();
+        let _ = startup.write_roles(&mut text);
+        let _ = write!(text, " handles={}\0", handles.len());
+        DOSBOX_ROLES.store(alloc::boxed::Box::leak(text.into_bytes().into_boxed_slice()).as_mut_ptr(), Ordering::Relaxed);
+    }
     let handle = |index: Option<usize>| index.map_or(0, |index| handles[index]);
     INPUT.store(handle(startup.stdin), Ordering::Relaxed);
     LOCAL_TERMINAL.store(handle(startup.local_terminal), Ordering::Relaxed);
     let output = handle(startup.stdout);
     STARTUP_OUTPUT.store(output, Ordering::Relaxed);
     STARTUP_OUTPUT_IS_PIPE.store(output != 0 && fsd::pipe_info(output).is_ok(), Ordering::Relaxed);
-    #[cfg(feature = "native-pcm-experiment")]
-    PLAYBACK.store(handle(startup.playback), Ordering::Relaxed);
     let error = handle(startup.stderr);
     ERROR.store(error, Ordering::Relaxed);
     ERROR_IS_PIPE.store(error != 0 && fsd::pipe_info(error).is_ok(), Ordering::Relaxed);
@@ -979,6 +1029,7 @@ fn start_from_record(
         cwd::set(startup.cwd.to_vec());
     }
     terminal::install(handle(startup.terminal));
+    graphics::install(handle(startup.display), handle(startup.physical_requests), handle(startup.physical_events));
     if let (Some(events), Some(requests)) = (startup.foreground_events, startup.foreground_requests) {
         foreground::install(handles[events], handles[requests]);
     }
@@ -986,6 +1037,9 @@ fn start_from_record(
     MACHINE.store(handle(startup.machine), Ordering::Relaxed);
     DIAGNOSTICS.store(handle(startup.diagnostics), Ordering::Relaxed);
     MAINTENANCE.store(handle(startup.maintenance), Ordering::Relaxed);
+    TRANSPORT.store(startup.transport_commands.is_some(), Ordering::Relaxed);
+    SSH_COMMANDS.store(handle(startup.transport_commands.or(startup.ssh_commands)), Ordering::Relaxed);
+    SSH_EVENTS.store(handle(startup.transport_events.or(startup.ssh_events)), Ordering::Relaxed);
     CLOCK_OWNER.store(handle(startup.clock_owner),Ordering::Relaxed);
     SERVICE_REQUESTS.store(handle(startup.service_requests), Ordering::Relaxed);
     SERVICE_REPLIES.store(handle(startup.service_replies), Ordering::Relaxed);
@@ -1171,6 +1225,8 @@ pub use readable::{WAIT_READABLE_MAX, WAIT_READABLE_POLL, wait_readable};
 
 const SYS_KEYBOARD_CONTROL: u64 = 0x7fa9;
 pub mod keyboard;
+pub mod graphics;
+pub mod audio;
 pub mod netchan;
 mod write_limit;
 pub use keyboard::{KeyboardReader, keyboard_admin_open, keyboard_control, keyboard_designate_self,

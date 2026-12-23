@@ -11,7 +11,8 @@ use absd_net::datagram::{
     channel::{KernelPipe, Pipe},
 };
 use absd_net::ipv6 as v6;
-use absd_net::{Config, Link, NicLink, Stack};
+use absd_net::{Config, Link, NicLink};
+use absd_netstack::adapter::NativeStack as Stack;
 use absd_runtime::{
     RIGHT_READ, RIGHT_WRITE,
     process::{SPAWN_NO_SPAWN, spawn_image_raw},
@@ -27,6 +28,12 @@ enum OwnedChannel {
     V6(v6::channel::Channel),
 }
 impl service_lifecycle::LiveGrant for OwnedChannel {
+    fn bound<L: Link>(&self, stack: &Stack<L>) -> bool {
+        match self {
+            Self::V4(channel) => channel.bound(stack),
+            Self::V6(channel) => channel.bound(stack),
+        }
+    }
     fn live(&self) -> bool {
         match self {
             Self::V4(channel) => channel.live(),
@@ -582,7 +589,7 @@ fn expire_grant<L: absd_net::Link>(
         absd_runtime::boot_millis(),
         child.pipe.is_some(),
         service_lifecycle::LiveGrant::live(channel),
-        stack.socket_count(),
+        service_lifecycle::socket_count(stack),
     );
 }
 
@@ -596,7 +603,7 @@ fn observe_link<L: absd_net::Link>(
     if case.id != "Q24" {
         return;
     }
-    let state = match stack.read_link() {
+    let state = match stack.link().read() {
         Some(reading) => (true, reading.link_up, reading.disabled),
         None => (false, false, false),
     };
@@ -686,7 +693,7 @@ fn selected_case<L: absd_net::Link>(
             }
             child.read_report()?;
             let now = absd_runtime::boot_millis();
-            if now < last || now >= service_deadline {
+            if now < checked || now >= service_deadline {
                 return Err("service clock or deadline".into());
             }
             last = now;
@@ -760,13 +767,13 @@ fn selected_case<L: absd_net::Link>(
                         child.process.is_some(),
                         child.pipe.is_some(),
                         service_lifecycle::LiveGrant::live(&channel),
-                        stack.socket_count(),
+                        service_lifecycle::socket_count(stack),
                         child.result_eof,
                     );
                     if child.process.is_some()
                         || child.pipe.is_some()
                         || service_lifecycle::LiveGrant::live(&channel)
-                        || stack.socket_count() != 0
+                        || service_lifecycle::socket_count(stack) != 0
                         || !child.result_eof
                     {
                         return Err("interrupted child authority or result EOF retained".into());
@@ -785,14 +792,14 @@ fn selected_case<L: absd_net::Link>(
                         child.process.is_some(),
                         child.pipe.is_some(),
                         service_lifecycle::LiveGrant::live(&channel),
-                        stack.socket_count(),
+                        service_lifecycle::socket_count(stack),
                         child.result_eof,
                         owner_expired,
                     );
                     if child.process.is_some()
                         || child.pipe.is_some()
                         || service_lifecycle::LiveGrant::live(&channel)
-                        || stack.socket_count() != 0
+                        || service_lifecycle::socket_count(stack) != 0
                         || !child.result_eof
                     {
                         return Err("child authority or result EOF retained".into());
@@ -835,6 +842,16 @@ fn selected_case<L: absd_net::Link>(
                     }
                 }
                 return Ok(());
+            }
+            // A child wait with no exit record can also cross expiry.
+            let after_wait = absd_runtime::boot_millis();
+            if after_wait < last || after_wait >= service_deadline {
+                return Err("service clock or deadline".into());
+            }
+            last = after_wait;
+            if !owner_expired && after_wait >= expiry {
+                owner_expired = true;
+                expire_grant(stack, &mut channel, &mut child, case, after_wait, expiry);
             }
             // Holding Q19 must not call Stack::poll or Stack::wait: both network
             // input/egress and queue drain remain with the exact parent owner.
@@ -960,16 +977,23 @@ fn run() -> Result<(), String> {
             absd_runtime::sleep_ticks(10);
         }
     }
-    let mut stack =
-        Stack::open(link, Config::qemu_user()).map_err(|error| format!("stack {error:?}"))?;
+    let mut stack = if case.queue_control {
+        absd_netstack::Secret::platform()
+            .and_then(|secret| service_lifecycle::queue_fixture(link, secret))
+    } else {
+        Stack::open_net(link, Config::qemu_user())
+    }
+    .map_err(|error| format!("stack {error:?}"))?;
     if family == Family::Ipv6 {
-        stack
-            .configure_ipv6(v6::Config {
+        service_lifecycle::acquire_v6(
+            &mut stack,
+            v6::Config {
                 address: IPV6_LOCAL,
                 prefix_len: 64,
                 scope: IPV6_PEER.scope,
-            })
-            .map_err(|error| format!("IPv6 owner configuration {error:?}"))?;
+            },
+        )
+        .map_err(|error| format!("IPv6 owner configuration {error:?}"))?;
         println!(
             "QUIC SERVICE FAMILY case={} family=6 scope={} local_ip={} peer_ip={} peer_port={}",
             case.id,
@@ -980,9 +1004,9 @@ fn run() -> Result<(), String> {
         );
     }
     let result = selected_case(&mut stack, case, family, unix_seconds);
-    let closing = stack.socket_count();
+    let closing = service_lifecycle::socket_count(&stack);
     service_lifecycle::fence(&mut stack);
-    let remaining = stack.socket_count();
+    let remaining = service_lifecycle::socket_count(&stack);
     println!(
         "QUIC SERVICE RETIRE case={} sockets_before_fence={} sockets_after_fence={}",
         case.id, closing, remaining

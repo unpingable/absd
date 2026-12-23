@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd November 26, 2026
+.Dd December 13, 2026
 .Dt E1000 4
 .Os ABSD
 .Sh NAME
@@ -30,18 +30,21 @@ The kernel moves whole Ethernet frames, 14 to 1514 bytes, and nothing
 else.
 Exactly one process holds the network card's handle: in the qualified
 boot, the SSH server.
-The TCP/IP stack runs inside that process (smoltcp): static IPv4 only,
-10.0.2.15/24 with gateway 10.0.2.2, answering ARP, ICMP echo, and TCP.
-There are no kernel sockets and no IPv6 or DHCP.
+The TCP/IP stack runs inside that process.
+It uses static or DHCPv4 addressing and answers ARP, ICMP echo and TCP.
+The operator selects the addressing policy in
+.Xr network.conf 5 .
+Without an address the system keeps remote service off.
+There are no kernel sockets or IPv6 service.
 The system opens no outbound connection of its own accord.
-UDP carries only a time query enabled in
+UDP carries DHCPv4 when selected and a time query enabled in
 .Xr time.conf 5
 and the name lookups made for a command that holds an application network
 grant; outbound TCP is opened only for such a command, started with the
 net prefix of
 .Xr absd-sh 1 ,
 for example
-.Xr https-fetch 1 .
+.Xr fetch 1 .
 Without
 .Pa /etc/net-access.conf
 every such request is refused.
@@ -77,9 +80,7 @@ the link is up and the rings are ready.
 .It Ql NIC LINK DOWN AT PROBE rx_descriptors=32 tx_descriptors=16 buffer_bytes=2048
 the rings are ready and the controller is given out, with no carrier yet.
 .It Ql NIC UNAVAILABLE Ar reason
-no usable controller; nothing is given out and a
-.Ql net
-boot fails.
+No usable controller. A managed local console can still serve local sessions.
 .It Ql NIC DISABLED reason= Ns Ar reason
 the driver stopped the controller (fail closed).
 In a headless served boot sshd then ends with
@@ -107,8 +108,7 @@ fixture, which demonstrates the driver's rule, not the device's.
 Physical hardware qualification: none; no physical controller is
 qualified for the no-carrier rule until it is observed on the named
 machine.
-The Ethernet controllers in current laptops (Intel I219, I225) are
-different devices and are not supported.
+This driver does not handle the Intel I219 or I225.
 .Sh SEE ALSO
 .Xr afterboot 8
 .Pp
@@ -120,4 +120,3 @@ burst faster than 32 descriptors drain between ticks is dropped (counted as
 .Ql rx_missed ;
 TCP resends it).
 No multicast filters, checksum or segmentation offload, or VLANs.
-The address is compiled in; it cannot be configured yet.

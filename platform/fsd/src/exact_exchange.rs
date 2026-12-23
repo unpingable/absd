@@ -1,5 +1,6 @@
 //! One conversation on a private channel. A timeout retains exact transport
-//! progress; new work refuses until explicit reconciliation finishes it.
+//! progress. Only a provisional successor offer at a request boundary
+//! permits new work without explicit reconciliation.
 use alloc::vec::Vec;
 use crate::{Inbox,Taken};
 use crate::delimit::Deframer;
@@ -51,6 +52,18 @@ impl RequestFrame {
         }.copied()
     }
 
+    /// Only SUCCESSOR is a provisional, replayable CONTROL operation.
+    /// No ordinary filesystem operation or custody request qualifies.
+    pub fn is_successor(&self) -> bool {
+        let (bytes, trailer) = match self {
+            Self::Built(frame) => (&frame.0, 0),
+            Self::Framed(bytes) => (bytes, proto::TRAILER),
+        };
+        bytes.len() == proto::HEADER + 10 + crate::generation::SIZE + trailer
+            && bytes[proto::HEADER..proto::HEADER + 2]
+                == [proto::op::SESSION_SEAL, crate::settlement::SUCCESSOR]
+    }
+
     /// Serialize the request with its assigned sequence. Call after checking its length.
     pub fn stamp(self, seq: u64) -> Vec<u8> {
         match self {
@@ -63,7 +76,16 @@ impl RequestFrame {
     }
 }
 
-struct Pending {frame:Vec<u8>,written:usize,seq:u64,inbox:Inbox,original_deadline:u64,live:bool}
+type Offers = [u64; crate::settlement::SUCCESSOR_ATTEMPTS];
+struct Pending {
+    successor: bool,
+    frame: Vec<u8>,
+    written: usize,
+    seq: u64,
+    inbox: Inbox,
+    original_deadline: u64,
+    live: bool,
+}
 /// One bounded unit of a resumable conversation (#234).
 #[derive(Debug,PartialEq,Eq)]
 pub enum Step {
@@ -72,7 +94,7 @@ pub enum Step {
     /// Nothing could move within the given wait; the deadline has not passed.
     Idle,
     /// The reply, or the refusal that ended this attempt. A timeout keeps
-    /// the conversation for reconciliation, exactly as `request` does.
+    /// the stepped conversation for reconciliation.
     Done(Result<(i64,Vec<u8>),i64>),
 }
 const AGAIN:i64=-11;
@@ -84,19 +106,53 @@ const AGAIN:i64=-11;
 /// conversation; dropping it with the finished one lost a predecessor's
 /// frame uncounted, or cut one in two. `framing`: the reader of a channel
 /// whose server delimits replies (`delimit`), kept across conversations.
-pub struct Client {pending:Option<Pending>,blocked:bool,stale:(u64,u64),rest:Inbox,framing:Option<Deframer>,latched:bool}
+pub struct Client {
+    offers: Offers,
+    pending: Option<Pending>,
+    blocked: bool,
+    stale: (u64, u64),
+    rest: Inbox,
+    framing: Option<Deframer>,
+    latched: bool,
+}
 impl Default for Client {fn default()->Self{Self::new()}}
 impl Client {
-    pub const fn new()->Self{Self{pending:None,blocked:false,stale:(0,0),rest:Inbox::new(),framing:None,latched:false}}
+    pub const fn new() -> Self {
+        Self::with_framing(None)
+    }
+    const fn with_framing(framing: Option<Deframer>) -> Self {
+        Self {
+            offers: [0; crate::settlement::SUCCESSOR_ATTEMPTS],
+            pending: None,
+            blocked: false,
+            stale: (0, 0),
+            rest: Inbox::new(),
+            framing,
+            latched: false,
+        }
+    }
     /// For a channel that outlives its holders, delimited in both
     /// directions: what a predecessor left of a reply it had begun to read
     /// is discarded at the first boundary, counted, and never parsed, and
     /// what it left of a request ends at this client's first boundary.
-    pub const fn delimited()->Self{Self{pending:None,blocked:false,stale:(0,0),rest:Inbox::new(),framing:Some(Deframer::new()),latched:false}}
+    pub const fn delimited() -> Self {
+        Self::with_framing(Some(Deframer::new()))
+    }
     /// Bytes of a predecessor's partly read reply discarded at this
     /// client's first boundary on a delimited channel.
     pub fn predecessor_tail(&self)->Option<u64>{self.framing.as_ref().and_then(Deframer::tail)}
-    fn finish(&mut self){if let Some(pending)=self.pending.take(){self.rest=pending.inbox;}}
+    fn finish(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            // Remember only the last bounded batch of fully sent offers.
+            // Duplicates may outlive an unrelated reply. A blocked write
+            // or ordinary operation never adds its sequence to this set.
+            if pending.successor {
+                self.offers.rotate_right(1);
+                self.offers[0] = pending.seq;
+            }
+            self.rest = pending.inbox;
+        }
+    }
     /// Predecessor replies discarded so far, and the last one's sequence word.
     pub fn stale_replies(&self)->(u64,u64){self.stale}
     /// The channel's transport was replaced in place (`op::REBIND`): settle
@@ -108,7 +164,7 @@ impl Client {
         use crate::control::Resolution;
         if self.latched{return Resolution::Contradiction;}
         let resolution=crate::control::resolve(self.pending.as_ref().map(|p|p.seq),report);
-        if resolution==Resolution::Contradiction{self.latched=true;self.blocked=true;}else{self.pending=None;self.blocked=false;self.rest=Inbox::new();}
+        if resolution==Resolution::Contradiction{self.latched=true;self.blocked=true;}else{self.pending=None;self.offers.fill(0);self.blocked=false;self.rest=Inbox::new();}
         resolution
     }
     pub fn latched(&self)->bool{self.latched}
@@ -137,10 +193,18 @@ impl Client {
         if let Some(pending)=&self.pending{return Err(if pending.live{AGAIN}else{REFUSED});}
         let frame = frame.into();
         if seq==0 || !frame.has_valid_length(){return Err(-22);}
+        // The runtime wraps the low sequence word. Retire an old
+        // association on reuse instead of ordering sequence numbers.
+        for offer in &mut self.offers {
+            if *offer == seq {
+                *offer = 0;
+            }
+        }
+        let successor = self.framing.is_none() && frame.is_successor();
         let mut frame = frame.stamp(seq);
         // A delimited channel carries requests as it carries replies.
         if self.framing.is_some(){frame=crate::delimit::encode(&frame);}
-        self.pending=Some(Pending{frame,written:0,seq,inbox:core::mem::take(&mut self.rest),original_deadline:deadline,live:true});
+        self.pending=Some(Pending{successor,frame,written:0,seq,inbox:core::mem::take(&mut self.rest),original_deadline:deadline,live:true});
         Ok(())
     }
     /// One bounded unit toward the original deadline: one write of at
@@ -159,7 +223,7 @@ impl Client {
     fn step_until(&mut self,wire:&mut impl Transport,wait:u64,deadline:u64)->Step{
         if self.blocked{return Step::Done(Err(REFUSED));}
         let Some(pending)=self.pending.as_mut() else {return Step::Done(Err(-22));};
-        match unit(pending,&mut self.stale,&mut self.framing,wire,wait,deadline) {
+        match unit(pending,&self.offers,&mut self.stale,&mut self.framing,wire,wait,deadline) {
             Ok(Some(reply))=>{self.finish();Step::Done(Ok(reply))},
             Ok(None)=>Step::Moved,
             // A bounded wait shorter than the deadline found nothing.
@@ -182,12 +246,25 @@ impl Client {
             loop {
                 // The unit samples time just before applying the deadline.
                 // Blocking callers allow the full remaining budget.
-                if let Some(reply)=unit(pending,&mut self.stale,&mut self.framing,wire,u64::MAX,deadline)?{return Ok(reply);}
+                if let Some(reply)=unit(pending,&self.offers,&mut self.stale,&mut self.framing,wire,u64::MAX,deadline)?{return Ok(reply);}
             }
         })();
         match &result {
             Ok(_)=>self.finish(),
-            Err(TIMEOUT|AGAIN)=>{if let Some(pending)=self.pending.as_mut(){pending.live=false;}},
+            Err(TIMEOUT | AGAIN) => {
+                if let Some(pending) = self.pending.as_mut() {
+                    // Only at a frame boundary can a fresh sequence be
+                    // submitted. Preserve partial reads in either case.
+                    if pending.successor && pending.written == pending.frame.len() {
+                        self.finish();
+                    } else if pending.successor && pending.written == 0 {
+                        self.rest = core::mem::take(&mut pending.inbox);
+                        self.pending = None;
+                    } else {
+                        pending.live = false;
+                    }
+                }
+            }
             Err(_)=>{self.blocked=true;},
         }
         result
@@ -208,7 +285,7 @@ pub fn reporting_stale<T>(client:&mut Client,operation:impl FnOnce(&mut Client)-
 }
 /// One write chunk, or one inbox check and at most one read. `Ok(None)`:
 /// bytes moved and the reply is not yet complete.
-fn unit(pending:&mut Pending,stale:&mut (u64,u64),framing:&mut Option<Deframer>,wire:&mut impl Transport,wait:u64,deadline:u64)->Result<Option<(i64,Vec<u8>)>,i64>{
+fn unit(pending:&mut Pending,offers:&Offers,stale:&mut (u64,u64),framing:&mut Option<Deframer>,wire:&mut impl Transport,wait:u64,deadline:u64)->Result<Option<(i64,Vec<u8>)>,i64>{
     let now=wire.ticks();if now>=deadline{return Err(TIMEOUT);}
     let wait=wait.min(deadline-now);
     if pending.written<pending.frame.len(){
@@ -221,8 +298,9 @@ fn unit(pending:&mut Pending,stale:&mut (u64,u64),framing:&mut Option<Deframer>,
         match pending.inbox.take_exact()? {
             // Whole and verified: a different PID half is an earlier
             // holder's late reply, dropped and counted. A mismatch
-            // under this process's own PID is a protocol fault.
+            // under this PID outside the offer history is a protocol fault.
             Taken::Frame{seq,..} if seq>>32!=pending.seq>>32=>{stale.0+=1;stale.1=seq;},
+            Taken::Frame{seq,..} if seq != 0 && offers.contains(&seq) => continue,
             Taken::Frame{seq,body}=>{
                 if seq!=pending.seq || body.len()<8{return Err(MALFORMED);}
                 // A predecessor's whole reply already read behind this

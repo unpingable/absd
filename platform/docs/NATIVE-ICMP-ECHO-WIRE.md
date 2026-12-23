@@ -1,5 +1,11 @@
 # Native IPv4 Echo wire correlation fixture
 
+See the [current IPv4 diagnostic](NATIVE-ICMP-ECHO.md) for C10.
+
+## Historical reference implementation
+
+Use platform `b85d23fb0` for the earlier source layout and replay scripts.
+
 This additive issue #34 fixture uses the current `echo::Owner` and its unchanged
 smoltcp engine. The existing `ping-once`, IPC boundary children/parents and all
 older proof profiles keep their own source and results. The new opt-in feature

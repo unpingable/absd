@@ -34,11 +34,11 @@ const TRAMPOLINE_STACK_RESERVE: usize = 256;
 const STACK_BYTES: usize = 16 * 1024;
 const START_TSC_BOUND: u64 = 1 << 34;
 const STOP_TSC_BOUND: u64 = 1 << 34;
+#[cfg(any(feature = "test-init", feature = "smp-user-test"))]
 pub const FIXTURE_STOP_TSC_BOUND: u64 = STOP_TSC_BOUND;
 const ICR_TSC_BOUND: u64 = 1 << 30;
 const INIT_SETTLE_TSC: u64 = 1 << 26;
 const SIPI_SETTLE_TSC: u64 = 1 << 22;
-
 const LAPIC_ID: u64 = 0x020;
 const LAPIC_EOI: u64 = 0x0b0;
 const LAPIC_SVR: u64 = 0x0f0;
@@ -237,10 +237,15 @@ static ONLINE: [AtomicBool; crate::cpu::MAX_CPUS] =
     [const { AtomicBool::new(false) }; crate::cpu::MAX_CPUS];
 static FAILED: [AtomicBool; crate::cpu::MAX_CPUS] =
     [const { AtomicBool::new(false) }; crate::cpu::MAX_CPUS];
+// AP startup is serialized. A CPU that could not set PAT must leave
+// framebuffer access to the BSP without claiming low-page retirement.
+static AP_PAT_REFUSED: AtomicBool = AtomicBool::new(false);
+const AP_PAT_REFUSAL: &[u8] = b"AP PAT REFUSED\n";
 static COMMAND: [AtomicU8; crate::cpu::MAX_CPUS] =
     [const { AtomicU8::new(0) }; crate::cpu::MAX_CPUS]; // 1: victim, 2: BSP stop, 3: return guard, 4: lock probe
 #[cfg(any(feature = "test-init", feature = "smp-user-test"))]
 static USER_REFUSAL_KIND: AtomicU8 = AtomicU8::new(0);
+static COMMAND_DEADLINE: AtomicU64 = AtomicU64::new(0);
 static LOCK_PROBE_COUNT: AtomicU64 = AtomicU64::new(0);
 static IN_FIXTURE: AtomicBool = AtomicBool::new(false);
 static CLAIMED: AtomicBool = AtomicBool::new(false);
@@ -563,7 +568,7 @@ fn wait_icr_idle() {
 
 fn send_ipi_to(id: u8, low: u32) {
     wait_icr_idle();
-    lapic_write(LAPIC_ICR_HIGH, u32::from(id) << 24);
+    lapic_write(LAPIC_ICR_HIGH, u32::from(crate::cpu::apic_id(id)) << 24);
     lapic_write(LAPIC_ICR_LOW, low);
     wait_icr_idle();
 }
@@ -597,7 +602,7 @@ fn start_one(id: u8) {
     assert_eq!(config.lapic, lapic_base());
     assert_eq!(
         lapic_read(LAPIC_ID) >> 24,
-        0,
+        u32::from(crate::cpu::apic_id(0)),
         "controlled VM BSP APIC ID must be 0"
     );
     install_trampoline(config.low_page, id);
@@ -624,6 +629,9 @@ fn start_one(id: u8) {
         let failed = FAILED[id as usize].load(Ordering::Acquire);
         let late = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start) >= START_TSC_BOUND;
         if failed || late {
+            if AP_PAT_REFUSED.swap(false, Ordering::AcqRel) {
+                crate::framebuffer::fatal_text(AP_PAT_REFUSAL);
+            }
             if failed {
                 // Published from kernel code, so after that CPU retired
                 // the page: this write is ordered behind it.
@@ -649,7 +657,7 @@ fn start_one(id: u8) {
 /// Queue one fixture. The BSP must have installed callbacks and must release
 /// the BKL before waiting for `poll_claimed` or the AP callback cannot claim.
 #[cfg(feature = "test-init")]
-pub fn start_fixture() {
+pub fn start_fixture() -> u64 {
     bsp_only();
     assert!(ONLINE[AP_ID as usize].load(Ordering::Acquire));
     assert!(!FAILED[AP_ID as usize].load(Ordering::Acquire));
@@ -667,19 +675,22 @@ pub fn start_fixture() {
             .is_ok(),
         "AP fixture already active"
     );
+    let deadline = crate::kernel_lock::cycles().wrapping_add(STOP_TSC_BOUND);
+    COMMAND_DEADLINE.store(deadline, Ordering::Relaxed);
     assert_eq!(
         COMMAND[AP_ID as usize].swap(1, Ordering::AcqRel),
         0,
         "AP fixture already queued"
     );
     send_ipi(FIXED | u32::from(AP_IPI_VECTOR));
+    deadline
 }
 
 /// One controlled AP request against a BSP spawner paused after Created
 /// child + handle installation. The caller still owns its task resources;
 /// it must release BKL before polling and abort child/handle after re-entry.
 #[cfg(feature = "test-init")]
-pub fn start_bsp_stop_fixture(token: StopToken) {
+pub fn start_bsp_stop_fixture(token: StopToken) -> u64 {
     bsp_only();
     assert_eq!(token.claim.cpu, crate::kernel_lock::BSP);
     assert!(ONLINE[AP_ID as usize].load(Ordering::Acquire));
@@ -692,8 +703,11 @@ pub fn start_bsp_stop_fixture(token: StopToken) {
     );
     assert!(!BSP_STOP_COMMITTED.load(Ordering::Acquire));
     store_token(token, &BSP_STOP_SLOT, &BSP_STOP_PID, &BSP_STOP_EPOCH);
+    let deadline = crate::kernel_lock::cycles().wrapping_add(STOP_TSC_BOUND);
+    COMMAND_DEADLINE.store(deadline, Ordering::Relaxed);
     assert_eq!(COMMAND[AP_ID as usize].swap(2, Ordering::AcqRel), 0);
     send_ipi(FIXED | u32::from(AP_IPI_VECTOR));
+    deadline
 }
 
 /// Executable negative control only: ask AP itself to take the forbidden
@@ -719,19 +733,22 @@ pub fn trigger_user_return_refusal(kind: UserReturnKind) {
 /// Queue one fixed AP critical section while the BSP still holds the BKL.
 /// The AP enters no task, device, serial, or ordinary scheduler path. The
 /// BSP must release the BKL before waiting for `lock_probe_count` to advance.
-pub fn start_lock_probe() {
+pub fn start_lock_probe() -> u64 {
     bsp_only();
     assert!(ONLINE[AP_ID as usize].load(Ordering::Acquire));
     assert!(!FAILED[AP_ID as usize].load(Ordering::Acquire));
     assert!(!IN_FIXTURE.load(Ordering::Acquire));
     assert_eq!(REQUEST_STATE.load(Ordering::Acquire), 0);
     assert_eq!(ACK_STATE.load(Ordering::Acquire), 0);
+    let deadline = crate::kernel_lock::cycles().wrapping_add(STOP_TSC_BOUND);
+    COMMAND_DEADLINE.store(deadline, Ordering::Relaxed);
     assert_eq!(
         COMMAND[AP_ID as usize].swap(4, Ordering::AcqRel),
         0,
         "AP command already queued"
     );
     send_ipi(FIXED | u32::from(AP_IPI_VECTOR));
+    deadline
 }
 
 /// Completed AP lock-probe critical sections, sampled by BSP with Acquire.
@@ -962,9 +979,8 @@ fn fail_closed() -> ! {
     if crate::smp_operator::enabled() {
         crate::smp_operator::raw_backstop();
     }
-    let id = (core::arch::x86_64::__cpuid(1).ebx >> 24) as usize;
-    if id < crate::cpu::MAX_CPUS {
-        FAILED[id].store(true, Ordering::Release);
+    if let Some(id) = crate::cpu::raw_index() {
+        FAILED[id as usize].store(true, Ordering::Release);
     }
     // Local-VM debug exit makes a fault visible even if the AP had held the
     // BKL. A silent AP halt would leave BSP lock acquisition unbounded.
@@ -1063,7 +1079,9 @@ fn enable_ap_lapic() {
         write_apic_base(low | (1 << 11), high);
     }
     let id = lapic_read(LAPIC_ID) >> 24;
-    if id != u32::from(crate::cpu::id()) || crate::cpu::is_bootstrap_processor() {
+    if id != u32::from(crate::cpu::apic_id(crate::cpu::id()))
+        || crate::cpu::is_bootstrap_processor()
+    {
         fail_closed();
     }
     // The AP accepts only its fixed mailbox IPI and spurious vector. It
@@ -1101,7 +1119,10 @@ fn run_lock_probe() {
     if !crate::kernel_lock::active() {
         fail_closed();
     }
-    crate::kernel_lock::acquire(crate::kernel_lock::FIXTURE_AP);
+    crate::kernel_lock::acquire_until(
+        crate::kernel_lock::FIXTURE_AP,
+        COMMAND_DEADLINE.load(Ordering::Relaxed),
+    );
     crate::kernel_lock::assert_held(crate::kernel_lock::FIXTURE_AP);
     if LOCK_PROBE_COUNT.fetch_add(1, Ordering::Release) == u64::MAX {
         fail_closed();
@@ -1114,15 +1135,23 @@ fn run_lock_probe() {
 #[unsafe(no_mangle)]
 extern "C" fn ap_kernel_main() -> ! {
     unsafe { asm!("cli", options(nomem, nostack)) };
+    if !crate::mmio::sync_ap_pat() {
+        AP_PAT_REFUSED.store(true, Ordering::Release);
+        crate::serial::fatal_uart(AP_PAT_REFUSAL);
+        // Let the BSP's startup timeout handle this AP as unacknowledged.
+        // No panic or completion path may draw with a mismatched PAT.
+        loop {
+            unsafe { asm!("hlt", options(nomem, nostack)) }
+        }
+    }
     // This CPU has left the low page for good: it is data again, here and
     // in this CPU's TLB, before this CPU can report anything, online or
     // failed. The bootstrap processor waits for that report before it
     // touches the page.
     crate::kernel_map::trampoline_page(u64::from(TRAMPOLINE_PAGE), false);
-    let id = (core::arch::x86_64::__cpuid(1).ebx >> 24) as u8;
-    if id == 0 || id as usize >= crate::cpu::count() {
+    let Some(id) = crate::cpu::raw_index().filter(|&id| id != 0) else {
         fail_closed();
-    }
+    };
     crate::kernel_map::protect_cpu();
     install_ap_descriptors();
     enable_ap_lapic();
@@ -1204,7 +1233,10 @@ pub fn send_retirement_ipi(cpu: u8) -> bool {
         return false;
     }
     unsafe {
-        core::ptr::write_volatile((base + LAPIC_ICR_HIGH) as *mut u32, u32::from(cpu) << 24);
+        core::ptr::write_volatile(
+            (base + LAPIC_ICR_HIGH) as *mut u32,
+            u32::from(crate::cpu::apic_id(cpu)) << 24,
+        );
         core::ptr::write_volatile(
             (base + LAPIC_ICR_LOW) as *mut u32,
             FIXED | u32::from(AP_IPI_VECTOR),

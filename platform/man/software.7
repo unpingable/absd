@@ -1,0 +1,146 @@
+.Dd December 22, 2026
+.Dt SOFTWARE 7
+.Os ABSD
+.Sh NAME
+.Nm software
+.Nd find tools, build C programs and install native packages
+.Sh DESCRIPTION
+Start at the shell prompt.
+Use these commands to see the system programs, look up commands by topic
+and list packages in your own store.
+.Bd -literal -offset indent
+ls /bin
+man -k archive
+pkg list
+pkg status
+.Ed
+.Pp
+Press Space to page through a manual or q to quit.
+The package list is local.
+It does not include system commands or offer downloads.
+.Ss Build and run a program
+Run
+.Ql which cc
+to check for a compiler on your search path.
+If the image lacks
+.Pa /bin/cc ,
+see
+.Ql man porting
+for the host development route.
+You can still write shell scripts and use
+.Xr awk 1 .
+.Pp
+With the installed compiler, choose a new directory name and stop if
+creating or entering it fails.
+.Bd -literal -offset indent
+cd /home/operator && mkdir demo && cd demo
+echo '#include <stdio.h>' > hello.c
+echo 'int main(void) { puts("Hello"); return 0; }' >> hello.c
+/bin/cc hello.c -o hello && ./hello
+.Ed
+.Pp
+Expect one line reading
+.Ql Hello .
+Start the line editor, change the message on line two, write the file
+and quit.
+Enter each line separately.
+.Bd -literal -offset indent
+ed -p '* ' hello.c
+2s/Hello/Hello again/
+w
+q
+.Ed
+.Pp
+At the shell prompt repeat
+.Ql /bin/cc hello.c -o hello && ./hello
+and expect
+.Ql Hello again .
+See
+.Ql man cc
+for separate compilation and
+.Ql man make
+for running recipes.
+To save a copy of the source in an uncompressed archive, use a fresh
+output name and check the result.
+.Bd -literal -offset indent
+tar -cf demo.tar hello.c
+tar -tf demo.tar
+sha256sum demo.tar
+.Ed
+.Pp
+This is a source archive.
+Only ABSD package archives work with
+.Xr pkg 1 .
+.Ss Obtain source or a package
+Ask the supplier for a single C source file or a compatible ABSD package.
+Obtain a trusted SHA-256 digest separately for each file.
+If
+.Ql which https-fetch
+finds the downloader and network policy permits the site, replace URL
+with the full HTTPS address and use a new destination name.
+.Bd -literal -offset indent
+cd /home/operator
+net https-fetch URL sample.c
+.Ed
+.Pp
+This direct command requires a content length of at most 4 MiB.
+For a public release asset with one empty HTTP 302 response, see
+.Ql man https-fetch
+for the two-stage download.
+Both HTTPS hosts need permission, and the second stage needs the exact
+destination host and an independently obtained SHA-256.
+Keep the temporary URL inside the pipe.
+For other redirects, fetch on a trusted workstation and transfer
+the verified file using SFTP where enrolled.
+For a separate local HTTP copy on a permitted network, use
+.Ic net fetch http://HOST/sample.c sample.c
+with the actual host address.
+Plain HTTP has no authentication.
+Never take the expected digest from that same connection.
+For source, run
+.Ql sha256sum sample.c
+after either transfer and compare the result to the trusted digest.
+Stop on a mismatch.
+Read the code with
+.Ql more sample.c
+before building or running it.
+For a self-contained program with an unused output name, try
+.Bd -literal -offset indent
+/bin/cc sample.c -o sample && ./sample
+.Ed
+.Pp
+For a package, use the package URL and
+.Ql net https-fetch URL app.tgz
+or transfer the archive directly.
+Packages are unsigned.
+Matching the digest checks the transfer without authenticating the publisher.
+.Ss Inspect and install
+Replace SHA256 with the expected archive digest.
+Inspect the requirements and declared authority before proceeding.
+Stop on any error.
+.Bd -literal -offset indent
+pkg inspect app.tgz SHA256
+pkg install app.tgz SHA256
+pkg list
+.Ed
+.Pp
+Use the package name and artifact ID from the list for NAME and ID.
+The ID identifies the manifest and differs from the archive digest.
+Review the details before selecting a version.
+For a standard input/output package that needs no arguments, run
+.Bd -literal -offset indent
+pkg info ID
+pkg select NAME ID
+pkg run NAME
+.Ed
+.Pp
+Selection does not add a command to your search path.
+To return to a previous selection after an upgrade, use
+.Ql pkg rollback NAME .
+With no prior version, use
+.Ql pkg deselect NAME
+to clear the selection.
+Neither operation undoes changes the program made.
+See
+.Xr pkg 1
+for removal, recovery and file access.

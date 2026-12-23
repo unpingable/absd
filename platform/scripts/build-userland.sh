@@ -26,7 +26,9 @@ up=${ABSD_USERLAND_UPSTREAM:-$camp/upstream}
 out=${ABSD_USERLAND_BUILD:-$camp/userland-build}
 version=$(awk -F '\t' '$1 == "sbase" { print $2 }' "$root/userland/PIN")
 staged=$up/sbase/src/sbase-$version
-if ! [ -f "$staged/LICENSE" ] || ! [ -f "$up/toybox/src/diff/diff.c" ] || ! [ -f "$up/toybox/src/hexdump/hexdump.c" ]; then
+awk_url=$(sed -n 's/^url=//p' "$root/cports/awk/PIN")
+awk_archive="$up/awk/dl/${awk_url##*/}"
+if ! [ -f "$awk_archive" ] || ! [ -f "$staged/LICENSE" ] || ! [ -f "$up/toybox/src/diff/diff.c" ] || ! [ -f "$up/toybox/src/hexdump/hexdump.c" ]; then
     sh "$root/scripts/stage-userland.sh"
 fi
 test -x "$kit/bin/absd-cc" || { echo "build-userland: $kit/bin/absd-cc missing: run scripts/build-c-kit.sh" >&2; exit 1; }
@@ -80,6 +82,14 @@ with tempfile.TemporaryDirectory(prefix='ed-replacement-', dir=out) as work:
     subprocess.run([sys.executable, '-B', '-I', str(root / 'scripts/test-ed-replacement.py'),
                     '--ed', str(out / 'linux/ed'), '--work', str(Path(work) / 'cases')], check=True)
 PY
+# The stock collection recipe independently reproduces the Awk link.
+rm -rf "$out/awk"
+ABSD_CKIT_BUILD="${kit%/kit}" sh "$root/cports/awk/build.sh" "$awk_archive" "$out/awk"
+cmp "$out/awk/lib/libabsd-posix.a" "$cports/lib/libabsd-posix.a"
+cmp "$out/awk/notices/awk.LICENSE" "$root/cports/awk/awk.LICENSE"
+for round in 1 2; do
+    sed 's#  absd/awk$#  awk/absd/awk#' "$out/awk/repro/round$round.sha256" >> "$out/repro/round$round.sha256"
+done
 # Receipt publication follows both reproducible rounds and all host gates.
 # Kit/source identity must still match the captured values at publication.
 python3 -I "$root/scripts/c_kit_source.py" stamp "$root" "$kit" "$out" --posix "$cports/lib/libabsd-posix.a"

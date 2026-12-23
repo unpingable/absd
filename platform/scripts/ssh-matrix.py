@@ -482,7 +482,7 @@ class Matrix:
                 term.type(b"ifc\t\r\x1b[Aexit 0\r")
                 expected = (
                     t.pty_banner() + b"ifc^I\r\nexit 0\r\n" + t.pty_prompt
-                    + b"\x1b[?2004labsd-sh: ifc: not found\r\n" + t.pty_prompt
+                    + b"\x1b[?2004labsd-sh: ifc: not found (PATH=/bin)\r\n" + t.pty_prompt
                     + b"\x1b[?2004l"
                 )
                 ready = term.expect(expected, timeout=60) and term.between == b""

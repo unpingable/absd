@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd November 5, 2026
+.Dd December 21, 2026
 .Dt ABSD-SFTP 8
 .Os ABSD
 .Sh NAME
@@ -99,6 +99,15 @@ An interrupted upload can leave a partial destination.
 A successful writable close synchronizes the file before acknowledgment.
 A disconnect ends the worker and releases its filesystem handles;
 it does not make an upload transactional.
+.Pp
+For an update, upload to a new name. Compare the digest on the server
+with the trusted source before running or installing the file.
+After a timeout, check the destination before deciding to retry.
+A client timeout alone cannot establish how much arrived.
+.Pp
+For a live database, use the application's backup procedure or close
+the writer and verify that no recovery files are needed before transfer.
+A successful download alone cannot establish a consistent snapshot.
 .Sh EXIT STATUS
 .Ex -std
 An invalid protocol stream or filesystem stream error exits 1.

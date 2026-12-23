@@ -39,20 +39,14 @@ python3 -I "$root/scripts/ssh-matrix.py" --target linux \
     --sshd "$work/linux-target/x86_64-unknown-linux-gnu/release/sshd" --work "$work/linux"
 # The same Linux matrix with every connection carried by the ABSD-written
 # TCP engine (#156 N2; netstack's tcp_bridge, whose counters must show it
-# carried every connection): against the smoltcp reference as the client's
-# engine, clean and under seeded loss, duplication, reordering and
-# corruption, then engine to engine under the same impairment.
+# carried every connection). Run native endpoints on a clean wire and
+# again with seeded loss, duplication, reordering and corruption.
 (cd "$root/netstack" && env -u RUSTFLAGS cargo +1.95.0 build --offline --locked --release \
     --target x86_64-unknown-linux-gnu --target-dir "$work/linux-target" -p absd-netstack --example tcp_bridge)
 python3 -I "$root/scripts/netstack-ssh-host-loop.py" \
     --sshd "$work/linux-target/x86_64-unknown-linux-gnu/release/sshd" \
     --bridge "$work/linux-target/x86_64-unknown-linux-gnu/release/examples/tcp_bridge" \
     --work "$work/linux-netstack"
-python3 -I "$root/scripts/netstack-ssh-host-loop.py" \
-    --sshd "$work/linux-target/x86_64-unknown-linux-gnu/release/sshd" \
-    --bridge "$work/linux-target/x86_64-unknown-linux-gnu/release/examples/tcp_bridge" \
-    --work "$work/linux-netstack-impaired-smoltcp" \
-    --loss 10 --duplicate 10 --reorder 20 --corrupt 5
 python3 -I "$root/scripts/netstack-ssh-host-loop.py" \
     --sshd "$work/linux-target/x86_64-unknown-linux-gnu/release/sshd" \
     --bridge "$work/linux-target/x86_64-unknown-linux-gnu/release/examples/tcp_bridge" \

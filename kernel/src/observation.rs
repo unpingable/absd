@@ -1,5 +1,5 @@
 //! Private operator observation frames. Versioned bytes, never native layout.
-//! A PID published after `SPAWN EXHAUSTION OK` is never reused in the boot
+//! A PID published after `PROCESS RECORDS READY` is never reused in the boot
 //! (record contract 4); the kernel's own self-test processes before that line
 //! are rewound before any reader can exist.
 //! An unpublished construction child's PID can be rewound and later given to a
@@ -63,6 +63,16 @@ pub const PROCESS_ATTRIBUTES_WORD: usize = 31;
 pub const PROCESS_ATTRIBUTE_EXECUTE_MEMORY: u64 = 1 << 0;
 
 pub fn process_record(process: &Process, ticks: u64, slot: usize) -> [u8; BYTES] {
+    process_record_with_label(process, ticks, slot, true)
+}
+
+/// Accounting readers receive labels only from their own account.
+pub fn process_record_with_label(
+    process: &Process,
+    ticks: u64,
+    slot: usize,
+    show_label: bool,
+) -> [u8; BYTES] {
     let mut record = [0; BYTES];
     let state = match process.state {
         ProcessState::Empty => 0,
@@ -83,7 +93,7 @@ pub fn process_record(process: &Process, ticks: u64, slot: usize) -> [u8; BYTES]
         WaitKind::Console => 4,
         WaitKind::Sleep => 5,
         WaitKind::RtRelease => 6,
-        WaitKind::Nic => 7,
+        WaitKind::Nic | WaitKind::NicObservation { .. } => 7,
         WaitKind::StopFence => 8,
         WaitKind::Readable => 9,
         WaitKind::ForeignCall => 10,
@@ -113,7 +123,7 @@ pub fn process_record(process: &Process, ticks: u64, slot: usize) -> [u8; BYTES]
     {
         put(&mut record, at, value);
     }
-    if OBSERVE_DISPLAY_LABELS {
+    if OBSERVE_DISPLAY_LABELS && show_label {
         for (at, value) in process.display_label.words().into_iter().enumerate() {
             put(&mut record, DISPLAY_LABEL_WORD + at, value);
         }

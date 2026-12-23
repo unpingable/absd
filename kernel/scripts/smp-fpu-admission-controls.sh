@@ -12,7 +12,7 @@ one() {
     mkdir -p "$d/iso/boot/grub"
     cp "$kernel" "$d/iso/boot/absd-kernel"
     sha256sum "$kernel" > "$d/kernel.sha256"
-    printf '%s\n' 'set timeout=0' 'menuentry "ABSD FPU admission" {' " multiboot2 /boot/absd-kernel $options" ' boot' '}' > "$d/iso/boot/grub/grub.cfg"
+    printf '%s\n' 'set timeout=0' 'menuentry "ABSD FPU admission" {' " multiboot2 /boot/absd-kernel $options dev-vm" ' boot' '}' > "$d/iso/boot/grub/grub.cfg"
     python3 -I "$boot_iso_tool" -o "$d/boot.iso" "$d/iso" > "$d/iso.log" 2>&1
     qstatus=0
     python3 -I scripts/smp-user-qemu.py "$d" > "$d/runner.log" 2>&1 || qstatus=$?

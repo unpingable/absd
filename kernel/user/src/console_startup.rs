@@ -107,6 +107,21 @@ mod tests {
         assert!(!ServedReadyProbe::new().push(local));
     }
     #[test]
+    fn neutral_worker_lines_present_local_service_without_a_network() {
+        for line in [
+            &b"SERVED READY boot=0123456789abcdef0123456789abcdef listener=none enrolled=0 authorized_keys=0\n"[..],
+            b"SERVED READY boot=0123456789abcdef0123456789abcdef listener=none enrolled=1 authorized_keys=0\n",
+        ] {
+            let mut gate = Gate::new();
+            for part in line.chunks(7) {
+                gate.capture_worker(1, part);
+            }
+            gate.drained(true);
+            assert!(gate.active());
+        }
+    }
+
+    #[test]
     fn fragments_from_distinct_streams_cannot_authorize_presentation() {
         let mut gate = Gate::new();
         gate.capture_worker(0, &LISTENER[..20]);

@@ -56,6 +56,7 @@ import tomllib
 here = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(here))
 import storage_fence_guest as fence_guest  # noqa: E402
+from pre_ready_fixture import charge_before_ready
 import storage_fence_resume as sfr  # noqa: E402
 import storage_fence_state as guard  # noqa: E402
 from served_ram import served_qemu  # noqa: E402
@@ -809,13 +810,15 @@ def serve_and_stop_unclean(lane, name, out, previous="failed", boundary_mode=Non
         else:
             observe_boundary(lane, name, out, port, launcher, pid, boundary_mode)
     else:
-        # P0n: release B's ISO on A's disk: fsd arms and charges, then RELEASE REFUSED.
+        # P0n: release B's ISO on A's disk: refuse unchanged, then charge A offline.
         other = lane.other / "absd-operator.iso" if lane.other else None
         if other is None or not other.is_file():
             raise CaseFailed("P0n needs the second release (--other-release; run-storage-fence-resume.sh builds it)")
+        clean = sha256_file(out / sfr.IMAGE)
         raw, status, log = lane.durable_boot(out, f"{name}-wrong-release", iso=other)
-        if status != "7" or b"RELEASE REFUSED" not in raw:
-            raise CaseFailed(f"the wrong-release boot did not refuse: status={status}")
+        if status != "7" or b"RELEASE REFUSED reason=release_mismatch" not in raw or sha256_file(out / sfr.IMAGE) != clean:
+            raise CaseFailed(f"wrong-release refusal or disk equality failed: status={status}")
+        charge_before_ready(out / sfr.IMAGE, lane.release)
     disk = sfr.read_disk(out / sfr.IMAGE)
     state = sfr.recovery_state(disk["files"], disk["guard"])
     if disk["guard"] != "dirty" or state["previous"] != previous:

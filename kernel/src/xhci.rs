@@ -1,9 +1,4 @@
-//! A bounded xHCI bring-up: one controller, one USB device's
-//! device descriptor. Admitted for the lanes recorded in
-//! docs/xhci-20261010/RECORD.md and docs/xhci-hw-readiness-20261010/RECORD.md
-//! only; this is not a USB stack. There is no hub, configuration,
-//! interface, class driver, bulk/interrupt endpoint, or user-visible USB
-//! object.
+//! Bounded xHCI bring-up and polled keyboard input. The portable console can also address a keyboard one tier below a hub.
 //!
 //! The controller follows the kernel's device pattern (src/nvme.rs,
 //! src/e1000.rs): found by PCI class (serial bus, USB, xHCI), claimed
@@ -27,25 +22,23 @@
 //! Firmware may hand the controller over running, with its own rings live
 //! and bus mastering on (SeaBIOS does): this driver enables bus mastering
 //! itself only after it has halted and reset the controller.
-//! DMA reaches only static, page-aligned kernel pages inside the kernel
-//! image, which is identity-mapped below 1 GiB (each page's address is its
+//! DMA uses page-aligned pages kept for the boot below 1 GiB, where RAM
+//! is identity-mapped (each page's address is its
 //! bus address; `xhci_scratch::check_page` checks that range, the
 //! alignment, and 4 GiB for a controller without 64-bit addressing). x86
 //! keeps those write-back pages coherent with bus-master DMA; a full fence
 //! orders TRB and context writes before each doorbell and each event's
 //! cycle bit before its other words.
 //!
-//! Scratchpad buffers come from one static pool of
-//! `xhci_scratch::POOL_PAGES` 4 KiB pages with its own lifecycle
-//! (`xhci_scratch::Pool`): prepared (zeroed, array built) while the
-//! controller is halted and reset and before bus mastering, installed in
-//! DCBAA entry 0 before DCBAAP and Run/Stop, reclaimed only once the
-//! controller is halted and reset or off the bus, and quarantined for the
-//! boot if it was never seen to stop.
+//! Each controller generation uses a set containing all DMA structures,
+//! including its scratchpad pool. A device-reported halt, reset and BME
+//! readback leave the set retained. A successor uses a bounded fresh
+//! reservation, or consumes a shared receipt for its blocked IOMMU grant.
 //!
 //! `xhci-probe` keeps interrupts off and polls; `xhci-controller` uses one
-//! BSP MSI-X vector (xhci_interrupt.rs). INTx stays masked in both modes.
-//! Every wait is bounded in PIT ticks, and the
+//! BSP vector, delivered by MSI-X or, on a controller without usable MSI-X,
+//! by MSI (xhci_interrupt.rs). INTx stays masked in both modes.
+//! Waits use calibrated TSC milliseconds on the protected installer, PIT ticks elsewhere, and the
 //! number of events consumed per wait is bounded too, so a controller that
 //! stops answering or floods the ring ends in a named error, never a hang.
 //! At most one command or one control transfer is outstanding. An event
@@ -60,19 +53,24 @@
 //! bound, `halted=no` reported otherwise), the bring-up ends with bus
 //! mastering cleared, and the boot then continues whatever happened.
 
+use absd_kernel::usb_hub::Route;
 use core::cell::Cell;
 use core::fmt::Write;
 use core::sync::atomic::{Ordering, fence};
 
+use absd_kernel::memory::{Frame, FrameOwner};
 use absd_kernel::xhci_legacy::{
     self as legacy, CapabilitySpace, ContentRefusal, HandoffError, LegacyAccess, WalkError,
 };
+use absd_kernel::xhci_quiesce::{self as quiesce, StepError};
 use absd_kernel::xhci_ring::{
     self as rules, COMMAND_RING_TRBS, DescriptorError, DeviceDescriptor, EVENT_RING_TRBS, Event,
-    Layout, LayoutError, Malformed, Producer, TRANSFER_RING_TRBS, Verdict, Wait,
+    INSTALLER_CONTROLLERS, Layout, LayoutError, Malformed, Producer, TRANSFER_RING_TRBS, Verdict,
+    Wait,
 };
 use absd_kernel::xhci_scratch::{
-    self as scratch, AddressError, PageSizeError, Pool, PoolError, PoolState, Quiescence,
+    self as scratch, AddressError, PageSizeError, Pool, PoolError, PoolState, Set, SetBudget,
+    SetError,
 };
 
 #[cfg(feature = "test-init")]
@@ -112,6 +110,29 @@ impl KeyboardRecoveryTest {
     }
 }
 
+pub use keyboard::iso_out::{close_iso_out, iso_out_status, submit_iso_out};
+
+/// Kernel-owned class setup for a parsed full-speed OUT alternate. The
+/// selector runs at boot before any periodic TD has been posted.
+#[derive(Clone, Copy)]
+pub struct IsoSelection {
+    pub endpoint: absd_kernel::xhci_iso::Endpoint,
+    pub set_configuration: u64,
+    pub set_interface: u64,
+    pub set_sampling_frequency: Option<(u64, [u8; 3])>,
+}
+
+pub type IsoSelector = fn(&[u8]) -> Option<IsoSelection>;
+
+#[derive(Clone, Copy)]
+pub struct ExtraDevices {
+    pub direct_console: bool,
+    pub local_hid: bool,
+    pub primary: absd_kernel::usb_keyboard::Input,
+    pub mouse: bool,
+    pub iso: Option<IsoSelector>,
+}
+
 pub fn initialize_keyboard(
     controller: Result<Option<pci::Function>, pci_selection::Error>,
     observe: bool,
@@ -119,6 +140,7 @@ pub fn initialize_keyboard(
     test_race: bool,
     recover: bool,
     recovery_test: KeyboardRecoveryTest,
+    extra: ExtraDevices,
 ) {
     keyboard::initialize(
         controller,
@@ -127,18 +149,239 @@ pub fn initialize_keyboard(
         test_race,
         recover,
         recovery_test,
+        extra,
     );
 }
 
+pub fn console_handoff(requires_grant: bool) {
+    keyboard::console_handoff(requires_grant);
+}
+
+pub fn keyboard_console() -> Option<absd_kernel::operator_policy::UsbConsole> {
+    keyboard::console()
+}
+
+pub fn keyboard_installed() -> bool {
+    installed_console() || keyboard::installed()
+}
+
+pub(crate) fn installed_console() -> bool {
+    INSTALLED_CONSOLE.load(Ordering::Acquire)
+}
+
+pub fn keyboard_quiet_at_exit() -> bool {
+    keyboard::quiet_at_exit()
+}
+
+pub fn pointer_runtime() -> bool {
+    keyboard::pointer_runtime()
+}
+
+pub fn pointer_status() -> bool {
+    keyboard::pointer_status()
+}
+
+#[path = "xhci_display.rs"]
+mod display;
+#[path = "xhci_portable.rs"]
+mod portable;
+pub use display::{
+    consumed as installer_consumed, details as installer_details, installer_usb_responded,
+};
+
+// Set once on the BSP before PCI binding, only for a protected installer.
+// Admission and handoff policy must be independent of display capacity.
+static PROTECTED_INSTALLER: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+fn protected_installer() -> bool {
+    PROTECTED_INSTALLER.load(Ordering::Acquire)
+}
+
+pub fn installer_census() {
+    PROTECTED_INSTALLER.store(true, Ordering::Release);
+    pci::each(|f| {
+        if pci::read32(f, 8) >> 8 == 0x0c0330 {
+            display::begin(f);
+        }
+    });
+}
+
+pub fn installer_watching() -> bool {
+    (!crate::contain::unit_up() || crate::contain::installer_holds()) && portable::watching()
+}
+
+pub fn retry_installer_keyboards() {
+    serial::record_only(portable::rescan);
+}
+
+/// Discover all xHCI class functions and start independent
+/// installer sessions, each with its own retained DMA pages. The installer
+/// pumps the existing polled event path, so it needs no shared IRQ route.
+#[derive(Default)]
+pub struct InstallerDiscovery {
+    pub detected: bool,
+    pub count: usize,
+    trusted: bool,
+    pub refusal: Option<&'static str>,
+}
+
+impl InstallerDiscovery {
+    pub fn trusted(&self) -> bool {
+        self.trusted
+    }
+
+    pub fn report_trust(&self) {
+        if self.trusted {
+            serial::write(
+                "USB devices are trusted with memory access on this computer. Full isolation is unavailable.\nTo require isolation, add strict-isolation to the boot line.\n",
+            );
+        }
+    }
+}
+
+pub fn initialize_installer_keyboards(
+    profile: absd_kernel::native_installer::KeyboardProfile,
+) -> InstallerDiscovery {
+    let installed = !protected_installer();
+    let mut discovery = InstallerDiscovery::default();
+    let mut started = 0;
+    pci::each(|function| {
+        if pci::read32(function, 0x08) >> 8 != 0x0c0330 {
+            return;
+        }
+        discovery.detected = true;
+        discovery.count += 1;
+        serial::write("INSTALL XHCI DETECTED pci=");
+        report_bdf(function);
+        serial::write("\n");
+        if started == INSTALLER_CONTROLLERS {
+            serial::write("INSTALL XHCI SKIPPED reason=controller-limit\n");
+            display::update(function, |r| r.stage = "controller limit");
+            discovery.refusal.get_or_insert("controller-limit");
+            return;
+        }
+        match crate::contain::prepare_installer_xhci(function, started, profile) {
+            Err(reason) => {
+                let _ = writeln!(
+                    serial::Serial,
+                    "INSTALL INPUT REFUSED source=xhci reason={reason}"
+                );
+                display::update(function, |r| {
+                    if r.error.is_none() {
+                        r.stage = reason
+                    }
+                });
+                discovery.refusal.get_or_insert(reason);
+            }
+            Ok(trusted) => {
+                discovery.trusted |= trusted;
+                if trusted {
+                    serial::write("USB DEVICE TRUST isolation=degraded pci=");
+                    report_bdf(function);
+                    serial::write("\n");
+                }
+                // Quiesce may have stopped and claimed this firmware master
+                // before the remapper could be enabled.
+                pci::hand_over(function, "xhci-unbound");
+                if let Err(error) = portable::initialize(function, started) {
+                    display::update(function, |r| r.error = Some(error));
+                    discovery.refusal.get_or_insert(match error {
+                        XhciError::Refused(Refusal::Contain(reason)) => reason,
+                        XhciError::Refused(Refusal::Binding) => "xhci-binding-refused",
+                        _ => "xhci-startup-failed",
+                    });
+                }
+                if crate::contain::unit_up()
+                    && !crate::contain::on_vtd()
+                    && !portable::retained(started)
+                {
+                    crate::amdvi_hw::contain::restore_installer_hold(function);
+                }
+                started += 1;
+            }
+        }
+    });
+    if installed {
+        INSTALLED_READY.store(portable::ready_mask(), Ordering::Relaxed);
+        LAST_SCAN.store(ticks(), Ordering::Relaxed);
+        INSTALLED_CONSOLE.store(true, Ordering::Release);
+    }
+    discovery
+}
+
+// BSP-only. Never run the installer firmware policy or change the explicit
+// interrupt-driven keyboard profile to enable installed input.
+use core::sync::atomic::{AtomicBool, AtomicU64};
+static INSTALLED_CONSOLE: AtomicBool = AtomicBool::new(false);
+static INSTALLED_READY: AtomicU64 = AtomicU64::new(0);
+static LAST_SCAN: AtomicU64 = AtomicU64::new(0);
+
+pub fn installer_keyboards_ready() -> u64 {
+    portable::ready_mask()
+}
+
+// Serviced on BSP system call entry, outside scheduler selection.
+// Enumeration may release the lock during hub delays and descriptor waits.
+// Publish losses before the caller can read input or reuse a retired tag.
+pub(crate) fn service_installed_keyboards() {
+    if INSTALLED_CONSOLE.load(Ordering::Acquire) && crate::cpu::is_bootstrap_processor() {
+        let now = ticks();
+        if now.wrapping_sub(LAST_SCAN.load(Ordering::Relaxed)) >= rules::scan_interval(now) {
+            serial::record_only(portable::rescan);
+            LAST_SCAN.store(ticks(), Ordering::Relaxed);
+            publish_installed_keyboards();
+        }
+    }
+}
+
+fn publish_installed_keyboards() {
+    let ready = portable::ready_mask();
+    if crate::syscalls::keyboard::alternate_text()
+        && let Some(now) = crate::shutdown_milliseconds()
+    {
+        serial::repeat_held(now, ready);
+    } else {
+        // Returning to text focus or recovering the clock needs a fresh press.
+        serial::repeat_held(0, 0);
+    }
+    let before = INSTALLED_READY.swap(ready, Ordering::Relaxed);
+    let lost = before & !ready;
+    if lost != 0 {
+        serial::purge_installer_input(lost);
+        serial::report_keyboard_loss(ready);
+    } else if before == 0 && ready != 0 {
+        serial::report_keyboard_gain();
+    }
+}
+
 pub fn keyboard_progress() {
-    keyboard::progress();
+    if protected_installer() {
+        serial::record_only(portable::progress);
+    } else if INSTALLED_CONSOLE.load(Ordering::Acquire) {
+        serial::record_only(portable::progress);
+        publish_installed_keyboards();
+    } else {
+        keyboard::progress();
+    }
+}
+
+pub fn exit_bare_keyboards() {
+    if !crate::contain::unit_up() {
+        portable::exit_bare();
+    }
 }
 
 pub fn keyboard_stop_before_finish() -> bool {
-    keyboard::stop_before_finish()
+    if protected_installer() || INSTALLED_CONSOLE.load(Ordering::Acquire) {
+        portable::stop_before_finish()
+    } else {
+        keyboard::stop_before_finish()
+    }
 }
 
 use crate::{mmio, pci, serial, xhci_interrupt};
+use absd_kernel::stop_authority::{self as authority, Path};
 use absd_kernel::xhci_irq;
 use absd_kernel::{dma_policy, pci_selection};
 
@@ -178,16 +421,18 @@ const USBSTS_HOST_CONTROLLER_ERROR: u32 = 1 << 12;
 /// The identity map covers the first GiB (src/mmio.rs).
 const IDENTITY_LIMIT: u64 = 1 << 30;
 
-/// Device slots the driver enables (CONFIG.MaxSlotsEn).
-const SLOTS_ENABLED: u8 = 1;
-/// The endpoint zero Device Context Index, its doorbell target.
+use absd_kernel::xhci_grant::{
+    CONTROLLER_PAGES, FIXED, SCRATCHPAD_ARRAY as SCRATCHPAD_ARRAY_INDEX, SLOT_PAGES,
+};
+use absd_kernel::xhci_slots::{self as slots, Handle as SlotHandle, SLOTS};
+
 const EP0: u8 = 1;
 const SLOT_STATE_ADDRESSED: u32 = 2;
 
 /// Polls before each wait for the next timer tick.
 const SPIN_LIMIT: u32 = 10_000;
 /// Timer ticks (~1 ms) for each bounded wait.
-const READY_TICKS: u64 = 1_000;
+const READY_TICKS: u64 = 2_000;
 const HALT_TICKS: u64 = 200;
 const COMMAND_TICKS: u64 = 500;
 const IRQ_WAIT_TICKS: u64 = 20;
@@ -199,7 +444,7 @@ const PORT_POWER_TICKS: u64 = 20;
 const HOTPLUG_TICKS: u64 = 30_000;
 /// From the OS-semaphore request until firmware must have released the
 /// controller (Linux's quirk waits 1 s too, then forces it; this driver
-/// does not force).
+/// uses a separate verified takeover policy for the installer).
 const HANDOFF_TICKS: u64 = 1_000;
 /// Qualification only: how long the controller is left running for the
 /// host's observer to pause the guest and read its structures.
@@ -377,10 +622,16 @@ pub enum Refusal {
     Capabilities(WalkError),
     /// The USB Legacy Support handoff did not give ABSD the controller.
     Handoff(HandoffError),
+    Quiesce(quiesce::Unresolved),
     /// The DMA seam refused bus mastering.
     Dma(crate::dma::Refused),
+    /// The binding planner does not bind this controller in this boot
+    /// (`bind::refusal` printed why); nothing was claimed or touched.
+    Binding,
     /// The scratchpad pool cannot provide what the controller asks for.
     Scratchpads(PoolError),
+    DmaSetBudget,
+    DmaSetAllocation,
     /// A DMA page failed its address check.
     Address(AddressError),
     /// A Supported Protocol capability defines its own speed IDs (PSIC);
@@ -396,6 +647,9 @@ pub enum Refusal {
     },
     /// With Port Power Control, this port's power did not come on.
     PortPower(u8),
+    /// A `dma-contain` boot could not give the controller its domain
+    /// (lane xhci-contain-20261203): it never reaches memory.
+    Contain(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -423,6 +677,14 @@ pub enum XhciError {
     /// An earlier error left the controller in an unknown state.
     Failed,
     SlotId(u8),
+    SlotLimit {
+        configured: u8,
+        readback: u8,
+    },
+    StaleSlot(u8),
+    TransferRoute(Event),
+    SlotRetirement(u8),
+    ControlSetup,
     UnsupportedSpeed(u8),
     PortNotEnabled(u32),
     /// The device's slot did not reach the Addressed state.
@@ -443,19 +705,122 @@ pub enum XhciError {
 #[repr(C, align(4096))]
 struct Page([u8; 4096]);
 
-static mut DCBAA: Page = Page([0; 4096]);
-static mut COMMAND_RING: Page = Page([0; 4096]);
-static mut INPUT_CONTEXT: Page = Page([0; 4096]);
-static mut DEVICE_CONTEXT: Page = Page([0; 4096]);
-static mut EP0_RING: Page = Page([0; 4096]);
-static mut DATA: Page = Page([0; 4096]);
-static mut KEYBOARD_RING: Page = Page([0; 4096]);
-static mut KEYBOARD_REPORT: Page = Page([0; 4096]);
-/// The Scratchpad Buffer Array (at most POOL_PAGES entries: 512 bytes).
-static mut SCRATCHPAD_ARRAY: Page = Page([0; 4096]);
-/// The scratchpad pool: written only while `Pool::writable`.
-static mut SCRATCHPADS: [Page; scratch::POOL_PAGES] =
-    [const { Page([0; 4096]) }; scratch::POOL_PAGES];
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum DmaPage {
+    Dcbaa,
+    CommandRing,
+    InputContext,
+    ScratchpadArray,
+}
+
+static DMA_BUDGET: SetBudget = SetBudget::new();
+const DRIVER_PAGES: usize = DmaPage::ScratchpadArray as usize + 1;
+const _: () = assert!(DRIVER_PAGES + events::DMA_PAGES == CONTROLLER_PAGES);
+const _: () = assert!(size_of::<SlotPages>() == SLOT_PAGES * size_of::<Page>());
+const _: () = assert!(size_of::<Page>() as u64 == scratch::PAGE_BYTES);
+const SET_PAGES: usize = FIXED + scratch::POOL_PAGES;
+const _: () = assert!(
+    INSTALLER_CONTROLLERS <= scratch::DMA_SETS && SET_PAGES == absd_kernel::xhci_grant::MAX_PAGES
+);
+const SET_BYTES: u64 = SET_PAGES as u64 * scratch::PAGE_BYTES;
+// The initial set can be granted to a contained controller. That grant
+// admits only pages inside the kernel image. Its enforced successors
+// reconstruct in this same set behind the confirmed block.
+static mut INITIAL_DMA_SET: [[Page; SET_PAGES]; INSTALLER_CONTROLLERS] =
+    [const { [const { Page([0; 4096]) }; SET_PAGES] }; INSTALLER_CONTROLLERS];
+
+/// A monotonically numbered reservation backed by the initial static set
+/// or a permanent kernel allocation. Switching sets never frees frames.
+#[derive(Clone, Copy)]
+struct DmaSet {
+    id: Set,
+    base: u64,
+}
+
+impl DmaSet {
+    fn index(self) -> usize {
+        self.id.index()
+    }
+
+    fn range(self) -> (u64, u64) {
+        (self.base, (self.base + SET_BYTES).min(IDENTITY_LIMIT))
+    }
+}
+
+fn dma_page(set: DmaSet, which: DmaPage) -> *mut Page {
+    (set.base + which as u64 * scratch::PAGE_BYTES) as *mut Page
+}
+
+#[repr(C)]
+struct SlotPages {
+    output: Page,
+    ep0: Page,
+    data: Page,
+    endpoint_ring: Page,
+    endpoint_buffer: Page,
+    endpoint_buffer_1: Page,
+    endpoint_buffer_2: Page,
+    endpoint_buffer_3: Page,
+}
+
+struct SlotPointers {
+    output: *mut Page,
+    ep0: *mut Page,
+    data: *mut Page,
+    endpoint_ring: *mut Page,
+    endpoint_buffer: *mut Page,
+    endpoint_buffer_1: *mut Page,
+    endpoint_buffer_2: *mut Page,
+    endpoint_buffer_3: *mut Page,
+}
+
+impl SlotPointers {
+    fn of(set: DmaSet, id: u8) -> Self {
+        assert!((1..=SLOTS as u8).contains(&id));
+        // The complete reservation contains SLOTS disjoint repr(C) records
+        // between the controller and scratch pages. Form raw pointers only.
+        // Access still requires a live handle or reset/retirement proof.
+        let index = CONTROLLER_PAGES + usize::from(id - 1) * SLOT_PAGES;
+        let slot = (set.base + index as u64 * scratch::PAGE_BYTES) as *mut SlotPages;
+        unsafe {
+            Self {
+                output: core::ptr::addr_of_mut!((*slot).output),
+                ep0: core::ptr::addr_of_mut!((*slot).ep0),
+                data: core::ptr::addr_of_mut!((*slot).data),
+                endpoint_ring: core::ptr::addr_of_mut!((*slot).endpoint_ring),
+                endpoint_buffer: core::ptr::addr_of_mut!((*slot).endpoint_buffer),
+                endpoint_buffer_1: core::ptr::addr_of_mut!((*slot).endpoint_buffer_1),
+                endpoint_buffer_2: core::ptr::addr_of_mut!((*slot).endpoint_buffer_2),
+                endpoint_buffer_3: core::ptr::addr_of_mut!((*slot).endpoint_buffer_3),
+            }
+        }
+    }
+
+    fn payload(&self, index: usize) -> u64 {
+        let (buffer, offset) = absd_kernel::xhci_iso::payload(index);
+        let buffers = [
+            self.endpoint_buffer,
+            self.endpoint_buffer_1,
+            self.endpoint_buffer_2,
+            self.endpoint_buffer_3,
+        ];
+        page(buffers[buffer]) + offset as u64
+    }
+
+    fn pages(self) -> [*mut Page; absd_kernel::xhci_grant::SLOT_PAGES] {
+        [
+            self.output,
+            self.ep0,
+            self.data,
+            self.endpoint_ring,
+            self.endpoint_buffer,
+            self.endpoint_buffer_1,
+            self.endpoint_buffer_2,
+            self.endpoint_buffer_3,
+        ]
+    }
+}
 
 fn page(which: *mut Page) -> u64 {
     which as u64
@@ -466,7 +831,7 @@ fn page(which: *mut Page) -> u64 {
 #[derive(Clone, Copy)]
 enum DriverPage {
     Own(*mut Page),
-    Events(events::RingPage),
+    Events(events::SetPage),
 }
 
 impl DriverPage {
@@ -474,6 +839,14 @@ impl DriverPage {
         match self {
             Self::Own(which) => zero(which),
             Self::Events(which) => which.clear(),
+        }
+    }
+
+    /// The physical address the IOMMU grant maps (identity).
+    fn grant_address(self) -> u64 {
+        match self {
+            Self::Own(which) => page(which),
+            Self::Events(which) => which.grant_address(),
         }
     }
 
@@ -492,40 +865,81 @@ impl DriverPage {
     }
 }
 
-/// Every driver page, in a fixed order: the first eight are cleared on each
-/// controller start.
-fn pages() -> [DriverPage; 11] {
-    [
-        DriverPage::Own(core::ptr::addr_of_mut!(DCBAA)),
-        DriverPage::Own(core::ptr::addr_of_mut!(COMMAND_RING)),
-        DriverPage::Events(events::RING),
-        DriverPage::Events(events::SEGMENT_TABLE),
-        DriverPage::Own(core::ptr::addr_of_mut!(INPUT_CONTEXT)),
-        DriverPage::Own(core::ptr::addr_of_mut!(DEVICE_CONTEXT)),
-        DriverPage::Own(core::ptr::addr_of_mut!(EP0_RING)),
-        DriverPage::Own(core::ptr::addr_of_mut!(DATA)),
-        DriverPage::Own(core::ptr::addr_of_mut!(SCRATCHPAD_ARRAY)),
-        DriverPage::Own(core::ptr::addr_of_mut!(KEYBOARD_RING)),
-        DriverPage::Own(core::ptr::addr_of_mut!(KEYBOARD_REPORT)),
-    ]
+/// Controller-wide pages followed by the pages of each build-time slot.
+fn pages(set: DmaSet) -> impl Iterator<Item = DriverPage> {
+    let controller: [DriverPage; CONTROLLER_PAGES] = [
+        DriverPage::Own(dma_page(set, DmaPage::Dcbaa)),
+        DriverPage::Own(dma_page(set, DmaPage::CommandRing)),
+        DriverPage::Events(events::RING.in_set(set)),
+        DriverPage::Events(events::SEGMENT_TABLE.in_set(set)),
+        DriverPage::Own(dma_page(set, DmaPage::InputContext)),
+        DriverPage::Own(dma_page(set, DmaPage::ScratchpadArray)),
+    ];
+    controller.into_iter().chain(
+        (1..=SLOTS as u8)
+            .flat_map(move |id| SlotPointers::of(set, id).pages().map(DriverPage::Own)),
+    )
 }
 
-fn scratchpad(index: usize) -> *mut Page {
+fn scratchpad(set: DmaSet, index: usize) -> *mut Page {
     assert!(index < scratch::POOL_PAGES);
-    unsafe { core::ptr::addr_of_mut!(SCRATCHPADS[index]) }
+    (set.base + (FIXED + index) as u64 * scratch::PAGE_BYTES) as *mut Page
 }
 
-/// The memory ABSD knows to be its own and identity-mapped: the kernel
-/// image, which the frame allocator reserves and the boot page tables map
-/// one-to-one below 1 GiB.
-fn owned_range() -> (u64, u64) {
-    unsafe extern "C" {
-        static __kernel_start: u8;
-        static __kernel_end: u8;
+/// The outcome of selecting memory for this generation, before writing it.
+enum GenerationMemory {
+    Initial,
+    Fresh { old: usize, new: usize },
+    Reclaimed { set: usize },
+}
+
+fn reserve_set(portable: bool) -> Result<DmaSet, XhciError> {
+    crate::debug_assert_interrupts_disabled();
+    crate::kernel_lock::assert_bsp_device_access();
+    let initial = if portable { INSTALLER_CONTROLLERS } else { 1 };
+    let (id, base) = DMA_BUDGET
+        .reserve(|id| {
+            if id.index() < initial {
+                return Some(
+                    core::ptr::addr_of_mut!(INITIAL_DMA_SET)
+                        .cast::<[Page; SET_PAGES]>()
+                        .wrapping_add(id.index()) as u64,
+                );
+            }
+            // Boot qualification and the BSP keyboard pump enter here with
+            // no live allocator borrow. The kernel lock serializes allocator
+            // access once APs are admitted.
+            unsafe { crate::vm::frames() }
+                .allocate_contiguous_below(SET_PAGES, FrameOwner::Kernel, IDENTITY_LIMIT)
+                .map(Frame::start_address)
+        })
+        .map_err(|error| match error {
+            SetError::Budget => {
+                serial::write(
+                    "XHCI DMA REFUSED reason=dma-retained-budget-exhausted remaining=0\n",
+                );
+                XhciError::Refused(Refusal::DmaSetBudget)
+            }
+            SetError::Allocation => {
+                serial::write("XHCI DMA REFUSED reason=dma-set-allocation-failed\n");
+                XhciError::Refused(Refusal::DmaSetAllocation)
+            }
+        })?;
+    if id.index() >= initial {
+        // The run is fresh and identity-mapped. Initialise all its pages
+        // before any device address is published.
+        for address in (base..base + SET_BYTES).step_by(scratch::PAGE_BYTES as usize) {
+            unsafe { crate::vm::zero_frame(Frame(address)) };
+        }
     }
-    let start = core::ptr::addr_of!(__kernel_start) as u64;
-    let end = core::ptr::addr_of!(__kernel_end) as u64;
-    (start, end.min(IDENTITY_LIMIT))
+    let set = DmaSet { id, base };
+    let _ = writeln!(
+        serial::Serial,
+        "XHCI DMA SET id={} base={:#x} pages={SET_PAGES}",
+        set.index(),
+        set.base
+    );
+    Ok(set)
 }
 
 fn word(which: *mut Page, byte: u64) -> *mut u32 {
@@ -567,14 +981,39 @@ fn link_trb(ring: *mut Page, cycle: bool) -> [u32; 4] {
     ]
 }
 
-fn ticks() -> u64 {
-    crate::timer_ticks.load(Ordering::Relaxed)
+#[path = "xhci_clock.rs"]
+mod clock;
+pub use clock::{
+    calibrate_installer, describe_clock, installer_clock_ready, set_hz as use_pit_calibration,
+};
+
+/// The calibrated millisecond clock, when this boot has one.
+pub(crate) fn milliseconds() -> Option<u64> {
+    clock::milliseconds()
+}
+
+pub(crate) fn ticks() -> u64 {
+    clock::milliseconds().unwrap_or_else(|| crate::timer_ticks.load(Ordering::Relaxed))
+}
+
+pub(crate) fn installer_idle() {
+    // A gated PIT cannot wake HLT. Keep the BSP interruptible between polls.
+    crate::kernel_lock::poll_installer_usb(clock::wait);
 }
 
 /// Bring-up runs before the kernel lock is active, on the BSP. A failed
 /// clock wait cannot count as a successful delay or quiet interval.
 fn wait_tick() -> Result<(), XhciError> {
-    assert!(!crate::kernel_lock::active());
+    if installer_clock_ready() {
+        return crate::kernel_lock::poll_installer_usb(clock::wait)
+            .then_some(())
+            .ok_or(XhciError::Timeout("TSC stalled"));
+    }
+    if crate::kernel_lock::active() {
+        return crate::kernel_lock::poll_for_tick(crate::kernel_lock::WaitSite::InstallerUsb)
+            .then_some(())
+            .ok_or(XhciError::Timeout("clock stalled"));
+    }
     if crate::device_wait::tick() {
         Ok(())
     } else {
@@ -587,6 +1026,10 @@ fn wait_tick() -> Result<(), XhciError> {
 struct Ports {
     usb2: Option<(u8, u8)>,
     usb3: Option<(u8, u8)>,
+    custom: [u64; 4],
+    standard: [[u64; 4]; 4],
+    usb2_ports: [u64; 4],
+    super_ports: [u64; 4],
 }
 
 /// Qualification only: the firmware model and where its capability sits.
@@ -621,7 +1064,22 @@ enum Custody {
     Abandoned,
 }
 
+// One retained hub per occupied parent slot.
+// Keep its EP0 producer across scans of unrelated root ports.
+#[derive(Clone, Copy)]
+struct LiveHub {
+    root: u8,
+    slot: u8,
+    hub: absd_kernel::usb_hub::Hub,
+    ep0: Producer,
+    addressed: u16,
+}
+
 struct Controller {
+    /// Portable console owns its own slot bank. Independent of permission
+    /// for the protected installer to intervene in firmware handoff.
+    polled_console: bool,
+    bank: usize,
     function: pci::Function,
     /// BAR0's physical base, for reports.
     bar: u64,
@@ -638,6 +1096,13 @@ struct Controller {
     /// Max Scratchpad Buffers, and the pool that provides them.
     scratchpads: u32,
     pool: Pool,
+    /// The only set this controller can address through the driver.
+    dma_set: Option<DmaSet>,
+    dma_used: bool,
+    /// Latched before the first IOMMU grant, before any ring is installed.
+    dma_granted: bool,
+    recovery_blocked: bool,
+    recovery_reclaim: Option<absd_kernel::stop_authority::Reclaim>,
     /// Qualification only: PAGESIZE substituted as read.
     pagesize: Option<u32>,
     /// Whether this round has armed the controller (bus mastering enabled,
@@ -648,7 +1113,15 @@ struct Controller {
     observe: bool,
     command: Producer,
     events: events::EventRing,
-    ep0: Producer,
+    slots: slots::Table,
+    ep0: [Producer; SLOTS],
+    portable_ep0: Producer,
+    routes: [absd_kernel::usb_hub::Route; SLOTS],
+    route: Route,
+    active_slot: u8,
+    addressed: rules::AddressedPorts,
+    hubs: [Option<LiveHub>; 8],
+    occupied: u16,
     failed: bool,
     /// Qualification only: the next event the controller writes is read as
     /// this TRB instead (its cycle bit kept), standing in for a controller
@@ -689,6 +1162,9 @@ impl Controller {
             !events::ring_register(self, offset),
             "xHCI event-ring register read outside the event ring"
         );
+        if probe_fenced_at(self.bank) {
+            return u32::MAX;
+        }
         if let Some(value) = self.model_read(offset) {
             return value;
         }
@@ -701,15 +1177,14 @@ impl Controller {
             !events::ring_register(self, offset),
             "xHCI event-ring register written outside the event ring"
         );
-        if self.model_write(offset, value) {
+        if probe_fenced_at(self.bank) || self.model_write(offset, value) {
             return;
         }
         self.changing("mmio write", offset);
-        unsafe { core::ptr::write_volatile((self.registers + offset) as *mut u32, value) }
+        crate::device_mmio::write32(self.function, self.registers + offset, value);
     }
 
-    /// One byte store: only the OS semaphore (USBLEGSUP byte 3) is written
-    /// this way, so firmware's byte is never part of the store.
+    /// Isolated semaphore byte access. Byte 2 is installer takeover only.
     fn write8(&self, offset: u64, value: u8) {
         assert!(offset < self.layout.bar_bytes);
         #[cfg(feature = "test-init")]
@@ -721,8 +1196,11 @@ impl Controller {
             self.model.set(Some(model));
             return;
         }
+        if probe_fenced_at(self.bank) {
+            return;
+        }
         self.changing("mmio byte write", offset);
-        unsafe { core::ptr::write_volatile((self.registers + offset) as *mut u8, value) }
+        crate::device_mmio::write8(self.function, self.registers + offset, value);
     }
 
     /// Qualification only: the modeled capability's registers.
@@ -789,10 +1267,22 @@ impl Controller {
         }
     }
 
-    fn bus_master_on(&self) -> Result<(), XhciError> {
+    fn bus_master_on(&mut self) -> Result<(), XhciError> {
+        self.check_dma_custody()?;
+        if self.recovery_blocked {
+            if !crate::contain::xhci_recovery_resume(self.function, self.set_id()) {
+                return Err(XhciError::Refused(Refusal::Contain(
+                    "recovery-republish-unconfirmed",
+                )));
+            }
+            self.recovery_blocked = false;
+        }
+        self.recovery_reclaim = None;
         self.changing("pci bus master on", 4);
         crate::dma::arm(self.function, &dma_policy::XHCI)
-            .map_err(|refused| XhciError::Refused(Refusal::Dma(refused)))
+            .map_err(|refused| XhciError::Refused(Refusal::Dma(refused)))?;
+        self.dma_used = true;
+        Ok(())
     }
 
     fn bus_master_off(&self) {
@@ -818,13 +1308,104 @@ impl Controller {
         .map_err(XhciError::OwnershipLost)
     }
 
-    /// What the pool needs to know to reclaim.
-    fn quiescence(&self, reset: bool) -> Quiescence {
-        Quiescence {
-            halted: self.halted(),
-            bus_master: pci::bus_master(self.function),
-            reset,
+    fn set(&self) -> DmaSet {
+        self.dma_set.expect("DMA set reserved during probe")
+    }
+
+    fn dma_page(&self, which: DmaPage) -> *mut Page {
+        dma_page(self.set(), which)
+    }
+
+    fn set_id(&self) -> u64 {
+        page(self.dma_page(DmaPage::Dcbaa))
+    }
+
+    fn check_dma_pages(&self, set: DmaSet) -> Result<(), XhciError> {
+        for (index, which) in pages(set).enumerate() {
+            which
+                .check(0x100 + index as u32, set.range(), self.layout.addresses_64)
+                .map_err(|error| XhciError::Refused(Refusal::Address(error)))?;
         }
+        Ok(())
+    }
+
+    fn check_dma_custody(&self) -> Result<(), XhciError> {
+        if self.dma_granted && crate::contain::unit() != authority::Unit::Holding
+            || self.recovery_blocked
+                && !crate::contain::xhci_recovery_blocked(self.function, self.set_id())
+        {
+            return Err(XhciError::Refused(Refusal::Contain(
+                "recovery-custody-unconfirmed",
+            )));
+        }
+        Ok(())
+    }
+
+    fn recovery_stop(&mut self) -> Result<authority::Stop, authority::Outcome> {
+        let stop = crate::contain::xhci_recovery_stop(self.function, self.set_id())?;
+        self.recovery_blocked = true;
+        Ok(stop)
+    }
+
+    /// Selects all pages for a new generation before any of them are
+    /// cleared. The keyboard arrives with its halt receipt, if enforced.
+    /// The synchronous qualification path obtains its own after reset.
+    fn begin_dma_generation(&mut self, recovering: bool) -> Result<GenerationMemory, XhciError> {
+        self.check_dma_custody()?;
+        if !self.dma_used && !recovering {
+            return Ok(GenerationMemory::Initial);
+        }
+        let old = self.set().index();
+        let memory = if self.dma_granted {
+            if !self.recovery_blocked {
+                let stop = self.recovery_stop().map_err(|_| {
+                    XhciError::Refused(Refusal::Contain("recovery-block-unconfirmed"))
+                })?;
+                let halted = self.halted();
+                self.recovery_reclaim = crate::contain::run(stop, self.function, || halted).1;
+            }
+            self.check_dma_custody()?;
+            if pci::bus_master(self.function) {
+                return Err(XhciError::Refused(Refusal::Contain(
+                    "recovery-bme-not-clear",
+                )));
+            }
+            let id = self.set_id();
+            self.pool
+                .reclaim(
+                    self.recovery_reclaim.take(),
+                    pci::requester(self.function),
+                    id,
+                )
+                .map_err(|error| XhciError::Refused(Refusal::Scratchpads(error)))?;
+            GenerationMemory::Reclaimed { set: old }
+        } else {
+            if !self.halted() {
+                return Err(XhciError::Timeout("DMA stop unconfirmed"));
+            }
+            if !recovering {
+                let stop = crate::contain::stop(Path::XhciQualify, self.function)
+                    .map_err(|_| XhciError::Refused(Refusal::Contain("round-stop-unconfirmed")))?;
+                crate::contain::run(stop, self.function, || true);
+            }
+            if pci::bus_master(self.function) {
+                return Err(XhciError::Timeout("DMA stop unconfirmed"));
+            }
+            self.pool.quarantine();
+            let set = reserve_set(self.polled_console)?;
+            if recovering {
+                crate::sched::account_retained_dma_frames(SET_PAGES);
+            }
+            self.check_dma_pages(set)?;
+            self.dma_set = Some(set);
+            self.pool = Pool::new(scratch::POOL_PAGES as u32);
+            GenerationMemory::Fresh {
+                old,
+                new: set.index(),
+            }
+        };
+        self.dma_used = false;
+        Ok(memory)
     }
 
     /// Zeroes the scratchpad pages and builds the array, checking every
@@ -834,17 +1415,18 @@ impl Controller {
     /// arms it; bus mastering may already be on.
     fn prepare_scratchpads(&mut self, page_bytes: u64) -> Result<(), XhciError> {
         let required = self.scratchpads;
+        self.check_dma_custody()?;
         self.pool
             .prepare(required)
             .map_err(|error| XhciError::Refused(Refusal::Scratchpads(error)))?;
         assert!(self.pool.writable());
-        let array = core::ptr::addr_of_mut!(SCRATCHPAD_ARRAY);
+        let array = self.dma_page(DmaPage::ScratchpadArray);
         zero(array);
-        let owned = owned_range();
+        let owned = self.set().range();
         let addresses_64 = self.layout.addresses_64;
         let mut built = Ok(());
         for index in 0..required {
-            let buffer = scratchpad(index as usize);
+            let buffer = scratchpad(self.set(), index as usize);
             #[cfg_attr(not(feature = "test-init"), allow(unused_mut))]
             let mut address = page(buffer);
             #[cfg(feature = "test-init")]
@@ -879,25 +1461,22 @@ impl Controller {
         Ok(())
     }
 
-    /// After a round: the pool is returned if the controller is quiescent,
-    /// otherwise quarantined for the boot.
-    fn release_scratchpads(&mut self, reset: bool) {
-        if !matches!(self.pool.state(), PoolState::Installed { .. }) {
-            return;
-        }
-        let seen = self.quiescence(reset);
-        match self.pool.reclaim(seen) {
-            Ok(()) => {
-                serial::write("XHCI SCRATCHPAD RELEASED state=free installs=");
-                serial::decimal(self.pool.installs());
-                serial::write("\n");
-            }
-            Err(error) => {
-                self.pool.quarantine();
-                serial::write("XHCI SCRATCHPAD QUARANTINED ");
-                let _ = write!(serial::Serial, "{error:?} {:?}", self.pool.state());
-                serial::write("\n");
-            }
+    /// Final stop never returns pages. Keep the scratchpad disposition
+    /// visible even when no subsequent round needs a fresh set.
+    fn retain_scratchpads(&mut self) {
+        if matches!(self.pool.state(), PoolState::Installed { .. }) {
+            self.pool.quarantine();
+            let stopped = if self.halted() && !pci::bus_master(self.function) {
+                "device-reported"
+            } else {
+                "unconfirmed"
+            };
+            let _ = writeln!(
+                serial::Serial,
+                "XHCI SCRATCHPAD RETAINED set={} stop={stopped} remaining={}",
+                self.set().index(),
+                DMA_BUDGET.remaining()
+            );
         }
     }
 
@@ -920,6 +1499,30 @@ impl Controller {
         self.operational(OP_PORTS + 0x10 * u64::from(port - 1))
     }
 
+    fn program_slot_limit(&self) -> Result<(), XhciError> {
+        self.ownership_holds()?;
+        let configured = if self.polled_console {
+            self.slots()
+        } else {
+            self.slots.limit()
+        };
+        let register = self.operational(OP_CONFIG);
+        self.write32(register, u32::from(configured));
+        let readback = self.read32(register) as u8;
+        if readback != configured {
+            return Err(XhciError::SlotLimit {
+                configured,
+                readback,
+            });
+        }
+        let _ = writeln!(
+            serial::Serial,
+            "XHCI SLOT LIMIT hardware={} enabled={configured}",
+            self.layout.max_slots
+        );
+        Ok(())
+    }
+
     fn doorbell(&self, target: u8, value: u32) {
         assert!(target <= self.layout.max_slots);
         fence(Ordering::SeqCst);
@@ -933,8 +1536,7 @@ impl Controller {
     /// HCHalted, with an all-ones read (the function not answering) taken
     /// as not halted.
     fn halted(&self) -> bool {
-        let status = self.status();
-        status != u32::MAX && status & USBSTS_HALTED != 0
+        quiesce::halted(self.status())
     }
 
     fn fail<T>(&mut self, error: XhciError) -> Result<T, XhciError> {
@@ -967,11 +1569,21 @@ impl Controller {
         }
     }
 
-    /// Clears Run/Stop and waits for HCHalted. Whether it halted.
+    /// The quiescence sequence's view of this controller.
+    fn quiet(&self) -> Quiet<'_> {
+        Quiet {
+            controller: self,
+            legacy: self.legacy.map(|offset| Legacy {
+                controller: self,
+                offset,
+            }),
+        }
+    }
+
+    /// Clears Run/Stop and waits for HCHalted (`xhci_quiesce::halt`).
+    /// Whether it halted.
     fn halt(&mut self) -> bool {
-        let command = self.read32(self.operational(OP_USBCMD));
-        self.write32(self.operational(OP_USBCMD), command & !USBCMD_RUN);
-        self.wait_until("halt", HALT_TICKS, |c| c.halted()).is_ok()
+        quiesce::halt(&mut self.quiet(), HALT_TICKS, SPIN_LIMIT).is_ok()
     }
 
     /// With Port Power Control, ports come out of reset unpowered: power
@@ -1010,15 +1622,8 @@ impl Controller {
         Ok(())
     }
 
-    /// Reset, scratchpads, rings, and Run/Stop. Everything below is rebuilt
-    /// from scratch on every round. The order is the contract: ownership
-    /// re-checked before the first change; halt and reset; the previous
-    /// round's scratchpads reclaimed (halted and reset); PAGESIZE checked;
-    /// scratchpads prepared (memory only) while the controller is halted
-    /// and HCRST-complete, so DCBAAP is cleared and it cannot reach them
-    /// whatever bus mastering says (firmware may have left BME on, and
-    /// from round 2 it stays on); bus mastering then (re-)enabled; DCBAA
-    /// entry 0 written before DCBAAP; ownership re-checked before Run/Stop.
+    /// Reset while owned, then reserve or reclaim the entire DMA set.
+    /// Initialise memory before publishing the controller's pointers.
     fn start(&mut self, fault: Fault) -> Result<(), XhciError> {
         self.start_with_port_policy(fault, false)
     }
@@ -1028,24 +1633,42 @@ impl Controller {
     fn start_with_port_policy(&mut self, fault: Fault, port_local: bool) -> Result<(), XhciError> {
         self.failed = false;
         self.armed_this_round = false;
-        self.wait_until("controller not ready", READY_TICKS, |c| {
-            c.status() & USBSTS_NOT_READY == 0
-        })?;
+        // The quiescence steps (src/xhci_quiesce.rs) the non-binding path
+        // also takes; the handoff ran in `probe`.
+        self.stage("CNR");
+        quiesce::ready(&mut self.quiet(), READY_TICKS, SPIN_LIMIT).map_err(step_error)?;
         self.ownership_holds()?;
+        self.stage("halt HCH");
         if !self.halted() && !self.halt() {
             return Err(XhciError::Timeout("halt before reset"));
         }
-        self.write32(self.operational(OP_USBCMD), USBCMD_RESET);
-        self.wait_until("reset", READY_TICKS, |c| {
-            c.read32(c.operational(OP_USBCMD)) & USBCMD_RESET == 0
-                && c.status() & USBSTS_NOT_READY == 0
-        })?;
-        // Halted and reset: the controller holds no scratchpad state now.
-        self.release_scratchpads(true);
+        self.stage("reset HCRST/CNR");
+        self.ownership_holds()?;
+        quiesce::reset(&mut self.quiet(), READY_TICKS, SPIN_LIMIT).map_err(step_error)?;
+        match self.begin_dma_generation(false)? {
+            GenerationMemory::Initial => {}
+            GenerationMemory::Fresh { old, new } => {
+                let _ = writeln!(
+                    serial::Serial,
+                    "XHCI DMA RETAINED stop=device-reported old-set={old} pool=fresh set={new} remaining={}",
+                    DMA_BUDGET.remaining()
+                );
+            }
+            GenerationMemory::Reclaimed { set } => {
+                let _ = writeln!(
+                    serial::Serial,
+                    "XHCI DMA RECLAIM stop=enforced r3=confirmed set={set}"
+                );
+            }
+        }
         let page_size = match self.pagesize {
             Some(value) => value,
             None => self.read32(self.operational(OP_PAGESIZE)),
         };
+        display::update(self.function, |r| {
+            r.stage = "page size/scratchpads";
+            r.size = page_size;
+        });
         serial::write("XHCI PAGESIZE round=");
         serial::decimal(u64::from(self.round));
         serial::write(" value=");
@@ -1063,32 +1686,42 @@ impl Controller {
         if self.scratchpads != 0 {
             self.prepare_scratchpads(page_bytes)?;
         }
-        // Halted and reset: nothing firmware set up is live any more, so the
-        // controller may now reach memory, and only this driver's pages.
-        // Bus mastering may already be on (firmware's, or round 1's); what
-        // kept the controller from the pages until now is halt + HCRST.
-        self.armed_this_round = true;
-        self.bus_master_on()?;
-        self.power_ports(port_local)?;
-        for which in &pages()[..8] {
-            which.clear();
+        for (index, which) in pages(self.set()).enumerate() {
+            if index != SCRATCHPAD_ARRAY_INDEX {
+                which.clear();
+            }
         }
+        self.slots.reset_confirmed();
         self.command = Producer::new(COMMAND_RING_TRBS);
         self.events.reset();
-        self.ep0 = Producer::new(TRANSFER_RING_TRBS);
-        let command_ring = core::ptr::addr_of_mut!(COMMAND_RING);
+        self.ep0 = [Producer::new(TRANSFER_RING_TRBS); SLOTS];
+        let command_ring = self.dma_page(DmaPage::CommandRing);
         write_trb(
             command_ring,
             self.command.link_index(),
             link_trb(command_ring, false),
         );
 
-        self.write32(self.operational(OP_CONFIG), u32::from(SLOTS_ENABLED));
-        let dcbaa = core::ptr::addr_of_mut!(DCBAA);
+        self.route = Route::default();
+        self.active_slot = 0;
+        self.addressed = rules::AddressedPorts::default();
+        self.hubs = [None; 8];
+        self.occupied = 0;
+        if self.polled_console {
+            self.reset_inputs();
+        }
+        self.program_slot_limit()?;
+        let dcbaa = self.dma_page(DmaPage::Dcbaa);
+        let array = page(self.dma_page(DmaPage::ScratchpadArray));
         if self.scratchpads != 0 {
-            let array = page(core::ptr::addr_of_mut!(SCRATCHPAD_ARRAY));
             unsafe { core::ptr::write_volatile(page(dcbaa) as *mut u64, array) };
             fence(Ordering::SeqCst);
+        }
+        events::write_segment_table(self);
+        self.armed_this_round = true;
+        self.bus_master_on()?;
+        self.power_ports(port_local)?;
+        if self.scratchpads != 0 {
             self.pool.install().expect("prepared pool");
             serial::write("XHCI SCRATCHPAD INSTALLED round=");
             serial::decimal(u64::from(self.round));
@@ -1105,7 +1738,6 @@ impl Controller {
         self.write64(self.operational(OP_DCBAAP), page(dcbaa));
         // Ring Cycle State 1, matching the producer's first cycle.
         self.write64(self.operational(OP_CRCR), page(command_ring) | 1);
-        events::write_segment_table();
         // The probe stays polled; the controller mode arms MSI-X only after
         // all DMA structures exist and ownership has been rechecked.
         self.write32(self.interrupter0(IR_IMAN), 1);
@@ -1150,6 +1782,9 @@ impl Controller {
             );
         }
         self.wait_until("run", HALT_TICKS, |c| c.status() & USBSTS_HALTED == 0)?;
+        if self.polled_console {
+            self.command([0, 0, 0, rules::control(rules::TRB_NOOP_COMMAND)], true)?;
+        }
         let status = self.status();
         if status & (USBSTS_HOST_SYSTEM_ERROR | USBSTS_HOST_CONTROLLER_ERROR) != 0 {
             return self.fail(XhciError::ControllerError(status));
@@ -1173,8 +1808,9 @@ impl Controller {
         let transport = self.interrupt.as_mut().unwrap().disable();
         let halted = self.halt();
         self.ownership_holds()?;
-        self.bus_master_off();
-        let dma_off = !pci::bus_master(self.function);
+        // Through the one stop authority: under enforcement the bit is
+        // cleared only after the halt was read back (audit #10).
+        let dma_off = crate::contain::fence(Path::XhciShutdown, self.function, halted);
         let _ = self.read32(self.operational(OP_USBSTS));
         let start = ticks();
         let tsc = unsafe { core::arch::x86_64::_rdtsc() };
@@ -1204,7 +1840,7 @@ impl Controller {
     /// then drains that delivery through the retained ISR as a late IRQ.
     #[cfg(feature = "test-init")]
     fn post_late_msi(&mut self) -> Result<(), XhciError> {
-        let ring = core::ptr::addr_of_mut!(COMMAND_RING);
+        let ring = self.dma_page(DmaPage::CommandRing);
         let slot = self.command.claim();
         write_trb(
             ring,
@@ -1275,15 +1911,26 @@ impl Controller {
         limit: u64,
         what: &'static str,
     ) -> Result<(u8, u8), XhciError> {
-        let ep0 = page(core::ptr::addr_of_mut!(EP0_RING));
-        let ep0_end = ep0 + self.ep0.link_index() as u64 * rules::TRB_BYTES;
+        let bounds = self.transfer_bounds(wait);
         let start = ticks();
         let mut spins = 0u32;
         let mut consumed = 0u32;
         #[cfg(feature = "test-init")]
-        if self.interrupt.is_some() && self.fault == Fault::InterruptStorm {
+        if let Some(route) = self.interrupt.as_ref()
+            && self.fault == Fault::InterruptStorm
+        {
             serial::write("XHCI FAULT INJECTED interrupt-storm source=software-entry\n");
-            xhci_interrupt::inject_storm();
+            let fence = route.inject_storm();
+            let state = |fenced| if fenced { "fenced" } else { "armed" };
+            serial::write("XHCI STORM FENCE transport=");
+            serial::write(fence.transport);
+            serial::write(" before=");
+            serial::write(state(fence.before));
+            serial::write(" budget=");
+            serial::write(state(fence.budget));
+            serial::write(" after=");
+            serial::write(state(fence.after));
+            serial::write("\n");
         }
         loop {
             if self.interrupt.is_some()
@@ -1302,7 +1949,10 @@ impl Controller {
                     if consumed > EVENT_BUDGET {
                         return self.fail(XhciError::EventStorm);
                     }
-                    match rules::judge(event, wait, (ep0, ep0_end)) {
+                    if self.polled_console && self.accept_input(event)? {
+                        continue;
+                    }
+                    match rules::judge(event, wait, bounds) {
                         Verdict::Complete { code, slot, .. } => return Ok((code, slot)),
                         Verdict::PortChange { .. } => self.port_events += 1,
                         Verdict::Short { residual } => self.short = Some(residual),
@@ -1357,8 +2007,23 @@ impl Controller {
         if self.failed {
             return Err(XhciError::Failed);
         }
-        let ring = core::ptr::addr_of_mut!(COMMAND_RING);
-        let kind = rules::trb_type(trb[3]);
+        let pointer = self.submit_command(trb, ring_doorbell);
+        let (code, slot_id) =
+            self.wait_event(Wait::Command { trb: pointer }, COMMAND_TICKS, "command")?;
+        self.confirm_command(
+            pointer,
+            rules::trb_type(trb[3]),
+            (trb[3] >> 24) as u8,
+            code,
+            slot_id,
+        )?;
+        Ok(slot_id)
+    }
+
+    /// Publish one TRB. The caller owns the outstanding command until its
+    /// matching completion or the controller's failure path.
+    fn submit_command(&mut self, trb: [u32; 4], ring_doorbell: bool) -> u64 {
+        let ring = self.dma_page(DmaPage::CommandRing);
         let slot = self.command.claim();
         write_trb(
             ring,
@@ -1371,24 +2036,80 @@ impl Controller {
         if ring_doorbell {
             self.doorbell(0, 0);
         }
-        let pointer = page(ring) + slot.index as u64 * rules::TRB_BYTES;
-        let (code, slot_id) =
-            self.wait_event(Wait::Command { trb: pointer }, COMMAND_TICKS, "command")?;
+        page(ring) + slot.index as u64 * rules::TRB_BYTES
+    }
+
+    fn confirm_command(
+        &mut self,
+        pointer: u64,
+        kind: u32,
+        expected_slot: u8,
+        code: u8,
+        slot: u8,
+    ) -> Result<(), XhciError> {
         self.commands += 1;
         self.last_command = pointer;
+        // A Configure Endpoint refusal can retire this candidate alone.
+        // It must name the same slot before the caller acts on its code.
+        if !rules::completion_names_slot(kind, expected_slot, code, slot) {
+            return self.fail(XhciError::SlotId(slot));
+        }
         if code != rules::COMPLETION_SUCCESS {
             return Err(XhciError::Command { kind, code });
         }
-        Ok(slot_id)
+        Ok(())
     }
 
-    /// Writes one TRB on the endpoint-zero ring; returns its bus address
-    /// and the control word that hands it to the controller. With `hold`
-    /// the TRB is written with the inverted cycle bit, so the controller
-    /// does not own it until the caller writes that control word.
-    fn push_ep0(&mut self, trb: [u32; 4], hold: bool) -> (u64, u32) {
-        let ring = core::ptr::addr_of_mut!(EP0_RING);
-        let slot = self.ep0.claim();
+    fn transfer_bounds(&self, wait: Wait) -> (u64, u64) {
+        let Wait::Transfer { slot, .. } = wait else {
+            return (0, 0);
+        };
+        if self.polled_console {
+            let base = page(self.portable_pages().ep0) + self.slot_offset();
+            return (
+                base,
+                base + self.portable_ep0.link_index() as u64 * rules::TRB_BYTES,
+            );
+        }
+        let base = page(SlotPointers::of(self.set(), slot).ep0);
+        (
+            base,
+            base + self.ep0[usize::from(slot - 1)].link_index() as u64 * rules::TRB_BYTES,
+        )
+    }
+
+    fn slot_pages(&self, handle: SlotHandle) -> Result<SlotPointers, XhciError> {
+        if self.slots.live(handle) {
+            Ok(SlotPointers::of(self.set(), handle.id()))
+        } else {
+            Err(XhciError::StaleSlot(handle.id()))
+        }
+    }
+
+    fn claim_slot(&mut self, id: u8) -> Result<SlotHandle, XhciError> {
+        match self.slots.claim(id) {
+            Some(handle) => Ok(handle),
+            None => self.fail(XhciError::SlotId(id)),
+        }
+    }
+
+    fn enable_endpoint(&mut self, handle: SlotHandle, endpoint: u8) -> Result<(), XhciError> {
+        if self.slots.enable_endpoint(handle, endpoint) {
+            Ok(())
+        } else {
+            self.fail(XhciError::StaleSlot(handle.id()))
+        }
+    }
+
+    fn push_ep0(
+        &mut self,
+        handle: SlotHandle,
+        trb: [u32; 4],
+        hold: bool,
+    ) -> Result<(u64, u32), XhciError> {
+        let ring = self.slot_pages(handle)?.ep0;
+        let producer = &mut self.ep0[usize::from(handle.id() - 1)];
+        let slot = producer.claim();
         let owned = with_cycle(trb[3], slot.cycle);
         let written = if hold {
             with_cycle(trb[3], !slot.cycle)
@@ -1397,25 +2118,25 @@ impl Controller {
         };
         write_trb(ring, slot.index, [trb[0], trb[1], trb[2], written]);
         if let Some(cycle) = slot.link {
-            write_trb(ring, self.ep0.link_index(), link_trb(ring, cycle));
+            write_trb(ring, producer.link_index(), link_trb(ring, cycle));
         }
-        (page(ring) + slot.index as u64 * rules::TRB_BYTES, owned)
+        Ok((page(ring) + slot.index as u64 * rules::TRB_BYTES, owned))
     }
 
     /// One control transfer with an IN data stage of `length` bytes into
-    /// the DATA page. A transfer that ends in any code but Success leaves
-    /// endpoint zero halted; no endpoint recovery is implemented, so that
-    /// fails the controller.
-    fn control_in(&mut self, slot_id: u8, setup: u64, length: u16) -> Result<(), XhciError> {
+    /// the DATA page. A device-local transfer error retires only that slot;
+    /// other errors fail the controller because endpoint recovery is absent.
+    fn control_in(&mut self, handle: SlotHandle, setup: u64, length: u16) -> Result<(), XhciError> {
         if self.failed {
             return Err(XhciError::Failed);
         }
-        let data = core::ptr::addr_of_mut!(DATA);
+        let data = self.slot_pages(handle)?.data;
         zero(data);
         let buffer = page(data);
         // The Setup TRB is held (inverted cycle) until the whole transfer is
         // written, then handed over in one store before the doorbell.
         let (first, setup_control) = self.push_ep0(
+            handle,
             [
                 setup as u32,
                 (setup >> 32) as u32,
@@ -1423,8 +2144,9 @@ impl Controller {
                 rules::control(rules::TRB_SETUP) | rules::TRB_IDT | rules::SETUP_IN_DATA,
             ],
             true,
-        );
+        )?;
         let (data_trb, _) = self.push_ep0(
+            handle,
             [
                 buffer as u32,
                 (buffer >> 32) as u32,
@@ -1432,26 +2154,31 @@ impl Controller {
                 rules::control(rules::TRB_DATA) | rules::DIRECTION_IN | rules::TRB_ISP,
             ],
             false,
-        );
+        )?;
         // Status stage OUT (direction bit clear) after an IN data stage.
         let (last, _) = self.push_ep0(
+            handle,
             [0, 0, 0, rules::control(rules::TRB_STATUS) | rules::TRB_IOC],
             false,
-        );
+        )?;
         fence(Ordering::SeqCst);
         unsafe { core::ptr::write_volatile((first + 12) as *mut u32, setup_control) };
         self.short = None;
-        self.doorbell(slot_id, u32::from(EP0));
+        self.doorbell(handle.id(), u32::from(EP0));
         let wait = Wait::Transfer {
             first,
             data: data_trb,
             last,
-            slot: slot_id,
+            slot: handle.id(),
             endpoint: EP0,
         };
         let (code, _) = self.wait_event(wait, TRANSFER_TICKS, "transfer")?;
         if code != rules::COMPLETION_SUCCESS {
-            return self.fail(XhciError::Transfer { code });
+            let error = XhciError::Transfer { code };
+            if Self::device_failure(&error) {
+                return Err(error);
+            }
+            return self.fail(error);
         }
         let got = self.short.take().map_or(u32::from(length), |residual| {
             u32::from(length).saturating_sub(residual)
@@ -1468,14 +2195,14 @@ impl Controller {
         Ok(())
     }
 
-    fn read_descriptor(&mut self, slot_id: u8, length: u16) -> Result<[u8; 18], XhciError> {
+    fn read_descriptor(&mut self, handle: SlotHandle, length: u16) -> Result<[u8; 18], XhciError> {
         self.control_in(
-            slot_id,
+            handle,
             rules::get_descriptor_setup(rules::DESCRIPTOR_DEVICE, 0, length),
             length,
         )?;
         let mut bytes = [0u8; 18];
-        let data = core::ptr::addr_of!(DATA) as *const u8;
+        let data = page(self.slot_pages(handle)?.data) as *const u8;
         for (index, byte) in bytes.iter_mut().enumerate().take(usize::from(length)) {
             *byte = unsafe { core::ptr::read_volatile(data.add(index)) };
         }
@@ -1491,15 +2218,29 @@ impl Controller {
     fn reset_port(&mut self, port: u8) -> Result<u32, XhciError> {
         let offset = self.portsc(port);
         let value = self.read32(offset);
-        if value & rules::PORTSC_PED != 0 {
+        // Disable Slot retires HC state, not the USB address of the
+        // peripheral. Return an already enabled USB2 device to address
+        // zero before a fresh installer scan (including a hub rescan).
+        let reset = if self.polled_console && self.protocol(port) == "usb2" {
+            Some((rules::PORTSC_PR, rules::PORTSC_PRC))
+        } else {
+            rules::reset_bits(value, self.protocol(port) == "usb3")
+        };
+        let Some((reset, done)) = reset else {
             return Ok(value);
-        }
-        self.write32(offset, rules::portsc_neutral(value) | rules::PORTSC_PR);
+        };
+        self.ownership_holds()?;
+        self.write32(
+            offset,
+            rules::portsc_neutral(value) | (value & done) | reset,
+        );
         self.wait_until("port reset", PORT_RESET_TICKS, |c| {
-            c.read32(offset) & rules::PORTSC_PRC != 0
+            c.read32(offset) & (done | rules::PORTSC_PR) == done
         })?;
+        self.ownership_holds()?;
         let value = self.read32(offset);
-        self.write32(offset, rules::portsc_neutral(value) | rules::PORTSC_PRC);
+        self.observe_port(port, value);
+        self.write32(offset, rules::portsc_neutral(value) | done);
         if value & rules::PORTSC_PED == 0 {
             return Err(XhciError::PortNotEnabled(value));
         }
@@ -1508,126 +2249,216 @@ impl Controller {
 
     /// Enable Slot, Address Device, and the device descriptor. Leaves the
     /// slot enabled; returns its ID with the descriptor.
-    fn enumerate(&mut self, port: u8) -> Result<(u8, u32, DeviceDescriptor), XhciError> {
+    fn enumerate(&mut self, port: u8) -> Result<(SlotHandle, u32, DeviceDescriptor), XhciError> {
         let portsc = self.reset_port(port)?;
         let speed = rules::port_speed(portsc);
-        let initial = rules::initial_max_packet(speed).ok_or(XhciError::UnsupportedSpeed(speed))?;
-        let slot_id = self.command([0, 0, 0, rules::control(rules::TRB_ENABLE_SLOT)], true)?;
-        if slot_id == 0 || slot_id > SLOTS_ENABLED {
-            return self.fail(XhciError::SlotId(slot_id));
-        }
-        let input = core::ptr::addr_of_mut!(INPUT_CONTEXT);
-        let output = core::ptr::addr_of_mut!(DEVICE_CONTEXT);
-        let ring = core::ptr::addr_of_mut!(EP0_RING);
-        zero(input);
-        zero(output);
-        zero(ring);
-        self.ep0 = Producer::new(TRANSFER_RING_TRBS);
-        write_trb(ring, self.ep0.link_index(), link_trb(ring, false));
-        let ep0 = |max_packet: u16| -> [u32; 5] {
-            let dequeue = page(ring) | 1;
-            [
-                0,
-                // Max Packet Size, EP Type 4 (control), CErr 3.
-                (u32::from(max_packet) << 16) | (4 << 3) | (3 << 1),
-                dequeue as u32,
-                (dequeue >> 32) as u32,
-                // Average TRB Length.
-                8,
-            ]
-        };
-        unsafe {
-            // Input Control Context: add the slot and endpoint zero.
-            core::ptr::write_volatile(self.context(input, 0, 1), 0b11);
-            // Slot Context: one context entry, the port's speed, root port.
-            core::ptr::write_volatile(
-                self.context(input, 1, 0),
-                (1 << 27) | (u32::from(speed) << 20),
-            );
-            core::ptr::write_volatile(self.context(input, 1, 1), u32::from(port) << 16);
-            for (dword, value) in ep0(initial).iter().enumerate() {
-                core::ptr::write_volatile(self.context(input, 2, dword as u64), *value);
-            }
-            let entry = page(core::ptr::addr_of_mut!(DCBAA)) + 8 * u64::from(slot_id);
-            core::ptr::write_volatile(entry as *mut u64, page(output));
-        }
-        fence(Ordering::SeqCst);
-        let address_device = |slot: u8| {
-            [
-                page(input) as u32,
-                (page(input) >> 32) as u32,
-                0,
-                rules::control(rules::TRB_ADDRESS_DEVICE) | (u32::from(slot) << 24),
-            ]
-        };
-        self.command(address_device(slot_id), true)?;
-        let state = unsafe { core::ptr::read_volatile(self.context(output, 0, 3)) };
-        if state >> 27 != SLOT_STATE_ADDRESSED || state & 0xff == 0 {
-            return self.fail(XhciError::NotAddressed(state));
-        }
-        let address = state & 0xff;
-
-        let prefix = self.read_descriptor(slot_id, 8)?;
-        let max_packet = rules::max_packet0(&prefix).map_err(XhciError::Descriptor)?;
-        if max_packet != initial {
-            // Full speed: endpoint zero's real packet size, by Evaluate
-            // Context with only endpoint zero's add flag.
-            zero(input);
-            unsafe {
-                core::ptr::write_volatile(self.context(input, 0, 1), 0b10);
-                for (dword, value) in ep0(max_packet).iter().enumerate().take(2) {
-                    core::ptr::write_volatile(self.context(input, 2, dword as u64), *value);
-                }
-            }
-            fence(Ordering::SeqCst);
-            let mut evaluate = address_device(slot_id);
-            evaluate[3] = rules::control(rules::TRB_EVALUATE_CONTEXT) | (u32::from(slot_id) << 24);
-            self.command(evaluate, true)?;
-            serial::write("XHCI EP0 PACKET UPDATED from=");
-            serial::decimal(u64::from(initial));
-            serial::write(" to=");
-            serial::decimal(u64::from(max_packet));
-            serial::write("\n");
-        }
-        #[cfg(feature = "test-init")]
-        if self.fault == Fault::ShortRead {
-            serial::write("XHCI FAULT INJECTED short-read\n");
-            let setup = rules::get_descriptor_setup(rules::DESCRIPTOR_DEVICE, 0, 64);
-            match self.control_in(slot_id, setup, 64) {
-                Err(XhciError::Short { expected, got }) => {
-                    serial::write("XHCI SHORT REFUSED expected=");
-                    serial::decimal(u64::from(expected));
-                    serial::write(" got=");
-                    serial::decimal(u64::from(got));
-                    serial::write("\n");
-                }
-                Ok(()) => serial::write("XHCI SHORT ACCEPTED\n"),
-                Err(other) => return Err(other),
-            }
-        }
-        let bytes = self.read_descriptor(slot_id, rules::DEVICE_DESCRIPTOR_BYTES)?;
-        let descriptor = rules::device_descriptor(&bytes).map_err(XhciError::Descriptor)?;
-        for _ in 0..REREADS {
-            if self.read_descriptor(slot_id, rules::DEVICE_DESCRIPTOR_BYTES)? != bytes {
-                return self.fail(XhciError::DescriptorChanged);
-            }
-        }
-        Ok((slot_id, address, descriptor))
+        self.address_console(port, speed, absd_kernel::usb_hub::Route::default())
     }
 
-    fn disable_slot(&mut self, slot_id: u8) -> Result<(), XhciError> {
-        self.command(
-            [
-                0,
-                0,
-                0,
-                rules::control(rules::TRB_DISABLE_SLOT) | (u32::from(slot_id) << 24),
-            ],
-            true,
-        )?;
-        let entry = page(core::ptr::addr_of_mut!(DCBAA)) + 8 * u64::from(slot_id);
-        unsafe { core::ptr::write_volatile(entry as *mut u64, 0) };
+    fn address_console(
+        &mut self,
+        port: u8,
+        speed: u8,
+        route: absd_kernel::usb_hub::Route,
+    ) -> Result<(SlotHandle, u32, DeviceDescriptor), XhciError> {
+        let initial = rules::initial_max_packet(speed).ok_or(XhciError::UnsupportedSpeed(speed))?;
+        let slot_id = self.command([0, 0, 0, rules::control(rules::TRB_ENABLE_SLOT)], true)?;
+        let handle = self.claim_slot(slot_id)?;
+        let addressed = (|| -> Result<(SlotHandle, u32, DeviceDescriptor), XhciError> {
+            self.routes[usize::from(slot_id - 1)] = route;
+            let pages = self.slot_pages(handle)?;
+            let input = self.dma_page(DmaPage::InputContext);
+            let output = pages.output;
+            let ring = pages.ep0;
+            zero(input);
+            zero(output);
+            zero(ring);
+            let producer = &mut self.ep0[usize::from(slot_id - 1)];
+            *producer = Producer::new(TRANSFER_RING_TRBS);
+            write_trb(ring, producer.link_index(), link_trb(ring, false));
+            let ep0 = |max_packet: u16| -> [u32; 5] {
+                let dequeue = page(ring) | 1;
+                [
+                    0,
+                    // Max Packet Size, EP Type 4 (control), CErr 3.
+                    (u32::from(max_packet) << 16) | (4 << 3) | (3 << 1),
+                    dequeue as u32,
+                    (dequeue >> 32) as u32,
+                    // Average TRB Length.
+                    8,
+                ]
+            };
+            unsafe {
+                // Input Control Context: add the slot and endpoint zero.
+                core::ptr::write_volatile(self.context(input, 0, 1), 0b11);
+                for (index, value) in route.context(port, speed, 1).into_iter().enumerate() {
+                    core::ptr::write_volatile(self.context(input, 1, index as u64), value);
+                }
+                for (dword, value) in ep0(initial).iter().enumerate() {
+                    core::ptr::write_volatile(self.context(input, 2, dword as u64), *value);
+                }
+                let entry = page(self.dma_page(DmaPage::Dcbaa)) + 8 * u64::from(slot_id);
+                core::ptr::write_volatile(entry as *mut u64, page(output));
+            }
+            fence(Ordering::SeqCst);
+            let address_device = |slot: u8| {
+                [
+                    page(input) as u32,
+                    (page(input) >> 32) as u32,
+                    0,
+                    rules::control(rules::TRB_ADDRESS_DEVICE) | (u32::from(slot) << 24),
+                ]
+            };
+            self.command(address_device(slot_id), true)?;
+            self.enable_endpoint(handle, EP0)?;
+            let state = unsafe { core::ptr::read_volatile(self.context(output, 0, 3)) };
+            if state >> 27 != SLOT_STATE_ADDRESSED || state & 0xff == 0 {
+                return self.fail(XhciError::NotAddressed(state));
+            }
+            let address = state & 0xff;
+
+            let max_packet = self
+                .read_descriptor(handle, 8)
+                .and_then(|prefix| rules::max_packet0(&prefix).map_err(XhciError::Descriptor))?;
+            if max_packet != initial {
+                // Full speed: endpoint zero's real packet size, by Evaluate
+                // Context with only endpoint zero's add flag.
+                zero(input);
+                unsafe {
+                    core::ptr::write_volatile(self.context(input, 0, 1), 0b10);
+                    for (dword, value) in ep0(max_packet).iter().enumerate().take(2) {
+                        core::ptr::write_volatile(self.context(input, 2, dword as u64), *value);
+                    }
+                }
+                fence(Ordering::SeqCst);
+                let mut evaluate = address_device(slot_id);
+                evaluate[3] =
+                    rules::control(rules::TRB_EVALUATE_CONTEXT) | (u32::from(slot_id) << 24);
+                self.command(evaluate, true)?;
+                serial::write("XHCI EP0 PACKET UPDATED from=");
+                serial::decimal(u64::from(initial));
+                serial::write(" to=");
+                serial::decimal(u64::from(max_packet));
+                serial::write("\n");
+            }
+            #[cfg(feature = "test-init")]
+            if self.fault == Fault::ShortRead {
+                serial::write("XHCI FAULT INJECTED short-read\n");
+                let setup = rules::get_descriptor_setup(rules::DESCRIPTOR_DEVICE, 0, 64);
+                match self.control_in(handle, setup, 64) {
+                    Err(XhciError::Short { expected, got }) => {
+                        serial::write("XHCI SHORT REFUSED expected=");
+                        serial::decimal(u64::from(expected));
+                        serial::write(" got=");
+                        serial::decimal(u64::from(got));
+                        serial::write("\n");
+                    }
+                    Ok(()) => serial::write("XHCI SHORT ACCEPTED\n"),
+                    Err(other) => return Err(other),
+                }
+            }
+            let bytes = self.read_descriptor(handle, rules::DEVICE_DESCRIPTOR_BYTES)?;
+            let descriptor = rules::device_descriptor(&bytes).map_err(XhciError::Descriptor)?;
+            for _ in 0..REREADS {
+                if self
+                    .read_descriptor(handle, rules::DEVICE_DESCRIPTOR_BYTES)
+                    .map_err(|error| {
+                        if matches!(error, XhciError::Short { .. }) {
+                            XhciError::DescriptorChanged
+                        } else {
+                            error
+                        }
+                    })?
+                    != bytes
+                {
+                    return self.fail(XhciError::DescriptorChanged);
+                }
+            }
+            Ok((handle, address, descriptor))
+        })();
+        match addressed {
+            Err(error) if Self::device_failure(&error) => self.reject_descriptor(handle, error),
+            result => result,
+        }
+    }
+
+    fn reject_descriptor<T>(
+        &mut self,
+        handle: SlotHandle,
+        error: XhciError,
+    ) -> Result<T, XhciError> {
+        if Self::device_failure(&error) {
+            self.disable_slot(handle)?;
+        }
+        Err(error)
+    }
+
+    fn idle_ep0_retirement(&self, handle: SlotHandle) -> Result<slots::Retirement, XhciError> {
+        let mut retirement = self
+            .slots
+            .retirement(handle)
+            .ok_or(XhciError::StaleSlot(handle.id()))?;
+        // Every caller consumed the only EP0 TD's status event before
+        // retirement. EP0 is idle with no outstanding transfer events.
+        retirement.endpoint_already_stopped(EP0);
+        Ok(retirement)
+    }
+
+    fn disable_slot(&mut self, handle: SlotHandle) -> Result<(), XhciError> {
+        let result = (|| {
+            let mut retirement = self.idle_ep0_retirement(handle)?;
+            while let Some(command) = retirement.command() {
+                self.ownership_holds()?;
+                self.command(slot_command(handle, command), true)?;
+                retirement.confirm();
+            }
+            self.finish_retirement(handle, &retirement)
+        })();
+        if result.is_err() {
+            self.quarantine_slots();
+        }
+        result
+    }
+
+    fn finish_retirement(
+        &mut self,
+        handle: SlotHandle,
+        retirement: &slots::Retirement,
+    ) -> Result<(), XhciError> {
+        self.ownership_holds()?;
+        let set = self.set();
+        let dcbaa = self.dma_page(DmaPage::Dcbaa);
+        if !self.slots.finish(retirement, |effect| match effect {
+            slots::Effect::ClearDcbaa(id) => {
+                let entry = page(dcbaa) + 8 * u64::from(id);
+                unsafe { core::ptr::write_volatile(entry as *mut u64, 0) };
+                fence(Ordering::SeqCst);
+            }
+            slots::Effect::ZeroPages(id) => {
+                for which in SlotPointers::of(set, id).pages() {
+                    zero(which);
+                }
+            }
+        }) {
+            return Err(XhciError::SlotRetirement(handle.id()));
+        }
+        let _ = writeln!(
+            serial::Serial,
+            "XHCI SLOT DMA slot={} set={} evidence=DEVICE-REPORTED assumption=DEVICE-TRUST boundary=disable reuse=controller-pool",
+            handle.id(),
+            set.index()
+        );
         Ok(())
+    }
+
+    fn quarantine_slots(&mut self) {
+        self.failed = true;
+        self.pool.quarantine();
+        self.slots.quarantine(notify_slot_closed);
+    }
+
+    fn fail_slots(&mut self) {
+        self.slots.fail(notify_slot_closed);
     }
 
     /// Every root port: reported, its change bits cleared. The first port
@@ -1676,9 +2507,13 @@ impl Controller {
                 port >= first && u16::from(port) < u16::from(first) + u16::from(count)
             })
         };
-        if within(self.ports.usb3) {
+        if within(self.ports.usb3)
+            || self.ports.super_ports[usize::from(port / 64)] & (1 << (port % 64)) != 0
+        {
             "usb3"
-        } else if within(self.ports.usb2) {
+        } else if within(self.ports.usb2)
+            || self.ports.usb2_ports[usize::from(port / 64)] & (1 << (port % 64)) != 0
+        {
             "usb2"
         } else {
             "unknown"
@@ -1720,9 +2555,8 @@ impl Controller {
         self.round = round;
         if let Err(error) = self.start(plan.fault) {
             if matches!(self.pool.state(), PoolState::Prepared { .. }) {
-                // Prepared but never installed: the controller was never
-                // given DCBAAP with it, so it comes back at once.
-                zero(core::ptr::addr_of_mut!(SCRATCHPAD_ARRAY));
+                // Abandon only the preparation metadata. In a contain
+                // boot the array may already have been granted.
                 self.pool.abandon().expect("prepared pool");
                 serial::write("XHCI SCRATCHPAD ABANDONED state=prepared\n");
             }
@@ -1735,22 +2569,20 @@ impl Controller {
         #[cfg(feature = "test-init")]
         if plan.fault == Fault::EarlyReclaim {
             serial::write("XHCI FAULT INJECTED early-reclaim\n");
-            let seen = self.quiescence(false);
-            match self.pool.reclaim(seen) {
-                Err(PoolError::Live(seen)) => {
-                    serial::write("XHCI SCRATCHPAD RECLAIM REFUSED state=installed halted=");
-                    serial::decimal(u64::from(seen.halted));
-                    serial::write(" bus_master=");
-                    serial::decimal(u64::from(seen.bus_master));
-                    serial::write("\n");
-                }
-                Ok(()) => serial::write("XHCI SCRATCHPAD RECLAIMED WHILE RUNNING\n"),
-                Err(other) => {
-                    serial::write("XHCI SCRATCHPAD RECLAIM ");
-                    let _ = write!(serial::Serial, "{other:?}");
-                    serial::write("\n");
-                }
+            let set = self.set_id();
+            if self
+                .pool
+                .reclaim(None, pci::requester(self.function), set)
+                .is_ok()
+            {
+                return self.fail(XhciError::Failed);
             }
+            let _ = writeln!(
+                serial::Serial,
+                "XHCI SCRATCHPAD REUSE REFUSED state=installed halted={} bus_master={}",
+                u8::from(self.halted()),
+                u8::from(pci::bus_master(self.function))
+            );
         }
         let noop = [0, 0, 0, rules::control(rules::TRB_NOOP_COMMAND)];
         #[cfg(feature = "test-init")]
@@ -1760,7 +2592,7 @@ impl Controller {
                 self.command(noop, false)?;
             }
             Fault::ForeignEvent => {
-                let link = page(core::ptr::addr_of_mut!(COMMAND_RING))
+                let link = page(self.dma_page(DmaPage::CommandRing))
                     + self.command.link_index() as u64 * rules::TRB_BYTES;
                 serial::write("XHCI FAULT INJECTED foreign-event\n");
                 self.drain()?;
@@ -1812,14 +2644,14 @@ impl Controller {
         if plan.fault == Fault::BadSlot {
             // Address Device for a slot never enabled: the controller's own
             // refusal, which must not disturb what follows.
-            let input = page(core::ptr::addr_of_mut!(INPUT_CONTEXT));
+            let input = page(self.dma_page(DmaPage::InputContext));
             match self.command(
                 [
                     input as u32,
                     (input >> 32) as u32,
                     0,
                     rules::control(rules::TRB_ADDRESS_DEVICE)
-                        | (u32::from(SLOTS_ENABLED + 1) << 24),
+                        | (u32::from(self.slots.limit() + 1) << 24),
                 ],
                 true,
             ) {
@@ -1876,14 +2708,18 @@ impl Controller {
         Ok(())
     }
 
-    fn enumerated(&mut self, round: u32, port: u8) -> Result<(u8, DeviceDescriptor), XhciError> {
+    fn enumerated(
+        &mut self,
+        round: u32,
+        port: u8,
+    ) -> Result<(SlotHandle, DeviceDescriptor), XhciError> {
         let (slot_id, address, descriptor) = self.enumerate(port)?;
         serial::write("XHCI DEVICE round=");
         serial::decimal(u64::from(round));
         serial::write(" port=");
         serial::decimal(u64::from(port));
         serial::write(" slot=");
-        serial::decimal(u64::from(slot_id));
+        serial::decimal(u64::from(slot_id.id()));
         serial::write(" address=");
         serial::decimal(u64::from(address));
         serial::write(" usb=");
@@ -1904,10 +2740,53 @@ impl Controller {
         serial::write(" reads=");
         serial::decimal(u64::from(REREADS) + 2);
         serial::write(" transfer_ring_wraps=");
-        serial::decimal(self.ep0.wraps());
+        serial::decimal(self.ep0[usize::from(slot_id.id() - 1)].wraps());
         serial::write("\n");
         Ok((slot_id, descriptor))
     }
+}
+
+fn notify_slot_closed(handle: SlotHandle, consumer: slots::Consumer) {
+    match consumer {
+        slots::Consumer::Pcm => {
+            let _ = writeln!(
+                serial::Serial,
+                "XHCI SLOT CLOSED slot={} consumer=pcm",
+                handle.id()
+            );
+        }
+        slots::Consumer::Pointer => {
+            keyboard::pointer_lost();
+            let _ = writeln!(
+                serial::Serial,
+                "XHCI SLOT CLOSED slot={} consumer=pointer",
+                handle.id()
+            );
+        }
+        slots::Consumer::Keyboard => {
+            crate::syscalls::keyboard::source_live(false);
+            let _ = writeln!(
+                serial::Serial,
+                "XHCI SLOT CLOSED slot={} consumer=keyboard",
+                handle.id()
+            );
+        }
+    }
+}
+
+fn slot_command(handle: SlotHandle, command: slots::Command) -> [u32; 4] {
+    let (kind, endpoint) = match command {
+        slots::Command::Stop(endpoint) => (rules::TRB_STOP_ENDPOINT, endpoint),
+        // Transfer State Preserve (bit 9) clear: the ring is not restarted.
+        slots::Command::Reset(endpoint) => (rules::TRB_RESET_ENDPOINT, endpoint),
+        slots::Command::Disable => (rules::TRB_DISABLE_SLOT, 0),
+    };
+    [
+        0,
+        0,
+        0,
+        rules::control(kind) | (u32::from(endpoint) << 16) | (u32::from(handle.id()) << 24),
+    ]
 }
 
 fn line(prefix: &str, value: u32, suffix: &str) {
@@ -1931,10 +2810,27 @@ struct Legacy<'a> {
 
 impl LegacyAccess for Legacy<'_> {
     fn read_legsup(&mut self) -> u32 {
-        self.controller.read32(self.offset)
+        let value = self.controller.read32(self.offset);
+        display::update(self.controller.function, |r| {
+            r.owners.get_or_insert((value, value)).1 = value
+        });
+        value
     }
     fn request_os(&mut self) {
         self.controller.write8(self.offset + 3, 1);
+    }
+    fn installer(&self) -> bool {
+        protected_installer()
+    }
+    fn clear_bios(&mut self) {
+        let value = self.read_legsup();
+        let owners = legacy::LEGSUP_BIOS_OWNED | legacy::LEGSUP_OS_OWNED;
+        if !self.installer() || value == u32::MAX || value & owners != owners {
+            return;
+        }
+        display::update(self.controller.function, |r| r.forced = true);
+        let byte = (value >> 16) as u8;
+        self.controller.write8(self.offset + 2, byte & !1);
     }
     fn withdraw_os(&mut self) {
         self.controller.write8(self.offset + 3, 0);
@@ -1950,6 +2846,51 @@ impl LegacyAccess for Legacy<'_> {
     }
     fn pause(&mut self) -> bool {
         wait_tick().is_ok()
+    }
+}
+
+/// The quiescence sequence's view of one controller (src/xhci_quiesce.rs):
+/// the same register paths, model checks and clock as the driver's own.
+struct Quiet<'a> {
+    controller: &'a Controller,
+    legacy: Option<Legacy<'a>>,
+}
+
+impl quiesce::Registers for Quiet<'_> {
+    fn read_usbcmd(&mut self) -> u32 {
+        let c = self.controller;
+        c.read32(c.operational(OP_USBCMD))
+    }
+    fn write_usbcmd(&mut self, value: u32) {
+        let c = self.controller;
+        c.write32(c.operational(OP_USBCMD), value);
+    }
+    fn read_usbsts(&mut self) -> u32 {
+        self.controller.status()
+    }
+    fn now(&mut self) -> u64 {
+        ticks()
+    }
+    fn pause(&mut self) -> bool {
+        wait_tick().is_ok()
+    }
+    fn legacy(&mut self) -> Option<&mut dyn LegacyAccess> {
+        self.legacy.as_mut().map(|l| l as &mut dyn LegacyAccess)
+    }
+    fn clear_bus_master(&mut self) {
+        self.controller.bus_master_off();
+    }
+    fn bus_master(&mut self) -> bool {
+        pci::bus_master(self.controller.function)
+    }
+}
+
+/// A quiescence step's error as the driver has always named it (a stalled
+/// clock is `wait_tick`'s error, which it has already reported).
+fn step_error(error: StepError) -> XhciError {
+    match error {
+        StepError::Timeout(what) => XhciError::Timeout(what),
+        StepError::ClockStalled => XhciError::Timeout("clock stalled"),
     }
 }
 
@@ -2036,59 +2977,26 @@ fn report_bdf(function: pci::Function) {
     serial::hex_digits(u64::from(function.function), 1);
 }
 
-/// Finds, claims, sizes and maps the controller, checks its register
-/// layout, walks its extended capabilities, settles ownership, and checks
-/// its requirements. Until ownership is settled it only reads (BAR sizing
-/// aside, restored as found); a refusal then leaves the controller as
-/// found. Once ABSD owns it, a refusal halts it (bounded) and takes it off
-/// the bus.
-// Called once per boot; a larger error value costs nothing that matters here.
+/// Sizes and maps a claimed controller's BAR, checks its register layout
+/// and walks its extended capabilities: reads only (memory decoding turned
+/// on if it was off, BAR sizing restored as found). Shared by the bound
+/// driver's `probe` and the deliberate non-binding (`quiesce_unbound`).
+/// Returns the controller, what the walk found, and whether ABSD turned
+/// memory decoding on.
 #[allow(clippy::result_large_err)]
-fn probe(plan: Plan) -> Result<Controller, Failure> {
-    #[cfg(feature = "test-init")]
-    let fault = plan.fault;
-    let function = pci_selection::select(
-        plan.controller,
-        |visit| pci::each(|function| visit(function, pci::read32(function, 0x08))),
-        |function| {
-            serial::write("XHCI CANDIDATE bdf=");
-            report_bdf(function);
-            serial::write("\n");
-        },
-        |function| {
-            serial::write("XHCI SELECTED bdf=");
-            report_bdf(function);
-            serial::write(if plan.controller == Ok(None) {
-                " source=default\n"
-            } else {
-                " source=explicit\n"
-            });
-            pci::claim(function, "xhci").map(|()| function)
-        },
-    )
-    .map_err(|error| {
-        match error {
-            pci_selection::Error::Missing(function)
-            | pci_selection::Error::WrongClass(function) => {
-                serial::write("XHCI SELECTION REFUSED bdf=");
-                report_bdf(function);
-                serial::write(if matches!(error, pci_selection::Error::Missing(_)) {
-                    " reason=missing\n"
-                } else {
-                    " reason=wrong-class\n"
-                });
-            }
-            _ => {}
-        }
-        Failure::unclaimed(match error {
-            pci_selection::Error::Absent => XhciError::Absent,
-            error => XhciError::Selection(error),
-        })
-    })?
-    .map_err(|error| Failure::unclaimed(XhciError::Refused(Refusal::Claim(error))))?;
-    serial::write("XHCI CLAIMED pci_command=");
-    serial::hex_digits(u64::from(pci::command(function)), 4);
-    serial::write("\n");
+fn open(
+    function: pci::Function,
+    plan: Plan,
+    set: usize,
+) -> Result<
+    (
+        Controller,
+        legacy::Capabilities,
+        bool,
+        Option<pci::Assigned>,
+    ),
+    Failure,
+> {
     // Until ownership is known, a refusal changes nothing (memory decode,
     // if ABSD had to turn it on to read, is turned off again).
     let decode_by_absd = Cell::new(false);
@@ -2101,13 +3009,21 @@ fn probe(plan: Plan) -> Result<Controller, Failure> {
         legacy: None,
         restore_decode: decode_by_absd.get(),
     };
-    let bar = pci::memory_bar0(function)
+    // An unassigned BAR may be given an address; any refusal below undoes it.
+    display::update(function, |r| r.stage = "BAR/map/layout");
+    let (bar, assigned) = pci::memory_bar_or_assign(function, 0, "xhci")
         .map_err(|error| preserve(XhciError::Refused(Refusal::Bar(error)), None, None))?;
+    display::update(function, |r| {
+        r.bar = Some(bar);
+        r.registers = None;
+    });
+    // Sized once: an assigned BAR's size is the assignment's own; a
+    // firmware BAR is sized with decode verified off.
     #[cfg_attr(not(feature = "test-init"), allow(unused_mut))]
-    let mut bar_bytes = pci::memory_bar_size(function, 0)
+    let mut bar_bytes = pci::memory_bar_sized(function, 0, assigned.as_ref())
         .map_err(|error| preserve(XhciError::Refused(Refusal::Bar(error)), None, None))?;
     #[cfg(feature = "test-init")]
-    if fault == Fault::BarBounds {
+    if plan.fault == Fault::BarBounds {
         bar_bytes = 0x40;
     }
     // Registers are readable only with memory decoding on. Firmware that
@@ -2154,6 +3070,8 @@ fn probe(plan: Plan) -> Result<Controller, Failure> {
         }
     });
     let mut controller = Controller {
+        polled_console: false,
+        bank: set,
         function,
         bar,
         registers,
@@ -2166,18 +3084,31 @@ fn probe(plan: Plan) -> Result<Controller, Failure> {
         model: Cell::new(model),
         scratchpads: scratch::count(hcsparams2),
         pool: Pool::new(scratch::POOL_PAGES as u32),
+        dma_set: None,
+        dma_used: false,
+        dma_granted: false,
+        recovery_blocked: false,
+        recovery_reclaim: None,
         pagesize: plan.pagesize_substitute(),
         armed_this_round: false,
         round: 0,
         observe: plan.observe,
         command: Producer::new(COMMAND_RING_TRBS),
         events: events::EventRing::new(),
-        ep0: Producer::new(TRANSFER_RING_TRBS),
+        slots: slots::Table::new(layout.max_slots),
+        ep0: [Producer::new(TRANSFER_RING_TRBS); SLOTS],
+        portable_ep0: Producer::new(TRANSFER_RING_TRBS),
+        routes: [absd_kernel::usb_hub::Route::default(); SLOTS],
+        route: Route::default(),
+        active_slot: 0,
+        addressed: rules::AddressedPorts::default(),
+        hubs: [None; 8],
+        occupied: 0,
         failed: false,
         #[cfg(feature = "test-init")]
         substitute: None,
         #[cfg(feature = "test-init")]
-        fault,
+        fault: plan.fault,
         short: None,
         last_command: 0,
         commands: 0,
@@ -2210,6 +3141,13 @@ fn probe(plan: Plan) -> Result<Controller, Failure> {
         " source=device\n"
     });
 
+    display::update(function, |r| {
+        r.stage = "capabilities";
+        r.slots = layout.max_slots;
+        r.pads = controller.scratchpads;
+        r.ac64 = layout.addresses_64;
+    });
+    controller.capture_registers();
     let found = legacy::walk_avoiding(
         &mut Space(&controller),
         layout.extended,
@@ -2231,7 +3169,111 @@ fn probe(plan: Plan) -> Result<Controller, Failure> {
     controller.ports = Ports {
         usb2: found.usb2,
         usb3: found.usb3,
+        custom: found.custom,
+        standard: found.standard,
+        usb2_ports: found.usb2_ports,
+        super_ports: found.super_ports,
     };
+    Ok((controller, found, decode_by_absd.get(), assigned))
+}
+
+/// Finds, claims, sizes and maps the controller, checks its register
+/// layout, walks its extended capabilities, settles ownership, and checks
+/// its requirements. Until ownership is settled it only reads (BAR sizing
+/// aside, restored as found); a refusal then leaves the controller as
+/// found. Once ABSD owns it, a refusal halts it (bounded) and takes it off
+/// the bus.
+// Called once per boot; a larger error value costs nothing that matters here.
+#[allow(clippy::result_large_err)]
+fn probe(plan: Plan, installer_set: Option<usize>) -> Result<Controller, Failure> {
+    // With no `xhci-pci=` word the controller is the one the planner binds
+    // (the QEMU development profile, or `dma-uncontained=xhci@BB:DD.F`
+    // inside the experimental profile), when it binds one.
+    let request = match (plan.controller, crate::bind::bound(dma_policy::XHCI.owner)) {
+        (Ok(None), Some(function)) => Ok(Some(function)),
+        (request, _) => request,
+    };
+    let function = pci_selection::select(
+        request,
+        |visit| pci::each(|function| visit(function, pci::read32(function, 0x08))),
+        |function| {
+            serial::write("XHCI CANDIDATE bdf=");
+            report_bdf(function);
+            serial::write("\n");
+        },
+        |function| {
+            serial::write("XHCI SELECTED bdf=");
+            report_bdf(function);
+            serial::write(if plan.controller == Ok(None) {
+                " source=default\n"
+            } else {
+                " source=explicit\n"
+            });
+            // A USB word is a bind request: before the claim, and before
+            // the legacy handoff takes the controller from firmware, the
+            // planner must bind this function. A controller it refuses for
+            // lack of MSI-X and MSI fails as the interrupt route would have, left
+            // untouched. A reserved MSI encoding (`msi-unusable`) is a
+            // binding refusal: the plan keeps no encoding to report.
+            if installer_set.is_none() {
+                match crate::bind::refusal(dma_policy::XHCI.owner, function) {
+                    None => {}
+                    Some(absd_kernel::bind_admit::Why::Plan(
+                        absd_kernel::bind_plan::Reason::NeedsMsi,
+                    )) => return Err(XhciError::Interrupt(xhci_irq::Error::MissingMsi)),
+                    Some(_) => return Err(XhciError::Refused(Refusal::Binding)),
+                }
+            }
+            // D1: in a contain boot the operator's own checks come before
+            // the claim and the handoff, so a controller it would not take
+            // is never taken over (and never needs a stop).
+            if !crate::contain::claim_admits(absd_kernel::amdvi::scope::Driver::Xhci, function) {
+                return Err(XhciError::Refused(Refusal::Contain("operator refused")));
+            }
+            pci::claim(function, "xhci")
+                .map(|()| function)
+                .map_err(|error| XhciError::Refused(Refusal::Claim(error)))
+        },
+    )
+    .map_err(|error| {
+        match error {
+            pci_selection::Error::Missing(function)
+            | pci_selection::Error::WrongClass(function) => {
+                serial::write("XHCI SELECTION REFUSED bdf=");
+                report_bdf(function);
+                serial::write(if matches!(error, pci_selection::Error::Missing(_)) {
+                    " reason=missing\n"
+                } else {
+                    " reason=wrong-class\n"
+                });
+            }
+            _ => {}
+        }
+        Failure::unclaimed(match error {
+            pci_selection::Error::Absent => XhciError::Absent,
+            error => XhciError::Selection(error),
+        })
+    })?
+    .map_err(Failure::unclaimed)?;
+    serial::write("XHCI CLAIMED pci_command=");
+    serial::hex_digits(u64::from(pci::command(function)), 4);
+    serial::write("\n");
+    let (mut controller, found, decode_by_absd, assigned) =
+        open(function, plan, installer_set.unwrap_or(0))?;
+    controller.polled_console = installer_set.is_some();
+    let preserve = |error, usbcmd, model: Option<ModelReport>| Failure {
+        error,
+        function: Some(function),
+        custody: Custody::Preserved("indeterminate"),
+        usbcmd,
+        model,
+        legacy: None,
+        restore_decode: decode_by_absd,
+    };
+    let usbcmd = |c: &Controller| c.read32(c.operational(OP_USBCMD));
+    let firmware = |c: &Controller| c.model_report();
+    let layout = controller.layout;
+    controller.stage("BIOS handoff");
     match found.legacy {
         None => serial::write("XHCI OWNERSHIP os-default legacy_capability=none\n"),
         Some(offset) => {
@@ -2243,7 +3285,7 @@ fn probe(plan: Plan) -> Result<Controller, Failure> {
             serial::hex_digits(u64::from(controller.read32(offset + 4)), 8);
             serial::write("\n");
             let start = ticks();
-            let outcome = legacy::handoff(
+            let outcome = quiesce::handoff(
                 &mut Legacy {
                     controller: &controller,
                     offset,
@@ -2271,6 +3313,7 @@ fn probe(plan: Plan) -> Result<Controller, Failure> {
                     ));
                 }
                 Err(error) => {
+                    controller.capture_registers();
                     serial::write("XHCI OWNERSHIP NOT ESTABLISHED elapsed_ticks=");
                     serial::decimal(ticks().wrapping_sub(start));
                     serial::write("\n");
@@ -2292,7 +3335,10 @@ fn probe(plan: Plan) -> Result<Controller, Failure> {
     }
     // ABSD owns the controller from here on.
     controller.mask_intx();
-    if let Some(content) = found.content {
+    controller.stage("capabilities");
+    if let Some(content) = found.content
+        && !(installer_set.is_some() && matches!(content, ContentRefusal::ProtocolSpeeds { .. }))
+    {
         return Err(release(
             &mut controller,
             XhciError::Refused(match content {
@@ -2301,6 +3347,7 @@ fn probe(plan: Plan) -> Result<Controller, Failure> {
             }),
         ));
     }
+    controller.stage("scratchpads");
     if controller.scratchpads > scratch::POOL_PAGES as u32 {
         let error = PoolError::Exhausted {
             required: controller.scratchpads,
@@ -2311,14 +3358,15 @@ fn probe(plan: Plan) -> Result<Controller, Failure> {
             XhciError::Refused(Refusal::Scratchpads(error)),
         ));
     }
-    let owned = owned_range();
-    for (index, which) in pages().iter().enumerate() {
-        if let Err(error) = which.check(0x100 + index as u32, owned, layout.addresses_64) {
-            return Err(release(
-                &mut controller,
-                XhciError::Refused(Refusal::Address(error)),
-            ));
-        }
+    let set =
+        reserve_set(controller.polled_console).map_err(|error| release(&mut controller, error))?;
+    controller.dma_set = Some(set);
+    controller
+        .check_dma_pages(set)
+        .map_err(|error| release(&mut controller, error))?;
+    if crate::contain::enforced(function) {
+        controller.stage("DMA containment");
+        contain(&mut controller).map_err(|error| release(&mut controller, error))?;
     }
     if plan.interrupts {
         controller
@@ -2326,29 +3374,56 @@ fn probe(plan: Plan) -> Result<Controller, Failure> {
             .map_err(|error| release(&mut controller, error))?;
         let route = xhci_interrupt::Route::prepare(
             function,
-            registers,
+            controller.registers,
             layout,
-            read(CAP_HCSPARAMS1),
+            controller.read32(CAP_HCSPARAMS1),
             controller.extended_reads.get(),
         );
         controller.interrupt =
             Some(route.map_err(|error| release(&mut controller, XhciError::Interrupt(error)))?);
     }
+    if let Some(assigned) = assigned {
+        assigned.keep();
+    }
     Ok(controller)
 }
 
-/// A refusal of a controller ABSD owns: halted (bounded) and off the bus.
+/// A refusal of a controller ABSD owns: halted (bounded) and off the bus,
+/// only through the one stop authority (`contain::stop` on `xhci-release`).
+/// In a contain boot its R2 and R3 complete first (audit #3: before, the
+/// release halted after a retire whose R3 was deferred, and lifted the
+/// revocation's fence to do so). Refused, or ownership lost: abandoned,
+/// nothing written.
 fn release(controller: &mut Controller, error: XhciError) -> Failure {
+    if controller.slots.quarantined() {
+        return abandon_failure(controller, error);
+    }
+    let function = controller.function;
+    if error != XhciError::Absent {
+        controller.capture_error(error);
+    }
+    let decided = crate::contain::stop(Path::XhciRelease, function);
+    let Ok(token) = decided else {
+        return abandon_failure(controller, error);
+    };
     if let Err(lost) = controller.ownership_holds() {
         return abandon_failure(controller, lost);
     }
-    if !controller.halted() {
-        controller.halt();
-    }
-    if let Err(lost) = controller.ownership_holds() {
+    let mut lost = None;
+    crate::contain::run_owned(token, function, || {
+        let halted = controller.halted() || controller.halt();
+        match controller.ownership_holds() {
+            Ok(()) => Some(halted),
+            Err(error) => {
+                lost = Some(error);
+                None
+            }
+        }
+    });
+    if let Some(lost) = lost {
         return abandon_failure(controller, lost);
     }
-    controller.bus_master_off();
+    contain_abandon(controller);
     Failure {
         error,
         function: Some(controller.function),
@@ -2360,7 +3435,12 @@ fn release(controller: &mut Controller, error: XhciError) -> Failure {
     }
 }
 
+/// Ownership lost, or the stop authority refused: nothing more is written
+/// (the operator's retire is R2 alone: registration dropped, no Bus Master
+/// Enable write; audit #10).
 fn abandon_failure(controller: &mut Controller, error: XhciError) -> Failure {
+    crate::contain::stop_incomplete();
+    contain_abandon(controller);
     xhci_interrupt::STATE.retire();
     controller.pool.quarantine();
     Failure {
@@ -2473,7 +3553,7 @@ fn report_dma(function: pci::Function) {
 pub fn qualify(plan: Plan) {
     crate::kernel_lock::assert_bsp_device_access();
     assert!(!crate::kernel_lock::active());
-    let mut controller = match probe(plan) {
+    let mut controller = match probe(plan, None) {
         Ok(controller) => controller,
         Err(failure) => {
             report("XHCI UNAVAILABLE ", failure.error);
@@ -2568,6 +3648,13 @@ pub fn qualify(plan: Plan) {
         #[cfg(feature = "test-init")]
         if result.is_ok() && plan.interrupts && plan.fault == Fault::LateMsi {
             result = controller.post_late_msi();
+        }
+        if controller.slots.quarantined() {
+            xhci_interrupt::STATE.retire();
+            if let Err(error) = result {
+                report("XHCI SLOT QUARANTINED ", error);
+            }
+            return;
         }
         let halted = if matches!(result, Err(XhciError::OwnershipLost(_))) {
             false
@@ -2680,9 +3767,10 @@ pub fn qualify(plan: Plan) {
                     report_model(controller.model_report());
                     return;
                 }
-                controller.bus_master_off();
+                let halted = controller.halted();
+                crate::contain::fence(Path::XhciQualify, function, halted);
             }
-            controller.release_scratchpads(false);
+            controller.retain_scratchpads();
             report_dma(function);
             report_model(controller.model_report());
             if plan.interrupts {
@@ -2705,9 +3793,10 @@ pub fn qualify(plan: Plan) {
             report_model(controller.model_report());
             return;
         }
-        controller.bus_master_off();
+        let halted = controller.halted();
+        crate::contain::fence(Path::XhciQualify, function, halted);
     }
-    controller.release_scratchpads(false);
+    controller.retain_scratchpads();
     report_dma(function);
     report_model(controller.model_report());
     if plan.interrupts {
@@ -2720,5 +3809,415 @@ pub fn qualify(plan: Plan) {
             );
             serial::write("XHCI STOPPED\n");
         }
+    }
+}
+
+/// Bounds for the deliberate non-binding: the driver's own.
+const UNBOUND_PLAN: quiesce::Plan = quiesce::Plan {
+    handoff_ticks: HANDOFF_TICKS,
+    ready_ticks: READY_TICKS,
+    halt_ticks: HALT_TICKS,
+    reset_ticks: READY_TICKS,
+    spins: SPIN_LIMIT,
+    reset: true,
+};
+
+/// The deliberate non-binding of `function`, an xHCI controller the kernel
+/// will not drive this boot (src/xhci_quiesce.rs): claimed as
+/// `xhci-unbound` so no driver takes it later, opened read-only, then
+/// firmware handoff, halt, reset and idle confirmation, and Bus Master
+/// Enable cleared only if all of that completed. A controller firmware
+/// keeps, or whose state could not be established, is left as it is (memory
+/// decoding turned off again if ABSD turned it on) and still counts against
+/// any DMA isolation claim. Prints one `XHCI UNBOUND` line. BSP only,
+/// before the kernel lock is active, like the driver. `None`: the function
+/// could not be claimed or opened (also printed).
+pub fn quiesce_unbound(
+    function: pci::Function,
+    #[cfg(feature = "test-init")] firmware: Option<Behaviour>,
+) -> Option<quiesce::Unbound> {
+    crate::kernel_lock::assert_bsp_device_access();
+    assert!(!crate::kernel_lock::active());
+    // The line's head is written with its outcome: opening the controller
+    // prints its own XHCI lines, which must not land inside this one.
+    let head = || {
+        serial::write("XHCI UNBOUND bdf=");
+        report_bdf(function);
+    };
+    if let Err(error) = pci::claim(function, "xhci-unbound") {
+        head();
+        let _ = writeln!(serial::Serial, " outcome=unclaimed reason={error:?}");
+        return None;
+    }
+    let plan = Plan {
+        controller: Ok(Some(function)),
+        interrupts: false,
+        rounds: 1,
+        fault: Fault::None,
+        hotplug: false,
+        #[cfg(feature = "test-init")]
+        firmware,
+        #[cfg(feature = "test-init")]
+        scratchpads: None,
+        #[cfg(feature = "test-init")]
+        pagesize: None,
+        observe: false,
+    };
+    // A BAR this boot assigned lives until the non-binding is done, then
+    // is put back as found (it is never kept for an unbound controller).
+    let (mut controller, found, decode_by_absd, _assigned) = match open(function, plan, 0) {
+        Ok(opened) => opened,
+        Err(failure) => {
+            if failure.restore_decode {
+                pci::disable_memory_decode(function);
+            }
+            head();
+            let _ = writeln!(
+                serial::Serial,
+                " outcome=unresolved reason={:?} bus_master=left isolation=degraded",
+                failure.error
+            );
+            report_model(failure.model);
+            return None;
+        }
+    };
+    controller.legacy = found.legacy;
+    controller.stage("firmware halt");
+    let done = quiesce::unbound(&mut controller.quiet(), UNBOUND_PLAN);
+    controller.capture_registers();
+    display::update(function, |r| match done.outcome {
+        quiesce::Outcome::FirmwareRetained(e) => {
+            r.stage = "BIOS timeout";
+            r.error = Some(XhciError::Refused(Refusal::Handoff(e.error)));
+        }
+        quiesce::Outcome::Unresolved(why) => {
+            r.stage = "firmware halt";
+            r.error = Some(XhciError::Refused(Refusal::Quiesce(why)));
+        }
+        _ => r.stage = "admission",
+    });
+    // The one write after a non-Quiesced verdict: PCI COMMAND memory decode
+    // put back as found, when ABSD turned it on to read the registers. No
+    // legacy, USBCMD or Bus Master Enable write follows.
+    if !done.outcome.quiesced() && decode_by_absd {
+        pci::disable_memory_decode(function);
+    }
+    let reason = match done.outcome {
+        quiesce::Outcome::Quiesced(_) => None,
+        quiesce::Outcome::FirmwareRetained(retained) => Some(Ok(retained)),
+        quiesce::Outcome::Unresolved(why) => Some(Err(why)),
+    };
+    head();
+    let _ = write!(serial::Serial, " outcome={}", done.outcome.word());
+    match reason {
+        None => {}
+        Some(Ok(retained)) => {
+            let _ = write!(
+                serial::Serial,
+                " reason={:?} legsup={:08x}",
+                retained.error,
+                retained.legsup
+            );
+        }
+        Some(Err(why)) => {
+            let _ = write!(serial::Serial, " reason={why:?}");
+        }
+    }
+    let _ = writeln!(
+        serial::Serial,
+        " bus_master={} pci_command={:04x} isolation={}",
+        match done.bus_master {
+            quiesce::BusMaster::Cleared => "cleared",
+            quiesce::BusMaster::Stuck => "stuck",
+            quiesce::BusMaster::WasClear => "was-clear",
+            quiesce::BusMaster::Left => "left",
+        },
+        pci::command(function),
+        if done.degrades_isolation() {
+            "degraded"
+        } else {
+            "kept"
+        }
+    );
+    report_model(controller.model_report());
+    Some(done)
+}
+
+/// The `xhci-quiesce` boot: the deliberate non-binding of the selected
+/// controller (`xhci-pci=`, else the first xHCI), reported and left.
+pub fn quiesce_selected(
+    controller: Result<Option<pci::Function>, pci_selection::Error>,
+    #[cfg(feature = "test-init")] firmware: Option<Behaviour>,
+) {
+    let selected = pci_selection::select(
+        controller,
+        |visit| pci::each(|function| visit(function, pci::read32(function, 0x08))),
+        |_| {},
+        |function| function,
+    );
+    match selected {
+        Ok(function) => {
+            let _ = quiesce_unbound(
+                function,
+                #[cfg(feature = "test-init")]
+                firmware,
+            );
+        }
+        Err(error) => {
+            let _ = writeln!(serial::Serial, "XHCI UNBOUND SELECTION REFUSED {error:?}");
+        }
+    }
+}
+
+/// The exact DMA surface for an IOMMU grant: every driver page and the
+/// first `scratchpads` pool pages, which are the ones `prepare_scratchpads`
+/// hands the controller (src/xhci_grant.rs). A count past the pool is
+/// refused, not shortened (probe has already refused it; review r1).
+#[inline(never)]
+fn surface(
+    set: DmaSet,
+    scratchpads: usize,
+    portable: bool,
+) -> Result<absd_kernel::xhci_grant::Grant, XhciError> {
+    let mut fixed = [0; FIXED];
+    for (address, which) in fixed.iter_mut().zip(pages(set)) {
+        *address = which.grant_address();
+    }
+    let mut pool = [0u64; scratch::POOL_PAGES];
+    for (index, slot) in pool.iter_mut().enumerate() {
+        *slot = page(scratchpad(set, index));
+    }
+    absd_kernel::xhci_grant::surface_for(&fixed, &pool, scratchpads, portable)
+        .map_err(|_| XhciError::Refused(Refusal::Contain("grant")))
+}
+
+/// Who holds a contained controller, with the probe's saved halt handle
+/// (src/xhci_contain.rs). BSP only, like every xHCI and operator path.
+static mut PROBE: [absd_kernel::xhci_contain::Probe<Stopper>; INSTALLER_CONTROLLERS] =
+    [const { absd_kernel::xhci_contain::Probe::NONE }; INSTALLER_CONTROLLERS];
+
+fn probe_state(set: usize) -> &'static mut absd_kernel::xhci_contain::Probe<Stopper> {
+    unsafe { &mut (*core::ptr::addr_of_mut!(PROBE))[set] }
+}
+
+/// Whether a revoked controller is still held by the probe: then no
+/// register access is made (reads return all-ones, writes are dropped), and
+/// the probe's own error paths end the enumeration.
+pub(crate) fn probe_fenced() -> bool {
+    probe_fenced_at(0)
+}
+
+fn probe_fenced_at(set: usize) -> bool {
+    !probe_state(set).may_touch()
+}
+
+/// A contained controller's halt, by its registers alone.
+#[derive(Clone, Copy)]
+struct Stopper {
+    function: pci::Function,
+    registers: u64,
+    operational: u64,
+    legacy: Option<u64>,
+}
+
+impl Stopper {
+    fn of(controller: &Controller) -> Stopper {
+        Stopper {
+            function: controller.function,
+            registers: controller.registers,
+            operational: controller.layout.operational,
+            legacy: controller.legacy,
+        }
+    }
+
+    fn read(&self, offset: u64) -> u32 {
+        unsafe { core::ptr::read_volatile((self.registers + offset) as *const u32) }
+    }
+
+    /// Ownership as the legacy semaphores read now (no capability: ABSD's).
+    fn owned(&self) -> bool {
+        self.legacy.is_none_or(|offset| {
+            let legsup = self.read(offset);
+            legsup != u32::MAX
+                && legsup & legacy::LEGSUP_BIOS_OWNED == 0
+                && legsup & legacy::LEGSUP_OS_OWNED != 0
+        })
+    }
+
+    /// Run/Stop cleared and HCHalted awaited (bounded), only while ABSD
+    /// owns the controller.
+    fn halt(self) -> bool {
+        let mut regs = self;
+        regs.owned()
+            && (quiesce::halted(regs.read(regs.operational + OP_USBSTS))
+                || quiesce::halt(&mut regs, HALT_TICKS, SPIN_LIMIT).is_ok())
+    }
+}
+
+impl absd_kernel::xhci_contain::Halt for Stopper {
+    fn halt(&mut self) -> bool {
+        Stopper::halt(*self)
+    }
+}
+
+impl quiesce::Registers for Stopper {
+    fn read_usbcmd(&mut self) -> u32 {
+        self.read(self.operational + OP_USBCMD)
+    }
+    fn write_usbcmd(&mut self, value: u32) {
+        crate::device_mmio::write32(
+            self.function,
+            self.registers + self.operational + OP_USBCMD,
+            value,
+        );
+    }
+    fn read_usbsts(&mut self) -> u32 {
+        self.read(self.operational + OP_USBSTS)
+    }
+    fn now(&mut self) -> u64 {
+        ticks()
+    }
+    fn pause(&mut self) -> bool {
+        wait_tick().is_ok()
+    }
+    fn legacy(&mut self) -> Option<&mut dyn LegacyAccess> {
+        None
+    }
+    fn clear_bus_master(&mut self) {
+        pci::disable_dma(self.function);
+    }
+    fn bus_master(&mut self) -> bool {
+        pci::bus_master(self.function)
+    }
+}
+
+/// Contained operation in a `dma-contain=xhci@BB:DD.F` boot (lane
+/// xhci-contain-20261203). ABSD owns the controller (the handoff is done);
+/// before its bus mastering is touched it is halted and the halt read back,
+/// then the operator takes it (scope, Bus Master Enable clear with the DTE
+/// blocked), the grant is exactly [`surface`], and the domain is published
+/// and admitted. From the take on, the operator's R1 and R4 reach the
+/// controller through [`PROBE`] (holder and saved halt handle), before the keyboard
+/// runtime exists. Every later `bus_master_on` (each round and each keyboard
+/// recovery) re-arms through the same registration, and a revoked
+/// registration refuses every later arm. Any failure from the take on is
+/// handed back by the caller's `release` ([`contain_abandon`]).
+fn contain(controller: &mut Controller) -> Result<(), XhciError> {
+    use absd_kernel::amdvi::scope::Driver;
+    let function = controller.function;
+    controller.stage("CNR");
+    quiesce::ready(&mut controller.quiet(), READY_TICKS, SPIN_LIMIT).map_err(step_error)?;
+    controller.ownership_holds()?;
+    controller.stage("halt HCH");
+    if !controller.halted() && !controller.halt() {
+        return Err(XhciError::Timeout("halt before containment"));
+    }
+    controller.stage("DMA grant");
+    if !crate::contain::take(Driver::Xhci, function) {
+        return Err(XhciError::Refused(Refusal::Contain("not taken")));
+    }
+    probe_state(controller.bank).enabled(Stopper::of(controller));
+    let grant = surface(
+        controller.set(),
+        controller.scratchpads as usize,
+        controller.polled_console,
+    )?;
+    controller.dma_granted = true;
+    if !crate::contain::expose(Driver::Xhci, function, grant.pages())
+        || !crate::contain::admit(Driver::Xhci, function)
+    {
+        return Err(XhciError::Refused(Refusal::Contain("not granted")));
+    }
+    if crate::amdvi_hw::contain::discovered_xhci(function) || crate::contain::on_vtd() {
+        let _ = writeln!(
+            serial::Serial,
+            "XHCI POLLED pages={} scratchpads={}",
+            grant.pages().len(),
+            controller.scratchpads
+        );
+    } else {
+        let _ = writeln!(
+            serial::Serial,
+            "XHCI CONTAINED pages={} scratchpads={} vector=d0",
+            grant.pages().len(),
+            controller.scratchpads
+        );
+    }
+    Ok(())
+}
+
+/// A probe that enabled containment failed: the operator target is handed
+/// back (dropped while never exposed, retired once exposed) and nothing
+/// holds the controller any more. The caller halts it and clears bus
+/// mastering as for any refusal.
+fn contain_abandon(controller: &Controller) {
+    if crate::contain::enforced(controller.function) {
+        crate::contain::abandon(absd_kernel::amdvi::scope::Driver::Xhci, controller.function);
+        probe_state(controller.bank).released();
+    }
+}
+
+/// The keyboard runtime takes the controller. True: the operator revoked
+/// it while the probe held it, and the runtime starts quarantined.
+fn contain_to_runtime(set: usize) -> bool {
+    crate::contain::unit_up() && probe_state(set).to_runtime()
+}
+
+/// R1 of a contained xHCI's revocation (src/amdvi_hw/contain.rs): the
+/// keyboard runtime is quarantined (or, while probing, marked so that it
+/// starts quarantined). No register access, and no retirement: R2 is the
+/// operator's.
+pub fn contain_close(function: pci::Function) {
+    use absd_kernel::xhci_contain::Act;
+    let Some(set) = crate::amdvi_hw::contain::xhci_slot(function) else {
+        return;
+    };
+    match probe_state(set).close() {
+        Act::QuarantineRuntime if portable::owns(set) => portable::contain_close(set),
+        Act::QuarantineRuntime => keyboard::contain_close(),
+        Act::FenceProbe => serial::write("XHCI CONTAIN CLOSED holder=probe\n"),
+        _ => {}
+    }
+}
+
+/// R4 of the operator's end of the xHCI target (`contain::end`), with what
+/// the stop authority decided: only with its token, the controller halted
+/// (bounded, only while ABSD owns it) through whoever holds it, then Bus
+/// Master Enable through the token once the halt was read back. Refused,
+/// nothing is touched. Its pages stay reserved.
+pub fn contain_stop(
+    function: pci::Function,
+    decided: Result<absd_kernel::stop_authority::Stop, absd_kernel::stop_authority::Outcome>,
+) {
+    use absd_kernel::xhci_contain::Stopped;
+    let Ok(token) = decided else {
+        return;
+    };
+    let Some(set) = crate::amdvi_hw::contain::xhci_slot(function) else {
+        // The token alone cannot identify the runtime or prove its halt.
+        crate::contain::stop_incomplete();
+        serial::write("XHCI CONTAIN STOP REFUSED reason=missing-bank pci=");
+        report_bdf(function);
+        serial::write("\n");
+        return;
+    };
+    let halted = match probe_state(set).stop(&token) {
+        Stopped::Runtime if portable::owns(set) => portable::contain_stop(set),
+        Stopped::Runtime => keyboard::contain_stop(),
+        Stopped::Handle(halted) => {
+            let _ = writeln!(
+                serial::Serial,
+                "XHCI CONTAIN STOPPED holder=probe halted={}",
+                if halted { "yes" } else { "no" }
+            );
+            Some(halted)
+        }
+        Stopped::Nothing => Some(false),
+    };
+    let (outcome, _) = crate::contain::run_owned(token, function, || halted);
+    if outcome == absd_kernel::stop_authority::Outcome::Stopped
+        && crate::amdvi_hw::contain::discovered_xhci(function)
+    {
+        crate::amdvi_hw::contain::restore_installer_hold(function);
     }
 }

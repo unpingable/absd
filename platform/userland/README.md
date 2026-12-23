@@ -1,8 +1,8 @@
 # Base userland: sbase and bounded Toybox ports on the C kit
 
 The [C ports collection](../docs/PORTS-COLLECTION.md) provides private build,
-stage and verify commands for sponge, zlib minigzip, Lua and ten further
-standalone sbase utilities.
+stage and verify commands for sponge, zlib minigzip, Lua, Neatvi, One True
+Awk and twelve further standalone sbase utilities.
 
 The native developer tranche (2026-11-16, lane dev-userland-20261116) builds
 pinned sbase 0.1 `comm`, `cksum`, `expr`, `split` and `strings` for the
@@ -80,6 +80,11 @@ do on ABSD is unverified until the guest qualification (T5).
 The following original T2/T3 tables describe sbase. The Toybox pipeline
 addition and its separate qualification limits are recorded at the end.
 
+
+The stock Awk entry uses the [collection recipe](../cports/awk/README.md)
+with the ordinary C kit and Berkeley Yacc 2.0 20221106 on PATH.
+The image carries `awk(1)` and the upstream notice at
+`/share/ports/awk.LICENSE`.
 
 Each successful `build-userland.sh` run writes `BUILT-FROM.json` in its output
 and a `.built-from.json` receipt beside each ABSD ELF. Schema version 1 records
@@ -244,10 +249,9 @@ The reference is not upstream sbase everywhere. Some hunks apply to both
 builds on purpose, so that the host pins exercise ABSD's code path on
 glibc rather than show upstream parity: in `ed`, the scratch file in the
 working directory when `TMPDIR` is unset (every `ed-*` case runs that way;
-upstream would use `/tmp`) and the refusal of `!cmd` and `w !cmd`
-(`ed-shell`, `ed-wshell`; upstream would run the command); in `find`, the
-`spawn()` stub and the parse-time refusal of `-exec` and `-ok`
-(`find-exec`, `find-ok`; upstream would run `cat`); in `test`, `access()`
+upstream would use `/tmp`) and the shell escape adaptation (`ed-shell`,
+`ed-wshell`); in `find`, the accounted spawn adapter and bounded batches
+(`find-exec`, `find-ok`); in `test`, `access()`
 for `faccessat` and the `fflush(stdout)`. The ABSD-only hunks
 (`ABSD_NO_MTIME`, `ABSD_NO_SIGNALS`, `ABSD_NO_UMASK`) are left out of the
 reference, and the cases where they change the result are the rows of
@@ -342,8 +346,7 @@ run's work directory, `$ABSD_USERLAND_WORK/matrix/pins` (default
 `<campaign>/userland-guest/matrix/pins`), cleared with it by the next run;
 `ABSD_USERLAND_PINS` puts them elsewhere. Nothing is written into the tree. A defect is
 never made a divergence by the runner. An `ed` defect that shows the
-scratch file, or a `find -exec`/`-ok` defect that shows the parse-time
-refusal, is marked "candidate disposition D-04" so the steward can
+scratch file is marked "candidate disposition D-04" so the steward can
 re-class it with the lane's record.
 
 Stage 2 discipline: a census before each case's directory is made and
@@ -457,20 +460,18 @@ and the ABSD behaviour it preserves. Applied in name order.
 |---|---|---|---|
 | `test-access-mtime.patch` | `faccessat` undefined (link); `-nt`/`-ot` comparison behavior remains unadmitted | `access()` for `-e -r -w -x`; ENOSYS/EINVAL from `access` and, under `ABSD_NO_MTIME`, `-nt`/`-ot` end with status 2 and a message | fixed identity, so `access` == `faccessat(AT_EACCESS)`; on Linux the program behaves as upstream |
 | `test-stdout-gate.patch` | gate: `undefined symbol stdout (weak)` | `fflush(stdout)` once in `main` (both builds) | `test` writes nothing to stdout; status and stderr unchanged |
-| `find-absd.patch` | `fork`/`execvp`/`waitpid` (`-exec`, `-ok`) refused at link time; `clock_gettime`, `umask` undefined; atime/ctime unavailable and mtime comparisons unadmitted | port-local ENOSYS stub for `spawn()` (D4) and `-exec`/`-ok` refused at parse time (both builds); under `ABSD_NO_MTIME` `-atime -ctime -mtime -newer` refused at parse time and no `clock_gettime`; under `ABSD_NO_UMASK` a link-only `umask` | traversal (stat/lstat, opendir, readdir, path concatenation; no `*at`), loop detection, every other primary and operator |
-| `ed-absd.patch` | `sigaction` refused (link); scratch file in `$TMPDIR` or `/tmp` (not writable, empty environment); `!cmd`/`w !cmd` reach the adapter's refused `system`/`popen` | no handlers under `ABSD_NO_SIGNALS`; scratch file in `$TMPDIR` if set, else the working directory, fatal and named at start-up when it cannot be created; `!cmd` and `w !cmd` refused before anything runs (both builds) | every editing command, undo, reads and writes, the `?` convention and exit status; scratch file removed on `q`, `Q` and end of input |
+| `find-absd.patch` | `fork`/`execvp`/`waitpid` (`-exec`, `-ok`) refused at link time; `clock_gettime`, `umask` undefined; atime/ctime unavailable and mtime comparisons unadmitted | accounted spawn for `-exec` and `-ok`, with bounded `{} +` batches; under `ABSD_NO_MTIME` `-atime -ctime -mtime -newer` refused at parse time and no `clock_gettime`; under `ABSD_NO_UMASK` a link-only `umask` | traversal (stat/lstat, opendir, readdir, path concatenation; no `*at`), loop detection, every other primary and operator |
+| `ed-absd.patch` | `sigaction` refused (link); scratch file in `$TMPDIR` or `/tmp` (the latter is a read-only ancestor); `!cmd`/`w !cmd` reach the adapter's refused `system`/`popen`; initial `ENOENT` makes a successful new-file session exit 1 | no handlers under `ABSD_NO_SIGNALS`; scratch file in `$TMPDIR` if set, else the working directory, fatal and named at start-up when it cannot be created; `!cmd` runs an accounted shell with empty stdin; `w !cmd` names the file-redirection remedy; a nonexistent initial operand is an empty new buffer with `?` but no sticky error (both builds) | every editing command, undo, other reads and writes, the `?` convention and exit status after errors; scratch file removed on `q`, `Q` and end of input |
 | `expr-overflow.patch` | `+ - *` and `/` on `long long` unchecked: overflow wraps and exits 0 with a wrong value; `LLONG_MIN / -1` and `% -1` trap | checked-arithmetic builtins; an out-of-range result is refused with `integer overflow`, status 2; `% -1` is 0 (both builds) | every in-range result, comparisons, `:` matching and every other diagnostic |
 | `unexpand-last-stop.patch` | with a tab list, a tab past the last stop reads `tablist[tablistlen]`, allocated but never written (undefined behaviour); observed: the column went backwards and in conversion mode the pending blanks and the tab were dropped (`a<TAB>b<TAB>c<TAB>d` with `-a -t 4,8` gave `...cd`) | past the last stop that element is not read: the pending blanks are flushed, the tab is kept and advances one column (both builds) | single-width mode, conversion within the list, `-a`, leading-blank conversion, diagnostics |
 | `join-merge.patch` | `memcmp` over the longer key: reads past the shorter field (heap overflow at the end of a line) and orders `ab` after `ab0` with `-t:`, so sorted input loses pairs; the remaining lines of the other file are dropped when one file ends inside a matched group (`-a`, `-v`); `-o` ignored on unpaired lines, so `-e` never fills them; a separator after the last output field; every line leaked | common prefix then length; the open file's remaining lines are printed when `-a`/`-v` asks; `-o` and `-e` apply to unpaired lines; a separator only between fields; lines freed when replaced (both builds) | options, the `-o` grammar, `-e` for missing fields only (not present-but-empty ones, as GNU also does), field splitting, cross product of equal keys, diagnostics and status |
-| `xargs-spawn.patch` | `fork`, `execvp` and `wait` refused at link time; batches bounded by `sysconf(_SC_ARG_MAX)`, not the runtime's per-spawn bounds; an argument that fits no command line without `-x` spawns the same batch forever; an inherited child stdin could consume items xargs had not parsed | the spawn unit runs each batch (search once, child stdin from the null device so it cannot consume unparsed items, `absd_spawn_run` with `argv[0]` the path found, crash record INHERIT: capture iff xargs has it, refused on a kernel without INHERIT); a batch ends before an argument `absd_spawn_fits` refuses; an argument no command line can take is `insufficient argument space`, status 1, nothing run for it; a command that does not fit alone (the environment) stops with the unit's reason; after any spawn error nothing more runs, on the unit's translated errno and with its reason: not found 127, not an image or not a regular file 126, other spawn or runtime errors and no accounted spawn (`cannot run commands here: process accounting is not enabled ...`) 125; a child's own 126 or 127 counts toward 123 (both builds) | input parsing (blanks, quotes, backslash, `-E`), `-I`, `-n`, `-r`, `-s`, `-t`, `-x`, the default `/bin/echo`, nothing run when input has no arguments, 123 and 124 |
+| `xargs-spawn.patch` | `fork`, `execvp` and `wait` refused at link time; batches bounded by `sysconf(_SC_ARG_MAX)`, not the runtime's per-spawn bounds; an argument that fits no command line without `-x` spawns the same batch forever; an inherited child stdin could consume items xargs had not parsed | the spawn unit runs each batch (search once, child stdin from the null device so it cannot consume unparsed items, `absd_spawn_run` with `argv[0]` the path found, crash record INHERIT: capture iff xargs has it, refused on a kernel without INHERIT); a batch ends before an argument `absd_spawn_program_check` refuses; an argument no command line can take is `insufficient argument space`, status 1, nothing run for it; a command that does not fit alone (the environment) stops with the unit's reason; after any spawn error nothing more runs, on the unit's translated errno and with its reason: not found 127, not an image or not a regular file 126, other spawn or runtime errors and no accounted spawn (`cannot run commands here: process accounting is not enabled ...`) 125; a child's own 126 or 127 counts toward 123 (both builds) | input parsing (blanks, quotes, backslash, `-E`), `-I`, `-n`, `-r`, `-s`, `-t`, `-x`, the default `/bin/echo`, nothing run when input has no arguments, 123 and 124 |
 | `env-spawn.patch` | `execvp` refused at link time | one spawn through the unit with the environ `-i`, `-u` and `NAME=value` built, `argv[0]` the path found and crash record INHERIT (capture iff env has it; refused on a kernel without INHERIT); env waits and exits with the child's status; not found 127, any spawn or runtime error 126 (the unit's reason; no accounted spawn: `cannot run commands here: process accounting is not enabled ...`), a faulted or killed child 125; no retry (both builds) | options, assignment through `putenv`, printing the environment with no command |
 | `split-suffix.patch` | suffix space exhausted: reports `fopen: NAME:` with a stale errno (`Success` on glibc) | that diagnostic names the exhausted suffix length, without errno text (both builds) | status 1; pieces already written remain; fopen failures keep their errno diagnostic |
 
-In T2 no port needed a temporary file (sbase 0.1 `sed` has no `-i`) or a
-spawn. In T3 `ed` needs a scratch file (owner D2: a per-port patch puts it
-in the working directory, never `/tmp`) and offers `!` (refused), and
-`find` spawns for `-exec`/`-ok` (refused through a port-local ENOSYS stub,
-the controller's D4 ruling).
+The argv consumers `find`, `xargs` and `env` resolve shell shebangs before
+construction and count the added shell operand against the startup bound.
+`ed !cmd` starts an explicit shell command through the same accounted unit.
 
 ## The line editor: `ed` on ABSD
 
@@ -494,12 +495,15 @@ until the guest run:
   pipeline and `ed` with it, unsaved text is lost, and the scratch file
   `./ed.XXXXXX` stays behind in the directory (remove it with `rm`; in
   `/tmp/session-N` it goes with the session).
-- **No shell escapes.** `!cmd` and `w !cmd` answer `?`; `h` shows
-  `shell commands are not supported on this system` (no spawn right).
-  `r !cmd` was never special in sbase 0.1: it reads a file named `!cmd`.
-  `!!` with no earlier command answers `no previous command` first, as upstream.
+- **Shell escapes.** `!cmd` runs `/bin/sh -c` in an accounted session with
+  spawn authority. Editor input stays with the editor. A supervision failure
+  disables further escapes, and editing and saving remain available. For `w !cmd`, write
+  the selected lines to a file and run `!cmd < file`. `r !cmd` reads a file
+  named `!cmd`. `!!` repeats the previous shell command.
 - Errors are `?`, with the reason after `h` (or every time after `H`); the
-  exit status is 1 after any error, as upstream.
+  exit status is 1 after any error. A nonexistent initial file operand starts
+  an empty new buffer: it reports `?` on standard error, retains the help
+  text, and is not an error, so a successful write and quit exit 0.
 
 ## `find` on ABSD
 
@@ -511,16 +515,11 @@ depth costs memory, not one of the 64 open files. Output order is the
 file server's listing order (CPA-032), not the host's: the cases use a
 tree with one entry per directory so their pins hold on both.
 
-The port's patch (`find-absd.patch`) refuses what ABSD cannot do while
-the expression is parsed, before any path is visited, so nothing is
-printed first:
+`-exec` and `-ok` require the accounted FSD profile and a spawn right.
+The semicolon form tests the child's exit status, while `{} +` batches
+paths within the startup record bound and reports a nonzero child exit.
+A start or supervision error stops traversal. The port's remaining limits:
 
-- `-exec` and `-ok`: status 1, `find: -exec: cannot run commands on this
-  system: Function not implemented` (`-ok` likewise). A port-local stub
-  replaces `spawn()` (fork, execvp, waitpid) and fails with ENOSYS, under
-  the controller's D4 ruling: the stub lives in this port's patch only,
-  never in the kit or the adapter, and is disclosed here and in CPA-065.
-  Both builds carry it, so the reference pins the refusal.
 - `-atime`, `-ctime`, `-mtime`, `-newer`: status 1, `find:
   -atime/-ctime/-mtime/-newer: file times are not available on this
   system`, under `ABSD_NO_MTIME` (the ABSD build only; comparison behavior remains unadmitted).
@@ -545,12 +544,11 @@ Predicted from the contract and the patches; to be confirmed in the guest.
 | `test` | `-u`, `-g`, `-k` | false: modes are 0644/0444 only |
 | `test` | `-t FD` | false: no descriptor is a terminal (`isatty` 0) |
 | `test` | `[` form | the binary honours `argv[0]` `[`, but no `[` is installed |
-| `ed` | `!cmd`, `w !cmd` | `?`; `h`: `shell commands are not supported on this system`; nothing runs; status 1 at exit |
+| `ed` | `w !cmd` | Write the selected lines to a file and use `!cmd < file` or run the command from the shell |
 | `ed` | scratch file | `./ed.XXXXXX` (or `$TMPDIR`, never set on ABSD); not creatable at start-up: status 1, `ed: cannot create scratch file ./ed.XXXXXX (start ed in a writable directory): <strerror>` |
 | `ed` | ^C, hang-up | no handler (no signals): the process ends, the buffer is lost, `./ed.XXXXXX` remains; `ed.hup` is never written |
 | `ed` | ^D on an empty line | closes the session's input; `ed` quits as on `q` without the modified warning: unsaved text is lost |
 | `ed` | interactive prompt | only with `-p STRING`; no line editing beyond sshd's erase |
-| `find` | `-exec`, `-ok` | status 1, `find: -exec: cannot run commands on this system: Function not implemented`, before any output |
 | `find` | `-atime`, `-ctime`, `-mtime`, `-newer` | status 1, `find: -atime/-ctime/-mtime/-newer: file times are not available on this system`, before any output |
 | `find` | `-type l`, `-type p/s/b/c` | never true: only files and directories exist (A13) |
 | `find` | `-perm` | predicted: compares the reported modes, 0644 or 0444 (directories too, no search bits): `-perm -200` selects writable objects |

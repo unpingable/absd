@@ -17,6 +17,9 @@ an unconfirmed transport configuration; it does not change the selected software
 release. Immediate `config apply` has no timed rollback.
 
 The local-enabled operator image also provides [managed local login and read-only kernel maintenance](LOCAL-CONSOLE.md), including enrollment and recovery without Ethernet.
+For local installation, start with the [guided installer](NATIVE-INSTALLER.md#install-from-the-boot-menu).
+If an installed disk offers `recovery>`, follow the
+[local recovery instructions](NATIVE-INSTALLER.md#recovering-after-an-interrupted-boot).
 
 ## 0. Conventions
 
@@ -153,7 +156,7 @@ Refusals (each before any write):
 python3 -I scripts/release.py install --release A --kernel KA --target OUT --target-identity lab-1
 ```
 
-What it does: writes a blank 128 MiB image, installs A's tree, the site
+What it does: creates a sparse 256 MiB image, installs A's tree, the site
 defaults (`/etc`, `/ssh/authorized_keys`), `/absd/selected`, and fresh writable
 guard/resume files. It reads every file back with the host reader,
 checks the disk's format against A's record, and copies A's boot image
@@ -161,11 +164,13 @@ into place (release.py:556-585; RELEASE.md:201-207). Before it touches the
 disk it builds A's selection cache in a temporary directory under `OUT`
 and moves it to `OUT/releases/<A>/` once the install is verified
 (release.py:568-583, 344-375).
-For a larger fresh image, add `--disk-profile 512m` or `--disk-profile 2g`
-to the install command: these create a 512 MiB device with a 256 MiB
-filesystem region, or a 2 GiB device with a 1 GiB region. The default
-`128m` profile has a 64 MiB filesystem region. Metadata and installed files
-consume part of that space. This does not resize an existing image.
+For a different size, pass `--disk-profile 128m`, `512m` or `2g` to
+`release.py install` or `build-operator-image.sh`. The filesystem occupies
+half the image. Metadata and installed files consume part of that space.
+The builders check the selected payload and require room for an equally
+sized successor plus a quarter of its peak allocation. Stage reports
+the blocks the incoming import needs and the blocks available if it
+cannot fit on the existing disk.
 The first-stage batch importer has a 30-minute init deadline and a
 31-minute host timeout. On the legacy route, the format-import boot has a
 fixed ten-minute init deadline, later boots have the ordinary two-minute
@@ -191,6 +196,11 @@ explicit rules, never from an image; a change to it is a reviewed diff).
 An image built with `ABSD_RELEASE_ID` equal to that release, from materials
 whose every file is on the list byte for byte, carries
 `/share/absd-clang/RELEASE-ELIGIBLE` instead; any other build stays private.
+Private development images can use the exact reviewed kit across release
+names. The builder checks the full set of logical paths and SHA-256 digests
+against the private kit pin and requires the exact
+`/share/absd-clang/NOT-FOR-PUBLICATION` marker. Keep the image private.
+Changes to the kit require fresh review before updating that pin.
 The release publishes only when `scripts/native-c-image-audit.py` reads
 `#121 PUBLICATION: ELIGIBLE` on the release image with `--source-bundle`
 naming the release's source attachments, `--release-source` giving the
@@ -207,8 +217,17 @@ and the Picolibc member table corresponds to sources by member name only).
 `relink/BUILT-FROM`, `relink/bin/{cc1-fe-o0,llc,lld}.stripped` and
 `guest/share.tar` (KERNEL_ABI 2 builds; older materials are refused).
 `scripts/native_c.py` verifies every file against its pinned hash before
-adding it to `system_files`; nothing is extracted on the host. There is no
-public download of these materials outside an eligible release. The pinned `guest/share.tar` is the
+adding it to `system_files`; nothing is extracted on the host. Set
+`ABSD_CKIT_BUILD` to the current clean C-kit build. Its `kit/BUILT-FROM`
+must name the platform revision and match the shipped `libabs.a`, builtins,
+startup object and `libm.a`; the builder installs its sanitized form as
+`/share/absd-clang/KIT-BUILT-FROM`. Keep the original producer receipt with the exact
+platform commit. The installed record carries the SHA-256 of the NUL-terminated
+entries from `git ls-tree -rz HEAD -- .` in the platform directory, excluding
+only `provenance/native-c-release-eligible.tsv`. This allows the list to pin
+the installed receipt without depending on its own commit. The relink receipt remains the record of
+the tools' original link inputs. There is no public download of these
+materials outside an eligible release. The pinned `guest/share.tar` is the
 KERNEL_ABI 2 share without Picolibc's rand48 family (owner decision
 2026-11-12): `scripts/native_c_rand48.py build OLD NEW` derives it
 byte-for-byte, and `scripts/test_native_c_rand48.py MATERIALS OLD` checks it.
@@ -244,6 +263,7 @@ QEMU, image build or host extraction):
 ```sh
 export ABSD_PROFILE=core  # repeat in each new shell, including another host
 MAT=/absolute/path/to/native-c-materials
+export ABSD_CKIT_BUILD=/absolute/path/to/current-ckit-build
 python3 - "$MAT" <<'PY_CHECK_NATIVE_C'
 from pathlib import Path
 import sys
@@ -272,6 +292,7 @@ it only chooses the fresh disk size. Use either route:
 
 ```sh
 # Direct operator image (platform already built: ABSD_SKIP_BUILD=1)
+ABSD_CKIT_BUILD=/absolute/path/to/current-ckit-build \
 ABSD_NATIVE_C_TOOLCHAIN=/absolute/path/to/native-c-materials \
 ABSD_KERNEL_RUN=/absolute/path/to/disposable-paired-kernel ABSD_SKIP_BUILD=1 \
     scripts/build-operator-image.sh --disk-profile 2g \
@@ -281,6 +302,7 @@ ABSD_KERNEL_RUN=/absolute/path/to/disposable-paired-kernel ABSD_SKIP_BUILD=1 \
 # (a 512m native import took 61 minutes with KVM on 2026-11-11).
 
 # Release route: the variable on build, the profile on install
+ABSD_CKIT_BUILD=/absolute/path/to/current-ckit-build \
 ABSD_NATIVE_C_TOOLCHAIN=/absolute/path/to/native-c-materials \
     python3 -I scripts/release.py build --kernel KA --id dev --authorized-keys KEY.pub A
 ```
@@ -290,16 +312,16 @@ then `python3 -I scripts/release.py install --release A --kernel KA --target OUT
 **Disk profile.** A native C image needs `--disk-profile 2g`. The image
 build and `release.py install` refuse a smaller profile before the disk is
 written; `release.py stage` refuses a native C release on a disk smaller
-than 2 GiB, and `release.py migrate` (which always makes a 128 MiB disk)
-refuses one outright: the filesystem region in
-the default 128 MiB disk is 64 MiB, smaller than the compiler payload alone,
-and the audited payload on a 512 MiB disk falls 2,769 blocks short of
+than 2 GiB, and `release.py migrate` (which makes a 256 MiB disk)
+refuses one outright. The audited payload on a 512 MiB disk falls 2,769 blocks short of
 successor headroom (#121 audit D2). All added bytes participate in the existing import, digest,
 manifest and headroom checks. The default image omits the compiler and
 its cc(1) manual and `whatis` entry.
 
-**Guest RAM.** The launcher default, `-m 256M`, is a boot floor
-(RELEASE.md); the launcher refuses less. On 2026-11-11 (kernel c26b955,
+**Guest RAM.** The operator launcher defaults to `-m 512M`. Explicit
+sizes below 256 MiB are refused. The kernel checks actual usable memory
+against the selected image's frame budget. Some images cannot start at
+the launcher floor. See RELEASE.md. On 2026-11-11 (kernel c26b955,
 platform 585e4bb2, 512m attached image) a single-file compile succeeded at
 256 MiB, 512 MiB, 1 GiB and 2 GiB under KVM (about 9-12 s each). Larger or
 multi-file builds below 2 GiB have not been measured, so 2 GiB remains the
@@ -416,7 +438,9 @@ Refusals:
 
 ### SMP operator image (QEMU)
 
-The candidate operator profiles accept exactly 2, 4 or 6 CPUs. Use the same
+These settings apply to the host-managed operator image below. Guided
+installations use automatic CPU selection on installed boots.
+The host-managed exact-count profiles accept 2, 4 or 6 CPUs. Use the same
 setting at build and boot, on the host running QEMU; this example selects 4:
 
 ```sh
@@ -448,8 +472,21 @@ then six with four preserved. These profiles make no physical hardware or
 six-core scaling claim. CPU0 dispatch independence, physical RT timing and
 FADT+SMP remain NOT ASSESSED.
 
+For [attended local password setup](LOCAL-CONSOLE.md#enrollment-and-rights),
+call the operator builder directly with the kernel checkout, authorized
+public keys file and output directory.
+
+```sh
+python3 scripts/operator_image.py build --kernel KERNEL --authorized-keys KEYS \
+    --local-first-boot OUT
+```
+
+The installer carries the input image's enrollment record onto the target
+disk. The build wrapper uses token enrollment by default. For token
+enrollment, the SHA-256 descriptor is installed at `/ssh/local-login`. The builder
 Local console login is enrolled by default during fresh image/release construction.
-Only the SHA-256 descriptor is installed at `/ssh/local-login`. The builder
+Only the SHA-256 descriptor is installed, at `/ssh/local-login` (at
+`/accounts/local-login` in an image built with `--no-ssh`). The builder
 keeps the owner-only token at `OUT.local-console-token` and the reusable
 nonsecret descriptor at `OUT.local-console-token.verifier`, both outside `OUT`.
 Transfer the token separately through the operator's existing private access
@@ -618,7 +655,7 @@ ssh -p 2222 -i KEY -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=ye
 ```
 
 `boot-operator.sh` prints `boot-operator: the machine powered off (ACPI S5)`
-and exits 0: the operator ISO boots `net fsd served acpi-poweroff`
+and exits 0: the operator ISO boots `net fsd served acpi-poweroff usb-keyboard`
 (scripts/operator_image.py OPERATOR_OPTIONS), so the orderly end enters S5
 and QEMU exits 0 with `ACPI S5 POWEROFF ...` as the console's last line. A
 halt-only ISO (`build-operator-image.sh --no-acpi-poweroff`, or a release
@@ -998,6 +1035,15 @@ lock files can remain; do not infer an absent target directory from refusal.
 python3 -I scripts/release.py restore --target OUT2 BACKUP --clone --release A --kernel KA --key KEY --target-identity lab-2
 ```
 
+To move a 128 MiB installation to 256 MiB, halt it, take an ordinary backup
+with `release.py backup`, then run the clone command with
+`--disk-profile 256m` and a fresh operator directory. The clone carries
+the installed files and site data into the larger filesystem and creates
+a new SSH host key. Confirm the new target and key before switching over.
+Keep the backup until the new target is working. You can also keep using
+the 128 MiB installation while the releases you want to stage still fit.
+Without a disk profile, restore and clone use the backup's size.
+
 `OUT2` is an operator directory of its own, and `--target-identity`
 names the second machine; the backup's own target identity is refused
 (release.py:940-949). Before the disk is touched the clone builds the
@@ -1085,15 +1131,26 @@ evidence. Do not infer a complete past failure history from the journal.
 | `FSD PROTOCOL REFUSED` | file-server protocol differs (RELEASE.md:114-120) | program status 104; pre-ready | as above |
 | `init: FAILED at no block device` | no disk (RELEASE.md:149) | halted | attach the disk |
 | `SERVED RECOVERY REFUSED generation_not_ready` | a service failed before readiness in the headless profile (RELEASE.md:94-95) | 7, no reset; local-enabled images can hold read-only maintenance instead | read the preceding evidence; see LOCAL-CONSOLE.md |
-| `RECOVERY WRITABLE REFUSED reason=storage_fence previous=failed\|not_ready\|ended fence=none` | the previous generation stopped uncleanly; the guard is dirty and no authorization record is on the disk (WRITABLE-ENTRY.md) | headless: 7; local-enabled: read-only maintenance, banner `ABSD LOCAL MAINTENANCE: service failure: storage fence refused writable entry`; filesystem entry refuses writes | `previous=failed` or `not_ready`: section 9a: back up, `release.py recover`, boot, `--wait-ready`. `previous=ended` (a legacy in-place importer or selection boot interrupted after the last clean served generation: the host marked the guard dirty before the boot): `recover` refuses `previous_not_recoverable`; restore the backup taken before the update into a fresh operator directory (section 8) |
-| `RECOVERY STATE REFUSED reason=resume_mismatch\|resume_corrupt` | an authorization record is on the disk but names another state, or the slot is corrupt | headless: 7; local-enabled: read-only maintenance, banner `ABSD LOCAL MAINTENANCE: service failure: recovery state refused writable entry`; filesystem entry refuses writes | `release.py recover --revoke`, then decide (section 9a) |
+| `RECOVERY WRITABLE REFUSED reason=storage_fence previous=failed\|not_ready\|ended\|none fence=none` | The guard and history do not authorize starting a writer. | Headless boots can exit 7. Local inspection requires confirmed service drain and a usable login. | Preserve the disk. See [installed disks](NATIVE-INSTALLER.md#inspecting-a-disk-after-an-interrupted-boot). For a host-managed image only, section 9a covers dirty `failed` or `not_ready`. For an incomplete update or first start (`ended` or `none` with a dirty guard), preserve the failed image and restore a prior backup separately (section 8). |
+| `RECOVERY STATE REFUSED reason=resume_mismatch\|resume_corrupt` | The slot is damaged or names another state. | Local diagnostics only. | Preserve the disk. For the host-managed image only, see `release.py recover --revoke` in section 9a. |
+| Other `RECOVERY STATE REFUSED` or `FSD FAILED` during mount, writable entry or ledger charge | ABSD could not verify the filesystem, establish a writer or record startup. | Local diagnostics only. The disk may have changed if the writer opened. | Keep the disk offline. Preserve the console and have a separate copy made before investigating the device and recovery records. |
 
 A pre-ready failure does not authorize an automatic reset. A local-enabled
 image keeps init's read-only kernel maintenance available; a headless image
 can stop with the named failure. After readiness, essential-service failure
 uses bounded cleanup and the recorded recovery budget may permit a visible
-whole-machine reset of the same selected release. An unknown or exhausted
-budget, or a refused reset, leaves local-enabled init in maintenance.
+whole-machine reset of the same selected release. Init sleeps after cleanup
+and the reset announcement to pace automatic resets. At streak 0, 1 or 2 the
+requested sleep is about 1, 2 or 4 seconds, measured in delivered timer ticks.
+Init suspends supervision during this sleep.
+
+FSD can clear the carried streak once a ready boot has run for 600,000
+delivered ticks (about 600 seconds) and synced the update. If successive boots
+pass writable admission and fail just after committing that update, the
+machine can reset about once every 600 seconds indefinitely. A burst of
+qualifying failures with no clear still exhausts the budget after three resets.
+An unknown or exhausted budget, or a refused reset, leaves local-enabled
+init in maintenance.
 Leaving that held state requires an external operator reboot; a dirty writable
 image may still require section 9a recovery. This is not in-place service
 replacement or automatic selection of a previous release. The dedicated log
@@ -1134,6 +1191,9 @@ guard or the previous boot's history. These platform14 rules do not change
 RC1's frozen image recipe or its historical recovery qualification.
 
 ## 9a. Recover a writable machine after an unclean stop (operator act)
+
+For an installed disk, follow [the inspection and preservation instructions](NATIVE-INSTALLER.md#inspecting-a-disk-after-an-interrupted-boot).
+This section applies only to the host-managed image described below.
 
 Precondition: `OUT/console.log` of the last boot contains
 `RECOVERY WRITABLE REFUSED reason=storage_fence previous=failed fence=none`
@@ -1218,7 +1278,7 @@ python3 -I scripts/release.py recover --target OUT --wait-ready --id "$ID" --tim
 #   receive-setup/liveness check the release tool's own boot does before SSH; prints READY and exits 0;
 #   exits 7 with the refusal or boot-end line if the boot ended first; exits 124 on timeout
 ssh -p 2222 -i KEY -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=yes operator@127.0.0.1 health
-#   recovery: previous=failed streak=1 ...  (truthful; the streak clears only by a clean shutdown)
+#   recovery: previous=failed streak=1 ...  (the startup streak; FSD can age the live budget later)
 #   check your own data now; then keep working, or halt:
 ssh -p 2222 -i KEY -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=yes operator@127.0.0.1 shutdown
 #   Terminal A prints "boot-operator: the machine powered off (ACPI S5)" (a halt-only ISO: "the machine halted") and exits 0
@@ -1348,10 +1408,10 @@ and do not clear history to make migration proceed.
 
 ## 11. Limits
 
-- **Image size.** Fresh operator images default to 128 MiB; explicit
-  `--disk-profile 512m` or `2g` selects 512 MiB or 2 GiB. Their filesystem
-  regions are 64 MiB, 256 MiB and 1 GiB. Each must hold the installed
-  release and a staged successor of the same composition
+- **Image size.** Fresh operator images default to 256 MiB. The profiles
+  `128m`, `256m`, `512m` and `2g` have filesystem regions of 64 MiB,
+  128 MiB, 256 MiB and 1 GiB, respectively. Each fresh image must hold the
+  installed release and a staged successor of the same composition
   (docs/RELEASE.md, "Operator image size"). A 64 MiB disk from an earlier
   release (RC1) is read at its own size: `status`, `backup` and a plain
   `restore` work and leave it unchanged. Commands that write refuse it

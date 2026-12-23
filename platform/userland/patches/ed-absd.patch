@@ -4,7 +4,7 @@ Failure: (1) ed installs SIGINT/SIGHUP/SIGQUIT handlers with sigaction,
 which neither the kit nor the adapter defines (userland/DEMAND.tsv: ed
 sigaction REFUSED, link-time). (2) The scratch file that holds the buffer
 is mkstemp("$TMPDIR/ed.XXXXXX"), defaulting to /tmp; on ABSD the
-environment is empty and /tmp is a read-only ancestor (C-INTERFACE.md 6,
+environment may omit TMPDIR and /tmp is a read-only ancestor (C-INTERFACE.md 6,
 CPA-045), so ed could not hold any text, and the failure only printed "?"
 and left ed running without a buffer. (3) !cmd and w !cmd call system()
 and popen(), which the adapter refuses at run time (CPA-003): ed would
@@ -18,17 +18,26 @@ created in $TMPDIR when that is set and non-empty, else in the working
 directory ("./ed.XXXXXX"), never in /tmp (owner D2: per-port patch, no
 contract change); if it cannot be created when ed starts, ed exits with
 status 1 and "ed: cannot create scratch file ./ed.XXXXXX (start ed in a
-writable directory): <strerror>". (3) !cmd and w !cmd are refused before
-anything runs: "?" and, with h or H, "shell commands are not supported on
-this system" (no spawn right). (2) and (3) apply to both builds, so the
-host reference pins exactly what ABSD must do.
+writable directory): <strerror>". (3) !cmd uses the accounted spawn unit
+to run /bin/sh -c, with null stdin to preserve editor input. Clean launch
+refusals and nonzero exits use the editor error convention. A supervision
+failure disables further shell escapes while keeping the buffer available
+for editing and saving. w !cmd reports how to write the lines and supply
+the file explicitly. Both builds use this behavior.
+
+
+A nonexistent initial file operand is a new empty buffer, not a sticky
+error: retain the conventional "?" on standard error and help text, but
+leave the exit status 0 unless another error occurs. Other read failures and
+the r and e commands retain the error path.
 
 Preserved: every editing command, the buffer and undo behaviour, file
 reads, the "?" error convention and the exit status (1 after
 any error). The scratch file is still removed on q, Q and end of input.
-On Linux the reference behaves as upstream except that, with TMPDIR
-unset, the scratch file lives in the working directory, and that ! is
-refused. No adapter or kit change. The save path no longer uses popen or pclose.
+On Linux the reference behaves as upstream except for that new-file
+status, that with TMPDIR unset the scratch file lives in the working
+directory, and that ! uses the spawn unit. No adapter or kit change. The save path
+no longer uses popen or pclose.
 
 
 Safe saves (#198): write a fresh .ed-save-XXXXXX sibling, flush, fsync,
@@ -52,7 +61,15 @@ physical-device power loss remains outside that host evidence.
  #include <limits.h>
  #include <setjmp.h>
  #include <signal.h>
-@@ -75,9 +76,28 @@
+@@ -13,6 +14,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++#include "absd_spawn.h"
+ #include "util.h"
+ 
+ #define REGEXSIZE  100
+@@ -75,9 +77,28 @@
  
  static void undo(void);
  
@@ -81,7 +98,7 @@ physical-device power loss remains outside that host evidence.
  	exstatus = 1;
  	lasterr = msg;
  	puts("?");
-@@ -376,17 +396,28 @@
+@@ -376,17 +397,28 @@
  {
  	int r, k;
  	char *dir;
@@ -113,7 +130,7 @@ physical-device power loss remains outside that host evidence.
  	if ((k = makeline(NULL, NULL)))
  		error("input/output error in scratch file");
  	relink(k, k, k, k);
-@@ -749,44 +780,64 @@
+@@ -749,44 +781,64 @@
  static void
  dowrite(const char *fname, int trunc)
  {
@@ -137,8 +154,6 @@ physical-device power loss remains outside that host evidence.
 -		sh = 0;
 -		if ((fp = fopen(fname, "w")) == NULL)
 -			error("cannot open input file");
--	}
--
 +	size_t bytecount = 0, prefix;
 +	int i, r, fd, line;
 +	mode_t mode = 0644;
@@ -149,7 +164,7 @@ physical-device power loss remains outside that host evidence.
 +	(void)trunc;
 +	abortwrite();
 +	if (fname[0] == '!')
-+		error("shell commands are not supported on this system");
++		error("w !cmd cannot pipe editor lines; write them to a file and use !cmd < file");
 +	if (lstat(fname, &st) == 0) {
 +		if (!S_ISREG(st.st_mode))
 +			error("save requires a regular file");
@@ -173,7 +188,8 @@ physical-device power loss remains outside that host evidence.
 +	if ((savefp = fdopen(fd, "w")) == NULL) {
 +		close(fd);
 +		error("cannot open output temporary");
-+	}
+ 	}
+-
 +	if (fchmod(fd, mode) < 0)
 +		error("cannot set output permissions");
  	line = curln;
@@ -185,14 +201,13 @@ physical-device power loss remains outside that host evidence.
 +			error("input/output error");
  		bytecount += text.siz - 1;
 -		fwrite(text.str, 1, text.siz - 1, fp);
--	}
+ 	}
 -
 -	curln = line2;
 -
 -	aux = fp;
 -	fp = NULL;
 -	r = sh ? pclose(aux) : fclose(aux);
-+	}
 +	r = fflush(savefp);
 +	if (!r)
 +		r = fsync(fileno(savefp));
@@ -209,24 +224,110 @@ physical-device power loss remains outside that host evidence.
  	strcpy(savfname, fname);
  	modflag = 0;
  	curln = line;
-@@ -1091,11 +1142,11 @@
- 	}
- 	addchar('\0', &cmd);
- 
--	if (repl)
--		puts(cmd.str);
--	system(cmd.str);
--	if (optdiag)
--		puts("!");
-+	/* ABSD (userland/patches/ed-absd.patch): a program holds no spawn
-+	   right, so !cmd is refused before anything runs (CPA-003). Both
-+	   builds, so the reference pins the refusal. */
-+	(void)repl;
-+	error("shell commands are not supported on this system");
+@@ -795,7 +847,7 @@
  }
  
  static void
-@@ -1632,6 +1683,7 @@
+-doread(const char *fname)
++doread(const char *fname, int allow_new)
+ {
+ 	size_t cnt;
+ 	ssize_t n;
+@@ -807,8 +859,16 @@
+ 
+ 	if (fp)
+ 		fclose(fp);
+-	if ((fp = fopen(fname, "r")) == NULL)
++	if ((fp = fopen(fname, "r")) == NULL) {
++		if (allow_new && errno == ENOENT) {
++			lasterr = "cannot open input file";
++			fputs("?\n", stderr);
++			if (optverbose)
++				puts(lasterr);
++			return;
++		}
+ 		error("cannot open input file");
++	}
+ 
+ 	curln = line2;
+ 	for (cnt = 0; (n = getline(&s, &len, fp)) > 0; cnt += (size_t)n) {
+@@ -1056,9 +1116,12 @@
+ execsh(void)
+ {
+ 	static String cmd;
++	static int shell_disabled;
+ 	char *p;
+ 	int c, repl = 0;
+ 
++	if (shell_disabled)
++		error("shell escapes disabled after a supervision failure");
+ 	skipblank();
+ 	if ((c = input()) != '!') {
+ 		back(c);
+@@ -1091,9 +1154,34 @@
+ 	}
+ 	addchar('\0', &cmd);
+ 
++	const char *argv[] = { "/bin/sh", "-c", cmd.str };
++	struct absd_spawn_request q = { .path = argv[0], .argv = argv,
++		.argc = LEN(argv), .crash_record = absd_spawn_crash_follow, .null_stdin = 1 };
++	struct absd_spawn_result r;
++	static char reason[256];
++
+ 	if (repl)
+ 		puts(cmd.str);
+-	system(cmd.str);
++	if (fflush(stdout) == EOF)
++		error("cannot flush editor output");
++	r = absd_spawn_run(&q);
++	if (r.cleanup_pending || r.cleanup_error || r.state == ABSD_SPAWN_RUNTIME_ERROR) {
++		shell_disabled = 1;
++		snprintf(reason, sizeof(reason), "%s%s", absd_spawn_reason(&r),
++		         r.cleanup_pending ? "; child cleanup pending" : "");
++		error(reason);
++	}
++	if (r.error_number) {
++		snprintf(reason, sizeof(reason), "%s", absd_spawn_reason(&r));
++		error(reason);
++	}
++	if (r.state != ABSD_SPAWN_EXITED || r.detail) {
++		snprintf(reason, sizeof(reason), "shell command %s %llu",
++		         r.state == ABSD_SPAWN_EXITED ? "exited with status" :
++		         r.state == ABSD_SPAWN_FAULTED ? "faulted with vector" : "killed with reason",
++		         (unsigned long long)r.detail);
++		error(reason);
++	}
+ 	if (optdiag)
+ 		puts("!");
+ }
+@@ -1309,7 +1397,7 @@
+ 		if (nlines > 1)
+ 			goto bad_address;
+ 		deflines(lastln, lastln);
+-		doread(getfname(cmd));
++		doread(getfname(cmd), 0);
+ 		break;
+ 	case 'd':
+ 		chkprint(1);
+@@ -1437,7 +1525,7 @@
+ 		getfname(cmd);
+ 		setscratch();
+ 		deflines(curln, curln);
+-		doread(savfname);
++		doread(savfname, 0);
+ 		clearundo();
+ 		break;
+ 	default:
+@@ -1609,7 +1697,7 @@
+ 	if ((len = strlen(fname)) >= FILENAME_MAX || len == 0)
+ 		error("incorrect filename");
+ 	memcpy(savfname, fname, len);
+-	doread(fname);
++	doread(fname, 1);
+ 	clearundo();
+ }
+ 
+@@ -1632,6 +1720,7 @@
  		usage();
  
  	if (!setjmp(savesp)) {
@@ -234,7 +335,7 @@ physical-device power loss remains outside that host evidence.
  		sigaction(SIGINT,
  		          &(struct sigaction) {.sa_handler = sigintr},
  		          NULL);
-@@ -1641,6 +1693,12 @@
+@@ -1641,6 +1730,12 @@
  		sigaction(SIGQUIT,
  		          &(struct sigaction) {.sa_handler = SIG_IGN},
  		          NULL);

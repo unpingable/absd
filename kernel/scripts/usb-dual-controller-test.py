@@ -33,7 +33,7 @@ REFUSALS = {
     "dual-wrong-class": b"Selection(WrongClass(",
     "dual-malformed": b"Selection(Malformed)",
     "dual-repeated": b"Selection(Repeated)",
-    "dual-first-refused": b"Interrupt(MissingMsix)",
+    "dual-first-refused": b"Interrupt(MissingMsi)",
 }
 CONFIG_WRITE = re.compile(rb"pci_cfg_write \S+ (\w\w:\w\w\.\w) @0x([0-9a-f]+) <- 0x([0-9a-f]+)")
 
@@ -104,7 +104,7 @@ def build_isos(kernel):
         shutil.copyfile(kernel, stage / "absd-kernel")
         (stage / "grub/grub.cfg").write_text(
             'set timeout=0\nmenuentry "ABSD dual xHCI" {\n'
-            f'  multiboot2 /boot/absd-kernel shell usb-keyboard usb-keyboard-observe {option}\n'
+            f'  multiboot2 /boot/absd-kernel shell usb-keyboard usb-keyboard-observe {option} dev-vm\n'
             '  boot\n}\n')
         subprocess.run([sys.executable, "-I", str(ROOT / "scripts/boot_iso.py"), "-o", str(ROOT / f"build/absd-usb-keyboard-{name}.iso"),
                         str(stage.parent)], check=True, stdout=subprocess.DEVNULL)
@@ -146,7 +146,7 @@ def snapshot(g, work, phase):
 
 
 def run_case(name, qemu, work):
-    first = "nec-usb-xhci,id=first,addr=04.0,msix=off" if name == "dual-first-refused" else "qemu-xhci,id=first,addr=04.0"
+    first = "nec-usb-xhci,id=first,addr=04.0,msi=off,msix=off" if name == "dual-first-refused" else "qemu-xhci,id=first,addr=04.0"
     devices = ["-vga", "none", "-device", "VGA,id=wrong,addr=02.0", "-device", first, "-device", "qemu-xhci,id=second,addr=05.0",
                "-device", "usb-kbd,id=kbd,bus=second.0,port=1"]
     g = BASE["Guest"](name, qemu, work, serial=True, variant=name, devices=devices,

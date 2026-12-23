@@ -45,6 +45,10 @@ pub enum ChildFs {
     SpareOnly,
     /// A free spare bound to this process's mounts, all read-only.
     ReadOnly,
+    /// A free spare bound to this process's mounts as the child's own
+    /// channel, with every later spare pre-bound to these mounts for its
+    /// explicit children. No underived channel changes holders early.
+    MountsWithSpares(Vec<Mount>),
     /// A free spare bound to exactly these mounts (each inside one of
     /// this process's, with no more access).
     Mounts(Vec<Mount>),
@@ -57,6 +61,7 @@ pub enum ChildFs {
     /// Kernel-enrolled constructor only; actual origin is selected separately
     /// by the one-spawn root flags and checked by the kernel.
     Root {mounts:Vec<Mount>},
+    SessionRoot {mounts:Vec<Mount>,permit:absd_fsd::session::Permit},
 }
 
 /// A failed tracking copy is occupied, not an unused channel. Retirement
@@ -216,20 +221,23 @@ pub fn rebind_private_channel(ticks: u64) -> Result<(absd_fsd::control::Resoluti
     let result = match state.rebinding.as_mut() {
         Some(client) => client.reconcile(&mut transport, ticks),
         None => {
-            let seq = next_seq();
+            let seq = allocate_seq(state);
             let mut client = absd_fsd::exact_exchange::Client::new();
             let result = client.request(&mut transport, absd_fsd::control::rebind_frame(state.primary_gen), seq, ticks);
             state.rebinding = Some(client);
             result
         }
     };
-    let (code, payload) = match result {
-        Err(code @ (-110 | -11)) => return Err(code),
-        other => {
-            state.rebinding = None;
-            other?
-        }
-    };
+    // Only a timed wait can resume this exact conversation. On any
+    // other wire failure the server may already have switched pairs.
+    if let Err(code @ (-110 | -11)) = result {
+        return Err(code);
+    }
+    state.rebinding = None;
+    let (code, payload) = result.inspect_err(|_| {
+        state.standby = None;
+        state.exact.latch();
+    })?;
     if code == status::BUSY {
         // The old transport's undispatched frames could not be listed
         // exactly: nothing changed and the standby is still usable; retry.
@@ -240,8 +248,14 @@ pub fn rebind_private_channel(ticks: u64) -> Result<(absd_fsd::control::Resoluti
         state.retiring = state.standby.take();
         return Err(code);
     }
-    let report = absd_fsd::control::RebindReply::decode(&payload)?;
-    if report.old_gen != state.primary_gen {
+    // A success spends the standby even if the report is unusable. Do
+    // not install, recycle or close anything on an unverified channel.
+    state.standby = None;
+    let report = absd_fsd::control::RebindReply::decode(&payload).map_err(|_| {
+        state.exact.latch();
+        absd_fsd::control::CONTRADICTION
+    })?;
+    if report.old_gen != state.primary_gen || report.new_gen != state.other_gen {
         // The server replaced a transport this process does not know as
         // its own: nothing about the pending conversation can be trusted.
         state.exact.latch();
@@ -252,6 +266,9 @@ pub fn rebind_private_channel(ticks: u64) -> Result<(absd_fsd::control::Resoluti
     let pending = state.exact.pending().map(|(seq, _, _)| seq);
     let reserve_token = state.exact.pending_body().and_then(|body| absd_fsd::lease_request::ReserveRequest::decode(body).ok()).map(|(request, _)| request.token);
     let resolution = state.exact.settle_rebind(&report);
+    if resolution == absd_fsd::control::Resolution::Contradiction {
+        return Err(absd_fsd::control::CONTRADICTION);
+    }
     state.rebind_outcome = match (&resolution, pending) {
         (absd_fsd::control::Resolution::Reconciled(code, payload), Some(seq)) => Some((seq, Ok((*code, payload.clone())))),
         (absd_fsd::control::Resolution::NotExecuted, Some(seq)) => Some((seq, Err(absd_fsd::control::NOT_EXECUTED))),
@@ -262,7 +279,7 @@ pub fn rebind_private_channel(ticks: u64) -> Result<(absd_fsd::control::Resoluti
         _ => None,
     };
     state.retiring = state.own.replace(standby);
-    state.standby = None;
+    state.orphan_in_flight = None;
     (state.primary_gen, state.other_gen) = (report.new_gen, report.old_gen);
     // Replies of the old transport are never read again.
     state.inboxes.retain(|(reply, _)| Some(*reply) != state.retiring.map(|pair| pair.1));
@@ -290,6 +307,8 @@ pub fn close_orphans(ticks: u64) -> usize {
             Err(_) => return state().orphans.len(),
         }
     }
+    // Never attribute another owner's pending request to an orphan.
+    if state().exact.pending().is_some() { return state().orphans.len(); }
     let orphans: Vec<u64> = state().orphans.iter().copied().collect();
     for handle in orphans {
         let result = call_within(Frame::request(op::CLOSE).u64(handle), Some(ticks));
@@ -326,6 +345,11 @@ pub(crate) fn take_rebind_outcome() -> Option<Reply> {
     state.rebind_outcome.take().map(|(_, outcome)| outcome)
 }
 
+fn recycling(state: &State) -> bool {
+    state.retiring.is_some()
+        && state.exact.pending_body().is_some_and(|body| body.first() == Some(&op::RECYCLE))
+}
+
 /// After a rebind: drain the retiring pair's reply end and ask the server
 /// to make it the standby again (`op::RECYCLE`). Returns its generation.
 pub fn recycle_private_channel(ticks: u64) -> Result<u64, i64> {
@@ -335,7 +359,11 @@ pub fn recycle_private_channel(ticks: u64) -> Result<u64, i64> {
     while pipe_info(retiring.1)?[0] > 0 {
         read_fsd_within(retiring.1, &mut scratch, 1)?;
     }
-    let (code, payload) = call_within(absd_fsd::control::recycle_frame(state.other_gen), Some(ticks))?;
+    let (code, payload) = if recycling(state) {
+        reconcile_private_channel(ticks)?
+    } else {
+        call_within(absd_fsd::control::recycle_frame(state.other_gen), Some(ticks))?
+    };
     if code != 0 {
         return Err(code);
     }
@@ -453,6 +481,28 @@ pub fn reconcile_private_channel(ticks:u64)->Result<(i64,Vec<u8>),i64>{
     absd_fsd::exact_exchange::reporting_stale(&mut state.exact,|client|client.reconcile(&mut PrivateTransport{channel},ticks),stderr_line)
 }
 
+/// Qualification only. Send a real receipt request but fail the read
+/// before consuming any of its reply. The exact client owns the fence.
+#[cfg(target_os = "absd")]
+#[cfg(feature = "fault-qualification")]
+pub fn fail_receipt_read(frame: Vec<u8>, ticks: u64) -> Result<(i64, Vec<u8>), i64> {
+    struct FailRead(PrivateTransport);
+    impl absd_fsd::exact_exchange::Transport for FailRead {
+        fn ticks(&mut self) -> u64 { self.0.ticks() }
+        fn write(&mut self, bytes: &[u8], ticks: u64) -> Result<usize, i64> {
+            self.0.write(bytes, ticks)
+        }
+        fn read(&mut self, _: &mut [u8], _: u64) -> Result<usize, i64> { Err(status::IO) }
+    }
+    let state = state();
+    if !state.private || !state.admitted || frame.get(proto::HEADER..proto::HEADER + 2) != Some(&[op::SESSION_SEAL, 1]) {
+        return Err(status::INVALID);
+    }
+    let channel = state.own.ok_or(status::NOT_FOUND)?;
+    let seq = allocate_seq(state);
+    state.exact.request(&mut FailRead(PrivateTransport { channel }), frame, seq, ticks)
+}
+
 /// Whether `std::fs` goes through a file server in this process.
 pub fn active() -> bool {
     state().own.is_some()
@@ -529,7 +579,10 @@ pub fn write_fsd_within(handle: u64, bytes: &[u8], ticks: u64) -> Result<usize, 
 
 /// The next sequence word of this process (never 0).
 fn next_seq() -> u64 {
-    let state = state();
+    allocate_seq(state())
+}
+
+fn allocate_seq(state: &mut State) -> u64 {
     if state.seq == 0 {
         let pid = unsafe { syscall3(SYS_GETPID, 0, 0, 0) } as u64;
         state.seq = pid << 32;
@@ -605,6 +658,8 @@ fn exchange_bounded(channel: (u64, u64), frame: RequestFrame, budget: Option<u64
         }, stderr_line);
     }
     if state().fenced.contains(&channel) { return Err(-116); }
+    let successor = frame.is_successor();
+    let mut started = false;
     let mut sent = None;
     let result = (|| {
         let seq = next_seq();
@@ -622,6 +677,7 @@ fn exchange_bounded(channel: (u64, u64), frame: RequestFrame, budget: Option<u64
                 result => result?,
             };
             if n == 0 { return Err(status::IO); }
+            started = true;
             remaining = &remaining[n..];
         }
         sent = Some(seq);
@@ -648,6 +704,11 @@ fn exchange_bounded(channel: (u64, u64), frame: RequestFrame, budget: Option<u64
         }
     })();
     if let Err(code) = result {
+        // A provisional successor is safe to retry at a frame boundary.
+        // take_for keeps partial replies and skips complete late sequences.
+        if successor && code == absd_fsd::version::TIMEOUT && (!started || sent.is_some()) {
+            return result;
+        }
         state().fenced.push(channel);
         // A reply still owed for a whole request can settle the exchange.
         state().unsettled = if code == absd_fsd::version::TIMEOUT { sent.map(|seq| (channel, seq)) } else { None };
@@ -662,7 +723,14 @@ fn exchange_bounded(channel: (u64, u64), frame: RequestFrame, budget: Option<u64
 /// then usable again. No new operation is submitted. A transport failure
 /// leaves the channel fenced for good; a timeout keeps it reconcilable.
 pub fn reconcile_own_channel(ticks: u64) -> Result<(i64, Vec<u8>), i64> {
-    if state().private { return reconcile_private_channel(ticks); }
+    if state().private {
+        // Maintenance owns these replies even after a timeout. Consuming
+        // one as an unrelated late reply loses a handle or a generation.
+        if state().orphan_in_flight.is_some() || recycling(state()) {
+            return Err(status::AGAIN);
+        }
+        return reconcile_private_channel(ticks);
+    }
     let own = state().own.ok_or(status::NOT_FOUND)?;
     let Some((channel, seq)) = state().unsettled.filter(|(channel, _)| *channel == own) else { return Err(-22); };
     if ticks == 0 { return Err(-22); }
@@ -780,7 +848,7 @@ pub fn mounts() -> Result<Vec<Mount>, i64> {
     if code < 0 {
         return Err(code);
     }
-    Reader(&payload).mounts().ok_or(status::IO)
+    Reader(&payload).mount_reply().ok_or(status::IO)
 }
 
 /// The file server's effect obligations (`absd_fsd::effects`): the
@@ -792,6 +860,29 @@ pub fn effects() -> Result<Vec<u8>, i64> {
     }
     absd_fsd::effects::parse_listing(&payload).ok_or(status::IO)?;
     Ok(payload)
+}
+
+/// Live local file-server opens by lease PID (zero is unattributed).
+pub fn file_users(path: &[u8]) -> Result<Vec<(u64, u64)>, i64> {
+    let path = proto::normalize(path).ok_or(status::INVALID)?;
+    let (code, data) = call(Frame::request(op::FILE_USERS).bytes(&path))?;
+    if code < 0 {
+        return Err(code);
+    }
+    if code != 0 || data.len() % 16 != 0 {
+        return Err(status::IO);
+    }
+    let mut rows = Vec::new();
+    for pair in data.chunks_exact(16) {
+        let mut reader = Reader(pair);
+        let pid = reader.u64().ok_or(status::IO)?;
+        let count = reader.u64().ok_or(status::IO)?;
+        if count == 0 || rows.last().is_some_and(|&(last, _)| last >= pid) {
+            return Err(status::IO);
+        }
+        rows.push((pid, count));
+    }
+    Ok(rows)
 }
 
 /// The filesystem's shared data-block capacity (not a per-session quota).
@@ -882,7 +973,7 @@ pub fn drain_reply(index: usize) -> Result<usize, i64> {
 
 /// The channels a child gets, as `(request, reply)` ends, own first; the
 /// caller records the child with [`child_started`] once it runs.
-pub(crate) struct EscrowSpawn {policy:absd_fsd::lease_request::Policy,cwd:Option<Vec<u8>>}
+pub(crate) struct EscrowSpawn {permit:Option<absd_fsd::session::Permit>,policy:absd_fsd::lease_request::Policy,cwd:Option<Vec<u8>>}
 pub(crate) enum Plan {
     /// This process reaches no file server: the child gets what it would
     /// have without one (a read-only view where there is a block handle).
@@ -933,14 +1024,14 @@ pub(crate) fn planned_child_cwd_kind(path: &[u8]) -> Option<Result<absd_fs::Kind
     }
     Some(match policy {
         ChildFs::None => return None,
-        ChildFs::Root { .. } => Err(status::UNSUPPORTED),
+        ChildFs::Root { .. } | ChildFs::SessionRoot { .. } => Err(status::UNSUPPORTED),
         // The slot is already the child's binding, and only the child's.
         ChildFs::Slot { own: index, .. } => match channels().get(*index) {
             Some(channel) => stat_kind_on(*channel, path),
             None => Err(status::INVALID),
         },
         ChildFs::Mounts(mounts) if !proto::visible_under(mounts, path) => Err(status::NOT_FOUND),
-        ChildFs::Inherit | ChildFs::SpareOnly | ChildFs::ReadOnly | ChildFs::Mounts(_) => {
+        ChildFs::Inherit | ChildFs::MountsWithSpares(_) | ChildFs::SpareOnly | ChildFs::ReadOnly | ChildFs::Mounts(_) => {
             stat_kind_from(call(Frame::request(op::STAT).bytes(path)))
         }
     })
@@ -969,8 +1060,13 @@ fn stat_kind_on(channel: (u64, u64), path: &[u8]) -> Result<absd_fs::Kind, i64> 
 /// Pure selection: no namespace request or FSD endpoint before full LOAD.
 pub(crate) fn plan_accounted_child(root:bool,cwd:Option<&[u8]>)->Result<Plan,i64>{
     let state=state();let policy=state.next_child.take().unwrap_or_else(||state.default_child.clone());
+    let mut permit=None;
     let policy=match policy {
         ChildFs::None=>return Ok(Plan::NoFs),
+        ChildFs::SessionRoot{mounts,permit:start} if root && start.live()=>{
+            permit=Some(start);
+            absd_fsd::lease_request::Policy::Root(mounts)
+        }
         ChildFs::Root{mounts} if root=>absd_fsd::lease_request::Policy::Root(mounts),
         ChildFs::Inherit|ChildFs::SpareOnly if !root=>absd_fsd::lease_request::Policy::Same,
         ChildFs::ReadOnly if !root=>absd_fsd::lease_request::Policy::ReadOnly,
@@ -978,7 +1074,7 @@ pub(crate) fn plan_accounted_child(root:bool,cwd:Option<&[u8]>)->Result<Plan,i64
         _=>return Err(status::UNSUPPORTED),
     };
     if !state.private{return Err(status::UNSUPPORTED);}
-    Ok(Plan::Escrow(EscrowSpawn{policy,cwd:cwd.map(|path|path.to_vec())}))
+    Ok(Plan::Escrow(EscrowSpawn{permit,policy,cwd:cwd.map(|path|path.to_vec())}))
 }
 /// The caller owns the actual fully loaded Created token. No endpoint is
 /// copied through its table: FINISH has already moved child ends directly.
@@ -986,22 +1082,24 @@ pub(crate) fn publish_loaded(token:u64,selection:&EscrowSpawn)->Result<u64,i64>{
     let (code,bytes)=call(reserve_frame(token,selection)?)?;
     if code<0{return Err(code);}
     if code!=0{return Err(status::IO);}
-    commit_reserved(token,&bytes)
+    commit_reserved(token,&bytes,selection)
 }
 /// The RESERVE request for a fully loaded Created token (#234 shares it).
 pub(crate) fn reserve_frame(token:u64,selection:&EscrowSpawn)->Result<Frame,i64>{
     let constructor=unsafe{syscall3(SYS_GETPID,0,0,0)};
     if constructor<=0{return Err(status::INVALID);}
     let request=absd_fsd::lease_request::ReserveRequest{constructor:constructor as u64,token,serial:token,policy:selection.policy.clone(),cwd:selection.cwd.clone()};
-    request.build_frame()
+    if selection.permit.as_ref().is_some_and(|p|!p.live()){return Err(status::DENIED);}
+    request.scoped_frame(selection.permit.as_ref().and_then(|p|p.request()))
 }
 /// Commit after a successful RESERVE reply's payload, as `publish_loaded`.
-pub(crate) fn commit_reserved(token:u64,bytes:&[u8])->Result<u64,i64>{
+pub(crate) fn commit_reserved(token:u64,bytes:&[u8],selection:&EscrowSpawn)->Result<u64,i64>{
     let constructor=unsafe{syscall3(SYS_GETPID,0,0,0)};
     if constructor<=0{return Err(status::INVALID);}
     let observation=absd_fsd::lease_status::LeaseStatus::from_bytes(bytes)?;
     let target=observation.target().words();
     if observation.phase()!=1 || target[0]!=constructor as u64 || target[2]!=token{return Err(-116);}
+    if let Some(start)=&selection.permit {start.materialize(observation)?;}
     crate::fsd_escrow::commit_constructor(token,observation.reference())?.ok_or(-116)
 }
 
@@ -1016,6 +1114,7 @@ pub(crate) fn peek_child_ends() -> (bool, usize) {
         ChildFs::None => (true, 0),
         _ if state.own.is_none() => (false, 0),
         ChildFs::Slot { spares, .. } => (false, 1 + spares.len()),
+        ChildFs::MountsWithSpares(_) => (false, state.spares.len()),
         _ => (false, 1),
     }
 }
@@ -1030,7 +1129,7 @@ pub(crate) fn plan_child() -> Result<Plan, i64> {
     let Some(own) = state.own else { return Ok(Plan::None) };
     match &policy {
         ChildFs::None => return Ok(Plan::NoFs),
-        ChildFs::Root{..}=>return Err(status::UNSUPPORTED),
+        ChildFs::Root{..}|ChildFs::SessionRoot{..}=>return Err(status::UNSUPPORTED),
         ChildFs::Slot { own, spares } => {
             let all = channels();
             let mut ends = Vec::with_capacity(1 + spares.len());
@@ -1039,7 +1138,7 @@ pub(crate) fn plan_child() -> Result<Plan, i64> {
             }
             return Ok(Plan::Slot(ends));
         }
-        ChildFs::Inherit | ChildFs::SpareOnly | ChildFs::ReadOnly | ChildFs::Mounts(_) => {}
+        ChildFs::Inherit | ChildFs::MountsWithSpares(_) | ChildFs::SpareOnly | ChildFs::ReadOnly | ChildFs::Mounts(_) => {}
     }
     for index in 0..state.spares.len() {
         release_holder(&mut state.spares[index].holder);
@@ -1050,15 +1149,33 @@ pub(crate) fn plan_child() -> Result<Plan, i64> {
         drain_reply(1 + index)?;
         let frame = Frame::request(op::DERIVE).u8(1 + index as u8);
         let frame = match &policy {
-            ChildFs::Inherit | ChildFs::SpareOnly => frame.u8(derive::SAME),
+            ChildFs::Inherit | ChildFs::MountsWithSpares(_) | ChildFs::SpareOnly => frame.u8(derive::SAME),
             ChildFs::ReadOnly => frame.u8(derive::READ_ONLY),
             ChildFs::Mounts(mounts) => frame.u8(derive::LIST).mounts(mounts),
             _ => unreachable!(),
         };
         match call(frame)? {
+            (0, _) if matches!(policy, ChildFs::MountsWithSpares(_)) => {
+                let ChildFs::MountsWithSpares(mounts) = &policy else { unreachable!() };
+                for next in index + 1..state.spares.len() {
+                    release_holder(&mut state.spares[next].holder);
+                    if state.spares[next].holder != Holder::Vacant { return Err(status::AGAIN); }
+                    drain_reply(1 + next)?;
+                    let frame = Frame::request(op::DERIVE).u8(1 + next as u8).u8(derive::LIST).mounts(mounts);
+                    match call(frame)? {
+                        (0, _) => {}
+                        (status::BUSY, _) => return Err(status::AGAIN),
+                        (code, _) => return Err(code),
+                    }
+                }
+                let ends = state.spares.iter().skip(index).map(|spare| (spare.request, spare.reply)).collect();
+                return Ok(Plan::Slot(ends));
+            }
             (0, _) => return Ok(Plan::Spare(index)),
             // Still held by an earlier child's descendants: try another.
             (status::BUSY, _) => continue,
+            // An already derived spare cannot be derived again; lend our own channel below.
+            (status::DENIED, _) if policy == ChildFs::Inherit => continue,
             (code, _) => return Err(code),
         }
     }
@@ -1232,3 +1349,16 @@ pub(crate) fn read_dir_entry(path: &[u8], index: u64) -> Result<Option<DirEntry>
     Ok(entries.get(index as usize).cloned())
 }
 
+
+/// Request a personal data operation under this channel's current view.
+pub fn versions(body: &[u8]) -> Result<Vec<u8>, i64> {
+    if body.len() > 16384 {
+        return Err(status::INVALID);
+    }
+    let (code, data) = call(Frame::request(op::VERSIONS).bytes(body))?;
+    match code {
+        0 => Ok(data),
+        n if n < 0 => Err(n),
+        _ => Err(status::IO),
+    }
+}

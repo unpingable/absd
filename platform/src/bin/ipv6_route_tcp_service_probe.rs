@@ -1,5 +1,5 @@
 #![feature(restricted_std)]
-//! One static routed paired UDP/TCP DNS invocation. No default route or DAD claim.
+//! One static routed paired UDP/TCP DNS invocation. DAD precedes the explicit route.
 #[path = "../ipv6_route_boundaries.rs"]
 mod boundaries;
 #[path = "../ipv6_route_tcp_fixture.rs"]
@@ -7,7 +7,7 @@ mod fixture;
 #[path = "../ipv6_route_guard.rs"]
 mod guarded;
 use absd_net::{
-    Config, NicLink, Stack,
+    Config, NicLink,
     ipv6::{
         self as v6,
         channel::KernelPipe,
@@ -20,6 +20,9 @@ use absd_runtime::{
     process::{SPAWN_NO_SPAWN, spawn_image_raw},
 };
 use guarded::{BoundLink, BoundPipe, Guard};
+use absd_net::ipv6::{Service as _, stream::Service as _};
+use absd_netstack::adapter::NativeStack as Stack;
+
 struct Handle(u64);
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -113,12 +116,13 @@ fn run() -> Result<(), String> {
     let guard = Guard::new(start, stop)?;
     empty_input(&guard)?;
     println!(
-        "ROUTE6TCP SELECTOR local=fd00:ab5d:1::15/64 router=fd00:ab5d:1::2 peer=fd00:ab5d:2::9 udp=42010 scope=1 dad=unrun"
+        "ROUTE6TCP SELECTOR local=fd00:ab5d:1::15/64 router=fd00:ab5d:1::2 peer=fd00:ab5d:2::9 udp=42010 scope=1 dad=required engine=native"
     );
     let before = census("before", &guard)?;
     let result = owned(&guard, start, stop, ip_mtu);
     absd_runtime::heap_free_pooled_pages();
-    let after = census("after", &guard)?;
+    let after = census("after", &guard)
+        .map_err(|error| format!("after census failed: {error}; original={result:?}"))?;
     if before.processes != after.processes
         || before.handles != after.handles
         || before.pipes != after.pipes
@@ -131,7 +135,7 @@ fn run() -> Result<(), String> {
     println!("ROUTE6TCP SERVICE PASS child=exited sockets=0 resources=restored");
     Ok(())
 }
-// Fixed local VM fixture preparation, before any Stack poll can emit NS and
+// Fixed local VM fixture preparation, before configuration can emit NS and
 // elicit an automatic Linux NA. This is not a driver readiness guarantee.
 fn prepare_rx(guard: &Guard) -> Result<(), String> {
     let start = absd_runtime::boot_millis();
@@ -167,7 +171,8 @@ fn owned(original: &Guard, start: u64, stop: u64, ip_mtu: usize) -> Result<(), S
     let link = NicLink::from_startup().map_err(|e| format!("NIC {e:?}"))?;
     original.check()?;
     let guard = original.with_nic(link.handle())?;
-    let mut stack = Stack::open_with_ip_mtu(
+    prepare_rx(&guard)?;
+    let mut stack = Stack::open_net(
         BoundLink {
             inner: link,
             guard: guard.clone(),
@@ -176,21 +181,22 @@ fn owned(original: &Guard, start: u64, stop: u64, ip_mtu: usize) -> Result<(), S
             gateway: None,
             ..Config::qemu_user()
         },
-        ip_mtu,
     )
     .map_err(|e| format!("stack {e:?}"))?;
     stack
-        .configure_ipv6(v6::Config {
+        .configure_ipv6_tcp_mtu(v6::Config {
             address: fixture::LOCAL,
             prefix_len: 64,
             scope: fixture::SCOPE,
-        })
+        }, ip_mtu)
         .map_err(|e| format!("IPv6 {e:?}"))?;
+    boundaries::wait_preferred(&mut stack, &guard)?;
+    println!("ROUTE6TCP DAD state=preferred");
     let grant = v6::Grant {
         local_port: fixture::LOCAL_PORT,
         peer: peer(),
     };
-    if stack.ipv6_bind(grant) != Err(v6::Error::Denied) || stack.socket_count() != 0 {
+    if stack.ipv6_bind(grant) != Err(v6::Error::Denied) || !stack.service_resources_idle() {
         return Err("off-link grant accepted without route".into());
     }
     let tcp = stream::Grant {
@@ -199,7 +205,7 @@ fn owned(original: &Guard, start: u64, stop: u64, ip_mtu: usize) -> Result<(), S
         connect_timeout_ms: 2000,
         lifetime_ms: fixture::TOTAL_MS,
     };
-    if stack.ipv6_stream_grant(tcp) != Err(stream::Error::Denied) || stack.socket_count() != 0 {
+    if stack.ipv6_stream_grant(tcp) != Err(stream::Error::Denied) || !stack.service_resources_idle() {
         return Err("off-link TCP grant accepted without route".into());
     }
     println!("ROUTE6TCP NO-ROUTE REFUSAL PASS udp=denied tcp=denied sockets=0");
@@ -214,8 +220,7 @@ fn owned(original: &Guard, start: u64, stop: u64, ip_mtu: usize) -> Result<(), S
     guard.check()?;
     boundaries::run_pipes(&mut stack, &guard)?;
     guard.check()?;
-    prepare_rx(&guard)?;
-    guard.check()?;
+
     // The already original outer guard surrounds every Link and pipe call.
     // This remaining interval cannot authorize I/O past that guard's stop.
     let tcp = stream::Grant {
@@ -226,7 +231,7 @@ fn owned(original: &Guard, start: u64, stop: u64, ip_mtu: usize) -> Result<(), S
         .map_err(|e| format!("paired delegated grant {e:?}"))?;
     let mut channel = Channel::new(session);
     let result = child(&mut stack, &mut channel, &guard, start, stop);
-    if result.is_ok() {
+    let result = result.and_then(|()| {
         let drain_start = absd_runtime::boot_millis();
         let mut completed = false;
         for _ in 0..1024 {
@@ -255,17 +260,18 @@ fn owned(original: &Guard, start: u64, stop: u64, ip_mtu: usize) -> Result<(), S
             "ROUTE6TCP CLOSE DRAIN observed-ms={}",
             absd_runtime::boot_millis().saturating_sub(drain_start)
         );
-    }
+        Ok(())
+    });
     channel.revoke(&mut stack);
     stack.ipv6_fence();
-    let remaining = stack.socket_count();
-    println!("ROUTE6TCP RETIRE sockets={remaining}");
+    let retired = stack.service_resources_idle();
     drop(channel);
     drop(stack);
-    guard.check()?;
-    if remaining != 0 {
-        return Err("retained socket".into());
+    let budget = guard.check();
+    if !retired || budget.is_err() {
+        return Err(format!("retirement idle={retired}; child={result:?}; budget={budget:?}"));
     }
+    println!("ROUTE6TCP RETIRE sockets=0 engine=native");
     result
 }
 fn child(
@@ -343,7 +349,7 @@ fn child(
         let mut text = Vec::new();
         println!(
             "ROUTE6TCP SERVICE READY scope=1 udp-local-port=7002 tcp-local-port=7003 path-mtu={} peer=fd00:ab5d:2::9 peer-port=42010",
-            stack.ip_mtu()
+            stack.ipv6_tcp_mtu().ok_or("missing IPv6 TCP configuration")?
         );
         loop {
             guard.check()?;

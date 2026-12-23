@@ -31,8 +31,12 @@ extern crate alloc;
 extern crate std;
 
 pub mod access;
+pub mod accounts;
 pub mod civil;
 pub mod exact_exchange;
+pub mod generation;
+mod personal_history;
+pub use personal_history::provision as provision_personal_history;
 pub mod client_startup;
 pub mod control;
 pub mod config;
@@ -51,9 +55,12 @@ pub mod net_status;
 pub mod proto;
 pub mod readiness;
 pub mod recovery;
+pub mod repair;
 pub mod release;
 pub mod resume;
 pub mod route;
+pub mod session;
+pub mod settlement;
 #[cfg(test)]
 mod route_tests;
 #[cfg(test)]

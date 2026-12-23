@@ -641,6 +641,22 @@ impl<D: Device> Fs<D> {
         self.read_cache.set_capacity(blocks);
     }
 
+    /// Discard only this file's cached data before an independent readback.
+    /// Writes populate the cache too. This neither syncs nor bypasses a
+    /// device's own cache. Call sync first when verifying a new copy.
+    pub fn invalidate_file_cache(&mut self, path: &[u8]) -> Result<(), Error> {
+        self.usable()?;
+        let serial = self.resolve(path)?;
+        let file = &self.objects[&serial];
+        if file.kind != Kind::File {
+            return Err(Error::IsDir);
+        }
+        for &block in &file.blocks {
+            self.read_cache.remove(block);
+        }
+        Ok(())
+    }
+
     pub fn read_cache_stats(&self) -> ReadCacheStats {
         self.read_cache.stats()
     }
@@ -1273,6 +1289,32 @@ impl<D: Device> Fs<D> {
     pub fn fstat(&self, handle: u64) -> Result<Attr, Error> {
         self.usable()?;
         Ok(self.attr(self.handle(handle)?.serial))
+    }
+
+    /// Current name of the object behind an open handle, for policy checks
+    /// during this request only. A displaced object has no name even if a
+    /// replacement now occupies its old path. This does not grant access.
+    pub fn linked_path(&self, handle: u64) -> Result<Option<Vec<u8>>, Error> {
+        self.usable()?;
+        let mut serial = self.handle(handle)?.serial;
+        let mut path = Vec::new();
+        for _ in 0..self.objects.len() {
+            if serial == ROOT {
+                if path.is_empty() {
+                    path.push(b'/');
+                }
+                path.reverse();
+                return Ok(Some(path));
+            }
+            let object = self.objects.get(&serial).ok_or(Error::Corrupt("missing parent"))?;
+            if !object.linked {
+                return Ok(None);
+            }
+            path.extend(object.name.iter().rev().copied());
+            path.push(b'/');
+            serial = object.parent;
+        }
+        Err(Error::Corrupt("cyclic parent chain"))
     }
 
     /// The normalized path of an existing object. There are no links and

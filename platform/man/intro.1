@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd November 29, 2026
+.Dd December 22, 2026
 .Dt INTRO 1
 .Os ABSD
 .Sh NAME
@@ -14,7 +14,7 @@ For
 .Ql ssh host command ,
 it starts the native command directly or interprets shell syntax, and the
 installed
-.Xr cc 1
+.Ic cc
 script where present, through
 .Xr absd-sh 1 .
 Two enrolled local text sessions are available; see local-console(7).
@@ -43,16 +43,19 @@ when a scripted command needs a writable working directory.
 .Pp
 Start with
 .Xr afterboot 8 .
-If you booted a developer preview with
-.Pa absd-try.py ,
-the machine is already built and running: skip the
-.Dq Build the image
-and
-.Dq Boot
-sections of
-.Xr afterboot 8 ,
-which apply only to a build from the source repositories, and start at
-.Dq Look around .
+After local setup, start at
+.Dq After guided installation
+there.
+Type
+.Ic help
+for common commands and
+.Ic man software
+for a first program.
+Check for the graphical session with
+.Ic which mwm .
+Where present, launch it at the local console with
+.Ic graphical mwm .
+Press F5 and then q to leave after closing the editor.
 To stop the machine, run
 .Ic shutdown
 (see
@@ -73,10 +76,12 @@ Command requests, including
 and shell sessions without a terminal print no banner.
 No host name, memory, storage mode, or other status is inferred.
 .Ss Commands under /bin
-A bare command name runs
-.Pa /bin/ Ns Ar name .
-There is no
-.Ev PATH .
+For a bare command name,
+.Xr absd-sh 1
+searches
+.Ev PATH
+within the caller's filesystem view. The default is
+.Pa /bin .
 Every shipped
 .Pa /bin
 program has its own section 1 or section 8 page.
@@ -85,9 +90,8 @@ Use
 to read one, or
 .Ql man -k word
 to search the installed descriptions.
-The manual index follows the actual image composition, including
-.Xr https-document 1
-when that optional command is enabled.
+The index lists the pages installed in this image. It includes
+informational pages as well as manuals for executables.
 .Pp
 For file work start with
 .Xr cat 1 ,
@@ -140,14 +144,11 @@ and
 Programs are read whole through the file server at startup, so larger
 ports start more slowly than small native commands.
 .Pp
+For a tour of the installed tools, a first C program and the steps to
+install and run a local package, see
+.Xr software 7 .
 For the host C application interface and staged SDK route, see
 .Xr porting 7 .
-The ordinary image has no compiler.
-The private native C development image adds a resident
-.Xr cc 1
-for editing, compiling and running C programs on ABSD; when
-.Ql man cc
-finds no page, this image does not carry it.
 .Ss Scoped observations
 .Xr alibi 1
 and its
@@ -287,7 +288,8 @@ login key and host key pinning as SSH.
 The subsystem starts in
 .Pa /home/operator ;
 see its manual for size and metadata limits.
-A command and redirection remain available from the client:
+On a host with an existing loopback forward on port 2222 and verified
+SSH client configuration, command redirection is also available:
 .Bd -literal -offset indent
 $ ssh -p 2222 operator@127.0.0.1 'cat > /home/operator/f' < f
 $ ssh -p 2222 operator@127.0.0.1 cat /home/operator/f > f
@@ -299,26 +301,20 @@ is requested (no
 See
 .Xr afterboot 8 .
 .Sh ENGINEERING SCOPE
-The documented virtual operator profile is the ABSD kernel's
-.Ql net fsd served
-durable boot under QEMU (x86-64, TCG,
-.Ql -cpu max,vendor=GenuineIntel,+rdrand ,
-one e1000 network card, one IDE disk image) running the file server
-.Nm absd-fsd
-and
-.Nm sshd ,
-reached from the host with OpenSSH.
-The platform's
+Guided installations start at the local console.
+Use
+.Ic release
+to identify this system.
+A host-managed image can instead use an enrolled SSH key and a virtual
+network with port forwarding.
+Use the guide for your actual media.
+Each test result applies only to the exact source, image, boot options
+and hardware arrangement exercised.
+For example, the host-managed operator checks in
 .Pa scripts/check-all.sh
-exercises its named checks for that profile.
-An engineering result is scoped to its exact source/image pair; these
-pages do not establish qualification or physical hardware coverage.
-The operator image is built and booted by the platform's
-.Pa scripts/build-operator-image.sh
-and
-.Pa scripts/boot-operator.sh ;
-see
-.Xr afterboot 8 .
+include a virtual SSH profile.
+Those checks do not establish a successful local installation.
+A working virtual guest does not establish physical hardware support.
 .Sh SEE ALSO
 .Xr absd-sh 1 ,
 .Xr access 1 ,

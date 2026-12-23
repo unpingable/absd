@@ -9,6 +9,11 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+SSH_STAGE_INPUTS = (
+    "scripts/stage-ssh.sh", "patches/sunset-server-channel.patch",
+    "patches/sunset-terminal-metadata.patch", "patches/sunset-pubkey-signature.patch",
+    "ssh/Cargo.lock",
+)
 
 class StageIsolation(unittest.TestCase):
     def test_stage_never_replaces_sibling_workspace_material(self):
@@ -20,22 +25,50 @@ class StageIsolation(unittest.TestCase):
             root = parent / "platform"
             for directory in ("scripts", "patches", "ssh"):
                 (root / directory).mkdir(parents=True)
-            for name in ("scripts/stage-ssh.sh", "scripts/stage-smoltcp.sh", "patches/sunset-server-channel.patch",
-                         "patches/sunset-terminal-metadata.patch", "patches/sunset-pubkey-signature.patch",
-                         "patches/smoltcp-0.14-absd-isn.patch", "ssh/Cargo.lock"):
+            for name in SSH_STAGE_INPUTS:
                 shutil.copy2(ROOT / name, root / name)
             foreign = parent / "absd-std-staged-ssh"
             foreign.mkdir()
             sentinel = foreign / "foreign-owner-evidence"
             sentinel.write_bytes(b"retained by another lane\n")
-            result = subprocess.run(["sh", str(root / "scripts/stage-ssh.sh")], cwd=caller, capture_output=True, text=True)
+            env = dict(os.environ)
+            env.pop("ABSD_SSH_STAGE", None)
+            result = subprocess.run(
+                ["sh", str(root / "scripts/stage-ssh.sh")], cwd=caller, env=env, capture_output=True, text=True,
+            )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertTrue(sentinel.exists(), "another worktree's staged inputs were deleted")
             self.assertEqual(sentinel.read_bytes(), b"retained by another lane\n")
             self.assertTrue((root / "ssh/tree/sunset/src/runner.rs").is_file())
             self.assertTrue((root / ".staged-ssh/sunset/src/runner.rs").is_file())
-            self.assertTrue((root / "ssh/tree/smoltcp/src/socket/tcp.rs").is_file())
-            self.assertTrue((root / ".staged-smoltcp/smoltcp/src/socket/tcp.rs").is_file())
+            self.assertFalse(os.path.lexists(root / "ssh/tree/smoltcp"))
+            self.assertFalse(os.path.lexists(root / ".staged-smoltcp"))
+
+    def test_served_and_ssh_use_the_external_sunset_stage(self):
+        with tempfile.TemporaryDirectory(prefix="absd-served-stage-") as temporary:
+            parent = Path(temporary)
+            root = parent / "platform"
+            caller = parent / "caller"
+            caller.mkdir()
+            for directory in ("scripts", "patches", "ssh"):
+                (root / directory).mkdir(parents=True)
+            for name in (*SSH_STAGE_INPUTS, "scripts/stage-served.sh"):
+                shutil.copy2(ROOT / name, root / name)
+            stage = parent / "external ssh stage"
+            result = subprocess.run(
+                ["sh", str(root / "scripts/stage-served.sh")], cwd=caller,
+                env=dict(os.environ, ABSD_SSH_STAGE=str(stage)), capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse(os.path.lexists(root / "tree/smoltcp"))
+            sunset = stage / "sunset"
+            self.assertTrue((sunset / "Cargo.toml").is_file())
+            for name in ("ssh/tree/sunset", "tree/sunset"):
+                with self.subTest(link=name):
+                    link = root / name
+                    self.assertTrue(link.is_symlink())
+                    self.assertTrue((link / "Cargo.toml").is_file(), f"{name} cannot reach Cargo.toml")
+                    self.assertEqual(link.resolve(strict=True), sunset.resolve(strict=True))
 
     def test_ag_stage_is_independent_of_caller_directory(self):
         if os.environ.get("ABSD_PROFILE") == "core" or (
@@ -72,10 +105,7 @@ class CoreProfile(unittest.TestCase):
             root = parent / "platform"
             for directory in ("scripts", "patches", "ssh"):
                 (root / directory).mkdir(parents=True)
-            for name in ("scripts/test_ssh_stage_isolation.py", "scripts/stage-ssh.sh",
-                         "scripts/stage-smoltcp.sh", "patches/sunset-server-channel.patch",
-                         "patches/sunset-terminal-metadata.patch", "patches/sunset-pubkey-signature.patch",
-                         "patches/smoltcp-0.14-absd-isn.patch", "ssh/Cargo.lock"):
+            for name in (*SSH_STAGE_INPUTS, "scripts/test_ssh_stage_isolation.py"):
                 shutil.copy2(ROOT / name, root / name)
             env = dict(os.environ)
             env.pop("ABSD_AG_SOURCE", None)

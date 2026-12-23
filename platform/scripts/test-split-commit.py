@@ -9,6 +9,7 @@ stepping (invariant 2) and parking are proven by
 scripts/test-fsd-serving-turn.py over the actual serving turn.
 """
 import argparse, hashlib, json, os, re, shutil, subprocess
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -196,9 +197,19 @@ a = p.parse_args()
 work = a.work.resolve()
 
 # Only the dispatcher defers commits (contract invariant 12).
+def production_deferral(path):
+    text = path.read_text()
+    for call in re.finditer(r"set_deferred_commits\(", text):
+        head = text.rfind("fn ", 0, call.start())
+        declaration = text.rfind("\n", 0, head) + 1
+        if not re.search(r"#\[cfg\(test\)\]\s*$", text[:declaration]):
+            return True
+    return False
+
+
 callers = sorted(str(path.relative_to(ROOT)) for path in list((ROOT / "fsd/src").glob("*.rs")) + list((ROOT / "ssh/src").rglob("*.rs"))
                  + list((ROOT / "src").rglob("*.rs"))
-                 if "set_deferred_commits(" in path.read_text() and not path.name.endswith("tests.rs"))
+                 if not path.name.endswith("tests.rs") and production_deferral(path))
 if callers != ["fsd/src/server.rs"]:
     raise SystemExit("set_deferred_commits called outside the dispatcher: " + repr(callers))
 # And within it, only `serve_once` (requests) and `deferred` (lease effects)
@@ -242,16 +253,17 @@ production = {f: (work / "src" / f).read_text() for f in (FS, SERVER, LEASE)}
                 for f in (FS, SERVER, LEASE, "fs/src/tests.rs", "fsd/src/tests.rs", "fsd/src/split_commit_tests.rs", "scripts/test-split-commit.py")},
 }, indent=2) + "\n")
 
-env = {k: v for k, v in os.environ.items() if k != "RUSTFLAGS"}
+env = {k: v for k, v in os.environ.items() if k not in ("RUSTFLAGS", "CARGO_TARGET_DIR")}
 
 def run(package, tests, log):
     # fs's crash enumerations want an optimized build; fsd's tests are
     # short, so its many mutant rebuilds use the faster unoptimized one.
     profile = ["--release"] if package == "fs" else []
-    command = ["cargo", "+1.95.0", "test", "--offline", *profile, "-p", "absd-" + package,
-               "--target", "x86_64-unknown-linux-gnu", "--target-dir", str(work / "target"),
-               "--lib", "--", "--exact", "--test-threads=1"] + tests
-    result = subprocess.run(command, cwd=work / "src", env=env, capture_output=True, text=True, timeout=1800)
+    with tempfile.TemporaryDirectory(prefix=f"target-{Path(log).stem}-", dir=work) as target:
+        command = ["cargo", "+1.95.0", "test", "--offline", *profile, "-p", "absd-" + package,
+                   "--target", "x86_64-unknown-linux-gnu", "--target-dir", target,
+                   "--lib", "--", "--exact", "--test-threads=1"] + tests
+        result = subprocess.run(command, cwd=work / "src", env=env, capture_output=True, text=True, timeout=1800)
     (work / log).write_text(result.stdout + result.stderr)
     return result.returncode, result.stdout + result.stderr
 

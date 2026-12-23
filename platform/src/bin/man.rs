@@ -80,7 +80,7 @@ fn print(mut file: std::fs::File, _path: &str) {
                 fail(format!("keyboard: {error:?}"));
             }
             let mut keys = foreground::ForegroundKeys::new(&mut client);
-            if let Err(error) = pager::Pager::unknown(&mut keys).page(&mut file, &mut out) {
+            if let Err(error) = pager::Pager::sized(&mut keys, absd_runtime::terminal::size().map(|s| (s.columns, s.rows)), None).page(&mut file, &mut out) {
                 if matches!(&error, pager::PagerError::Output(e) if e.kind() == ErrorKind::BrokenPipe)
                 {
                     std::process::exit(1);

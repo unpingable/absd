@@ -1,0 +1,30 @@
+.Dd December 12, 2026
+.Dt WHO 1
+.Os ABSD
+.Sh NAME
+.Nm who
+.Nd show authorization recorded for a selected item
+.Sh SYNOPSIS
+.Nm
+.Cm item
+.Ar boot incarnation
+.Op Cm process | frames | escrow Ar issue | device Ar issue
+.Op Fl Fl system
+.Op Fl Fl json
+.Sh DESCRIPTION
+The boot nonce is 32 hexadecimal digits.
+The incarnation and any provider issue are nonzero decimal numbers.
+The default kind is
+.Cm process .
+The answer echoes the selection and reports the payer separately from
+the recorded creation, escrow, or device grant.
+An available item can have no recorded grant occurrence.
+A missing or invisible item is unavailable.
+Each command defaults to the caller's account scope.
+.Fl Fl system
+requires an inherited Diagnostics READ grant.
+.Fl Fl json
+emits a versioned answer.
+.Sh SEE ALSO
+.Xr alibi 1 ,
+.Xr why 1

@@ -6,9 +6,9 @@
 //!
 //! Canonical input supports cursor movement, insertion, deletion and word erase.
 //! Redraw uses backspaces and tail overwrite, including on the local console.
-//! Primary prompt candidates supplied by the shell complete a unique command-name
-//! prefix without submitting it. An ambiguous prefix shows bounded candidates
-//! and restores the unchanged draft and cursor.
+//! The login shell answers command and path queries asynchronously at the
+//! primary prompt. Typeahead belongs to the query until its answer arrives.
+//! A second consecutive Tab requests a bounded list for an ambiguous prefix.
 //! Primary shell prompt mode enables bounded, session-local history. It disarms
 //! at submission, before processing any following bytes in the same input batch.
 //! ^C discards input and reports interruption; ^D retains pipe EOF semantics.
@@ -16,6 +16,8 @@
 
 #[path = "paste.rs"]
 pub mod paste;
+#[path = "completion.rs"]
+pub mod completion;
 
 /// Longest line held for editing (as a terminal's canonical buffer).
 pub const MAX_LINE: usize = 64 * 1024;
@@ -29,14 +31,18 @@ const COMPLETION_NAME_COLUMNS: usize = 64;
 const CTRL_A: u8 = 0x01;
 const CTRL_B: u8 = 0x02;
 const CTRL_C: u8 = 0x03;
+const CTRL_Z: u8 = 0x1a;
 const CTRL_D: u8 = 0x04;
 const CTRL_E: u8 = 0x05;
 const CTRL_F: u8 = 0x06;
 const CTRL_G: u8 = 0x07;
 const BS: u8 = 0x08;
 const CTRL_K: u8 = 0x0b;
+const CTRL_N: u8 = 0x0e;
+const CTRL_P: u8 = 0x10;
 const CTRL_R: u8 = 0x12;
 const CTRL_U: u8 = 0x15;
+const CTRL_V: u8 = 0x16;
 const ESC: u8 = 0x1b;
 const DEL: u8 = 0x7f;
 
@@ -84,6 +90,15 @@ struct HistorySearch {
     index: usize,
 }
 
+#[derive(Debug)]
+struct PendingCompletion {
+    id: u64,
+    cursor: usize,
+    list: bool,
+    sent: bool,
+    held: Vec<u8>,
+}
+
 #[derive(Debug, Default)]
 pub struct LineDiscipline {
     line: Vec<u8>,
@@ -92,12 +107,20 @@ pub struct LineDiscipline {
     cursor: usize,
     prompt: bool,
     prompt_mode: u8,
+    prompt_text: Option<String>,
+    repaint_only: bool,
     plain_lines: bool,
+    local_editing: bool,
     history: Vec<Vec<u8>>,
     history_at: Option<usize>,
     draft: Vec<u8>,
     history_search: Option<HistorySearch>,
     command_candidates: Vec<String>,
+    path_completion: bool,
+    literal_next: bool,
+    path_repeat: bool,
+    completion_id: u64,
+    completion: Option<PendingCompletion>,
     utf8: Vec<u8>,
     // Sticky for this logical draft, including partial Ctrl-D delivery.
     // Prompt rearming or history recall cannot promote application input.
@@ -131,7 +154,7 @@ pub struct LineDiscipline {
 /// Columns a stored character occupied when echoed.
 fn width(ch: &[u8]) -> usize {
     match ch {
-        [c] if *c < 0x20 => 2,
+        [c] if *c < 0x20 || *c == DEL => 2,
         _ => 1,
     }
 }
@@ -151,7 +174,7 @@ impl LineDiscipline {
     /// Nondestructive producer-side acquisition evidence. The owner must also
     /// inspect its ordinary writer queues and original terminal FIFO.
     pub fn keyboard_pending(&self) -> bool {
-        self.eof || !self.line.is_empty() || !self.utf8.is_empty() || self.escape != Escape::None
+        self.eof || self.completion.is_some() || !self.line.is_empty() || !self.utf8.is_empty() || self.escape != Escape::None
             || !self.marker.is_empty() || self.capture || self.application_paste.is_some()
             || self.staged_active || !self.staged.is_empty() || !self.suffix.is_empty()
             || self.external_pending != 0 || self.cancelled || self.refused || self.discard_partial
@@ -235,12 +258,81 @@ impl LineDiscipline {
         events
     }
 
+    /// Deliver terminal-mode bytes immediately, even a standalone ESC.
+    /// Observe bracket boundaries for quarantine without withholding prefixes.
+    pub fn terminal_key_input(
+        &mut self, data: &[u8], echo: &mut Vec<u8>, enabled_echo: bool, isig: bool,
+        icrnl: bool, mut emit: impl FnMut(&[u8]) -> bool,
+    ) -> KeyEvents {
+        let mut pending = [0; 32];
+        let mut len = 0;
+        for (at, &raw) in data.iter().enumerate() {
+            if self.swallow_lf {
+                self.swallow_lf = false;
+                if raw == b'\n' { continue; }
+            }
+            if self.refused || self.cancelled || self.discard_partial {
+                let event = self.input(&data[at..], &mut Vec::new(), echo);
+                return KeyEvents { interrupt: event.interrupt,
+                    application_interrupt: event.application_interrupt, overflow: false };
+            }
+            if self.application_brackets || self.application_paste.is_some() {
+                let inside = self.application_paste.is_some();
+                if self.marker.push(raw, if inside { paste::END } else { paste::BEGIN }).matched {
+                    self.application_paste = if inside { None } else { Some(true) };
+                }
+            }
+            if raw == CTRL_C && isig {
+                let application_interrupt = self.application_paste.is_some();
+                if application_interrupt {
+                    self.refuse_input("application paste cancelled", &mut Vec::new(), echo);
+                } else {
+                    self.clear_input_for_pause(&mut Vec::new());
+                    self.marker.clear();
+                }
+                if enabled_echo { echo.extend_from_slice(b"^C\r\n"); }
+                self.input(&data[at + 1..], &mut Vec::new(), echo);
+                return KeyEvents { interrupt: true, application_interrupt, overflow: false };
+            }
+            let byte = if icrnl && raw == b'\r' { b'\n' } else { raw };
+            if !key_push(&mut pending, &mut len, &[byte], &mut emit) {
+                self.key_overflow(echo);
+                self.input(&data[at + 1..], &mut Vec::new(), echo);
+                return KeyEvents { overflow: true, ..KeyEvents::default() };
+            }
+            if enabled_echo {
+                // Input escape sequences are data, and must never execute
+                // as console output merely because echo was enabled.
+                match byte {
+                    b'\r' | b'\n' => echo.extend_from_slice(b"\r\n"),
+                    b' '..=b'~' => echo.push(byte),
+                    _ => {}
+                }
+            }
+        }
+        let overflow = len != 0 && !emit(&pending[..len]);
+        if overflow { self.key_overflow(echo); }
+        KeyEvents { overflow, ..KeyEvents::default() }
+    }
+
     fn key_overflow(&mut self, echo: &mut Vec<u8>) {
         if self.application_paste.is_some() {
             self.refuse_input("keyboard queue full", &mut Vec::new(), echo);
         } else {
             self.clear_input_for_pause(&mut Vec::new());
         }
+    }
+
+    /// A local recovery resets the draft, but the same shell can still have
+    /// an old reply in flight. Keep the request sequence across that reset.
+    pub fn reset_plain_lines(&mut self) {
+        let completion_id = self.completion_id;
+        let prompt_text = self.prompt_text.take();
+        let count = self.take_cancellation_count();
+        *self = Self { local_editing: self.local_editing, ..Self::plain_lines() };
+        self.completion_id = completion_id;
+        self.prompt_text = prompt_text;
+        self.restore_cancellation_count(count);
     }
 
     pub fn new() -> Self {
@@ -253,6 +345,16 @@ impl LineDiscipline {
     #[allow(dead_code)]
     pub fn plain_lines() -> Self {
         Self { plain_lines: true, ..Self::default() }
+    }
+
+    /// The managed console knows when the shell owns the prompt. Keep the
+    /// plain pipe protocol for pasted input, but allow normal editing keys.
+    pub fn local_console() -> Self {
+        Self { local_editing: true, ..Self::plain_lines() }
+    }
+
+    fn editing_enabled(&self) -> bool {
+        !self.plain_lines || self.local_editing
     }
 
     /// Whether end of input has been typed.
@@ -274,6 +376,23 @@ impl LineDiscipline {
         // A repeated Tab burst can redraw the draft only once per input batch.
         let mut listed_candidates = false;
         for &raw in data {
+            if let Some(pending) = &mut self.completion {
+                if raw == b'\t' && pending.held.is_empty() {
+                    pending.list = true;
+                    continue;
+                }
+                if raw != CTRL_C && pending.held.len() < MAX_LINE {
+                    pending.held.push(raw);
+                    continue;
+                }
+                // Don't strand cancellation or overflow behind a slow shell.
+                // Decode the entire prefix first (it can contain paste or ^V).
+                let prior = self.cancel_lookup(to_child, echo);
+                events.interrupt |= prior.interrupt;
+                events.application_interrupt |= prior.application_interrupt;
+                events.eof |= prior.eof;
+            }
+            if raw != b'\t' { self.path_repeat = false; }
             if self.swallow_lf { self.swallow_lf = false; if raw == b'\n' { continue; } }
             if self.refused {
                 self.discarded = self.discarded.saturating_add(1);
@@ -316,6 +435,7 @@ impl LineDiscipline {
             }
             let decoded = self.marker.push(raw, if self.capture || self.application_paste.is_some() { paste::END } else { paste::BEGIN });
             if decoded.matched {
+                self.literal_next = false;
                 if let Some((old, cursor)) = insertion.take() { self.redraw(&old, cursor, echo); }
                 if self.application_paste.is_some() {
                     if !self.utf8.is_empty() {
@@ -346,7 +466,13 @@ impl LineDiscipline {
             {
                 self.redraw(&old, cursor, echo);
             }
-            if b == CTRL_C {
+            let quoted = std::mem::take(&mut self.literal_next);
+            if quoted && matches!(b, 0 | b'\r' | b'\n') {
+                // The shell reader still owns physical line boundaries.
+                echo.push(7);
+                continue;
+            }
+            if !quoted && b == CTRL_C {
                 // Wake a shell blocked reading a continuation prompt. An
                 // application never receives this newline: prompt mode is
                 // explicitly disarmed before executing any command.
@@ -369,6 +495,18 @@ impl LineDiscipline {
                 else if self.cancelled { self.ignored = self.ignored.saturating_add(1); }
                 continue;
             }
+            if !quoted && b == 0x0c && (self.prompt || self.repaint_only) && self.application_paste.is_none()
+                && !self.capture && !self.staged_active && self.utf8.is_empty() {
+                insertion = None;
+                echo.extend_from_slice(b"\x1b[2J\x1b[H");
+                self.redraw_prompt(echo);
+                continue;
+            }
+            if !quoted && b == CTRL_Z && self.application_paste.is_none() && self.utf8.is_empty() {
+                echo.extend_from_slice(b"^Z\r\nterminal: no job control (see process(7))\r\n");
+                if self.prompt { self.redraw_prompt(echo); }
+                continue;
+            }
             if !self.utf8.is_empty() && (b < 0x80 || b & 0xc0 != 0x80) {
                 if let Some((old, cursor)) = insertion.take() { self.redraw(&old, cursor, echo); }
                 self.refuse_input("invalid UTF-8", to_child, echo);
@@ -381,7 +519,13 @@ impl LineDiscipline {
             if !self.prompt || self.prompt_mode != 1 || self.application_paste.is_some() {
                 self.history_ineligible = true;
             }
-            if self.prompt && !self.plain_lines && self.application_paste.is_none() {
+            if !quoted && b == CTRL_V && self.prompt && self.application_paste.is_none() {
+                self.accept_history_search();
+                self.escape = Escape::None;
+                self.literal_next = true;
+                continue;
+            }
+            if !quoted && self.prompt && self.editing_enabled() && self.application_paste.is_none() {
                 let destination = match b {
                     CTRL_A => Some(0),
                     CTRL_E => Some(self.line.len()),
@@ -397,10 +541,11 @@ impl LineDiscipline {
                     continue;
                 }
             }
-            if !matches!(b, CTRL_R | CTRL_G) {
+            if quoted || !matches!(b, CTRL_R | CTRL_G) {
                 self.accept_history_search();
             }
             let in_sequence = match self.escape {
+                _ if quoted => false,
                 Escape::None => false,
                 _ if !(0x20..DEL).contains(&b) => {
                     self.escape = Escape::None;
@@ -437,13 +582,13 @@ impl LineDiscipline {
             if in_sequence {
                 continue;
             }
-            if b == ESC {
+            if !quoted && b == ESC {
                 self.escape = Escape::Esc;
                 continue;
             }
             if b < 0x80 { self.utf8.clear(); }
-            match b {
-                b'\r' | b'\n' => {
+            match (b, quoted) {
+                (b'\r' | b'\n', false) => {
                     if self.prompt && self.prompt_mode == 1 && self.application_paste.is_none() && !self.history_ineligible && !self.line.is_empty() && self.history.last() != Some(&self.line) {
                         while self.history.len() >= HISTORY_LINES || self.history.iter().map(Vec::len).sum::<usize>() + self.line.len() > HISTORY_BYTES { self.history.remove(0); }
                         self.history.push(self.line.clone());
@@ -470,38 +615,49 @@ impl LineDiscipline {
                     }
                     echo.extend_from_slice(b"\r\n");
                 }
-                b'\t' if self.complete_command(to_child, echo, &mut listed_candidates, &mut events) => {}
-                CTRL_R if self.search_history_prefix(echo) => {}
-                CTRL_G if self.cancel_history_search(echo) => {}
-                CTRL_D if self.staged_active => {
+                (b'\t', false) if self.prompt && self.prompt_mode == 1 && self.application_paste.is_none() => {
+                    if !self.complete_command(to_child, echo, &mut listed_candidates, &mut events) {
+                        self.complete_path(echo);
+                    }
+                }
+                (CTRL_P | CTRL_N, false)
+                    if self.prompt && self.prompt_mode == 1 && self.application_paste.is_none()
+                        && !self.staged_active && !self.history_ineligible =>
+                {
+                    self.key(if b == CTRL_P { b'A' } else { b'B' }, 0, echo);
+                }
+                (CTRL_R, false) if self.search_history_prefix(echo) => {}
+                (CTRL_G, false) if self.cancel_history_search(echo) => {}
+                (CTRL_D, false) if self.staged_active => {
                     self.refuse_input("unapproved paste cancelled by EOF", to_child, echo);
                     events.interrupt = true;
                 }
-                CTRL_D if self.line.is_empty() => {
+                (CTRL_D, false) if self.line.is_empty() => {
                     self.eof = true;
                     events.eof = true;
                 }
-                CTRL_D => {
+                (CTRL_D, false) => {
                     to_child.append(&mut self.line);
                     self.cursor = 0;
+                    self.history_ineligible = true;
                     // This was not a submitted line: readline still waits
                     // for newline, so a later prompt ^C must wake it.
                 },
-                DEL | BS => {
+                (DEL | BS, false) => {
                     self.erase_char(echo);
                 }
-                CTRL_K if self.prompt && !self.plain_lines && !self.staged_active
+                (CTRL_K, false) if self.prompt && self.editing_enabled() && !self.staged_active
                     && self.application_paste.is_none() => {
                     let erased = Self::columns(&self.line[self.cursor..]);
                     self.line.truncate(self.cursor);
                     echo.extend(std::iter::repeat_n(b' ', erased));
                     echo.extend(std::iter::repeat_n(BS, erased));
                 }
-                CTRL_U => {
+                (CTRL_U, false) => {
                     self.move_to(self.line.len(), echo);
                     while self.erase_char(echo) {}
                 }
-                0x17 => {
+                (0x17, false) => {
                     while self.cursor > 0 && self.line[self.cursor - 1].is_ascii_whitespace() { self.erase_char(echo); }
                     while self.cursor > 0 && !self.line[self.cursor - 1].is_ascii_whitespace() { self.erase_char(echo); }
                 }
@@ -510,7 +666,7 @@ impl LineDiscipline {
                     self.refuse_input(&format!("input line exceeds {MAX_LINE} bytes"), to_child, echo);
                     events.interrupt = true;
                 }
-                c => {
+                (c, _) => {
                     if c >= 0x80 {
                         if c & 0xc0 != 0x80 { self.utf8.clear(); }
                         self.utf8.push(c);
@@ -592,6 +748,18 @@ impl LineDiscipline {
     #[allow(dead_code)]
     pub fn set_prompt(&mut self, prompt: bool) { self.set_prompt_mode(u8::from(prompt)); }
 
+    pub fn application_input(&self) -> bool { !self.prompt && self.prompt_mode == 0 }
+
+    /// For a single pipe-backed prompt read without completion or history.
+    pub fn set_repaint_only(&mut self, text: String) {
+        self.prompt_text = Some(text);
+        self.repaint_only = true;
+    }
+
+    pub fn set_prompt_text(&mut self, text: String) {
+        self.prompt_text = Some(text);
+    }
+
     /// Replace the bounded primary-prompt command candidates supplied by the shell.
     pub fn set_command_candidates(&mut self, candidates: &[String]) {
         self.command_candidates = candidates.to_vec();
@@ -599,6 +767,12 @@ impl LineDiscipline {
 
     /// 0 application, 1 primary, 2 continuation, 3 acknowledged shell read.
     pub fn set_prompt_mode(&mut self, mode: u8) {
+        self.literal_next = false;
+        // A primary-mode refresh leaves the current query and its typeahead
+        // with this prompt. A mode change can hand input to a different read.
+        if mode != 1 || !self.prompt || self.prompt_mode != 1 || self.completion.is_none() {
+            self.retire_completion();
+        }
         if mode != 1 {
             self.command_candidates.clear();
             self.accept_history_search();
@@ -625,6 +799,8 @@ impl LineDiscipline {
     /// Cancellation covers queued complete lines as well as the editing draft.
     /// The receiver pauses and drains its pipe before rearming input.
     fn clear_input_for_pause(&mut self, to_child: &mut Vec<u8>) {
+        self.literal_next = false;
+        self.retire_completion();
         let wake = matches!(self.prompt_mode, 1 | 2) && !self.eof;
         to_child.clear();
         if wake { to_child.push(b'\n'); }
@@ -683,6 +859,7 @@ impl LineDiscipline {
     /// Carry an unreported count across a terminal replacement. The old
     /// cancellation ends with the old terminal, so the next notice shows it.
     pub fn take_cancellation_count(&mut self) -> u64 {
+        self.retire_completion();
         core::mem::take(&mut self.ignored).saturating_add(core::mem::take(&mut self.ignored_notice))
     }
 
@@ -723,6 +900,15 @@ impl LineDiscipline {
         self.lift_cancellation();
         self.prompt = false;
         self.prompt_mode = 0;
+    }
+
+    /// The shell ignored a program-mode interrupt. The producer owns the
+    /// cancelled bytes, so reopening input needs neither a prompt nor a drain.
+    pub fn resume_ignored_interrupt(&mut self, echo: &mut Vec<u8>) {
+        if self.prompt_mode == 0 && self.cancelled && !self.cancel_paused && !self.refused {
+            self.resume_application_input();
+            self.cancellation_notice(echo);
+        }
     }
 
     pub fn needs_recovery_code(&self) -> bool { self.refused && !self.recovery.has_code() && !self.recovered && self.entropy_retry }
@@ -829,18 +1015,37 @@ impl LineDiscipline {
 
     /// Channel EOF must not silently drop an incomplete UTF-8 prefix.
     pub fn finish_input(&mut self, to_child: &mut Vec<u8>, echo: &mut Vec<u8>) -> Events {
+        let events = self.cancel_lookup(to_child, echo);
         if !self.cancelled && (self.staged_active || !self.utf8.is_empty()) {
             let reason = if self.staged_active { "unapproved paste at end of input" } else { "incomplete UTF-8 at end of input" };
             self.refuse_input(reason, to_child, echo);
             Events { interrupt: true, ..Events::default() }
-        } else { Events::default() }
+        } else { events }
+    }
+
+    pub fn prompt_bytes(&self) -> &[u8] {
+        if self.prompt_mode == 2 {
+            b"> "
+        } else {
+            self.prompt_text.as_deref().unwrap_or("absd$ ").as_bytes()
+        }
     }
 
     /// Restore the actual shell prompt and unfinished input after switching
     /// local text sessions. Application/login input never fabricates a prompt.
     pub fn redraw_prompt(&self, echo: &mut Vec<u8>) {
-        if !self.prompt { return; }
-        echo.extend_from_slice(if self.prompt_mode == 2 { b"> " } else { b"absd$ " });
+        if !self.prompt && !self.repaint_only { return; }
+        echo.extend_from_slice(self.prompt_bytes());
+        self.redraw_line(echo);
+    }
+
+    pub fn has_draft(&self) -> bool {
+        !self.line.is_empty()
+    }
+
+    pub fn shell_prompt_active(&self) -> bool { self.prompt }
+
+    pub fn redraw_line(&self, echo: &mut Vec<u8>) {
         Self::show(&self.line, echo);
         echo.extend(std::iter::repeat_n(BS, Self::columns(&self.line[self.cursor..])));
     }
@@ -864,6 +1069,7 @@ impl LineDiscipline {
     fn show(bytes: &[u8], echo: &mut Vec<u8>) {
         for &b in bytes {
             if b < 0x20 { echo.extend_from_slice(&[b'^', b + 0x40]); }
+            else if b == DEL { echo.extend_from_slice(b"^?"); }
             else { echo.push(b); }
         }
     }
@@ -888,6 +1094,123 @@ impl LineDiscipline {
         let erased = Self::columns(&old[start..]).saturating_sub(Self::columns(&self.line[start..]));
         echo.extend(std::iter::repeat_n(b' ', erased));
         echo.extend(std::iter::repeat_n(BS, erased + Self::columns(&self.line[self.cursor..])));
+    }
+
+    pub fn enable_path_completion(&mut self) {
+        self.path_completion = true;
+    }
+
+    fn retire_completion(&mut self) {
+        if let Some(pending) = self.completion.take() {
+            self.ignored_notice = self.ignored_notice.saturating_add(pending.held.len() as u64);
+        }
+        self.path_repeat = false;
+    }
+
+    // A query that cannot finish rings once and releases all input. Disable
+    // further lookups during this drain so a stream of Tabs cannot recurse.
+    fn cancel_lookup(&mut self, child: &mut Vec<u8>, echo: &mut Vec<u8>) -> Events {
+        let Some(pending) = self.completion.take() else { return Events::default(); };
+        echo.push(7);
+        let enabled = std::mem::take(&mut self.path_completion);
+        let events = self.input(&pending.held, child, echo);
+        self.path_completion = enabled;
+        events
+    }
+
+    /// Submit a query after the batch, or drain the held keys on send failure.
+    pub fn input_with_completion(&mut self, keys: &[u8], child: &mut Vec<u8>, echo: &mut Vec<u8>,
+                                 send: impl FnOnce(&completion::Query) -> bool) -> Events {
+        let mut events = self.input(keys, child, echo);
+        if let Some(query) = self.take_completion_query() && !send(&query) {
+            let more = self.cancel_lookup(child, echo);
+            events.interrupt |= more.interrupt;
+            events.application_interrupt |= more.application_interrupt;
+            events.eof |= more.eof;
+        }
+        events
+    }
+
+    fn complete_path(&mut self, echo: &mut Vec<u8>) {
+        if !self.path_completion || self.prompt_mode != 1 || self.history_ineligible
+            || self.capture || self.staged_active || self.cursor > completion::MAX_PREFIX
+            || std::str::from_utf8(&self.line[..self.cursor]).is_ok_and(|text| text.chars().any(char::is_control))
+            || self.line.get(self.cursor).is_some_and(|byte| *byte != b' ')
+        {
+            echo.push(7);
+            return;
+        }
+        let Some(id) = self.completion_id.checked_add(1) else { echo.push(7); return; };
+        self.completion_id = id;
+        self.completion = Some(PendingCompletion { id, cursor: self.cursor, list: self.path_repeat, sent: false, held: Vec::new() });
+    }
+
+    pub fn take_completion_query(&mut self) -> Option<completion::Query> {
+        let pending = self.completion.as_mut().filter(|pending| !pending.sent)?;
+        pending.sent = true;
+        Some(completion::Query {
+            id: pending.id,
+            prefix: std::str::from_utf8(&self.line[..pending.cursor]).ok()?.into(),
+        })
+    }
+
+    /// Return the ordered suffix to the same session's ordinary cooked input
+    /// handler, including its interrupt, EOF, submission and next-query paths.
+    #[must_use = "the held keys were typed after Tab and must be replayed"]
+    pub fn complete_reply(&mut self, answer: completion::Answer, echo: &mut Vec<u8>) -> Vec<u8> {
+        let Some(pending) = self.completion.as_ref().filter(|pending| {
+            self.prompt && self.prompt_mode == 1 && pending.sent
+                && pending.id == answer.id && pending.cursor == self.cursor
+        }) else { return Vec::new(); };
+        let list = pending.list;
+        let held = self.completion.take().unwrap().held;
+        self.path_repeat = false;
+        match answer.matches {
+            completion::Matches::None => echo.push(7),
+            completion::Matches::Unique { start, word } => {
+                self.replace_completion(start, &word, echo);
+            }
+            completion::Matches::Multiple {
+                names,
+                more,
+                extension,
+            } => {
+                if let Some((start, word)) = extension {
+                    self.replace_completion(start, &word, echo);
+                }
+                if list {
+                    echo.extend_from_slice(b"\r\n");
+                    for name in names {
+                        Self::show_completion_name(&name, echo);
+                        echo.extend_from_slice(b"\r\n");
+                    }
+                    if more {
+                        echo.extend_from_slice(b"...\r\n");
+                    }
+                    self.redraw_prompt(echo);
+                } else {
+                    echo.push(7);
+                }
+                self.path_repeat = true;
+            }
+        }
+        held
+    }
+
+    fn replace_completion(&mut self, start: u16, word: &str, echo: &mut Vec<u8>) {
+        let start = usize::from(start);
+        if start > self.cursor
+            || self.line.get(start).is_some_and(|b| b & 0xc0 == 0x80)
+            || self.line.len() - (self.cursor - start) + word.len() > MAX_LINE
+        {
+            echo.push(7);
+            return;
+        }
+        let old = self.line.clone();
+        let cursor = self.cursor;
+        self.line.splice(start..cursor, word.bytes());
+        self.cursor = start + word.len();
+        self.redraw(&old, cursor, echo);
     }
 
     fn complete_command(&mut self, to_child: &mut Vec<u8>, echo: &mut Vec<u8>, listed_candidates: &mut bool,
@@ -958,7 +1281,7 @@ impl LineDiscipline {
     }
 
     fn search_history_prefix(&mut self, echo: &mut Vec<u8>) -> bool {
-        if !self.prompt || self.prompt_mode != 1 || self.plain_lines || self.history_ineligible
+        if !self.prompt || self.prompt_mode != 1 || !self.editing_enabled() || self.history_ineligible
             || self.capture || self.staged_active || self.application_paste.is_some()
         {
             return false;
@@ -1257,10 +1580,10 @@ mod tests {
         for mode in [1, 2] {
             let mut ld = LineDiscipline::new();
             ld.set_prompt_mode(mode);
-            feed(&mut ld, "aéz\t\u{1b}[H\x06".as_bytes());
+            feed(&mut ld, "aéz!\u{1b}[H\x06".as_bytes());
             let (child, echo, events) = feed(&mut ld, b"\x0b");
             assert!(child.is_empty());
-            assert_eq!(echo, b"    \x08\x08\x08\x08");
+            assert_eq!(echo, b"   \x08\x08\x08");
             assert_eq!(events, Events::default());
             assert_eq!(ld.line, b"a");
             assert_eq!(ld.cursor, 1);
@@ -1629,6 +1952,229 @@ mod completion_tests {
     }
 
     #[test]
+    fn fast_command_tab_holds_typeahead_through_submission() {
+        let mut terminal = LineDiscipline::new();
+        terminal.enable_path_completion();
+        terminal.set_prompt_mode(1);
+        let (child, mut echo) = feed(&mut terminal, b"ifc\t --help\r");
+        assert!(child.is_empty(), "premature submission {child:?}");
+        let query = terminal.take_completion_query().unwrap();
+        assert_eq!(query.prefix, "ifc");
+        let held = terminal.complete_reply(completion::Answer {
+            id: query.id, matches: completion::Matches::Unique { start: 0, word: "ifconfig".into() },
+        }, &mut echo);
+        let mut child = Vec::new();
+        assert_eq!(terminal.input(&held, &mut child, &mut echo), Events::default());
+        assert_eq!(child, b"ifconfig --help\n");
+        assert_eq!(echo, b"ifconfig --help\r\n");
+    }
+
+    #[test]
+    fn r2_literal_next_and_continuation_tab() {
+        let mut terminal = LineDiscipline::new();
+        terminal.enable_path_completion();
+        terminal.set_prompt_mode(1);
+        feed(&mut terminal, b"echo 'a\x16");
+        assert_eq!(feed(&mut terminal, b"\tb'\r").0, b"echo 'a\tb'\n");
+        terminal.set_prompt_mode(2);
+        assert_eq!(feed(&mut terminal, b"\tpayload\r").0, b"\tpayload\n");
+
+        terminal.set_prompt_mode(1);
+        feed(&mut terminal, b"cat sub/hel\t");
+        let query = terminal.take_completion_query().unwrap();
+        feed(&mut terminal, b"\x16");
+        let mut echo = Vec::new();
+        let held = terminal.complete_reply(
+            completion::Answer {
+                id: query.id,
+                matches: completion::Matches::Unique {
+                    start: 4,
+                    word: "sub/hello".into(),
+                },
+            },
+            &mut echo,
+        );
+        assert_eq!(echo, b"lo");
+        feed(&mut terminal, &held);
+        assert_eq!(feed(&mut terminal, b"\t\r").0, b"cat sub/hello\t\n");
+    }
+
+    #[test]
+    fn pathname_tab_never_enters_the_draft() {
+        let mut terminal = LineDiscipline::new();
+        terminal.set_prompt_mode(1);
+        let (child, echo) = feed(&mut terminal, b"cat sub/hel\t");
+        assert!(child.is_empty());
+        assert!(!echo.windows(2).any(|bytes| bytes == b"^I"));
+        assert_eq!(feed(&mut terminal, b"\r").0, b"cat sub/hel\n");
+    }
+
+    #[test]
+    fn pathname_reply_edits_only_its_pending_draft() {
+        use completion::{Answer, Matches};
+        for later in [b"".as_slice(), b"x\x7f", b"\x02", b"\r", b"\x03"] {
+            let mut terminal = LineDiscipline::new();
+            terminal.set_prompt_mode(1);
+            terminal.enable_path_completion();
+            feed(&mut terminal, b"cat sub/hel\t");
+            let query = terminal.take_completion_query().unwrap();
+            let mut child = Vec::new();
+            let mut echo = Vec::new();
+            terminal.input(later, &mut child, &mut echo);
+            echo.clear();
+            let answer = |id| Answer {
+                id, matches: Matches::Unique { start: 4, word: "'sub/hello world'".into() },
+            };
+            assert!(terminal.complete_reply(answer(query.id + 1), &mut echo).is_empty());
+            assert!(echo.is_empty());
+            let held = terminal.complete_reply(answer(query.id), &mut echo);
+            if later == b"\x03" {
+                assert!(held.is_empty() && echo.is_empty() && terminal.input_cancelled());
+            } else {
+                assert_eq!(held, later);
+                terminal.input(&held, &mut child, &mut echo);
+                if later != b"\r" { terminal.input(b"\r", &mut child, &mut echo); }
+                assert_eq!(child, b"cat 'sub/hello world'\n");
+            }
+        }
+    }
+
+    #[test]
+    fn held_keys_cannot_cross_modes_or_disappear_on_eof() {
+        for eof in [true, false] {
+            let mut t = LineDiscipline::new();
+            t.set_prompt_mode(1);
+            t.enable_path_completion();
+            feed(&mut t, b"cat f\t");
+            let query = t.take_completion_query().unwrap();
+            let (mut child, mut echo) = feed(&mut t, b"oo\r");
+            assert!(child.is_empty() && echo.is_empty());
+            if eof {
+                t.finish_input(&mut child, &mut echo);
+                assert_eq!(child, b"cat foo\n");
+                assert_eq!(echo, b"\x07oo\r\n");
+            } else {
+                t.set_prompt_mode(0);
+                t.cancellation_notice(&mut echo);
+                assert!(echo.starts_with(b"terminal: discarded 3 bytes"));
+            }
+            echo.clear();
+            let held = t.complete_reply(completion::Answer {
+                id: query.id, matches: completion::Matches::Unique { start: 4, word: "late".into() },
+            }, &mut echo);
+            assert!(held.is_empty() && echo.is_empty());
+        }
+    }
+
+    #[test]
+    fn continuation_prompt_retires_primary_pathname_lookup() {
+        let mut terminal = LineDiscipline::new();
+        terminal.set_prompt_mode(1);
+        terminal.enable_path_completion();
+        feed(&mut terminal, b"cat f\t");
+        let query = terminal.take_completion_query().unwrap();
+        assert_eq!(feed(&mut terminal, b"oo\r"), (Vec::new(), Vec::new()));
+
+        terminal.set_prompt_mode(2);
+        let mut echo = Vec::new();
+        terminal.cancellation_notice(&mut echo);
+        assert!(
+            echo.starts_with(b"terminal: discarded 3 bytes "),
+            "{echo:?}"
+        );
+        echo.clear();
+
+        let held = terminal.complete_reply(
+            completion::Answer {
+                id: query.id,
+                matches: completion::Matches::Unique {
+                    start: 4,
+                    word: "late".into(),
+                },
+            },
+            &mut echo,
+        );
+        assert!(held.is_empty() && echo.is_empty());
+        assert_eq!(feed(&mut terminal, b"resh\r").0, b"cat fresh\n");
+    }
+
+    #[test]
+    fn completion_send_failure_rings_and_drains_the_suffix() {
+        let mut terminal = LineDiscipline::new();
+        terminal.set_prompt_mode(1);
+        terminal.enable_path_completion();
+        let (mut child, mut echo) = (Vec::new(), Vec::new());
+        terminal.input_with_completion(b"abc\t def\t\r", &mut child, &mut echo, |_| false);
+        assert_eq!(echo, b"abc\x07 def\x07\r\n");
+        assert_eq!(child, b"abc def\n");
+        assert!(terminal.take_completion_query().is_none());
+    }
+
+    #[test]
+    fn pathname_lookup_waits_until_a_partially_delivered_line_ends() {
+        let mut terminal = LineDiscipline::new();
+        terminal.set_prompt_mode(1);
+        terminal.enable_path_completion();
+        assert_eq!(feed(&mut terminal, b"echo partial\x04").0, b"echo partial");
+        let (child, echo) = feed(&mut terminal, b" cat sub/hel\t");
+        assert!(child.is_empty());
+        assert!(echo.ends_with(b"\x07"));
+        assert!(terminal.take_completion_query().is_none());
+        assert_eq!(feed(&mut terminal, b"\r").0, b" cat sub/hel\n");
+        terminal.set_prompt_mode(1);
+        feed(&mut terminal, b"cat sub/hel\t");
+        assert!(terminal.take_completion_query().is_some());
+    }
+
+    #[test]
+    fn pathname_matches_list_on_second_tab_even_before_answer() {
+        use completion::{Answer, Matches};
+        for second_before_reply in [true, false] {
+            let mut terminal = LineDiscipline::new();
+            terminal.set_prompt_mode(1);
+            terminal.enable_path_completion();
+            feed(&mut terminal, b"cat sub/h\t");
+            let query = terminal.take_completion_query().unwrap();
+            let answer = |id| Answer { id, matches: Matches::Multiple {
+                names: vec!["hello".into(), "here/".into()], more: false, extension: Some((4, "sub/he".into())),
+            }};
+            let mut echo = Vec::new();
+            if second_before_reply {
+                feed(&mut terminal, b"\t");
+                assert!(terminal.take_completion_query().is_none());
+                assert!(terminal.complete_reply(answer(query.id), &mut echo).is_empty());
+            } else {
+                assert!(terminal.complete_reply(answer(query.id), &mut echo).is_empty());
+                assert_eq!(echo, b"e\x07");
+                echo.clear();
+                feed(&mut terminal, b"\t");
+                let second = terminal.take_completion_query().unwrap();
+                assert!(second.id > query.id);
+                let held = terminal.complete_reply(
+                    completion::Answer {
+                        id: second.id,
+                        matches: Matches::Multiple {
+                            names: vec!["hello".into(), "here/".into()],
+                            more: false,
+                            extension: None,
+                        },
+                    },
+                    &mut echo,
+                );
+                assert!(held.is_empty());
+            }
+            let expected: &[u8] = if second_before_reply {
+                b"e\r\nhello\r\nhere/\r\nabsd$ cat sub/he"
+            } else {
+                b"\r\nhello\r\nhere/\r\nabsd$ cat sub/he"
+            };
+            assert_eq!(echo, expected);
+            assert_eq!(feed(&mut terminal, b"\r").0, b"cat sub/he\n");
+            assert!(terminal.take_completion_query().is_none());
+        }
+    }
+
+    #[test]
     fn ambiguous_tab_lists_candidates_and_restores_draft_at_the_edit_cursor() {
         let mut terminal = LineDiscipline::new();
         terminal.set_prompt_mode(1);
@@ -1665,7 +2211,7 @@ mod completion_tests {
     }
 
     #[test]
-    fn unique_and_literal_tab_keep_previous_editing_and_submission_behavior() {
+    fn command_completion_and_application_tab_preserve_editing_and_submission() {
         let mut terminal = LineDiscipline::new();
         terminal.set_prompt_mode(1);
         terminal.set_command_candidates(&["diff".into(), "dirname".into(), "ifconfig".into()]);
@@ -1685,8 +2231,13 @@ mod completion_tests {
             terminal.set_command_candidates(&["diff".into(), "dirname".into()]);
             let typed = if mode == 1 { b"echo di\t\r".as_slice() } else { b"di\t\r".as_slice() };
             let (child, echo) = feed(&mut terminal, typed);
-            assert_eq!(&child[child.len() - 2..], b"\t\n");
-            assert!(echo.ends_with(b"^I\r\n"));
+            if mode == 1 {
+                assert_eq!(child, b"echo di\n");
+                assert!(echo.ends_with(b"\x07\r\n"));
+            } else {
+                assert_eq!(child, b"di\t\n");
+                assert!(echo.ends_with(b"^I\r\n"));
+            }
         }
     }
 
@@ -2210,4 +2761,36 @@ mod cancellation_notice_tests {
         assert_eq!(t.take_cancellation_count(), 3);
         assert!(notice(&mut t).is_empty());
     }
+}
+
+#[cfg(test)]
+mod suspend_tests {
+    use super::*;
+
+    // Hospitality baseline 2 F05: ^Z used to become the first byte of bg.
+    #[test]
+    fn suspend_key_reports_no_job_control_without_queuing_a_byte() {
+        for mut tty in [LineDiscipline::new(), LineDiscipline::plain_lines()] {
+            let (mut child, mut echo) = (Vec::new(), Vec::new());
+            tty.input(b"ec\x1aho ok\r", &mut child, &mut echo);
+            assert_eq!(child, b"echo ok\n");
+            assert!(echo.windows(b"no job control".len()).any(|w| w == b"no job control"));
+        }
+    }
+}
+
+#[test]
+fn ctrl_l_repaints_unsubmitted_input_and_cursor_only_at_a_prompt() {
+    let mut tty = LineDiscipline::plain_lines();
+    tty.set_prompt(true);
+    let mut submitted = Vec::new();
+    let mut echo = Vec::new();
+    tty.input(b"ac\x1b[D\x0c", &mut submitted, &mut echo);
+    assert!(submitted.is_empty());
+    assert!(echo.ends_with(b"\x1b[2J\x1b[Habsd$ ac\x08"));
+    tty.input(b"b\r", &mut submitted, &mut echo);
+    assert_eq!(submitted,b"abc\n");
+    echo.clear();
+    tty.input(b"\x0c", &mut submitted, &mut echo);
+    assert!(!echo.contains(&27));
 }

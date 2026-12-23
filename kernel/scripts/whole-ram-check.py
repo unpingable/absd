@@ -146,7 +146,7 @@ def main():
     rows = [(int(m[1], 16), int(m[2], 16)) for m in
             (re.fullmatch(r"WHOLE RAM MAP usable start=0x([0-9a-f]+) end=0x([0-9a-f]+)", l) for l in lines) if m]
     disclosed = [(m[3], int(m[1], 16), int(m[2], 16)) for m in
-                 (re.fullmatch(r"WHOLE RAM RESERVED start=0x([0-9a-f]+) end=0x([0-9a-f]+) kind=(\w+)", l)
+                 (re.fullmatch(r"WHOLE RAM RESERVED start=0x([0-9a-f]+) end=0x([0-9a-f]+) kind=([\w-]+)", l)
                   for l in lines) if m]
     need(rows and disclosed, "no map or reservation disclosure")
 
@@ -209,7 +209,10 @@ def main():
     tag_frames = max(end // PAGE, BUILT_IN_FRAMES + 1)
     directories = len({g for s, e in high for g in range(s // ONE_GIB, (e - 1) // ONE_GIB + 1)})
     block_bytes = directories * PAGE + up(tag_frames * 4, PAGE)
-    fixed = [("low", 0, 0x10_0000), ("kernel", *image), ("multiboot", *boot)]
+    # edk2 OVMF's fixed MEMFD pages (MemFd.fdf.inc at MEMFD_BASE_ADDRESS
+    # 0x800000), which firmware reads after a warm reset before writing.
+    fixed = [("low", 0, 0x10_0000), ("kernel", *image), ("multiboot", *boot),
+             ("firmware-reset-read", 0x80_0000, 0x82_0000)]
     at = place(block_bytes, rows, [(s, e) for _, s, e in fixed] + [PAGE_TEST_WINDOW])
     need(at is not None, "oracle finds no placement for the table block")
     expected = fixed + [("table", at, at + block_bytes)]

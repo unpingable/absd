@@ -12,18 +12,14 @@ fn script_shell(text: &[u8]) -> Shell<Fake> {
 }
 
 #[test]
-fn bare_script_uses_bin_lookup_arguments_and_isolated_scope() {
+fn bare_script_uses_default_lookup_arguments_and_isolated_scope() {
     for interpreter in ["/bin/sh", "/bin/absd-sh"] {
         let mut shell = script_shell(
             format!("#!{interpreter}\necho \"$0:$#:$1:$2\"; export LOCAL=inside; cd /; exit 7\n")
                 .as_bytes(),
         );
-        shell
-            .host
-            .files
-            .insert("/tmp/cc".into(), b"#!/bin/sh\necho WRONG\n".to_vec());
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        shell.run_line("PATH=/tmp cc 'one two' ''", &mut out, &mut err);
+        shell.run_line("cc 'one two' ''", &mut out, &mut err);
         assert_eq!(shell.status, 7, "{}", String::from_utf8_lossy(&err));
         assert_eq!(out, b"/bin/cc:2:one two:\n");
         assert!(err.is_empty());
@@ -112,4 +108,40 @@ fn bare_script_output_redirection_uses_existing_shell_streams() {
     assert!(out.is_empty() && err.is_empty());
     assert_eq!(shell.host.written.borrow()["/tmp/result"], b"one two\n");
     assert!(shell.host.runs.is_empty());
+}
+
+// Hospitality F04/F27: the caller's personal commands and command -v
+// must agree even when a directory shadows the first candidate.
+#[test]
+fn path_search_uses_order_cwd_and_command_local_assignments() {
+    let mut shell = script_shell(b"#!/bin/sh\necho default\n");
+    shell.host.dirs.push("/tmp/shadow/cc".into());
+    shell.host.files.insert(
+        "/home/operator/bin/cc".into(),
+        b"#!/bin/sh\necho personal:\"$1\"\n".to_vec(),
+    );
+    shell.host.programs.insert("/tmp/tool".into(), Ok(Exit::Code(17)));
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    shell.run_line(
+        "HOME=/home/operator; PATH=shadow:$HOME/bin:/bin cc 'one two'; \
+         PATH=shadow:$HOME/bin:/bin command -v cc; command -v cc; \
+         PATH=: tool || echo \"$?\"",
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(
+        out,
+        b"personal:one two\n/home/operator/bin/cc\n/bin/cc\n17\n"
+    );
+    assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+}
+
+#[test]
+fn path_miss_names_search_and_explicit_path_bypasses_it() {
+    let (status, text, _) = console(
+        Mode::Command("PATH=/nowhere:relative; /bin/ls; absent".into()),
+        "",
+    );
+    assert_eq!(status, 127);
+    assert_eq!(text, "absd-sh: absent: not found (PATH=/nowhere:relative)\n");
 }

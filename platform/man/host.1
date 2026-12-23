@@ -1,0 +1,27 @@
+.Dd December 21, 2026
+.Dt HOST 1
+.Os ABSD
+.Sh NAME
+.Nm host
+.Nd look up IPv4 addresses by name
+.Sh SYNOPSIS
+.Nm net host
+.Ar name
+.Sh DESCRIPTION
+Ask the session resolver for the IPv4 addresses of a DNS name.
+Print each answer on a separate line.
+The shell prefix
+.Ic net
+supplies the request channel.
+The configured network policy applies.
+This command supports forward IPv4 lookups only.
+An answer establishes neither connectivity nor the identity of a host.
+.Sh EXAMPLES
+.Dl net host example.org
+.Sh EXIT STATUS
+Zero indicates an answer, 1 a lookup failure, 2 incorrect use, 3 a refusal,
+4 a channel failure and 5 an output error.
+.Sh SEE ALSO
+.Xr fetch 1 ,
+.Xr net-status 1 ,
+.Xr net-access.conf 5

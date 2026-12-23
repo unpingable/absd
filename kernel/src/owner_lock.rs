@@ -30,6 +30,22 @@ impl OwnerLock {
         assert_eq!(self.load(Ordering::Relaxed), owner);
         self.0.store(FREE, Ordering::Release);
     }
+
+    /// Run a short, non-reentrant operation under exclusive ownership.
+    pub fn with<R>(&self, owner: u8, operation: impl FnOnce() -> R) -> R {
+        struct Held<'a>(&'a OwnerLock, u8);
+        impl Drop for Held<'_> {
+            fn drop(&mut self) {
+                self.0.release(self.1);
+            }
+        }
+
+        while self.try_acquire(owner).is_err() {
+            core::hint::spin_loop();
+        }
+        let _held = Held(self, owner);
+        operation()
+    }
 }
 #[cfg(test)]
 mod tests {

@@ -2,10 +2,8 @@
 //! Finite native wire qualification owner. No delegated child or IPC claim.
 #[path = "../echo_wire_fixture.rs"]
 mod fixture;
-use absd_net::{
-    Config, NicLink,
-    echo::{self, Owner},
-};
+use absd_net::{Config, NicLink};
+use absd_netstack::echo::{self, Owner};
 use std::{cell::RefCell, rc::Rc};
 fn check(last: &mut u64, whole: u64, until: u64) -> Result<u64, String> {
     let now = absd_runtime::boot_millis();

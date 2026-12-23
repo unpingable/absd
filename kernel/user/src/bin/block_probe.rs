@@ -4,11 +4,12 @@
 #![no_std]
 #![no_main]
 
+use absd_user::child_guard::wait_probe;
 use absd_user::ledger::Ledger;
 use absd_user::{
     BLOCK_MAX_READ_SECTORS, BLOCK_MAX_TRANSFER_SECTORS, BLOCK_SECTOR_BYTES, Block, Cell, Console,
     Error, MultiStart, Outcome, Pipe, RIGHT_KILL, RIGHT_READ, RIGHT_WRITE, SpawnHandleCopy, close,
-    duplicate, program, spawn_many_copy, wait,
+    duplicate, program, spawn_many_copy,
 };
 
 /// Step words handed to child copies of this probe.
@@ -574,7 +575,7 @@ fn spawn_child(
     ];
     let child = spawn_many_copy(program::BLOCK_PROBE, &copies).map_err(|_| "child spawn")?;
     close(input.raw()).map_err(|_| "child input close")?;
-    let outcome = wait(Some(child)).map_err(|_| "child wait")?;
+    let outcome = wait_probe(child, 5_000).map_err(|_| "child wait or cleanup")?;
     close(cell.raw()).map_err(|_| "child cell close")?;
     Ok(outcome)
 }

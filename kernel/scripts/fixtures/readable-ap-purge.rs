@@ -33,6 +33,8 @@ pub mod object;
 pub mod fsd_escrow;
 #[path = "SOURCE_ROOT/src/owner_lock.rs"]
 pub mod owner_lock;
+#[path = "SOURCE_ROOT/src/accounting.rs"]
+pub mod accounting;
 #[path = PROCESS_BINDING]
 pub mod process;
 // ProcessTable::claim records the authority trace ring's next sequence (answer floor).

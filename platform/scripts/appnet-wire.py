@@ -1170,7 +1170,7 @@ class Wire(om.OperatorMatrix):
         p = subprocess.run([str(here / "build-operator-image.sh"), "--authorized-keys", str(keys), "--etc", str(site),
                             str(self.out)], env=self.env(), capture_output=True, text=True)
         self.check("build-operator-image.sh builds the image with /etc/net-access.conf",
-                   p.returncode == 0 and "OPERATOR IMAGE BUILT" in p.stdout, f"rc={p.returncode}\n{p.stdout[-1500:]}")
+                   p.returncode == 0 and "OPERATOR IMAGE BUILT" in p.stdout, f"rc={p.returncode}\n{p.stdout[-1500:]}\n{p.stderr[-1500:]}")
         tree = om.oi.tree(self.out / om.oi.IMAGE)
         self.check("the image carries the policy", tree.get("/etc/net-access.conf") == fixture.policy())
 
@@ -1466,7 +1466,7 @@ def main():
         rc, out, err = m.fetch(f"{url}/redirect-out")
         m.check("a redirect to a forbidden name is refused at its own OPEN", rc == 3 and b"fetch: 302" in err
                 and b"destination not allowed by policy" in err, f"rc={rc} {err!r}")
-        # 256 KiB, not 512: larry m54fix-4 ran past the 30 s grant lifetime
+        # 256 KiB, not 512: test host m54fix-4 ran past the 30 s grant lifetime
         # (stale grant) before 512 KiB arrived with the journal follower on.
         begun = time.monotonic()
         rc, out, err = m.fetch(f"{url}/big", "/home/operator/big.bin")
@@ -1629,7 +1629,7 @@ def main():
             took = time.monotonic() - start
             # The fixture notices a torn-down connection at its next write
             # (<= 1 s after the RST), so an apply that returns right after the
-            # fence can return before its closes are seen (larry m54fix-5:
+            # fence can return before its closes are seen (test host m54fix-5:
             # FENCE at +2.0 s, no close inside `took`). Judge the closes over
             # the drain plus that detection delay, whatever `took` was.
             window = max(took, median + DRAIN_S + 3)

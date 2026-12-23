@@ -8,15 +8,27 @@ edition = "2024"
 build = "build.rs"
 
 [dependencies]
+pbkdf2 = { version = "=0.12.2", default-features = false, features = ["hmac"] }
+sha2_10 = { package = "sha2", version = "0.10.9", default-features = false, features = ["force-soft"] }
+subtle = { version = "2.6", default-features = false }
+zeroize = { version = "1.9", default-features = false }
+base64 = { version = "0.22", default-features = false }
 absd-abi = { path = "abi" }
 absd-fbcon = { path = "fbcon" }
 
 [features]
+# Only for an exclusive, fresh raw disk under the lifecycle KVM driver.
+lifecycle-qemu-fixture = []
+# Build init and its readiness probe without legacy SSH presentation strings.
+no-ssh = ["absd-abi/no-ssh"]
 # Host fixtures only (scripts/test-fsd-end-fence.py): bare-parent process claims.
 # The kernel binary refuses it (src/main.rs), so it always claims with a CreationRight.
 host-fixture = []
 # Explicit extracted-family qualification artifact; ordinary init excludes FPU/RT tests.
-test-init = ["entry-ac-check"]
+test-init = ["entry-ac-check", "spawn-exhaustion-probe"]
+# Sweep init's construction frame quota before publishing the first real process.
+# Qualification images only.
+spawn-exhaustion-probe = []
 # Test machinery, never in a release: the kernel asserts its own RFLAGS.AC is
 # clear at entries from ring 3 and counts those that arrived with AC set
 # (src/entry_ac.rs). Implied by test-init and smp-user-test; named alone only
@@ -29,9 +41,9 @@ console-retry-fixture = ["test-init"]
 acpi-reset-qemu = []
 # Private MWM display-owner experiment; no supported ABI promotion.
 mwm-experiment = []
-# Private PCM driver experiment; no supported ABI promotion.
+# Private standalone PCM test modes. Foreground playback is built by default.
 native-pcm-experiment = []
-# Explicit compatibility for the verified QEMU 8.2 PCM_INFO used-length defect.
+# Historical standalone fixture build spelling.
 native-pcm-qemu82 = ["native-pcm-experiment"]
 # #218 user-space device owner: five private calls (0x7fe4-0x7fe8) for the one PCI function a
 # `udev=BB:DD.F` boot word names. Experimental; no supported ABI.
@@ -98,6 +110,10 @@ arm64-serial-stall-fixture = ["arm64"]
 # The physical-boot profile: no block write or flush can be issued by this
 # kernel, whatever the boot command line says (docs/PHYSICAL-BOOT.md).
 block-read-only = []
+# Test ISOs only, never in a release: the `pci-unassign-test` boot word clears
+# one memory BAR behind a bridge before its driver asks for it, so QEMU can
+# exercise resource assignment (docs/PCI-RESOURCES.md).
+pci-unassign-fixture = []
 # Deliberate negative control: this preparatory tree cannot build AP startup.
 ap-startup = []
 # Deliberate negative control: CPU1 is kernel-only in this lane.
@@ -106,7 +122,7 @@ ap-userspace = []
 # production init profile. Never in an ordinary, operator, served or physical image.
 fault-qualification = []
 # Isolated local-VM prototype; also requires exact `smp-user-test` boot mode.
-smp-user-test = ["delegated-frames", "entry-ac-check"]
+smp-user-test = ["delegated-frames", "entry-ac-check", "spawn-exhaustion-probe"]
 # Explicit ordinary two-CPU virtual operator profile; runtime opt-in required.
 smp-operator = []
 # Dedicated diagnostic image; never enabled by the ordinary platform profile.

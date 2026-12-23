@@ -77,6 +77,9 @@ pub fn select<D: Device>(fs: &mut Fs<D>, mine: &Record) -> Result<Vec<u8>, Refus
     let record = small_file(fs, &tree_path(&id, b"/release"))
         .map_err(|()| Refusal::MalformedRecord)?
         .ok_or(Refusal::NoReleaseTree)?;
-    absd_release::verify(&record, mine)?;
+    let verified = absd_release::verify(&record, mine)?;
+    if verified.release != id {
+        return Err(Refusal::ReleaseMismatch);
+    }
     Ok(id)
 }

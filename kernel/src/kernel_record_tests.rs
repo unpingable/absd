@@ -525,10 +525,30 @@ fn the_normalized_fault_record_is_one_line_in_the_closed_set() {
     );
 }
 
+/// Only the classifier array and the trace fixture consume these literals.
+/// Match at the opening quote, including context, so an emission with the
+/// same text elsewhere in kernel_log.rs remains subject to the scan.
+fn log_input(before: &str, after: &str) -> bool {
+    (before.ends_with("b\"Safe mode:\",\n        b")
+        && after.starts_with("\"USER INIT STARTED\",\n        b\"PROCESS RECORDS READY\","))
+        || (before.ends_with("\n        line(b")
+            && after
+                .starts_with(r#""SPAWN OK pid=4\nSMP OPERATOR TRAP cpu=2\nUSER EXIT pid=4\n");"#))
+}
+
+#[test]
+fn log_inputs_do_not_exempt_output() {
+    assert!(!log_input("serial_write(", r#""USER INIT STARTED");"#));
+    assert!(!log_input(
+        "\n        emit_line(b",
+        r#""SPAWN OK pid=4\nSMP OPERATOR TRAP cpu=2\nUSER EXIT pid=4\n");"#
+    ));
+}
+
 /// Mechanical prevention (N1 review): every kernel source string that opens
 /// with a record word (`SPAWN`, `USER`, `BOUND`, `FAULT1`) is either a record
 /// opening inside this formatter module or one of the listed non-record
-/// lines, which the contract names and which match no record form. A new
+/// lines or log inputs. The contract names the non-record lines. A new
 /// per-process line in these words fails here until it is a defined record
 /// or listed (and documented) as not one.
 #[test]
@@ -611,6 +631,9 @@ fn every_kernel_line_in_the_record_namespace_is_a_record_form_or_listed() {
                 {
                     unlisted.push(std::format!("{}: {literal:?}", path.display()));
                 }
+                continue;
+            }
+            if *path == root.join("kernel_log.rs") && log_input(&text[..at], &text[at..]) {
                 continue;
             }
             seen.insert(literal.to_owned());

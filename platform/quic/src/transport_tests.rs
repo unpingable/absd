@@ -98,16 +98,17 @@ fn active(script: Script) -> NativeTransport<Script> {
 
 #[test]
 fn exhaustion_is_known_not_queued_and_channel_stays_live() {
-    let script = Script::new(&[4, 0]);
+    let script = Script::new(&[4, 6, 0]);
     let frames = script.frames.clone();
     let drops = script.drops.clone();
     let mut native = active(script);
     assert_eq!(native.send(b"same datagram"), Ok(false));
+    assert_eq!(native.send(b"same datagram"), Ok(false));
     assert_eq!(drops.get(), 0);
     assert_eq!(native.send(b"same datagram"), Ok(true));
-    assert_eq!(frames.get(), 2);
+    assert_eq!(frames.get(), 3);
     assert_eq!(native.metrics.send_accepted, 1);
-    assert_eq!(native.metrics.exhausted, 1);
+    assert_eq!(native.metrics.exhausted, 2);
 }
 #[test]
 fn unknown_send_drops_owned_pipe_and_later_send_cannot_issue_request() {
@@ -500,9 +501,21 @@ fn ipv6_clock_deadline_and_cancellation_refuse_before_io() {
 }
 
 #[test]
+fn ipv6_send_again_is_not_queued() {
+    let script = V6Script::new(vec![v6_status(d::SEND, 6, 0), v6_status(d::SEND, 0, 0)]);
+    let requests = script.requests.clone();
+    let mut native = active_v6(script);
+    assert_eq!(native.send(b"same"), Ok(false));
+    assert_eq!(native.metrics.send_accepted, 0);
+    assert_eq!(native.send(b"same"), Ok(true));
+    assert_eq!(requests.borrow()[0], requests.borrow()[1]);
+    assert_eq!(native.metrics.send_accepted, 1);
+}
+
+#[test]
 fn ipv6_error_shape_and_receive_count_are_checked_before_consumption() {
     for (opcode, status, count) in [
-        (d::SEND, 6, 0),
+        (d::SEND, 6, 1),
         (d::RECEIVE, 4, 0),
         (d::RECEIVE, 7, 1232),
         (d::RECEIVE, 8, 1),

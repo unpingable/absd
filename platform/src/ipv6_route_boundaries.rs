@@ -3,9 +3,40 @@
 //! Pipe closure and partial-frame expiry use real native kernel pipes;
 //! they make no claim about stopping or reaping a consumer process.
 use absd_net::{
-    Link, Stack,
+    Link,
     ipv6::{self as v6, session::*},
 };
+
+use absd_net::ipv6::Service as _;
+use absd_netstack::{adapter::NativeStack as Stack, engine::AddressState};
+
+pub fn wait_preferred<L: Link>(stack: &mut Stack<L>, guard: &super::guarded::Guard) -> Result<(), String> {
+    loop {
+        guard.check()?;
+        stack.poll();
+        guard.check()?;
+        match stack.engine().ipv6_state() {
+            Some(AddressState::Preferred) => return Ok(()),
+            Some(AddressState::Tentative) => stack.wait(1),
+            state => return Err(format!("IPv6 address unavailable {state:?}")),
+        }
+    }
+}
+
+// The engine holds two packets pending router resolution. Only one
+// solicitation may leave before the temporary grants are revoked.
+const QUEUED: usize = 2;
+const FULL: v6::Error = v6::Error::Again;
+const QUEUE_REPORT: &str = "engine=native retry=1 ns=1";
+fn idle<L: absd_net::Link>(stack: &Stack<L>) -> bool {
+    stack.service_resources_idle()
+}
+fn traffic<L: absd_net::Link>(stack: &Stack<L>) -> (u64, u64) {
+    (stack.stats().tx_frames, stack.counters().nd_solicits)
+}
+fn after_queue(before: (u64, u64)) -> (u64, u64) {
+    (before.0 + 1, before.1 + 1)
+}
 
 fn request(op: u8, peer: v6::Address) -> [u8; HEADER] {
     let mut bytes = [0; HEADER];
@@ -45,7 +76,7 @@ fn response<L: Link>(
 
 pub fn run<L: Link>(stack: &mut Stack<L>) -> Result<(), String> {
     let config = stack.ipv6_config().ok_or("boundary missing IPv6 config")?;
-    if stack.socket_count() != 0 {
+    if !idle(stack) {
         return Err("boundary requires no preexisting sockets".into());
     }
     let ip = super::fixture::PEER;
@@ -58,7 +89,10 @@ pub fn run<L: Link>(stack: &mut Stack<L>) -> Result<(), String> {
         local_port: 7100,
         peer,
     };
-    let tx_before = stack.stats().tx_frames;
+    if stack.engine().nd_entries() != 0 {
+        return Err("expected unresolved router".into());
+    }
+    let before = traffic(stack);
     let mut session = Session::grant(stack, grant).map_err(|e| format!("boundary grant {e:?}"))?;
     let mut owned = Vec::new();
     let result = (|| {
@@ -91,10 +125,13 @@ pub fn run<L: Link>(stack: &mut Stack<L>) -> Result<(), String> {
         oversize[..HEADER].copy_from_slice(&send);
         oversize[26..28].copy_from_slice(&((v6::MAX_DATAGRAM + 1) as u16).to_be_bytes());
         response(&mut session, stack, &oversize, v6::Error::Oversize.code())?;
-        for _ in 0..v6::QUEUE_PACKETS {
+        if traffic(stack) != before {
+            return Err("invalid boundary request transmitted".into());
+        }
+        for _ in 0..QUEUED {
             response(&mut session, stack, &send, 0)?;
         }
-        response(&mut session, stack, &send, v6::Error::Exhausted.code())?;
+        response(&mut session, stack, &send, FULL.code())?;
         for index in 1..v6::MAX_ENDPOINTS {
             owned.push(
                 stack
@@ -149,7 +186,7 @@ pub fn run<L: Link>(stack: &mut Stack<L>) -> Result<(), String> {
             }
         }
     }
-    if stack.socket_count() != 0 || stack.stats().tx_frames != tx_before {
+    if !idle(stack) || traffic(stack) != after_queue(before) {
         cleanup = Some("boundary socket residue or unexpected frame submission".into());
     }
     match (result, cleanup) {
@@ -158,7 +195,7 @@ pub fn run<L: Link>(stack: &mut Stack<L>) -> Result<(), String> {
         (Ok(()), None) => {}
     }
     println!(
-        "ROUTE6 API BOUNDARIES PASS malformed=9 denied=3 oversize=1 queue=4 endpoints=8 stale=2 sockets=0 queued-test-wire=0"
+        "ROUTE6 API BOUNDARIES PASS malformed=9 denied=3 oversize=1 queue={QUEUED} endpoints=8 stale=2 sockets=0 {QUEUE_REPORT}"
     );
     Ok(())
 }
@@ -172,7 +209,7 @@ pub fn run_pipes<L: Link>(
     let config = stack
         .ipv6_config()
         .ok_or("pipe boundary missing IPv6 config")?;
-    if stack.socket_count() != 0 {
+    if !idle(stack) {
         return Err("pipe boundary requires no preexisting sockets".into());
     }
     let ip = super::fixture::PEER;
@@ -250,7 +287,7 @@ pub fn run_pipes<L: Link>(
         channel.revoke(stack);
         let cleanup = fresh.map(|endpoint| stack.ipv6_close(endpoint)).transpose();
         drop((io, reply_reader, writer));
-        if stack.socket_count() != 0 || stack.stats().tx_frames != tx_before {
+        if !idle(stack) || stack.stats().tx_frames != tx_before {
             return Err(format!(
                 "pipe boundary residue or frame submission; result={result:?}"
             ));

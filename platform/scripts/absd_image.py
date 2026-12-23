@@ -43,6 +43,16 @@ def write_bytes(image, offset, data):
         f.write(data)
 
 
+def write_sparse_range(output, data, source_offset, destination_offset, length):
+    """Copy a range into a new sparse image, leaving zero blocks as holes."""
+    for offset in range(0, length, 4096):
+        start = source_offset + offset
+        block = data[start:start + min(4096, length - offset)]
+        if block.count(0) != len(block):
+            output.seek(destination_offset + offset)
+            output.write(block)
+
+
 class Region:
     def __init__(self, rid, kind, first, sectors):
         self.id, self.kind, self.first, self.sectors = rid, kind, first, sectors
@@ -61,6 +71,28 @@ class Region:
 
 def parse_layout(image, device_sectors):
     return parse_layout_sector(read_sector(image, 0), device_sectors)
+
+
+def layout_regions(device_sectors):
+    """The v3 table at a given size: the filesystem occupies the second half."""
+    half = device_sectors // 2
+    slot = half // 4
+    segment = slot // 4
+    return [(1, KIND_ACTIVATION, 1, 2), (2, KIND_LEDGER, 16, slot - 16),
+            (3, KIND_GENERATION, half - 2 * slot, slot), (4, KIND_GENERATION, half - slot, slot),
+            (5, KIND_LOG, slot, segment), (6, KIND_LOG, slot + segment, segment),
+            (7, KIND_LOG, slot + 2 * segment, segment), (8, KIND_LOG, slot + 3 * segment, segment),
+            (9, KIND_FS, half, device_sectors - half)]
+
+
+def layout_sector(device_sectors):
+    sector = bytearray(SECTOR)
+    regions = layout_regions(device_sectors)
+    struct.pack_into("<8sIIQ", sector, 0, LAYOUT_MAGIC, 3, len(regions), device_sectors)
+    for index, region in enumerate(regions):
+        struct.pack_into("<IIQQ", sector, 24 + index * 32, *region)
+    struct.pack_into("<Q", sector, SECTOR - 8, fnv1a(sector[:SECTOR - 8]))
+    return sector
 
 
 def parse_layout_sector(sector, device_sectors):
@@ -92,17 +124,7 @@ def parse_layout_sector(sector, device_sectors):
         raise ValueError("duplicate region ids")
     if any(sector[24 + count * 32: SECTOR - 8]):
         raise ValueError("bytes after the region table")
-    # version 3 has exactly one table per device size: the v2 proportions
-    # in the first half, one filesystem region in the second
-    half = device_sectors // 2
-    slot = half // 4
-    segment = slot // 4
-    v3 = [(1, KIND_ACTIVATION, 1, 2), (2, KIND_LEDGER, 16, slot - 16),
-          (3, KIND_GENERATION, half - 2 * slot, slot), (4, KIND_GENERATION, half - slot, slot),
-          (5, KIND_LOG, slot, segment), (6, KIND_LOG, slot + segment, segment),
-          (7, KIND_LOG, slot + 2 * segment, segment), (8, KIND_LOG, slot + 3 * segment, segment),
-          (9, KIND_FS, half, device_sectors - half)]
-    if [(r.id, r.kind, r.first, r.sectors) for r in regions] != v3:
+    if [(r.id, r.kind, r.first, r.sectors) for r in regions] != layout_regions(device_sectors):
         raise ValueError("not the v3 table for this device")
     return regions
 

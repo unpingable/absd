@@ -12,11 +12,13 @@
         of: a configuration write, an NVMe register write, and an e1000
         register write must appear instead, proving the trace sees them.
 
-    survey-check.py visible LOG
+    survey-check.py visible LOG [FIRST-LINE-PREFIX]
         The console transcript or serial log LOG ends with the survey
         summary; replaying it through framebuffer-check.py's console model
         (the model the screen was matched against pixel for pixel), every
-        summary line and the halt notice must be on the final screen.
+        summary line and the halt notice must be on the final screen. The
+        summary starts at the last line with FIRST-LINE-PREFIX (default
+        "ABSD PHYSICAL SURVEY v1"; the binding plan passes its own header).
 """
 
 import collections
@@ -70,7 +72,7 @@ def trace(path, expect_forbidden):
         print(f"after the kernel's first line only {'/'.join(sorted(ALLOWED))} were written: {summary}")
 
 
-def visible(path):
+def visible(path, first="ABSD PHYSICAL SURVEY v1"):
     here = pathlib.Path(__file__).resolve().parent
     spec = importlib.util.spec_from_file_location("fbcheck", here / "framebuffer-check.py")
     fbcheck = importlib.util.module_from_spec(spec)
@@ -86,10 +88,11 @@ def visible(path):
               for r in range(rows)]
     text = stream.decode(errors="replace").splitlines()
     try:
-        start = max(i for i, line in enumerate(text) if line.startswith("ABSD PHYSICAL SURVEY v1"))
+        start = max(i for i, line in enumerate(text) if line.startswith(first))
     except ValueError:
-        fail(f"{path}: no survey summary")
-    summary = text[start:] + ["ABSD HALT code=0"]
+        fail(f"{path}: no line starting {first!r}")
+    # Serial-only records are not on the screen (framebuffer-check.py skips them).
+    summary = [line for line in text[start:] if not line.startswith("RECORD ")] + ["ABSD HALT code=0"]
     if summary[-2] != "SAFE TO POWER OFF":
         fail(f"{path}: summary does not end with SAFE TO POWER OFF")
     for line in summary:
@@ -103,8 +106,8 @@ def visible(path):
 def main():
     if len(sys.argv) >= 3 and sys.argv[1] == "trace":
         trace(sys.argv[2], "--expect-forbidden" in sys.argv[3:])
-    elif len(sys.argv) == 3 and sys.argv[1] == "visible":
-        visible(sys.argv[2])
+    elif len(sys.argv) in (3, 4) and sys.argv[1] == "visible":
+        visible(*sys.argv[2:])
     else:
         fail(__doc__)
 

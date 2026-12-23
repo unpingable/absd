@@ -359,7 +359,7 @@ pub struct Driver<'r, T: Transport> {
     consumed: u16,
     features: u64,
     capacity: u64,
-    failed: bool,
+    reset_confirmed: Option<bool>,
 }
 
 impl<'r, T: Transport> Driver<'r, T> {
@@ -374,7 +374,7 @@ impl<'r, T: Transport> Driver<'r, T> {
                 consumed: 0,
                 features,
                 capacity,
-                failed: false,
+                reset_confirmed: None,
             }),
             Err(refusal) => {
                 stop(&mut transport);
@@ -506,15 +506,16 @@ impl<'r, T: Transport> Driver<'r, T> {
     }
 
     pub fn failed(&self) -> bool {
-        self.failed
+        self.reset_confirmed.is_some()
     }
 
     /// Quarantine for the rest of the boot (also the glue's withdrawal):
     /// FAILED, then a device reset as the defined stop. The driver is never
     /// reused, whatever the reset does. True if the reset was observed.
     pub fn quarantine(&mut self) -> bool {
-        self.failed = true;
-        stop(&mut self.transport)
+        *self
+            .reset_confirmed
+            .get_or_insert_with(|| stop(&mut self.transport))
     }
 
     fn fault(&mut self, fault: Fault) -> Error {
@@ -536,7 +537,7 @@ impl<'r, T: Transport> Driver<'r, T> {
     }
 
     pub fn read(&mut self, lba: u64, buffer: &mut [u8]) -> Result<(), Error> {
-        if self.failed {
+        if self.failed() {
             return Err(Error::Failed);
         }
         self.sectors(lba, buffer.len())?;
@@ -553,7 +554,7 @@ impl<'r, T: Transport> Driver<'r, T> {
     }
 
     pub fn write(&mut self, lba: u64, buffer: &[u8]) -> Result<(), Error> {
-        if self.failed {
+        if self.failed() {
             return Err(Error::Failed);
         }
         self.sectors(lba, buffer.len())?;
@@ -572,7 +573,7 @@ impl<'r, T: Transport> Driver<'r, T> {
     }
 
     pub fn flush(&mut self) -> Result<(), Error> {
-        if self.failed {
+        if self.failed() {
             return Err(Error::Failed);
         }
         if !self.flush_supported() {
@@ -583,7 +584,7 @@ impl<'r, T: Transport> Driver<'r, T> {
 
     /// The device's serial (GET_ID), NUL padded.
     pub fn identify(&mut self) -> Result<[u8; ID_BYTES], Error> {
-        if self.failed {
+        if self.failed() {
             return Err(Error::Failed);
         }
         self.request(T_GET_ID, 0, ID_BYTES, true)?;
@@ -735,6 +736,32 @@ fn stop<T: Transport>(t: &mut T) -> bool {
         if !t.keep_waiting() {
             return false;
         }
+    }
+    true
+}
+
+/// The takeover of a function guest firmware left mastering (Codex
+/// bind-migrate r3 #5): a reset (status 0, VirtIO 1.2 2.1.2, the one
+/// defined way to make a device stop using its queues) acknowledged within
+/// the bound, and only then `clear` (Bus Master Enable). Without the
+/// acknowledgement the bit is left as found and the takeover refused.
+pub fn handoff<T: Transport>(t: &mut T, clear: impl FnOnce()) -> bool {
+    // Mutant: the bit is cleared before the reset is acknowledged.
+    let mut clear = Some(clear);
+    if cfg!(absd_mutant_virtio_clear_before_reset)
+        && let Some(clear) = clear.take()
+    {
+        clear();
+    }
+    t.write8(common::DEVICE_STATUS, 0);
+    t.start_wait();
+    while t.read8(common::DEVICE_STATUS) != 0 {
+        if !t.keep_waiting() {
+            return false;
+        }
+    }
+    if let Some(clear) = clear {
+        clear();
     }
     true
 }

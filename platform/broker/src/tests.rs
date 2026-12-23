@@ -641,18 +641,9 @@ fn emit_startup_vectors() {
 }
 
 #[test]
-fn experimental_playback_role_is_opt_in_and_unique() {
-    let roles=[(role::STDIN,1),(role::STDOUT,2),(0xf0,3)];
-    let bytes=record(&roles,&[]);
-    #[cfg(not(feature="native-pcm-experiment"))]
-    assert_eq!(parse_startup(&bytes,5),Err(Malformed));
-    #[cfg(feature="native-pcm-experiment")]
-    {
-        assert_eq!(parse_startup(&bytes,5).unwrap().playback,Some(3));
-        assert_eq!(parse_startup(&record(&[(role::STDIN,1),(0xf0,2),(0xf0,3)],&[]),5),Err(Malformed));
-        assert_eq!(parse_startup(&record(&[(role::STDIN,1),(role::STDOUT,2),(0xf0,2)],&[]),5),Err(Malformed));
-        assert_eq!(parse_startup(&record(&[(role::STDIN,1),(role::STDOUT,2),(0xf0,4)],&[]),5),Err(Malformed));
-    }
+fn experimental_playback_role_is_refused() {
+    let bytes = record(&[(role::STDIN, 1), (role::STDOUT, 2), (0xf0, 3)], &[]);
+    assert_eq!(parse_startup(&bytes, 5), Err(Malformed));
 }
 
 #[test]
@@ -913,12 +904,90 @@ fn every_startup_role_number_names_one_role() {
     let module = &source[source.find("pub mod role {").unwrap()..];
     assert_eq!(roles.len(), module[..module.find("\n}\n").unwrap()].matches("pub const ").count(), "every role parsed");
     assert!(roles.contains(&("FS_STANDBY_REQUEST", role::FS_STANDBY_REQUEST)));
-    // Feature-gated, but declared and so numbered all the same.
-    assert!(roles.contains(&("PLAYBACK", 0xf0)));
+    // Keep the retired playback role out of the startup registry.
+    assert!(roles.iter().all(|&(_, number)| number != 0xf0));
     assert_eq!(shared_role_number(&roles), None);
     // Negative control: the merge74 collision itself is refused.
     let collided =
         source.replacen("pub const FS_STANDBY_REQUEST: u8 = 30;", "pub const FS_STANDBY_REQUEST: u8 = 28;", 1);
     assert_ne!(collided, source);
     assert_eq!(shared_role_number(&declared_roles(&collided)), Some(("SERVICE_REQUESTS", "FS_STANDBY_REQUEST", 28)));
+}
+
+/// A managed graphics client: streams, one file server channel, the display,
+/// the foreground pair and the terminal size cell, then the console.
+fn graphics_roles() -> Vec<(u8, u8)> {
+    std::vec![
+        (role::STDIN, 1), (role::STDOUT, 2), (role::STDERR, 3),
+        (role::FS_REQUEST, 4), (role::FS_REPLY, 5), (role::DISPLAY, 6),
+        (role::FOREGROUND_EVENTS, 7), (role::FOREGROUND_REQUESTS, 8), (role::TERMINAL, 9),
+        (role::DIAGNOSTICS, 10),
+    ]
+}
+
+fn graphics_admitted(roles: &[(u8, u8)]) -> bool {
+    // The vector is the startup record, the roles' handles, then the console.
+    let handles = 1 + roles.len() + 1;
+    parse_startup(&record(roles, &[]), handles)
+        .is_ok_and(|startup| startup.is_managed_graphics_client(handles))
+}
+
+#[test]
+fn managed_graphics_client_admits_only_its_own_roles() {
+    let base = graphics_roles();
+    assert!(graphics_admitted(&base));
+    // The terminal size cell and the read-only diagnostics are optional.
+    assert!(graphics_admitted(&base[..8]));
+    assert!(graphics_admitted(&base[..9]));
+    let with = |extra: &[(u8, u8)]| {
+        let mut roles = base.clone();
+        roles.extend_from_slice(extra);
+        roles
+    };
+    let refused = [
+        ("network channel", with(&[(role::NET_REQUESTS, 11), (role::NET_REPLIES, 12)])),
+        ("second file server channel", with(&[(role::FS_REQUEST, 11), (role::FS_REPLY, 12)])),
+        ("session control", with(&[(role::SESSION_EVENTS, 11), (role::SESSION_REQUESTS, 12)])),
+        ("maintenance target", with(&[(role::MAINTENANCE_TARGET, 11)])),
+        ("clock owner", with(&[(role::CLOCK_OWNER, 11)])),
+        ("network interface", with(&[(role::NIC, 11)])),
+        ("machine", with(&[(role::MACHINE, 11)])),
+    ];
+    for (name, roles) in refused {
+        // Each refusal comes from the role set, not from a malformed record.
+        let handles = 1 + roles.len() + 1;
+        let bytes = record(&roles, &[]);
+        let startup = parse_startup(&bytes, handles);
+        assert!(startup.is_ok(), "{name} must parse");
+        assert!(!startup.unwrap().is_managed_graphics_client(handles), "{name} must be refused");
+    }
+    // A block view beside a channel is already a malformed record.
+    assert!(!graphics_admitted(&with(&[(role::FS, 11)])));
+    let without = |gone: u8| base.iter().copied().filter(|&(r, _)| r != gone).collect::<Vec<_>>();
+    // Dropping a required role is also refused, so is an unmanaged launch.
+    assert!(!graphics_admitted(&without(role::DISPLAY)));
+    let mut no_channel: Vec<(u8, u8)> = base.iter().copied()
+        .filter(|&(r, _)| r != role::FS_REQUEST && r != role::FS_REPLY).collect();
+    for (_, index) in &mut no_channel[3..] { *index -= 2; }
+    assert!(!graphics_admitted(&no_channel));
+}
+#[test]
+fn transport_startup_is_closed_and_owner_keeps_console_choice() {
+    let child = [(37,1),(38,2),(18,3)];
+    assert!(parse_startup(&record(&child,&[]),5).is_ok());
+    for extra in [1,4,12,13,15,19,20,22,28,32,35] {
+        let mut roles=child.to_vec();
+        roles.push((extra,4));
+        assert!(parse_startup(&record(&roles,&[]),6).is_err());
+    }
+    for local in [false,true] {
+        let mut owner=std::vec![(12,1),(13,2),(14,3),(18,4)];
+        if local {owner.push((19,5));}
+        let n=owner.len() as u8+1;
+        assert!(parse_startup(&record(&owner,&[]),owner.len()+2).is_ok());
+        owner.push((35,n));
+        assert!(parse_startup(&record(&owner,&[]),owner.len()+2).is_err());
+        owner.push((36,n+1));
+        assert!(parse_startup(&record(&owner,&[]),owner.len()+2).is_ok());
+    }
 }

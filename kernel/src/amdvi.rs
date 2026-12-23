@@ -168,6 +168,17 @@ pub fn irte_basic(vector: u8, dest: u8) -> u32 {
 /// The offset of capability `id` in conventional configuration space,
 /// walking the list from 34h: aligned, at or above 40h, at most 48 steps
 /// (no loops). `read` returns the dword at an offset.
+/// Whether the control register read back after enabling shows every bit
+/// written, IommuEn included (Codex bind-migrate r4, blocking 2): a unit
+/// whose translation enable did not latch is refused before any target is
+/// registered, whatever its command ring does. All ones (the unit gone) is
+/// never latched.
+pub fn enable_latched(written: u64, read_back: u64) -> bool {
+    // Mutant: command completion alone is taken as the unit running.
+    cfg!(absd_mutant_bind_enable_unlatched)
+        || (read_back != u64::MAX && read_back & written == written)
+}
+
 pub fn find_capability(mut read: impl FnMut(u8) -> u32, id: u8) -> Option<u8> {
     if (read(0x04) >> 16) & (1 << 4) == 0 {
         return None;
@@ -489,6 +500,19 @@ pub enum GrantError {
     Overlap(u64),
 }
 
+/// Whether every page of a grant lies whole inside the kernel image
+/// `[start, end)` (Codex review r3, quarantine audit note C): a grant is
+/// made of the drivers' static buffers, which the frame allocator never
+/// hands out, so no allocator free path can ever return a granted frame.
+/// A page outside the image is refused before anything is mapped.
+pub fn pages_in_image(pages: impl IntoIterator<Item = u64>, image: (u64, u64)) -> bool {
+    // Mutant: any page is admitted (no such check at 3a7a253c).
+    cfg!(absd_mutant_grant_outside_image_admitted)
+        || pages
+            .into_iter()
+            .all(|page| page >= image.0 && page.checked_add(PAGE).is_some_and(|end| end <= image.1))
+}
+
 /// A grant is a list of (physical page, permission); IOVA = physical.
 /// `reach` is the device's DMA address limit (exclusive); `reserved` are
 /// physical ranges `[start, end)` no grant may touch.
@@ -497,10 +521,26 @@ pub fn check_grant(
     reach: u64,
     reserved: &[(u64, u64)],
 ) -> Result<(), GrantError> {
+    check_grant_within(pages, MAX_GRANT, reach, reserved)
+}
+
+/// The largest grant any target may hold: the xHCI's, eleven driver pages
+/// and up to 64 scratchpads (src/xhci_grant.rs). Only the xHCI target is
+/// checked against it; every other driver keeps [`MAX_GRANT`].
+pub const MAX_TARGET_GRANT: usize = crate::xhci_grant::MAX_PAGES;
+
+/// [`check_grant`] with the driver's own page limit, at most
+/// [`MAX_TARGET_GRANT`].
+pub fn check_grant_within(
+    pages: &[(u64, Perm)],
+    limit: usize,
+    reach: u64,
+    reserved: &[(u64, u64)],
+) -> Result<(), GrantError> {
     if pages.is_empty() {
         return Err(GrantError::Empty);
     }
-    if pages.len() > MAX_GRANT {
+    if pages.len() > limit.min(MAX_TARGET_GRANT) {
         return Err(GrantError::TooMany);
     }
     for (at, &(page, perm)) in pages.iter().enumerate() {
@@ -611,14 +651,82 @@ pub enum Step {
 /// 256-entry command ring).
 pub const SWEEP_BATCH: usize = 128;
 
-/// Translated targets one boot may hold (#116: the edu and one NVMe or,
-/// #123, one AHCI controller).
-pub const MAX_TARGETS: usize = 3;
+/// The initialization sequence can name every operator target.
+pub const MAX_TARGETS: usize = OPERATOR_TARGETS;
 
+/// Slot zero for each family retains the ordinary operator domain numbering.
+pub const STORAGE_BANKS: usize = 4;
+pub const USB_BANKS: usize = crate::xhci_ring::INSTALLER_CONTROLLERS;
+pub const FAMILY_BANKS: usize = if STORAGE_BANKS > USB_BANKS {
+    STORAGE_BANKS
+} else {
+    USB_BANKS
+};
+pub const AHCI: usize = 0;
+pub const NIC: usize = AHCI + 1;
+pub const USB: usize = NIC + 1;
+pub const NVME: usize = USB + 1;
+pub const AUDIO: usize = NVME + 1;
+const MORE_USB: usize = AUDIO + 1;
+const MORE_STORAGE: usize = MORE_USB + USB_BANKS - 1;
+const MORE_FLASH: usize = MORE_STORAGE + STORAGE_BANKS - 1;
+pub const OPERATOR_TARGETS: usize = MORE_FLASH + STORAGE_BANKS - 1;
+const _: () = assert!(OPERATOR_TARGETS <= u16::BITS as usize);
+
+pub const fn flash_target(bank: usize) -> usize {
+    assert!(bank < STORAGE_BANKS);
+    if bank == 0 {
+        NVME
+    } else {
+        MORE_FLASH + bank - 1
+    }
+}
+
+/// Only the matching discovered or explicitly named function owns a bank.
+pub fn controller_bank(
+    banks: &[Option<crate::pci_selection::Function>; FAMILY_BANKS],
+    function: crate::pci_selection::Function,
+) -> Option<usize> {
+    banks.iter().position(|entry| *entry == Some(function))
+}
+
+pub const fn usb_target(bank: usize) -> usize {
+    assert!(bank < USB_BANKS);
+    if bank == 0 { USB } else { MORE_USB + bank - 1 }
+}
+
+pub const fn storage_target(bank: usize) -> usize {
+    assert!(bank < STORAGE_BANKS);
+    if bank == 0 {
+        AHCI
+    } else {
+        MORE_STORAGE + bank - 1
+    }
+}
+
+// An image grant lies below 1 GiB. Each target needs a translation root,
+// one directory, at most one leaf table per page, and an interrupt table.
+// The unit also owns the DTE array, command and event rings and completion.
+pub const UNIT_RANGES: usize = 4; // device table, event and command rings, completion
+pub const OPERATOR_RANGES: usize = UNIT_RANGES + 2 * OPERATOR_TARGETS;
+const fn target_frames(driver: scope::Driver) -> usize {
+    let pages = driver.grant_limit();
+    assert!(pages <= MAX_TARGET_GRANT);
+    MODE as usize + pages
+}
+pub const OPERATOR_FRAME_BOUND: usize =
+    (DEVICE_TABLE_ENTRIES * DTE_BYTES).div_ceil(PAGE as usize) + UNIT_RANGES - 1
+        + STORAGE_BANKS * target_frames(scope::Driver::Ahci)
+        + USB_BANKS * target_frames(scope::Driver::Xhci)
+        + STORAGE_BANKS * target_frames(scope::Driver::Nvme)
+        + target_frames(scope::Driver::Hda)
+        + target_frames(scope::Driver::Rtl8125);
+const _: () = assert!(MODE == 3 && STORAGE_BANKS > 0 && USB_BANKS > 0);
 /// The AHCI controller's pinned function (#123): bus 0, device 7, function
 /// 0, DeviceID 0x0038. QEMU q35's built-in ICH9 AHCI at 00:1f.2 holds the
 /// boot CD and stays an inherited master the deny-by-default sweep blocks;
 /// it is never a target.
+#[cfg(any(test, feature = "contain-qemu-fixture"))]
 pub const AHCI_PIN: (u8, u8, u8) = (0, 7, 0);
 
 /// The AHCI backend's buffer set, in `ahci_block::dma_pages` order, with
@@ -655,7 +763,7 @@ pub enum Second {
 /// Why no second target can be chosen; the boot refuses.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SecondRefusal {
-    /// An AHCI disk was selected but no AHCI controller is at [`AHCI_PIN`].
+    /// An AHCI disk was selected but no AHCI controller is at the fixture pin.
     AhciNotPinned,
     /// An NVMe and the pinned AHCI controller would both be targets: more
     /// than [`MAX_TARGETS`].
@@ -665,7 +773,10 @@ pub enum SecondRefusal {
 impl SecondRefusal {
     pub fn word(self) -> &'static str {
         match self {
+            #[cfg(any(test, feature = "contain-qemu-fixture"))]
             SecondRefusal::AhciNotPinned => "ahci-not-at-00:07.0",
+            #[cfg(not(any(test, feature = "contain-qemu-fixture")))]
+            SecondRefusal::AhciNotPinned => "fixture-unavailable",
             SecondRefusal::NvmeAndAhci => "nvme-and-ahci",
         }
     }
@@ -972,12 +1083,27 @@ pub const ALIAS_OVER_RANGE_TAIL_SCOPED: Quirk = Quirk {
     },
 };
 
+/// Equal settings are redundant. Ambiguous bridge ranges are scoped
+/// out by admit_device, including ranges in superseded descriptions.
+const REPEATED_SELECT: Quirk = Quirk {
+    name: "repeated-select-scoped",
+    version: 1,
+    covers: |_, f, _| {
+        matches!(
+            (f.field, f.detail),
+            (Field::RepeatedSelect, Detail::Encoding { .. })
+                | (Field::BridgeSelect, Detail::AliasRange { .. })
+        )
+    },
+};
+
 /// Registered quirks.
 pub const QUIRKS: &[&Quirk] = &[
     &QEMU_SUPERSEDED_10H_HATS,
     &WIDE_FLAGS_PPR_COPY,
     &WIDE_ATTRIBUTES_COUNTERS_MISPLACED,
     &ALIAS_OVER_RANGE_TAIL_SCOPED,
+    &REPEATED_SELECT,
 ];
 
 /// MMIO 0030h, Extended Feature Register.
@@ -1141,6 +1267,9 @@ pub fn admit_device(unit: &Unit, devid: u16) -> Result<(), DeviceRefusal> {
     match unit.source(devid) {
         Source::Own => {}
         Source::Undescribed => return Err(DeviceRefusal::Undescribed),
+        // A bridge range can include its own requester. It must still
+        // fail the closure check below, just like a separate alias target.
+        Source::Alias(target) if target == devid => {}
         Source::Alias(target) => return Err(DeviceRefusal::Aliased(target)),
     }
     for span in unit.entries.spans() {
@@ -1152,6 +1281,171 @@ pub fn admit_device(unit: &Unit, devid: u16) -> Result<(), DeviceRefusal> {
         return Err(DeviceRefusal::SpecialSource);
     }
     Ok(())
+}
+
+/// The exact DTE a trusted console controller uses. A real IVRS alias
+/// routes to its target. Ambiguous firmware, special sources and the
+/// remapper itself remain ineligible even for a trusted keyboard.
+pub fn keyboard_requester(unit: &Unit, id: u16) -> Result<u16, DeviceRefusal> {
+    let requester = match admit_device(unit, id) {
+        Ok(()) | Err(DeviceRefusal::SharedRequester(_)) => id,
+        Err(DeviceRefusal::Aliased(target)) => target,
+        Err(other) => return Err(other),
+    };
+    if unit
+        .entries
+        .specials()
+        .iter()
+        .any(|s| s.source == requester || s.source == id)
+    {
+        return Err(DeviceRefusal::SpecialSource);
+    }
+    match admit_device(unit, requester) {
+        Ok(()) | Err(DeviceRefusal::SharedRequester(_)) => Ok(requester),
+        Err(other) => Err(other),
+    }
+}
+
+/// Membership in a conventional bridge alias group. A live upstream
+/// bridge and quiet peer check are still required before any grant.
+pub fn bridge_storage_requester(unit: &Unit, id: u16, strict: bool) -> Option<u16> {
+    if strict {
+        return None;
+    }
+    let requester = keyboard_requester(unit, id).ok()?;
+    (id >> 8 != 0
+        && unit.entries.spans().iter().any(|s| {
+            s.kind == crate::ivrs::SpanKind::AliasRange
+                && s.alias == Some(requester)
+                && s.first == requester
+                && s.first & 255 == 0
+                && s.last & 255 == 255
+                && (s.first..=s.last).contains(&id)
+        }))
+    .then_some(requester)
+}
+
+/// A live PCI-to-PCI bridge on the path needs forwarding enabled.
+/// Other bridges, endpoints and malformed bus windows remain vetoes.
+pub fn forwarding_bridge(peer: u16, endpoint: u16, class: u32, header: u8, buses: u32) -> bool {
+    let primary = buses as u8;
+    let secondary = (buses >> 8) as u8;
+    let subordinate = (buses >> 16) as u8;
+    class >> 8 == 0x0604
+        && header & 0x7f == 1
+        && primary == (peer >> 8) as u8
+        && primary < secondary
+        && (secondary..=subordinate).contains(&((endpoint >> 8) as u8))
+}
+
+/// A trusted keyboard can share a requester only while no other member
+/// masters. Include the requester itself and all aliases, even functions
+/// absent during the earlier inventory. Never stop a bridge or display
+/// by editing its command register as though it were a private endpoint.
+pub fn keyboard_peers_quiet(
+    unit: &Unit,
+    keyboard: u16,
+    requester: u16,
+    mut mastering: impl FnMut(u16) -> bool,
+) -> bool {
+    let mut quiet = |id| id == keyboard || !mastering(id);
+    quiet(requester)
+        && unit
+            .entries
+            .spans()
+            .iter()
+            .filter(|s| s.alias == Some(requester))
+            .all(|s| (s.first..=s.last).all(&mut quiet))
+}
+
+/// One BSP-owned storage grant. One bit per 16-bit DeviceID and
+/// one summary bit per populated word. Only IDs survive a sample.
+/// Relaxed atomics allow static storage without a mutable static
+/// reference. The BSP serializes all probes, refreshes and rebinds.
+pub struct StoragePeers {
+    present: [core::sync::atomic::AtomicU64; 1024],
+    occupied: [core::sync::atomic::AtomicU64; 16],
+    remaining: core::sync::atomic::AtomicU8,
+}
+
+impl Default for StoragePeers {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StoragePeers {
+    pub const fn new() -> Self {
+        use core::sync::atomic::{AtomicU8, AtomicU64};
+        Self {
+            present: [const { AtomicU64::new(0) }; 1024],
+            occupied: [const { AtomicU64::new(0) }; 16],
+            remaining: AtomicU8::new(0),
+        }
+    }
+
+    /// Only on acquiring a vacant target slot, never mid-session.
+    pub fn reset(&self) {
+        for word in self.present.iter().chain(&self.occupied) {
+            word.store(0, core::sync::atomic::Ordering::Relaxed);
+        }
+        self.refresh();
+    }
+
+    pub fn refresh(&self) {
+        self.remaining
+            .store(0, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn quiet(
+        &self,
+        unit: &Unit,
+        endpoint: u16,
+        requester: u16,
+        mut master: impl FnMut(u16) -> Option<bool>,
+    ) -> bool {
+        use core::sync::atomic::Ordering::Relaxed;
+        if let Some(left) = self.remaining.load(Relaxed).checked_sub(1) {
+            for (group, summary) in self.occupied.iter().enumerate() {
+                let mut words = summary.load(Relaxed);
+                while words != 0 {
+                    let index = group * 64 + words.trailing_zeros() as usize;
+                    words &= words - 1;
+                    let mut bits = self.present[index].load(Relaxed);
+                    while bits != 0 {
+                        let id = index * 64 + bits.trailing_zeros() as usize;
+                        if master(id as u16) != Some(false) {
+                            self.refresh();
+                            return false;
+                        }
+                        bits &= bits - 1;
+                    }
+                }
+            }
+            self.remaining.store(left, Relaxed);
+            return true;
+        }
+        let quiet = keyboard_peers_quiet(unit, endpoint, requester, |id| {
+            let index = usize::from(id) / 64;
+            let bit = 1u64 << (id % 64);
+            let word = &self.present[index];
+            match master(id) {
+                // A known peer disappearing at the census is just as
+                // consequential as one disappearing between censuses.
+                None => word.load(Relaxed) & bit != 0,
+                Some(true) => true,
+                Some(false) => {
+                    word.fetch_or(bit, Relaxed);
+                    self.occupied[index / 64].fetch_or(1 << (index % 64), Relaxed);
+                    false
+                }
+            }
+        });
+        if quiet {
+            self.remaining.store(127, Relaxed);
+        }
+        quiet
+    }
 }
 
 /// Every DeviceID's initial entry, the target's included: blocked

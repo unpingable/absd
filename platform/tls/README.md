@@ -5,6 +5,18 @@ This isolated workspace implements the development experiment in
 is `https_get`, launched by `tls_service_probe` with one exact-peer native stream
 capability for `10.0.2.2:4443`. It is excluded from the operator image.
 
+The HTTPS clients use the channel contract. Only the two TLS service probes
+need `--features native-service` for their network engine. The fixture
+builder selects it for those binaries. After staging, run
+`sh scripts/test-tls-network-defaults.sh` from the platform root with the
+same `CARGO_HOME` to check the ABSD client and service graphs. Host IPv6
+transport tests use NativeStack. IPv6 address detection sends a single
+probe before client delegation. The refusal test checks for zero additional
+frames after that probe. The L05 IPv4 timing fixture prepares the neighbor
+on the same stack with one bounded ARP request. It checks the observed MAC
+against the cache before granting a stream. ARP provides no authentication.
+Use platform cd0082051 for the earlier reference-service builds.
+
 The client requires `runtime::startup_stream_handles()`, which observes the
 validated startup record's input and output capabilities without duplicating
 them. Its diagnostic console is a separate result pipe. Missing stream roles

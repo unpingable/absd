@@ -57,6 +57,7 @@ pub fn bring_up() {
     if !enabled() {
         return;
     }
+    let end = super::virtio::counter() + super::virtio::frequency() * 3;
     crate::kernel_lock::activate();
     ROOT.store(unsafe { crate::BOOT_ROOT }, Ordering::Release);
     READY.store(true, Ordering::Release);
@@ -65,6 +66,7 @@ pub fn bring_up() {
     }
     ONLINE[0].store(true, Ordering::Release);
     for cpu in 1..crate::cpu::count() {
+        assert!(super::virtio::counter() < end, "secondary bring-up timeout");
         let result = unsafe {
             crate::psci(
                 0xc4000003,
@@ -75,7 +77,6 @@ pub fn bring_up() {
         };
         assert_eq!(result, 0, "PSCI CPU_ON refused");
     }
-    let end = super::virtio::counter() + super::virtio::frequency() * 3;
     while !(0..crate::cpu::count()).all(|i| ONLINE[i].load(Ordering::Acquire)) {
         assert!(super::virtio::counter() < end, "secondary bring-up timeout");
         core::hint::spin_loop();
@@ -333,17 +334,17 @@ pub fn finish() {
         assert!(STOPS > 0, "no cross-CPU departure/reclaim witness");
     }
     assert!((0..crate::cpu::count()).all(|i| !REQUEST[i].load(Ordering::Acquire)));
+    let end = super::virtio::counter() + super::virtio::frequency() * 3;
     HALT.store(true, Ordering::Release);
     for i in 1..crate::cpu::count() {
         send_ipi(i as u8, 1);
     }
     crate::kernel_lock::release(0);
-    let end = super::virtio::counter() + super::virtio::frequency() * 3;
     while !(1..crate::cpu::count()).all(|i| PARKED[i].load(Ordering::Acquire)) {
         assert!(super::virtio::counter() < end, "CPU park timeout");
         core::hint::spin_loop();
     }
-    crate::kernel_lock::acquire(0);
+    crate::kernel_lock::acquire_until(0, end);
     use core::fmt::Write;
     unsafe {
         for i in 0..crate::cpu::count() {

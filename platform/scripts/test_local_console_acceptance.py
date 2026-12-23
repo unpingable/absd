@@ -62,7 +62,7 @@ class Peer(threading.Thread):
         try:
             self.receive(b"\x1dr"); self.send(b"operator token: ")
             self.receive(b"incorrect\r"); self.send(b"\r\nAuthentication failed; retry in 2s.\r\noperator token: ")
-            self.receive(TOKEN + b"\r"); self.send(b"Authenticated operator.\r\nabsd$ ")
+            self.receive(TOKEN + b"\r"); self.send(b"Signed in.\r\nabsd$ ")
             self.echo(b"local-one")
             self.receive(b'echo "$HOME"\r'); self.send(b"\r\n" + self.home + b"\r\nabsd$ ")
             if self.with_sshtest:
@@ -74,13 +74,13 @@ class Peer(threading.Thread):
             self.cwd_one = line[3:]
             self.send(b"\r\nabsd$ ")
             self.receive(b"\x1d2"); self.send(b"operator token: ")
-            self.receive(TOKEN + b"\r"); self.send(b"Authenticated operator.\r\nabsd$ ")
+            self.receive(TOKEN + b"\r"); self.send(b"Signed in.\r\nabsd$ ")
             self.receive(b"pwd\r"); self.send(b"\r\n" + self.second_home + b"\r\nabsd$ ")
             self.receive(b'echo "$HOME"\r'); self.send(b"\r\n" + self.home + b"\r\nabsd$ ")
             self.echo(b"local-two")
             if self.with_sshtest:
                 self.receive(b"sshtest tmpdir\r"); self.send(b"\r\n" + self.tmp_reply + b"\r\nabsd$ ")
-            self.receive(b"\x1d1"); self.send(b"ABSD local console 1\r\nabsd$ ")
+            self.receive(b"\x1d1"); self.send(b"Console 1.\r\nabsd$ ")
             self.echo(b"retained-one-fresh")
             self.receive(b"pwd\r"); self.send(b"\r\n" + (self.retained or self.cwd_one) + b"\r\nabsd$ ")
             self.receive(b"cat\r")
@@ -88,11 +88,11 @@ class Peer(threading.Thread):
             self.echo(b"survived-interrupt")
             self.receive(b"\x1dk"); self.send(b"ABSD kernel maintenance\r\n")
             self.receive(b"maintenance-input-must-not-reach-shell\r")
-            self.receive(b"\x1dr"); self.send(b"ABSD local console 1\r\nabsd$ ")
+            self.receive(b"\x1dr"); self.send(b"Console 1.\r\nabsd$ ")
             self.echo(b"resumed-local-fresh")
             self.receive(b"\x1dl"); self.send(b"Enter confirms logout; any other key cancels.\r\n")
             self.receive(b"\r"); self.send(b"Session ended.\r\noperator token: ")
-            self.receive(TOKEN + b"\r"); self.send(b"Authenticated operator.\r\nabsd$ ")
+            self.receive(TOKEN + b"\r"); self.send(b"Signed in.\r\nabsd$ ")
             self.receive(b"\x04"); self.send(b"Session ended.\r\noperator token: ")
             self.finished = True
         except BaseException as error:

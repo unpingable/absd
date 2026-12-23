@@ -1,4 +1,5 @@
 /target
+/examples/linux-personality/target/
 /.staged-sysroot/
 /.staged-sysroot
 /probe.elf
@@ -6,6 +7,7 @@
 /exit-std.elf
 /text-stats.elf
 /.host-target
+/.host-target-source-set/
 /.pulse-host-report.json
 /ag-authority.elf
 /panic-std.elf
@@ -37,10 +39,19 @@
 /.ag-native-work/
 /nightshift-ag-resolver-short-ttl.elf
 /ssh/target/
+/served/target/
 /ssh/terminal/target/
+/absd-served.elf
+/absd-served-no-ssh.elf
+/absd-fsd-no-ssh.elf
+/no-ssh/
+/manpages-no-ssh/
 /sshd.elf
+/ssh-transport.elf
 /sshd-netstack.elf
 /sshd-netstack.elf.provenance
+/sshd.elf.provenance
+/absd-served.elf.provenance
 /absd-sftp.elf
 /sshd-regenerate.elf
 /.ssh-work/
@@ -68,6 +79,7 @@
 /absd-enroll.elf
 /fsd-probe.elf
 /maintenance-inspector.elf
+/pkg-authority-witness.elf
 /.fsd-work/
 /.core-fsd-recovery-work/
 /.served-work/
@@ -93,6 +105,7 @@
 /.fence-work/
 /c/absd-c/tree/
 /ssh/tree/
+/tree/
 /.agent-exec-work/
 /.agent-exec-work.lock
 /.cmds-work.log
@@ -128,6 +141,8 @@
 
 /.staged-ssh/
 /.staged-smoltcp/
+# Generated input for the shared provenance checker.
+/patches/smoltcp-0.14-absd-isn.patch
 /target-terminal-host/
 /target-terminal-native/
 
@@ -136,3 +151,29 @@
 /.config-target-host/
 /.config-target-native/
 /runtime/exec-memory
+
+# Linker evidence beside generated top-level ABSD executables.
+/absd-fsd.map
+/absd-fsd.link.json
+/absd-fsd-no-ssh.map
+/absd-fsd-no-ssh.link.json
+/absd-fsd-regenerate.map
+/absd-fsd-regenerate.link.json
+/absd-logd.map
+/absd-logd.link.json
+/absd-sftp.map
+/absd-sftp.link.json
+/absd-served.map
+/absd-served.link.json
+/absd-served-no-ssh.map
+/absd-served-no-ssh.link.json
+/fixture-import.map
+/fixture-import.link.json
+/https-fetch.map
+/https-fetch.link.json
+/maintenance-inspector.map
+/maintenance-inspector.link.json
+/sshd.map
+/sshd.link.json
+/ssh-transport.map
+/ssh-transport.link.json

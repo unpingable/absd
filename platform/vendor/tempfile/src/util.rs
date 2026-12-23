@@ -42,8 +42,21 @@ pub fn create_helper<R>(
         1
     };
 
-    // We fork the fastrand rng.
+    #[cfg(not(target_os = "absd"))]
     let mut rng = fastrand::Rng::new();
+    #[cfg(target_os = "absd")]
+    let mut rng = {
+        unsafe extern "C" {
+            fn __absd_random_fill(bytes: *mut u8, length: usize) -> i32;
+        }
+
+        let mut seed = [0; 8];
+        // A zero-length name needs no random characters.
+        if random_len != 0 && unsafe { __absd_random_fill(seed.as_mut_ptr(), seed.len()) } != 0 {
+            return Err(io::Error::other("temporary name entropy unavailable"));
+        }
+        fastrand::Rng::with_seed(u64::from_le_bytes(seed))
+    };
     for i in 0..num_retries {
         // If we fail to create the file the first three times, re-seed from system randomness in
         // case an attacker is predicting our randomness (fastrand is predictable). If re-seeding

@@ -1427,3 +1427,25 @@ fn nonblocking_lookup_matches_answers_and_follows_aliases() {
     assert_eq!(lookup.answer(&tc, 8), Err(Error::Truncated));
     assert_eq!(Lookup::new("bad name", 1).err(), Some(Error::InvalidName));
 }
+
+#[test]
+fn local_backpressure_cannot_accept_an_answer_before_submission() {
+    let mut f = Fake::new(vec![a(0x1234)]);
+    f.fail = Some(Error::Transport(d::Error::Again));
+    let mut r = Resolver::new(f, 0x1234);
+    assert_eq!(r.lookup("www.example"), Err(Error::Timeout));
+    assert_eq!(r.transport.now, LOOKUP_MS);
+    assert!(r.transport.sent.is_empty());
+    assert_eq!(r.transport.replies.len(), 1);
+}
+
+#[test]
+fn refused_admission_keeps_the_pipe_for_a_retry() {
+    let peer = Address { ip: [192, 0, 2, 53], port: 53 };
+    let mut pipe = ScriptPipe::new(&[1, d::SEND, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    pipe.input.extend(ScriptPipe::new(&[1, d::SEND, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).input);
+    let mut transport = Datagram::new(pipe, peer, pause_unused);
+    assert_eq!(transport.send(b"x", 100), Err(Error::Transport(d::Error::Again)));
+    assert_eq!(transport.send(b"x", 100), Ok(()));
+    assert!(transport.pipe.input.is_empty());
+}

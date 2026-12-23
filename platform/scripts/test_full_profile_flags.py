@@ -82,8 +82,6 @@ class Flags(unittest.TestCase):
             expected += ['--check-cfg', 'cfg(pulse_absd_test_config)']
             if env['CARGO_TARGET_DIR'].endswith('/target-test'):
                 expected += ['--cfg', 'pulse_absd_test_config']
-        else:
-            expected += ['--cfg', 'getrandom_backend="rdrand"']
         self.assertEqual(flags[:len(expected)], expected)
         remaps = flags[len(expected):]
         self.assertEqual(len(remaps), 9)

@@ -7,10 +7,10 @@
 //! others are client slots sshd binds to sessions.
 //!
 //! Before serving it prepares the filesystem with its own authority:
-//! `/tmp` and `/home/operator` exist, and the SSH host key seed
-//! `/ssh/host_ed25519_seed` exists (drawn from RDRAND when absent,
-//! or in the dedicated `regenerate-host-key` feature build). No session
-//! binding can include `/ssh`; sshd's control channel sees `/ssh` and `/bin` read-only.
+//! `/tmp`, `/home/operator` and `/accounts` exist. In an SSH image the host
+//! key seed `/ssh/host_ed25519_seed` is provisioned when entropy permits.
+//! Explicit regeneration requires fresh entropy before serving. No session
+//! binding can include `/accounts` or `/ssh`; the worker's control channel sees both read-only.
 //! Then it checks the selected release (`/absd/selected` and the record
 //! `/releases/<id>/release`, `docs/RELEASE.md`) against its own compiled
 //! identity, printing `RELEASE OK release=<id>` or exiting 3 after
@@ -21,6 +21,15 @@
 //! many), serves one complete request at a time, and writes replies as the
 //! reply pipes have room. It stops, committing, when the control channel's
 //! last writer is gone (sshd ended).
+
+// Account preparation, the control mount and verifier lookup must agree.
+#[cfg(all(target_os = "absd", not(any(feature = "ssh", feature = "no-ssh"))))]
+compile_error!("select either ssh or no-ssh for the native worker and file server");
+#[cfg(all(target_os = "absd", feature = "ssh", feature = "no-ssh"))]
+compile_error!("ssh and no-ssh are mutually exclusive");
+
+#[path = "../../src/stderr_line.rs"]
+mod stderr_line;
 
 #[cfg(target_os = "absd")]
 include!("fsd_server.rs");
@@ -35,6 +44,11 @@ use fsd_regenerate_mode::link_anchor;
 
 #[cfg(not(target_os = "absd"))]
 fn main() {
-    eprintln!("absd-fsd serves an ABSD block device; it does not run elsewhere");
+    stderr_line::line("absd-fsd serves an ABSD block device; it does not run elsewhere".into());
     std::process::exit(2);
 }
+
+#[cfg(any(target_os = "absd", test))]
+use absd_served_core::local_auth;
+#[cfg(any(target_os = "absd", test))]
+mod readonly;

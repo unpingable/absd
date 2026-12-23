@@ -38,3 +38,10 @@ use absd_runtime::{foreground, keyboard_wire};
 #[cfg(feature = "c-foreground")]
 #[path = "../../../runtime/src/foreground_c.rs"]
 mod foreground_c;
+
+#[cfg(feature = "dosbox-graphics")]
+extern crate alloc;
+#[cfg(feature = "dosbox-graphics")]
+mod dosbox;
+
+mod terminal;

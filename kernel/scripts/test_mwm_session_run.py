@@ -30,10 +30,12 @@ def replay_session(chunks):
 
 def abi_names():
     source = (ROOT / "abi/src/program.rs").read_text()
-    body = source[source.index("pub const NAMES: [&str; 46] = ["):]
+    declaration = re.search(r"pub const NAMES: \[&str; (\d+)\] = \[", source)
+    count = int(declaration.group(1))
+    body = source[declaration.start():]
     body = body[:body.index("];")]
     names = re.findall(r'"([a-z0-9-]+)"', body)
-    assert len(names) == 46
+    assert len(names) == count
     return [name.encode() for name in names]
 
 

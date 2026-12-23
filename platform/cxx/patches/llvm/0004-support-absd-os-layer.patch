@@ -135,18 +135,16 @@ Windows; not upstreamable before ABSD is a known OS in LLVM's triple.
    // Create a signal set filled with *all* signals.
    sigset_t FullSet, SavedSet;
    if (sigfillset(&FullSet) < 0 || sigfillset(&SavedSet) < 0)
-@@ -428,6 +443,15 @@
+@@ -428,6 +443,13 @@
  
  #if !HAVE_DECL_ARC4RANDOM
  static unsigned GetRandomNumberSeed() {
 +#if defined(LLVM_ABSD_KIT)
-+  // No /dev/urandom on ABSD; the kit's getentropy is RDRAND
-+  // (C-INTERFACE.md section 10).
-+  {
-+    unsigned seed;
-+    if (getentropy(&seed, sizeof(seed)) == 0)
-+      return seed;
-+  }
++  // The C kit supplies the checked ABSD entropy source.
++  unsigned seed;
++  if (getentropy(&seed, sizeof(seed)) != 0)
++    report_fatal_error("ABSD LLVM entropy refused");
++  return seed;
 +#endif
    // Attempt to get the initial seed from /dev/urandom, if possible.
    int urandomFD = open("/dev/urandom", O_RDONLY);

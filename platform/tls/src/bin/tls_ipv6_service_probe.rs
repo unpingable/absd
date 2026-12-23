@@ -2,10 +2,12 @@
 //! Private static HTTPS owner. Only this process retains NIC authority.
 use absd_native_tls_fixture::ipv6_fixture;
 use absd_net::ipv6::channel::KernelPipe;
+use absd_net::ipv6::{Service as _, stream::Service as _};
 use absd_net::{
-    Config, Link, NicLink, Stack,
+    Config, Link, NicLink,
     ipv6::{self, stream},
 };
+use absd_netstack::{AddressState, adapter::NativeStack as Stack};
 use absd_runtime::{
     RIGHT_READ, RIGHT_WRITE,
     process::{SPAWN_NO_SPAWN, spawn_image_raw},
@@ -270,7 +272,8 @@ fn run() -> Result<(), String> {
         nic_ready,
         budget.check()?
     );
-    let mut stack = Stack::open(link, Config::qemu_user()).map_err(|e| format!("stack {e:?}"))?;
+    let mut stack =
+        Stack::open_net(link, Config::qemu_user()).map_err(|e| format!("stack {e:?}"))?;
     stack
         .configure_ipv6(ipv6::Config {
             address: profile.local,
@@ -278,6 +281,15 @@ fn run() -> Result<(), String> {
             scope: profile.peer.scope,
         })
         .map_err(|e| format!("IPv6 config {e:?}"))?;
+    // A stream may only be delegated after address acquisition succeeds.
+    while stack.engine().ipv6_state() == Some(AddressState::Tentative) {
+        budget.check()?;
+        stack.poll();
+        stack.wait(1);
+    }
+    if stack.engine().ipv6_state() != Some(AddressState::Preferred) {
+        return Err("IPv6 address unavailable".into());
+    }
     let grant = stream::Grant {
         local_port: 7401,
         peer: profile.peer,
@@ -285,7 +297,12 @@ fn run() -> Result<(), String> {
         lifetime_ms: 15_000,
     };
     if let Some(router) = profile.router {
-        if stack.ipv6_stream_grant(grant) != Err(stream::Error::Denied) || stack.socket_count() != 0
+        if stack.ipv6_stream_grant(grant) != Err(stream::Error::Denied)
+            || stack.ipv6_stream_count() != 0
+            || stack
+                .engine()
+                .tcp6()
+                .is_none_or(|t| t.live_count() != 0 || t.listener_count() != 0)
         {
             return Err("off-link TLS stream accepted without route".into());
         }
@@ -302,7 +319,7 @@ fn run() -> Result<(), String> {
             std::net::Ipv6Addr::from(profile.peer.ip),
             profile.peer.scope,
             profile.peer.port,
-            stack.ip_mtu()
+            stack.ipv6_tcp_mtu().ok_or("IPv6 path MTU unavailable")?
         );
     }
     let before = census("before", &budget)?;
@@ -401,7 +418,12 @@ fn run() -> Result<(), String> {
     }
     result?;
     close_result?;
-    if stack.socket_count() != 0 {
+    if stack.ipv6_stream_count() != 0
+        || stack
+            .engine()
+            .tcp6()
+            .is_none_or(|t| t.live_count() != 0 || t.listener_count() != 0)
+    {
         return Err("stream sockets remain".into());
     }
     let after_reading = stack

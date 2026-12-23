@@ -11,7 +11,7 @@
 
 use std::vec::Vec;
 
-use super::support::Rng;
+use super::common::Rng;
 use crate::tcp::{Addr, Out, Segment, State, Table, TcpError, TcpHandle};
 use crate::wire::TCP_RST;
 use crate::Limits;
@@ -80,6 +80,7 @@ fn segment<A: Addr>(out: &Out<A>, from: A) -> Segment<'_, A> {
         flags: out.flags,
         window: out.window,
         mss: out.mss,
+        window_scale: out.window_scale,
         payload: &out.payload,
     }
 }

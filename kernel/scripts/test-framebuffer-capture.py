@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Force a complete bad frame followed by good; never rescue the verdict."""
+"""Test the console renderer and final-frame capture boundary."""
 import importlib.util
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import types
@@ -15,7 +16,56 @@ spec.loader.exec_module(fixture)
 m = fixture.m.fbcheck
 
 
+class Scroll(unittest.TestCase):
+    def test_rust_frame_retains_ordered_suffix(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            library = work / 'libabsd_fbcon.rlib'
+            renderer = work / 'framebuffer-capture'
+            subprocess.run(
+                ['rustc', '--edition=2024', '--crate-type=rlib', '--crate-name=absd_fbcon',
+                 '-O', str(SCRIPTS.parent / 'fbcon/src/lib.rs'), '-o', library],
+                check=True,
+            )
+            subprocess.run(
+                ['rustc', '--edition=2024', '-O', '--extern', f'absd_fbcon={library}',
+                 str(SCRIPTS / 'fixtures/framebuffer-capture.rs'), '-o', renderer],
+                check=True,
+            )
+            for width, height, bpp, scale in ((1024, 768, 24, 1), (1920, 1080, 32, 2)):
+                with self.subTest(width=width, height=height, bpp=bpp, scale=scale):
+                    columns, rows = width // (8 * scale), height // (13 * scale)
+                    summary = (f'FRAMEBUFFER CONSOLE OK width={width} height={height} pitch={width * (bpp // 8) + 64} '
+                               f'bpp={bpp} rgb=8:8:8 columns={columns} rows={rows} scale={scale} \n')
+                    diagnostics = [f'diagnostic {i:04d}'.encode() for i in range(3 * rows + 7)]
+                    for i in range(0, len(diagnostics), 5):
+                        diagnostics[i] = diagnostics[i].ljust(columns, b'#')
+                    prompt = b'install> devices'
+                    serial = b'ABSD KERNEL BOOT\n' + summary.encode() + b'\n'.join(diagnostics + [prompt])
+                    expected = (diagnostics + [prompt])[-rows:]
+                    grid = m.model(serial, columns, rows, None)
+                    actual = [
+                        bytes(grid.get((col, row), (None, None))[0] or 32 for col in range(columns)).rstrip()
+                        for row in range(rows)
+                    ]
+                    self.assertEqual(actual, expected)
+                    screen = work / 'scroll.ppm'
+                    with screen.open('wb') as capture:
+                        subprocess.run([renderer, str(width), str(height), str(bpp)], input=serial,
+                                       stdout=capture, check=True)
+                    ok, why = m.check(m.read_ppm(screen), serial, None)
+                    self.assertTrue(ok, why)
+
+
 class Capture(unittest.TestCase):
+    def test_error_advice_follows_halt_in_fault_colours(self):
+        advice = b'The system stopped after an error. Restart the computer.'
+        for code in (1, 2):
+            grid = m.model(b'', 80, 4, code)
+            self.assertEqual([grid.get((x, 1)) for x in range(len(advice))],
+                             [(byte, m.FAULT) for byte in advice])
+        self.assertNotIn((0, 1), m.model(b'', 80, 4, 0))
+
     def exercise(self, mode):
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)

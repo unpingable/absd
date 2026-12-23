@@ -31,12 +31,17 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::tty::{self, LineDiscipline, Terminal};
-use sunset::{ChanData, ChanFail, ChanHandle, Event, PubKey, Runner, ServEvent, SignKey};
+use sunset::{ChanData, ChanFail};
+#[cfg(not(target_os="absd"))]
+use sunset::{ChanHandle, Event, PubKey, Runner, ServEvent, SignKey};
+#[cfg(target_os="absd")]
+use crate::split::{ChanHandle,Event,ServEvent,Remote as ServerRunner};
 
 mod session_context;
 use session_context::ConnectionIncarnation;
 pub use session_context::RemoteSession;
 
+#[cfg(not(target_os="absd"))]
 pub type ServerRunner = Runner<'static, sunset::Server>;
 
 #[cfg(any(target_os = "absd", test))]
@@ -161,6 +166,8 @@ pub trait SessionChild {
     }
     /// Answers the child's request on its control channel.
     fn control_reply(&mut self, _status: u8, _text: &str) {}
+
+    fn path_query(&mut self, _query: &tty::completion::Query) -> bool { false }
     /// Publish a client-reported resize for this session's commands.
     fn terminal_changed(&mut self, _terminal: &Terminal) -> io::Result<()> { Ok(()) }
     /// The processes of this session the backend can name, and what it can
@@ -173,6 +180,11 @@ pub trait SessionChild {
     /// Actual per-stream source observation, independent of terminal size.
     fn foreground_provenance(&self) -> crate::keyboard_wire::Provenance {
         crate::keyboard_wire::Provenance { stdin: crate::keyboard_wire::InputKind::Stream, stdout_terminal: false, stderr_terminal: false }
+    }
+    /// Bytes ahead of a prompt the shell will write after our control reply.
+    /// None means the queue depth could not be observed.
+    fn queued_stdout(&self) -> Option<usize> {
+        None
     }
     /// Nondestructive observation of this session's original terminal FIFO.
     fn terminal_fifo_empty(&self) -> io::Result<bool> { Err(io::ErrorKind::Unsupported.into()) }
@@ -193,10 +205,14 @@ pub trait SessionChild {
 pub enum ControlRequest {
     /// The words of a `shutdown` or `reboot` command.
     Machine(String),
+    Passwd,
+    Network,
     Clock(String),
     /// This session's processes.
     List,
     InputMode(u8, Vec<String>),
+    PathAnswer(tty::completion::Answer),
+    PromptText(String),
     Configuration(Vec<u8>),
     Foreground(Vec<u8>),
     /// A direct child closed its foreground endpoint cleanly. Its keyboard
@@ -333,6 +349,7 @@ pub trait Spawner {
     // Unused in the Linux host build; used on ABSD or by other includers of this file.
     #[allow(dead_code)]
     fn cancel_local_start(&mut self) {}
+    fn network_status(&self) -> String { "Network status unavailable.\n".into() }
     fn configuration_request(&mut self,_origin:crate::config_owner::Origin,_bytes:&[u8])->Result<String,String>{Err("configuration administration is unavailable in this backend".into())}
     /// An authenticated session's service-control request: the exit status
     /// and text the shell prints (0 answered or dispatched, 1 refused, 3
@@ -355,6 +372,7 @@ pub struct Limits {
 }
 
 pub struct Identity<'k> {
+    #[cfg(not(target_os="absd"))]
     pub host_key: &'k SignKey,
     pub authorized: &'k [[u8; 32]],
 }
@@ -493,7 +511,8 @@ impl<C: SessionChild> Session<C> {
         let was_refused = tty.input_refused();
         let padding = self.record_write.cancel_padding(&self.stdin);
         let event = match bytes {
-            Some(bytes) => tty.input(bytes, &mut self.stdin, &mut self.echo),
+            Some(bytes) => tty.input_with_completion(bytes, &mut self.stdin, &mut self.echo,
+                |query| self.child.as_mut().is_some_and(|child| child.path_query(query))),
             None => tty.finish_input(&mut self.stdin, &mut self.echo),
         };
         if event.interrupt && !self.foreground.cooked() { self.foreground.restore_local(tty, &mut self.echo, now); }
@@ -565,7 +584,7 @@ impl<C: SessionChild> Session<C> {
 }
 
 pub struct Connection<C: SessionChild> {
-    runner: ServerRunner,
+    pub(crate) runner: ServerRunner,
     started: Instant,
     pub(crate) reclaim_started: Option<Instant>,
     last_activity: Instant,
@@ -608,7 +627,10 @@ const PROMPT_DRAIN_LIMIT: usize = 1024 * 1024;
 impl<C: SessionChild> Connection<C> {
     pub fn new(id: u64, now: Instant) -> Self {
         Connection {
+            #[cfg(not(target_os="absd"))]
             runner: Runner::new_server_owned(),
+            #[cfg(target_os="absd")]
+            runner: ServerRunner::default(),
             started: now,
             reclaim_started: None,
             last_activity: now,
@@ -698,6 +720,8 @@ impl<C: SessionChild> Connection<C> {
     }
 
     /// Whether network input should be read now (the previous is consumed).
+    #[cfg(target_os="absd")]
+    pub fn wire(&mut self)->(u64,&mut ServerRunner){(self.id,&mut self.runner)}
     pub fn wants_input(&self) -> bool {
         self.end.is_none() && !self.net_eof && self.netin.is_empty()
     }
@@ -718,6 +742,7 @@ impl<C: SessionChild> Connection<C> {
         }
         if !self.net_eof {
             self.net_eof = true;
+            #[cfg(not(target_os="absd"))]
             self.runner.close_input();
         }
     }
@@ -878,6 +903,8 @@ impl<C: SessionChild> Connection<C> {
         self.finish_normal("system shutdown");
     }
 
+    #[cfg(any(target_os="absd",test))]
+    pub fn transport_lost(&mut self){ self.finish("SSH transport lost"); }
     fn finish(&mut self, reason: impl Into<String>) {
         self.finish_classified(reason, false);
     }
@@ -1072,25 +1099,35 @@ impl<C: SessionChild> Connection<C> {
                 .map_err(|e| format!("protocol: {e:?}"))?;
             match event {
                 Event::None => return Ok(ProtocolProgress::Running(progressed)),
+                #[cfg(not(target_os="absd"))]
                 Event::Progressed => progressed = true,
+                #[cfg(not(target_os="absd"))]
                 Event::Cli(_) => return Err("client event on a server".into()),
                 Event::Serv(event) => {
                     progressed = true;
                     let s = &mut self.session;
                     let prefix = &self.log_prefix;
                     let r = match event {
+                        #[cfg(not(target_os="absd"))]
                         ServEvent::Hostkeys(h) => h.hostkeys(&[identity.host_key]),
+                        #[cfg(not(target_os="absd"))]
                         ServEvent::FirstAuth(mut a) => {
                             info!("{prefix} user {:?}", a.username().unwrap_or("?"));
                             a.enable_password_auth(false)
                                 .and_then(|()| a.enable_pubkey_auth(true))
                                 .and_then(|()| a.reject())
                         }
+                        #[cfg(not(target_os="absd"))]
                         ServEvent::PasswordAuth(a) => {
                             self.auth_failures += 1;
                             a.reject()
                         }
+                        #[cfg(target_os="absd")]
+                        ServEvent::Refused => { self.auth_failures += 1; Ok(()) }
                         ServEvent::PubkeyAuth(a) => {
+                            #[cfg(target_os="absd")]
+                            let class=key_class(&self.admin_keys,identity.authorized,a.key());
+                            #[cfg(not(target_os="absd"))]
                             let class = match a.pubkey() {
                                 Ok(PubKey::Ed25519(k)) => key_class(&self.admin_keys, identity.authorized, &k.key.0),
                                 _ => None,
@@ -1101,6 +1138,9 @@ impl<C: SessionChild> Connection<C> {
                             } else {
                                 self.auth_failures += 1;
                                 say!("{prefix} public key refused");
+                                #[cfg(target_os="absd")]
+                                 {a.fail()}
+                                #[cfg(not(target_os="absd"))]
                                 a.reject()
                             }
                         }
@@ -1168,6 +1208,7 @@ impl<C: SessionChild> Connection<C> {
                                 }
                             } else { p.fail() }
                         }
+                        #[cfg(not(target_os="absd"))]
                         ServEvent::SessionEnv(e) => e.fail(),
                         ServEvent::SessionSubsystem(r) if self.class == Some(crate::capacity::Class::Management) || self.capacity_refusal.is_some() => {
                             let text = self.capacity_refusal.as_ref().map_or(crate::management::USAGE.to_string(), |(text, _)| text.clone());
@@ -1349,6 +1390,7 @@ impl<C: SessionChild> Connection<C> {
                             }
                         }
                         ServEvent::Defunct => return Ok(ProtocolProgress::Closed),
+                        #[cfg(not(target_os="absd"))]
                         ServEvent::PollAgain => Ok(()),
                     };
                     r.map_err(|e| format!("event response: {e:?}"))?;
@@ -1399,6 +1441,15 @@ impl<C: SessionChild> Connection<C> {
                 return true;
             }
         };
+        if let ControlRequest::PathAnswer(answer) = request {
+            if let Some(tty) = s.tty.as_mut() {
+                let held = tty.complete_reply(answer, &mut s.echo);
+                if !held.is_empty() {
+                    s.terminal_input(Some(&held), &self.log_prefix, crate::foreground::boot_ticks(now));
+                }
+            }
+            return true;
+        }
         if matches!(request, ControlRequest::ForegroundReleased) {
             // The keyboard lease ends; the session does not. An endpoint
             // often closes because its child exited, so take an undeferred
@@ -1478,6 +1529,8 @@ impl<C: SessionChild> Connection<C> {
         progressed = true;
         let (status, text) = match request {
             ControlRequest::Foreground(_) | ControlRequest::ForegroundReleased => unreachable!(),
+            ControlRequest::Passwd => (1, "passwd: use the local console.\n".into()),
+            ControlRequest::Network => (0, spawner.network_status()),
             ControlRequest::Clock(words) => {
                 if matches!(words.split_ascii_whitespace().next(), Some("set" | "sync")) {
                     let pid = child.audit_pid().map(|n| n.to_string()).unwrap_or_else(|| "unknown".into());
@@ -1506,6 +1559,15 @@ impl<C: SessionChild> Connection<C> {
             }
             // Remote sessions are numbered from 1; 0 is the local console.
             ControlRequest::Service(bytes) => spawner.service_request(self.id.max(1), &bytes),
+            ControlRequest::InputMode(crate::control::INPUT_RESUME, _) => {
+                if !s.input_paused
+                    && s.foreground.cooked()
+                    && let Some(tty) = s.tty.as_mut()
+                {
+                    tty.resume_ignored_interrupt(&mut s.echo);
+                }
+                return true;
+            }
             ControlRequest::InputMode(prompt, candidates) => {
                 if matches!(prompt, 0..=4) {
                     let waiting = matches!(prompt, 1 | 2 | 4);
@@ -1539,6 +1601,7 @@ impl<C: SessionChild> Connection<C> {
                     tty.set_command_candidates(&candidates);
                     // Ahead of the prompt the shell prints after this reply.
                     tty.cancellation_notice(&mut s.echo);
+                    tty.enable_path_completion();
                     if matches!(prompt, 1 | 2) && tty.finish_recovery(&mut s.stdin, &mut s.echo) { child.interrupt(); }
                     refused = tty.input_refused();
                 }
@@ -1546,6 +1609,11 @@ impl<C: SessionChild> Connection<C> {
                  else if refused { crate::control::INPUT_REFUSED } else { 0 },
                  if s.tty.is_some() { "paste-record-v2".into() } else { String::new() })
             }
+            ControlRequest::PromptText(text) => {
+                if let Some(tty) = s.tty.as_mut() { tty.set_prompt_text(text); }
+                (0, String::new())
+            }
+            ControlRequest::PathAnswer(_) => unreachable!("completion handled before synchronous requests"),
             ControlRequest::List => {
                 let age = now.saturating_duration_since(self.started).as_secs();
                 let mut text = format!(
@@ -1861,7 +1929,7 @@ impl<C: SessionChild> Connection<C> {
                             let mut translated = Vec::new();
                             let data = if let Some(terminal) = s.tty.as_mut() {
                                 terminal.child_output(&buf[..n]);
-                                tty::output(&buf[..n], &mut translated);
+                                s.foreground.output(&buf[..n], &mut translated);
                                 &translated[..]
                             } else {
                                 &buf[..n]
@@ -2323,6 +2391,14 @@ mod proposed_typeahead_control_tests {
         fn terminate(&mut self) { self.retired.set(true); }
         fn has_input_controller(&self) -> bool { self.controlled }
         fn interrupt(&mut self) -> bool { self.controlled && !self.interrupt_failed }
+        fn path_query(&mut self, query: &tty::completion::Query) -> bool {
+            if query.prefix != "ifc" { return false; }
+            self.request = Some(ControlRequest::PathAnswer(tty::completion::Answer {
+                id: query.id,
+                matches: tty::completion::Matches::Unique { start: 0, word: "ifconfig".into() },
+            }));
+            true
+        }
         fn control_request(&mut self, _: Instant) -> Result<Option<ControlRequest>, String> {
             Ok(self.request.take())
         }
@@ -2451,6 +2527,38 @@ mod proposed_typeahead_control_tests {
     }
 
     #[test]
+    fn r4_ignored_interrupt_resumes_only_ordinary_application_input() {
+        let (mut conn, _) = connection();
+        mode(&mut conn, 0);
+        assert!(input(&mut conn, b"\x03discard this suffix\r").interrupt);
+        assert!(conn.session.stdin.is_empty());
+        let replies = conn.session.child.as_ref().unwrap().replies.len();
+        conn.session.child.as_mut().unwrap().request = Some(ControlRequest::InputMode(
+            crate::control::INPUT_RESUME,
+            Vec::new(),
+        ));
+        assert!(conn.control(&mut NoSpawn, Instant::now()));
+        assert_eq!(conn.session.child.as_ref().unwrap().replies.len(), replies);
+        input(&mut conn, b"fresh\r");
+        assert_eq!(conn.session.stdin, b"fresh\n");
+
+        for (mode_before, bytes) in [(1, b"draft\x03".as_slice()), (0, b"\xff")] {
+            let (mut conn, _) = connection();
+            mode(&mut conn, mode_before);
+            assert!(input(&mut conn, bytes).interrupt);
+            let before = conn.session.stdin.clone();
+            conn.session.child.as_mut().unwrap().request = Some(ControlRequest::InputMode(
+                crate::control::INPUT_RESUME,
+                Vec::new(),
+            ));
+            assert!(conn.control(&mut NoSpawn, Instant::now()));
+            input(&mut conn, b"still fenced\r");
+            assert_eq!(conn.session.stdin, before);
+            assert!(conn.session.tty.as_ref().unwrap().input_cancelled());
+        }
+    }
+
+    #[test]
     fn controlled_shell_interrupt_failure_does_not_grant_local_resume() {
         let (mut conn, _) = connection();
         conn.session.child.as_mut().unwrap().interrupt_failed = true;
@@ -2490,6 +2598,21 @@ mod proposed_typeahead_control_tests {
         conn.end_configuration_transition();
         assert_eq!(conn.ended(), Some("configuration generation transition"));
         assert!(conn.child_mut().is_none());
+    }
+
+    #[test]
+    fn path_answer_submits_queued_enter_without_a_further_key() {
+        let keys = b"ifc\t --help\r";
+        for split in 0..=keys.len() {
+            let (mut conn, _) = connection();
+            mode(&mut conn, 1);
+            input(&mut conn, &keys[..split]);
+            input(&mut conn, &keys[split..]);
+            assert!(conn.session.stdin.is_empty());
+            assert!(conn.control(&mut NoSpawn, Instant::now()));
+            assert_eq!(conn.session.stdin, b"ifconfig --help\n");
+            assert!(conn.session.echo.ends_with(b"ifconfig --help\r\n"));
+        }
     }
 
     #[test]
@@ -2656,6 +2779,9 @@ mod proposed_typeahead_control_tests {
 #[cfg(test)]
 #[path = "review02_conn.rs"]
 mod review02_conn;
+#[cfg(test)]
+#[path = "terminal_mode_tests.rs"]
+mod terminal_mode_tests;
 #[cfg(test)]
 #[path = "sftp_backpressure_tests.rs"]
 mod sftp_backpressure_tests;
@@ -3064,3 +3190,62 @@ mod spawn_liveness_tests;
 #[cfg(test)]
 #[path = "admin_tests.rs"]
 mod admin_tests;
+
+#[cfg(all(test,unix))]
+#[test]
+fn transport_loss_reaps_only_remote_children_and_preserves_a_live_local_process(){
+    use std::process::{Child,Stdio};
+    use std::io::{Read,Write};
+    use absd_fsd::generation::{Generation,Peer};
+    struct Echo(Child, Rc<std::cell::Cell<bool>>);
+    impl SessionChild for Echo {
+        fn read_stdout(&mut self, b:&mut[u8])->io::Result<Option<usize>>{ self.0.stdout.as_mut().unwrap().read(b).map(Some) }
+        fn read_stderr(&mut self,_:&mut[u8])->io::Result<Option<usize>>{Ok(None)}
+        fn write_stdin(&mut self,b:&[u8])->io::Result<Option<usize>>{self.0.stdin.as_mut().unwrap().write(b).map(Some)}
+        fn close_stdin(&mut self){self.0.stdin.take();}
+        fn try_wait(&mut self)->io::Result<Option<Exit>>{self.0.try_wait().map(|s|s.map(|_|Exit::Abnormal))}
+        fn terminate(&mut self){self.0.kill().unwrap();self.0.wait().unwrap();self.1.set(true);}
+    }
+    impl Drop for Echo{
+        fn drop(&mut self){if !self.1.get(){let _=self.0.kill(); let _=self.0.wait();}}
+    }
+    let echo=||Echo(std::process::Command::new("cat").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap(),Rc::default());
+    let mut local=echo();
+    let pid=local.0.id();
+    let mut owner=absd_fsd::session::Owner::new(Some(Generation{boot:[b'a';32],service:1,number:1}));
+    let mut conns=Vec::new();
+    for id in 1..=2 {
+        let mut conn=Connection::new(id,Instant::now());
+        let child=echo();
+        let seen=child.1.clone();
+        conn.session.child=Some(child);
+        conns.push((conn,owner.remote().unwrap(),seen));
+    }
+    let (mut app,mut unrelated)=std::os::unix::net::UnixStream::pair().unwrap();
+    let mut buf=[0;4];
+    let path=std::env::temp_dir().join(format!("served-local-{}",pid));
+    let mut open=std::fs::OpenOptions::new().create_new(true).write(true).read(true).open(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    open.write_all(b"live").unwrap();
+    local.write_stdin(b"same").unwrap();
+    app.write_all(b"live").unwrap();
+    let mut ledger=crate::split::lost(&mut owner,Peer{pid:7,handle:33,endpoint:9,issuer:[2,1]},||{
+        for (conn,permit,_) in &mut conns {assert!(!permit.live());conn.transport_lost();}
+    }).unwrap();
+    for (conn,permit,seen) in conns{
+        assert!(seen.get() && conn.ended().is_some());
+        assert!(ledger.process(&permit));
+    }
+    assert!(owner.remote().is_err());
+    assert_eq!(local.0.id(),pid);
+    assert_eq!(local.read_stdout(&mut buf).unwrap(),Some(4));
+    assert_eq!(&buf,b"same");
+    local.write_stdin(b"work").unwrap();
+    assert_eq!(local.read_stdout(&mut buf).unwrap(),Some(4));
+    assert_eq!(&buf,b"work");
+    std::io::Seek::rewind(&mut open).unwrap();
+    open.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf,b"live");
+    unrelated.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf,b"live");
+}

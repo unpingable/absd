@@ -1,9 +1,14 @@
 #![feature(restricted_std)]
-//! Same one-shot Owner: actual malformed/off-peer inputs then Linux ping.
+//! One bounded native IPv6 reply after actual malformed and off-peer inputs.
 use absd_net::{
-    FRAME_MAX, Link, LinkReading, NicLink,
-    ipv6::echo_responder::{self, Owner},
+    Config, FRAME_MAX, Link, LinkReading, NicLink,
+    ipv6::{self, Service},
 };
+use absd_netstack::{AddressState, adapter::NativeStack};
+#[path = "../ipv6_echo_guard.rs"]
+mod guard;
+use absd_netstack::wire6 as native_wire6;
+use guard::{Error, Gate, Guard, LOCAL};
 use std::{cell::RefCell, rc::Rc};
 #[path = "../ipv6_echo_boundary.rs"]
 mod boundary;
@@ -55,40 +60,63 @@ fn run() -> Result<(), String> {
     absd_runtime::link_anchor();
     let link = NicLink::from_startup().map_err(|e| format!("NIC {e:?}"))?;
     let trace = Rc::new(RefCell::new(boundary::Trace::default()));
-    let mut owner = Owner::acquire(
-        Observed {
-            inner: link,
-            trace: trace.clone(),
-        },
-        start,
-        getrandom_0_2::getrandom,
-    )
-    .map_err(|e| format!("DAD {e:?}"))?;
-    let endpoint = owner
-        .activate(echo_responder::fixture_peer())
+    let observed = Observed {
+        inner: link,
+        trace: trace.clone(),
+    };
+    let gate = Rc::new(RefCell::new(
+        Gate::start(&observed, start).map_err(|e| format!("start {e:?}"))?,
+    ));
+    let guarded = Guard {
+        inner: observed,
+        gate: gate.clone(),
+    };
+    let mut stack =
+        NativeStack::open_net(guarded, Config::qemu_user()).map_err(|e| format!("stack {e:?}"))?;
+    stack
+        .configure_ipv6(ipv6::Config {
+            address: LOCAL,
+            prefix_len: 64,
+            scope: 1,
+        })
+        .map_err(|e| format!("config {e:?}"))?;
+    let check = |stack: &NativeStack<Guard<Observed<NicLink>>>| {
+        gate.borrow_mut()
+            .check(&stack.link().inner)
+            .map_err(|e| format!("owner {e:?}"))
+    };
+    loop {
+        stack.poll();
+        check(&stack)?;
+        match stack.engine().ipv6_state() {
+            Some(AddressState::Preferred) => break,
+            Some(AddressState::Tentative) => stack.wait(1),
+            state => return Err(format!("DAD {state:?}")),
+        }
+    }
+    let stop = gate
+        .borrow_mut()
+        .activate()
         .map_err(|e| format!("activation {e:?}"))?;
     println!(
         "PING6 RESPONDER READY local=fd00:ab5d::15 peer=fd00:ab5d::2 scope=1 replies=1 max_icmp_bytes=1240 stop_ms={}",
-        owner.stop_ms()
+        stop
     );
-    // Every frame is passed unchanged through the actual DAD/Port/Owner path.
+    // Trace receives before the one-shot filter and sends after NIC submission.
     // A wire-only sender receipt cannot replace these actual receive records.
     loop {
-        owner
-            .poll(endpoint)
-            .map_err(|e| format!("negative poll {e:?}"))?;
+        stack.poll();
+        check(&stack)?;
         if trace.borrow().invalid {
             return Err("negative input order/bound".into());
         }
-        if owner.possible_reply_effects() != 0
-            || owner.observe(endpoint) != Err(echo_responder::Error::Again)
-        {
+        if { gate.borrow().effects() } != 0 || gate.borrow_mut().observe() != Err(Error::Again) {
             return Err("negative input consumed responder".into());
         }
         if trace.borrow().complete() {
             break;
         }
-        owner.wait().map_err(|e| format!("negative wait {e:?}"))?;
+        stack.wait(1);
     }
     {
         let t = trace.borrow();
@@ -113,28 +141,22 @@ fn run() -> Result<(), String> {
     }
     println!("PING6 RESPONDER NEG COMPLETE v=1 cases=4 effects=0 observation=Again sockets=0");
     let result = loop {
-        owner.poll(endpoint).map_err(|e| {
-            format!(
-                "poll {e:?} possible_effects={}",
-                owner.possible_reply_effects()
-            )
-        })?;
-        match owner.observe(endpoint) {
+        stack.poll();
+        check(&stack)?;
+        match gate.borrow_mut().observe() {
             Ok(observation) => break observation,
-            Err(echo_responder::Error::Again) => {}
+            Err(Error::Again) => {}
             Err(e) => return Err(format!("observation {e:?}")),
         }
-        owner.wait().map_err(|e| format!("wait {e:?}"))?;
+        stack.wait(1);
     };
-    if owner.observe(endpoint) != Err(echo_responder::Error::Spent)
-        || owner.activate(echo_responder::fixture_peer()) != Err(echo_responder::Error::Exhausted)
-    {
+    let spent = gate.borrow_mut().observe();
+    if spent != Err(Error::Spent) || gate.borrow_mut().activate() != Err(Error::Exhausted) {
         return Err("one-shot method state".into());
     }
-    owner.retire();
-    if owner.observe(endpoint) != Err(echo_responder::Error::Stale)
-        || owner.socket_count() != 0
-        || owner.possible_reply_effects() != 1
+    gate.borrow_mut().retire();
+    let stale = gate.borrow_mut().observe();
+    if stale != Err(Error::Stale) || !stack.service_resources_idle() || gate.borrow().effects() != 1
     {
         return Err("terminal owner state".into());
     }

@@ -186,7 +186,8 @@ class ServedKernelTests(unittest.TestCase):
                                                 'options=options, server=server, release=False)'),
             'sshd_iso does not forward': ('options=options, server=server, release=release)',
                                           'options=options, server=server)'),
-            'iso default release=True': ('server="", release=False):', 'server="", release=True):'),
+            'iso default release=True': ('server="", release=False, *, transport=None):',
+                                              'server="", release=True, *, transport=None):'),
             'iso ignores release': ('[*kernel_make(release=release),', '[*kernel_make(),'),
             'probe uses default': ('iso = t.sshd_iso(release=True)', 'iso = t.sshd_iso()'),
         }
@@ -333,6 +334,200 @@ class ServedKernelTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('must be 0 or 1', result.stderr)
 
+    def test_release_refuses_fault_qualification_from_flag_and_environment(self):
+        base = dict(os.environ)
+        base.pop('ABSD_SERVED_FAULT_QUALIFICATION', None)
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'Makefile').write_text('durable-iso:\n\t@echo unexpected-build\n')
+            for flags, override in [
+                (['--fault-qualification'], {}),
+                ([], {'ABSD_SERVED_FAULT_QUALIFICATION': '1'}),
+            ]:
+                with self.subTest(flags=flags, override=override):
+                    result = subprocess.run(
+                        [*served_kernel.kernel_make(release=True), *flags, '-C', directory, 'durable-iso'],
+                        env={**base, **override}, capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('release kernel features must not include fault-qualification', result.stderr)
+                    self.assertNotIn('unexpected-build', result.stdout)
+
+    def test_ordinary_build_refuses_an_sshd_with_the_forced_fence(self):
+        # #384 native plan: the forced CONTROL fence exists only in a
+        # fault-qualification sshd. An ordinary or release kernel refuses
+        # any payload that carries its marker, from any source make reads,
+        # and any payload it cannot read, before make runs (fail closed).
+        base = {k: v for k, v in os.environ.items()
+                if k not in ('ABSD_SERVED_FAULT_QUALIFICATION', 'MAKEFLAGS', 'MFLAGS', 'GNUMAKEFLAGS',
+                             *served_kernel.PAYLOAD_NAMES)}
+        with tempfile.TemporaryDirectory() as directory:
+            kernel = Path(directory, 'kernel')
+            kernel.mkdir()
+            Path(kernel, 'Makefile').write_text('durable-iso:\n\t@echo built $(EXTERNAL_USER_ELF)\n')
+            armed = Path(kernel, 'sshd.elf')
+            armed.write_bytes(b'\x7fELF..' + served_kernel.SSHD_FAULT_MARKER + b'..')
+            clean = Path(kernel, 'clean-sshd.elf')
+            clean.write_bytes(b'\x7fELF..ordinary..')
+            Path(kernel, 'text.elf').write_bytes(b'not an elf')
+
+            def run(release, args, env=None, fault=()):
+                return subprocess.run([*served_kernel.kernel_make(release=release), *fault, '-C', str(kernel),
+                                       *args, 'durable-iso'],
+                                      env={**base, **(env or {})}, capture_output=True, text=True, cwd=directory)
+
+            refused = [
+                # absolute, and relative to make -C (Opus R22 bypass 1)
+                ([f'EXTERNAL_USER_ELF={armed}'], None),
+                (['EXTERNAL_USER_ELF=sshd.elf'], None),
+                (['SSH_TRANSPORT_ELF=sshd.elf'], None),
+                (['FILE_SERVER_ELF=sshd.elf'], None),
+                # inherited by the Makefile's ?= (Opus R22 bypass 2)
+                ([], {'EXTERNAL_USER_ELF': str(armed)}),
+                ([], {'FILE_SERVER_ELF': 'sshd.elf'}),
+                # a parent make's command-line variables
+                ([], {'MAKEFLAGS': f' -- EXTERNAL_USER_ELF={armed}'}),
+                # overridden on our command line, still inspected
+                ([f'EXTERNAL_USER_ELF={clean}'], {'EXTERNAL_USER_ELF': str(armed)}),
+            ]
+            for release in (False, True):
+                for args, env in refused:
+                    with self.subTest(release=release, args=args, env=env):
+                        result = run(release, args, env)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn('forced CONTROL fence', result.stderr)
+                        self.assertNotIn('built', result.stdout)
+                for args, why in [(['EXTERNAL_USER_ELF=missing.elf'], 'cannot read payload'),
+                                  ([f'EXTERNAL_USER_ELF={directory}'], 'cannot read payload'),
+                                  (['EXTERNAL_USER_ELF=text.elf'], 'not an ELF')]:
+                    with self.subTest(release=release, unreadable=args):
+                        result = run(release, args)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(why, result.stderr)
+                        self.assertNotIn('built', result.stdout)
+                for args in ([f'EXTERNAL_USER_ELF={clean}'], ['EXTERNAL_USER_ELF=clean-sshd.elf'],
+                             ['SSH_TRANSPORT_ELF=']):
+                    with self.subTest(release=release, accepted=args):
+                        result = run(release, args)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertIn('built', result.stdout)
+            result = run(False, ['EXTERNAL_USER_ELF=sshd.elf'], fault=('--fault-qualification',))
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_every_make_assignment_form_is_gated(self):
+        # VERDICT-OPUS-R23: make accepts :=, ::=, :::=, +=, ?= and != (and
+        # spaces around the operator) on its command line. Each form names a
+        # payload; only plain = may, and its value is still gated.
+        base = {k: v for k, v in os.environ.items()
+                if k not in ('ABSD_SERVED_FAULT_QUALIFICATION', 'MAKEFLAGS', 'MFLAGS', 'GNUMAKEFLAGS',
+                             *served_kernel.PAYLOAD_NAMES)}
+        with tempfile.TemporaryDirectory() as directory:
+            kernel = Path(directory, 'kernel')
+            kernel.mkdir()
+            Path(kernel, 'Makefile').write_text('durable-iso:\n\t@echo built $(EXTERNAL_USER_ELF)\n')
+            armed = Path(kernel, 'sshd.elf')
+            armed.write_bytes(b'\x7fELF..' + served_kernel.SSHD_FAULT_MARKER + b'..')
+            clean = Path(kernel, 'clean.elf')
+            clean.write_bytes(b'\x7fELF..ordinary..')
+
+            def run(release, args, env=None):
+                return subprocess.run([*served_kernel.kernel_make(release=release), '-C', str(kernel),
+                                       *args, 'durable-iso'],
+                                      env={**base, **(env or {})}, capture_output=True, text=True, cwd=directory)
+
+            for release in (False, True):
+                for name in served_kernel.PAYLOAD_NAMES:
+                    for operator in (':=', '::=', ':::=', '+=', '?=', '!='):
+                        for value in (str(armed), str(clean)):
+                            for word in (f'{name}{operator}{value}', f'{name} {operator} {value}'):
+                                for env in (None, {'MAKEFLAGS': ' -- ' + word.replace(' ', '\\ ')}):
+                                    with self.subTest(release=release, word=word, env=env):
+                                        result = run(release, [] if env else [word], env)
+                                        self.assertNotEqual(result.returncode, 0)
+                                        self.assertIn('may be named only as', result.stderr)
+                                        self.assertNotIn('built', result.stdout)
+                    for word in (f'{name} ={armed}', f' {name}= {armed}', f'{name}\t=\t{armed}'):
+                        with self.subTest(release=release, spaced=word):
+                            result = run(release, [word])
+                            self.assertNotEqual(result.returncode, 0)
+                            self.assertIn('forced CONTROL fence', result.stderr)
+                            self.assertNotIn('built', result.stdout)
+                result = run(release, [f'EXTERNAL_USER_ELF ={clean}'])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('built', result.stdout)
+        for word, want in [('EXTERNAL_USER_ELF=a', ('EXTERNAL_USER_ELF', 'a')),
+                           ('EXTERNAL_USER_ELF = a', ('EXTERNAL_USER_ELF', 'a')),
+                           ('EXTERNAL_USER_ELFX=a', None), ('XEXTERNAL_USER_ELF=a', None),
+                           ('OTHER=EXTERNAL_USER_ELF=a', None), ('EXTERNAL_USER_ELF', None)]:
+            self.assertEqual(served_kernel.payload_assignment(word), want, word)
+
+    def test_a_built_image_carrying_the_fence_is_refused_whatever_the_form(self):
+        # VERDICT-OPUS-R24 condition (b): make language the argument gate does
+        # not interpret (--eval, -E, -f, MAKEFILES) is caught on the built
+        # image itself, after any ordinary or release build.
+        base = {k: v for k, v in os.environ.items()
+                if k not in ('ABSD_SERVED_FAULT_QUALIFICATION', 'MAKEFLAGS', 'MFLAGS', 'GNUMAKEFLAGS', 'MAKEFILES',
+                             *served_kernel.PAYLOAD_NAMES)}
+        with tempfile.TemporaryDirectory() as directory:
+            kernel = Path(directory, 'kernel')
+            kernel.mkdir()
+            Path(kernel, 'Makefile').write_text(
+                'durable-iso:\n\t@mkdir -p build/durable\n'
+                '\t@cat $(or $(EXTERNAL_USER_ELF),clean.elf) > build/durable/absd-durable-0.iso\n\t@echo built\n')
+            armed = Path(kernel, 'armed.elf')
+            armed.write_bytes(b'\x7fELF..' + served_kernel.SSHD_FAULT_MARKER + b'..')
+            Path(kernel, 'clean.elf').write_bytes(b'\x7fELF..ordinary..')
+            Path(kernel, 'extra.mk').write_text(f'EXTERNAL_USER_ELF = {armed}\n')
+            iso = Path(kernel, 'build/durable/absd-durable-0.iso')
+
+            def run(release, args, env=None, fault=()):
+                iso.unlink(missing_ok=True)
+                return subprocess.run([*served_kernel.kernel_make(release=release), *fault, '-C', str(kernel),
+                                       *args, 'durable-iso'],
+                                      env={**base, **(env or {})}, capture_output=True, text=True, cwd=directory)
+
+            forms = [
+                ([f'--eval=EXTERNAL_USER_ELF={armed}'], None),
+                ([f'-EEXTERNAL_USER_ELF={armed}'], None),
+                (['-f', 'Makefile', '-f', 'extra.mk'], None),
+                (['--file=Makefile', '--makefile=extra.mk'], None),
+                ([], {'MAKEFILES': 'extra.mk'}),
+                ([], {'MAKEFLAGS': f'--eval=EXTERNAL_USER_ELF={armed}'}),
+            ]
+            for release in (False, True):
+                for args, env in forms:
+                    with self.subTest(release=release, args=args, env=env):
+                        result = run(release, args, env)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn('built image carries the sshd forced CONTROL fence', result.stderr)
+                        self.assertFalse(iso.exists(), 'the carrying image is removed')
+                with self.subTest(release=release, clean=True):
+                    result = run(release, [])
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(iso.is_file())
+            # A stale armed image that make leaves in place is refused too.
+            Path(kernel, 'Makefile').write_text('durable-iso:\n\t@echo built\n')
+            iso.parent.mkdir(parents=True, exist_ok=True)
+            iso.write_bytes(armed.read_bytes())
+            os.utime(iso, ns=(0, 0))
+            result = subprocess.run([*served_kernel.kernel_make(), '-C', str(kernel), 'durable-iso'],
+                                    env=base, capture_output=True, text=True, cwd=directory)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(iso.exists())
+            # A fault-qualification kernel may embed it.
+            Path(kernel, 'Makefile').write_text(
+                'durable-iso:\n\t@mkdir -p build/durable\n'
+                '\t@cat $(EXTERNAL_USER_ELF) > build/durable/absd-durable-0.iso\n\t@echo built\n')
+            result = run(False, [f'--eval=EXTERNAL_USER_ELF={armed}'], fault=('--fault-qualification',))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(iso.is_file())
+
+    def test_the_release_path_applies_the_payload_gate(self):
+        # check-sshd-fault.py is the one check; the release policy uses it.
+        source = (ROOT / 'served_kernel.py').read_text()
+        self.assertIn('Path(__file__).with_name("check-sshd-fault.py")', source)
+        self.assertIn('SSHD_FAULT_GATE.check("absent", path)', source)
+        self.assertEqual(served_kernel.SSHD_FAULT_MARKER, served_kernel.SSHD_FAULT_GATE.MARKER)
+
     def test_containment_fixture_selection_preserves_supported_abi(self):
         with tempfile.TemporaryDirectory() as directory:
             Path(directory, 'Makefile').write_text('durable-iso:\n\t@echo "$(EXTERNAL_KERNEL_FEATURES)"\n')
@@ -351,7 +546,10 @@ class ServedKernelTests(unittest.TestCase):
             env.pop('ABSD_SERVED_FAULT_QUALIFICATION', None)
             for release, expected in ((False, served_kernel.DEVELOPMENT_FEATURES),
                                       (True, served_kernel.RELEASE_FEATURES)):
-                for flags, suffix in (([], ''), (['--operator-smp'], ',smp-operator')):
+                # 0c86c24be includes SMP in the release set even without a flag.
+                smp = '' if release else ',smp-operator'
+                for flags, suffix in (([], ''), (['--operator-smp'], smp), (['--no-ssh'], ',no-ssh'),
+                                      (['--operator-smp', '--no-ssh'], smp + ',no-ssh')):
                     with self.subTest(release=release, flags=flags):
                         result = subprocess.run([*served_kernel.kernel_make(release=release), *flags,
                                                  '--no-print-directory', '-C', directory, 'durable-iso'],

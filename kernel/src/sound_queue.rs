@@ -1,4 +1,4 @@
-//! Bounded split virtqueue for the experimental native PCM driver.
+//! Bounded split virtqueue for the native PCM driver.
 //! Layout and ordering follow VirtIO 1.2 sections 2.7 and 4.1.
 
 use core::cell::{Cell, UnsafeCell};
@@ -119,6 +119,14 @@ impl Queue {
     pub fn outstanding(&self) -> usize {
         self.live.get().iter().filter(|v| **v).count()
     }
+    /// Verify stream release has returned DMA ownership of every buffer.
+    pub fn require_idle(&self) -> Result<(), Error> {
+        if self.failed.get() || self.outstanding() != 0 {
+            return Err(Error::Device);
+        }
+        Ok(())
+    }
+
     pub fn free_slot(&self) -> Result<usize, Error> {
         if self.failed.get() {
             return Err(Error::Device);
@@ -260,6 +268,25 @@ mod tests {
         assert_eq!(q.free_slot(), Ok(0));
         q.failed.set(true);
         assert_eq!(q.free_slot(), Err(Error::Device));
+    }
+
+    #[test]
+    fn retirement_requires_every_published_descriptor_back() {
+        let mut q = Queue::new();
+        let first = q.submit(buffers()).unwrap();
+        let last = q.submit(buffers()).unwrap();
+        complete(&mut q, first as u32, 8);
+        assert_eq!(q.poll(), Ok(Some((first, 8))));
+        assert_eq!(q.require_idle(), Err(Error::Device));
+        complete(&mut q, last as u32, 8);
+        assert_eq!(q.poll(), Ok(Some((last, 8))));
+        assert_eq!(q.require_idle(), Ok(()));
+
+        let fresh = q.submit(buffers()).unwrap();
+        assert_eq!(q.poll(), Ok(None));
+        complete(&mut q, fresh as u32, 8);
+        assert_eq!(q.poll(), Ok(Some((fresh, 8))));
+        assert_eq!(q.require_idle(), Ok(()));
     }
 
     #[test]

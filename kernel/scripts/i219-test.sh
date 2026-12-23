@@ -3,8 +3,9 @@ boot_iso_tool=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/boot_iso.py
 # Deterministic identity refusal: QEMU 82540 must never impersonate I219.
 # Runtime dispatch/refusal only, not I219 hardware behavior.
 # QEMU e1000e (8086:10d3) is a negative control only: a sibling e1000e-family
-# function is not admitted by the native probe (8086:15b7 only), and without
-# `net-i219` the 82540 path (8086:100e only) does not take it either.
+# function is not admitted by the native probe (only the PCH LAN IDs in the
+# device table of src/i219_pci.rs), and discovery
+# reports the unmatched Ethernet function as unsupported.
 # The txhold rows: `net-i219 nic-tx-hold` must be refused in the kernel's
 # option block (ABSD PANIC, status 7) before any NIC line, with no NIC and
 # with QEMU's 82540 attached; the fixture is QEMU e1000 only.
@@ -16,7 +17,7 @@ mode_of() {
  case $1 in
   frames) options='net-probe net-i219 nic-ring-fault'; expected=7; marker='NIC UNAVAILABLE Absent' ;;
   init) options='i219-init'; expected=7; marker='I219 INIT REFUSED Absent' ;;
-  legacy) options='net-probe nic-ring-fault'; expected=7; marker='NIC UNAVAILABLE Absent' ;;
+  legacy) options='net-probe nic-ring-fault'; expected=7; marker='NIC UNAVAILABLE unsupported Ethernet controller' ;;
   # A panic ends in exit_qemu(1) (src/main.rs panic handler), which writes
   # (1 << 1) | 1 = 3 to isa-debug-exit; QEMU exits (3 << 1) | 1 = 7.
   txhold) options='net-probe net-i219 nic-tx-hold'; expected=7; marker='transmit-hold fixture is QEMU e1000 only' ;;
@@ -50,7 +51,7 @@ for mode in frames init legacy txhold; do
   *) cp build/fault-qual/target/debug/absd-kernel build/i219-refusal/iso/boot/absd-kernel ;;
  esac
  printf '%s\n' 'insmod all_video' 'set timeout=0' \
-  'menuentry "I219 identity refusal" {' " multiboot2 /boot/absd-kernel $options" ' boot' '}' \
+  'menuentry "I219 identity refusal" {' " multiboot2 /boot/absd-kernel $options dev-vm" ' boot' '}' \
   > build/i219-refusal/iso/boot/grub/grub.cfg
  python3 -I "$boot_iso_tool" -o build/i219-refusal/$mode.iso build/i219-refusal/iso >build/i219-refusal/$mode-iso.log 2>&1
 done

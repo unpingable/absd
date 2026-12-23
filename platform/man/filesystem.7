@@ -182,9 +182,10 @@ Truncating a file that is already empty changes nothing and commits nothing.
 returns once everything the server has accepted, from every session, is
 committed and flushed;
 .Ql sync -v
-prints the commit sequence then on the disk, and
+prints the commit sequence then on the disk, followed by
+.Ql Saved to disk.
 .Nm df
-shows it too.
+also shows the sequence.
 .Ss What survives a crash
 Two failure models are qualified.
 First, the machine stops abruptly (QEMU killed, or the kernel's stop) and

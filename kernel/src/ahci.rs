@@ -41,10 +41,8 @@ pub(crate) const SUBCLASS_RAID: u8 = 0x04;
 pub(crate) const SUBCLASS_SATA: u8 = 0x06;
 pub(crate) const INTERFACE_AHCI: u8 = 0x01;
 pub(crate) const ABAR: u8 = 5;
-/// Intel Rapid Storage RAID-mode device ids: refused by id as well as by
-/// class, in case a firmware setting presents one as 01.06.
-pub(crate) const RST_RAID_IDS: [(u16, u16); 3] =
-    [(0x8086, 0x2822), (0x8086, 0x282a), (0x8086, 0x2826)];
+/// Intel Rapid Storage RAID-mode device ids (`ahci_command::RST_RAID_IDS`).
+pub(crate) use absd_kernel::ahci_command::RST_RAID_IDS;
 
 pub(crate) const REG_CAP: u64 = 0x00;
 pub(crate) const REG_GHC: u64 = 0x04;
@@ -172,23 +170,43 @@ fn quoted(bytes: &[u8]) {
     out("\"");
 }
 
+/// Arm and check the shared AHCI deadline on the same boot clock.
+/// The separate cycle backstop still applies without calibration.
 fn ticks() -> u64 {
-    crate::timer_ticks.load(core::sync::atomic::Ordering::Relaxed)
+    absd_kernel::tick_wait::storage_clock(
+        crate::xhci::milliseconds(),
+        crate::timer_ticks.load(core::sync::atomic::Ordering::Relaxed),
+    )
 }
 fn tsc() -> u64 {
     unsafe { core::arch::x86_64::_rdtsc() }
 }
 
 struct Hba {
+    /// The controller's function, for the device gate (`device_mmio`).
+    function: pci::Function,
     registers: u64,
     size: u64,
 }
+pub(crate) fn poll_deadline(bound: u64) -> absd_kernel::counter_deadline::PollDeadline {
+    absd_kernel::counter_deadline::PollDeadline::new(
+        ticks(),
+        tsc(),
+        bound + 1,
+        bound * TSC_PER_TICK_BACKSTOP + 1,
+    )
+}
+
+pub(crate) fn poll_expired(deadline: absd_kernel::counter_deadline::PollDeadline) -> bool {
+    deadline.expired(ticks(), tsc())
+}
+
 impl Hba {
     fn read(&self, offset: u64) -> u32 {
         unsafe { core::ptr::read_volatile((self.registers + offset) as *const u32) }
     }
     fn write(&self, offset: u64, value: u32) {
-        unsafe { core::ptr::write_volatile((self.registers + offset) as *mut u32, value) }
+        crate::device_mmio::write32(self.function, self.registers + offset, value);
     }
     fn port(&self, index: u64, offset: u64) -> u64 {
         PORT_BASE + index * PORT_STRIDE + offset
@@ -198,17 +216,20 @@ impl Hba {
     /// TSC backstop in case the PIT is dead; interrupts are off again on
     /// return, as before. INTx of this function is masked; only IRQ0 and
     /// IRQ4 are unmasked at the 8259.
-    fn wait(&self, offset: u64, mask: u32, want: u32, bound: u64) -> bool {
-        let start = ticks();
-        let start_tsc = tsc();
-        let backstop = bound.saturating_mul(TSC_PER_TICK_BACKSTOP);
+    fn wait(
+        &self,
+        offset: u64,
+        mask: u32,
+        want: u32,
+        deadline: absd_kernel::counter_deadline::PollDeadline,
+    ) -> bool {
         unsafe { core::arch::asm!("sti", options(nostack, preserves_flags)) };
         let ok = loop {
-            if self.read(offset) & mask == want {
-                break true;
-            }
-            if ticks().wrapping_sub(start) > bound || tsc().wrapping_sub(start_tsc) > backstop {
+            if poll_expired(deadline) {
                 break false;
+            }
+            if self.read(offset) & mask == want {
+                break !poll_expired(deadline);
             }
             core::hint::spin_loop();
         };
@@ -313,6 +334,19 @@ pub fn census(pretend_raid: bool, pretend_stuck_stop: bool) -> Totals {
 }
 
 fn controller(function: pci::Function, totals: &mut Totals) {
+    // The census arms bus mastering for IDENTIFY, so `ahci-census` is a bind
+    // request for each controller: QEMU's emulated controller under the
+    // development profile, or `dma-uncontained=ahci-census@BB:DD.F` inside
+    // the experimental profile. A controller the planner does not bind is
+    // not claimed, mapped or touched; the refusal line above this one names
+    // the words to add.
+    if !crate::bind::permit(dma_policy::AHCI.owner, function) {
+        out("AHCI CENSUS controller=");
+        bdf(function);
+        out(" REFUSED binding: not claimed, nothing read or written\n");
+        totals.refused += 1;
+        return;
+    }
     out("AHCI CENSUS controller=");
     bdf(function);
     out(" ");
@@ -358,7 +392,11 @@ fn controller(function: pci::Function, totals: &mut Totals) {
         }
     };
     pci::enable_memory(function);
-    let hba = Hba { registers, size };
+    let hba = Hba {
+        function,
+        registers,
+        size,
+    };
     let cap = hba.read(REG_CAP);
     let cap2 = hba.read(REG_CAP2);
     let bohc = if cap2 & CAP2_BOH != 0 {
@@ -637,8 +675,9 @@ fn identify(hba: &Hba, index: u64) -> Result<[u16; 256], (&'static str, bool, fa
     );
     let saved_cmd = hba.read(cmd);
     // Stop: ST off, wait CR; FRE off, wait FR.
+    let stop = poll_deadline(STOP_TICKS);
     hba.write(cmd, saved_cmd & !CMD_ST);
-    if !hba.wait(cmd, CMD_CR, 0, STOP_TICKS) {
+    if !hba.wait(cmd, CMD_CR, 0, stop) {
         return Err((
             "port engine did not stop (CR); bases untouched",
             false,
@@ -646,7 +685,7 @@ fn identify(hba: &Hba, index: u64) -> Result<[u16; 256], (&'static str, bool, fa
         ));
     }
     hba.write(cmd, hba.read(cmd) & !CMD_FRE);
-    if !hba.wait(cmd, CMD_FR, 0, STOP_TICKS) {
+    if !hba.wait(cmd, CMD_FR, 0, stop) {
         return Err((
             "FIS receive did not stop (FR); bases untouched",
             false,
@@ -696,7 +735,12 @@ fn identify(hba: &Hba, index: u64) -> Result<[u16; 256], (&'static str, bool, fa
     hba.write(cmd, hba.read(cmd) | CMD_FRE);
     let result = (|| {
         // BSY and DRQ must be clear before ST is set (AHCI 1.3 §10.3.1).
-        if !hba.wait(hba.port(index, PX_TFD), TFD_BSY | TFD_DRQ, 0, STOP_TICKS) {
+        if !hba.wait(
+            hba.port(index, PX_TFD),
+            TFD_BSY | TFD_DRQ,
+            0,
+            poll_deadline(STOP_TICKS),
+        ) {
             return Err((
                 "device busy before the command (TFD)",
                 false,
@@ -706,7 +750,7 @@ fn identify(hba: &Hba, index: u64) -> Result<[u16; 256], (&'static str, bool, fa
         hba.write(cmd, hba.read(cmd) | CMD_ST);
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         hba.write(hba.port(index, PX_CI), 1);
-        if !hba.wait(hba.port(index, PX_CI), 1, 0, COMMAND_TICKS) {
+        if !hba.wait(hba.port(index, PX_CI), 1, 0, poll_deadline(COMMAND_TICKS)) {
             return Err((
                 "IDENTIFY did not complete within the bound",
                 true,
@@ -737,10 +781,11 @@ fn identify(hba: &Hba, index: u64) -> Result<[u16; 256], (&'static str, bool, fa
         Ok(words)
     })();
     // Stop again; only an engine shown quiescent gets its firmware bases back.
+    let stop = poll_deadline(STOP_TICKS);
     hba.write(cmd, hba.read(cmd) & !CMD_ST);
-    let stopped = hba.wait(cmd, CMD_CR, 0, STOP_TICKS);
+    let stopped = hba.wait(cmd, CMD_CR, 0, stop);
     hba.write(cmd, hba.read(cmd) & !CMD_FRE);
-    let stopped = stopped && hba.wait(cmd, CMD_FR, 0, STOP_TICKS);
+    let stopped = stopped && hba.wait(cmd, CMD_FR, 0, stop);
     let stopped = stopped && !PRETEND_STUCK_STOP.swap(false, Ordering::Relaxed);
     let stop = if stopped {
         facts::AhciStop::Quiescent

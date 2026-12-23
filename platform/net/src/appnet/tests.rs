@@ -28,6 +28,7 @@ const LITERAL: [u8; 4] = [198, 51, 100, 7];
 
 #[derive(Default)]
 struct Fake {
+    echoes: Vec<crate::serve::LocalEcho>,
     granted: Vec<(Address, u64)>,
     revoked: usize,
     refuse: Option<S>,
@@ -39,6 +40,10 @@ struct Ep {
     live: bool,
 }
 impl Engine for Fake {
+    fn local_echo(&mut self, op: crate::serve::LocalEcho) -> crate::serve::EchoStatus {
+        self.echoes.push(op);
+        crate::serve::EchoStatus::Pending
+    }
     type Endpoint = Ep;
     fn grant(&mut self, peer: Address, lifetime_ms: u64) -> Result<Ep, S> {
         assert!((1000..=MAX_LIFETIME_MS).contains(&lifetime_ms));
@@ -86,6 +91,7 @@ impl Engine for Fake {
         ep.live = false;
         self.revoked += 1;
     }
+    fn now_ms(&self) -> u64 { 0 }
 }
 
 fn header(op: u8, slot: u16, generation: u32) -> Header {
@@ -458,7 +464,7 @@ fn review_lifetime_expiry_then_reopen_ends_with_the_scope() {
 
 #[test]
 fn a_grant_ended_by_its_lifetime_is_refused_as_expired_not_stale() {
-    // larry m54fix-4: the issuer's step expires grants before it serves the
+    // test host m54fix-4: the issuer's step expires grants before it serves the
     // channel, so a READ just after the lifetime found no grant and the
     // client was told "stale grant", hiding why it ended.
     let (mut broker, scope, mut fake) = setup();
@@ -1316,6 +1322,43 @@ fn interactive_default_without_a_resolver_refuses_lookups_by_name() {
 }
 
 #[test]
+fn resolver_dhcp_follows_the_lease_in_force_and_nothing_else_does() {
+    let text = interactive_default_dhcp();
+    assert_eq!(text, "absd-net-access/1\nresolver dhcp\nallow any 80 443 for remote\nallow any 80 443 for local\nbytes 67108864\n");
+    assert!(is_interactive_default(text.as_bytes()));
+    let stored = policy(text.as_bytes());
+    assert!(stored.resolver_from_lease());
+    // Unbound: no lease, no resolver, and lookups are refused as such.
+    assert_eq!(stored.resolver(), None);
+    assert_eq!(stored.clone().bind_lease(None).resolver(), None);
+    let mut broker = Broker::default();
+    let mut fake = Fake::default();
+    let who = broker.open_principal(Context::Remote);
+    let scope = broker.begin(who, stored.clone().bind_lease(None), 0).unwrap();
+    let frame = encode(header(RESOLVE, 0, 0), b"www.example.org");
+    assert_eq!(status(&reply_of(broker.request(scope, &frame, 0, true, &mut fake))), Some(Refusal::NoResolver));
+    // Acquired, renewed with another resolver, lost: the same stored text.
+    for lease in [[10, 0, 2, 3], [192, 0, 2, 53], [10, 0, 2, 3]] {
+        assert_eq!(stored.clone().bind_lease(Some(lease)).resolver(), Some(Address { ip: lease, port: 53 }));
+    }
+    assert_eq!(stored.clone().bind_lease(None).resolver(), None);
+    // A lease cannot name a resolver no policy could.
+    for bad in [[0, 0, 0, 0], [127, 0, 0, 1], [224, 0, 0, 251], [169, 254, 1, 1]] {
+        assert_eq!(stored.clone().bind_lease(Some(bad)).resolver(), None, "{bad:?}");
+    }
+    // A policy that names its resolver, or none, never takes the lease's.
+    let fixed = policy(interactive_default(Some(QEMU_USER_RESOLVER)).as_bytes());
+    assert_eq!(fixed.clone().bind_lease(Some([192, 0, 2, 53])), fixed);
+    let none = policy(interactive_default(None).as_bytes());
+    assert_eq!(none.clone().bind_lease(Some([192, 0, 2, 53])), none);
+    // The word is exact, and a second resolver line is still a duplicate.
+    for bad in [&b"absd-net-access/1\nresolver DHCP\n"[..], b"absd-net-access/1\nresolver dhcp:53\n",
+                b"absd-net-access/1\nresolver dhcp\nresolver 10.0.2.3\n", b"absd-net-access/1\nresolver lease\n"] {
+        assert!(Policy::parse(bad).is_err(), "{:?}", core::str::from_utf8(bad));
+    }
+}
+
+#[test]
 fn the_default_text_is_recognised_exactly() {
     assert!(is_interactive_default(interactive_default(None).as_bytes()));
     assert!(is_interactive_default(interactive_default(Some(QEMU_USER_RESOLVER)).as_bytes()));
@@ -1505,4 +1548,67 @@ fn an_issuer_that_does_not_know_trust_refuses_it_and_the_client_gets_no_default(
     assert_eq!(answer(ok(&[TRUST_STATEMENT, 2])), Err(Error::Channel(-22)));
     assert_eq!(answer(ok(&[TRUST_STATEMENT + 1, 1])), Err(Error::Channel(-22)));
     assert_eq!(answer(encode(header(RESOLVE, 0, 0), &Trust::RootStore.encode())), Err(Error::Channel(-22)));
+}
+
+mod expiry;
+
+#[test]
+fn local_lan_only_widens_unlisted_local_literals() {
+    let p = policy(b"absd-net-access/1\nlocal-lan yes\nallow any 80\nallow 10.1.1.1 22 for remote\nallow 10.1.1.2 23 for local\n");
+    for ip in [[10, 0, 0, 1], [172, 16, 0, 1], [172, 31, 255, 254], [192, 168, 1, 1]] {
+        for context in [Context::Local, Context::Remote, Context::Service, Context::Boot] {
+            for port in [1, 443, 65535] {
+                assert_eq!(p.allows_literal(ip, port, context), context == Context::Local);
+            }
+        }
+        assert!(!p.allows_literal(ip, 0, Context::Local));
+        assert!(!p.admissible_answer("example.org", ip, Context::Local, None));
+        assert!(!default_policy().allows_literal(ip, 443, Context::Local));
+    }
+    for ip in [[172, 15, 1, 1], [172, 32, 1, 1], [100, 64, 0, 1], [192, 169, 0, 1], [127, 0, 0, 1], PUBLIC] {
+        assert!(!p.allows_literal(ip, 80, Context::Local));
+    }
+    assert!(!p.allows_literal([10, 1, 1, 1], 22, Context::Local));
+    assert!(p.allows_literal([10, 1, 1, 1], 22, Context::Remote));
+    assert!(p.allows_literal([10, 1, 1, 2], 23, Context::Local));
+    assert!(!p.allows_literal([10, 1, 1, 2], 22, Context::Local));
+    for line in ["yes extra", "maybe", "yes\nlocal-lan yes"] {
+        assert!(Policy::parse(format!("absd-net-access/1\nlocal-lan {line}\n").as_bytes()).is_err());
+    }
+    for context in [Context::Local, Context::Remote] {
+        let mut broker = Broker::default();
+        let mut fake = Fake::default();
+        let who = broker.open_principal(context);
+        let scope = broker.begin(who, p.clone(), 0).unwrap();
+        let result = open(&mut broker, scope, &mut fake, "", [192, 168, 1, 1], 9090);
+        assert_eq!(status(&result), (context != Context::Local).then_some(Refusal::HostDenied));
+        assert_eq!(fake.granted.len(), usize::from(context == Context::Local));
+    }
+}
+
+#[test]
+fn echo_limited_to_one_local_unreserved_peer_and_retired_with_scope() {
+    for context in [Context::Remote,Context::Service,Context::Boot,Context::Local] {
+        let mut broker=Broker::default();
+        let mut fake=Fake::default();
+        let principal=broker.open_principal(context);
+        let scope=broker.begin(principal,policy(b"absd-net-access/1\nlocal-lan yes\nallow 192.168.1.9 80\n"),0).unwrap();
+        let start=|ip: &[u8]|encode(header(LOCAL_ECHO,0,0),ip);
+        for target in [[192,168,1,9],[203,0,113,1]] {
+            assert_eq!(status(&reply_of(broker.request(scope,&start(&target),1,true,&mut fake))),Some(Refusal::AddressDenied));
+        }
+        let one=start(&[192,168,1,1]);
+        let response=reply_of(broker.request(scope,&one,2,true,&mut fake));
+        if context==Context::Local {
+            assert_eq!(status(&response),None);
+            assert_eq!(status(&reply_of(broker.request(scope,&one,3,true,&mut fake))),Some(Refusal::Stale));
+            assert!(broker.holds_state());
+            broker.retire(&mut fake);
+            assert!(matches!(&fake.echoes[..], [crate::serve::LocalEcho::Start{id:a,..},crate::serve::LocalEcho::Cancel(b)] if a==b));
+            assert!(!broker.holds_state());
+        } else {
+            assert_eq!(status(&response),Some(Refusal::AddressDenied));
+            assert!(fake.echoes.is_empty());
+        }
+    }
 }

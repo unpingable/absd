@@ -37,9 +37,12 @@ struct Server {
     rebind: Option<Result<RebindReply, i64>>,
     /// Withhold LEASE_ROOT replies (the request then times out, pending).
     withhold_reserve: bool,
+    withhold_receipt: bool,
     /// Status per CLOSE handle (default 0); a missing reply withholds it.
     close_status: BTreeMap<u64, Option<i64>>,
     open_handle: i64,
+    fail_read: Option<(u64, i64)>,
+    delay_recycle: bool,
 }
 static SERVER: Mutex<Option<Server>> = Mutex::new(None);
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -68,8 +71,10 @@ fn serve(server: &mut Server, request_end: u64) {
                 server.close_status.get(&handle).copied().unwrap_or(Some(0)).map(|code| Frame::reply(code).finish())
             }
             op::OPEN => Some(Frame::reply(server.open_handle).finish()),
-            op::RECYCLE => Some(Frame::reply(0).u64(3).finish()),
+            op::RECYCLE if server.delay_recycle => None,
+            op::RECYCLE => Some(Frame::reply(0).u64(if request_end == STANDBY.0 { 3 } else { 4 }).finish()),
             op::LEASE_ROOT if server.withhold_reserve => None,
+            op::SESSION_SEAL if body[1] == 1 && server.withhold_receipt => None,
             op::LEASE_CUSTODY => { let mut rows = Vec::new(); absd_fsd::control::encode_rows(&mut rows, &[CustodyRow { token: 112, row: 0, stage: 2 }]); Some(Frame::reply(0).bytes(&rows).finish()) }
             _ => Some(Frame::reply(0).finish()),
         };
@@ -96,6 +101,7 @@ unsafe fn syscall3(number: u64, a0: u64, a1: u64, a2: u64) -> i64 {
                 let bytes = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, length as usize) };
                 with(|s| {
                     s.tick += 1;
+                    if let Some((_, error)) = s.fail_read.take_if(|(end, _)| *end == a0) { return error; }
                     let queue = s.replies.entry(a0).or_default();
                     if queue.is_empty() { return -110; }
                     let count = bytes.len().min(queue.len());
@@ -152,6 +158,26 @@ fn a_timed_out_rebind_is_resumed_never_resent() {
     let (resolution, _) = runtime_fsd::rebind_private_channel(20).unwrap();
     assert_eq!(resolution, Resolution::Clean);
     assert_eq!(frames(op::REBIND).len(), 1, "the REBIND was resumed, never resent");
+}
+
+#[test]
+fn a_would_block_rebind_keeps_the_exact_exchange() {
+    let _guard = client();
+    let through = last_seq();
+    with(|s| s.fail_read = Some((STANDBY.1, status::AGAIN)));
+    assert_eq!(
+        runtime_fsd::rebind_private_channel(20).map(|_| ()),
+        Err(status::AGAIN)
+    );
+    assert!(runtime_fsd::standby_available(), "AGAIN spent the standby");
+    let seq = frames(op::REBIND)[0].1;
+    with(|s| {
+        let payload = report(through, vec![], vec![]).payload();
+        reply_to(s, STANDBY.1, seq, Frame::reply(0).bytes(&payload).finish());
+    });
+    let (resolution, _) = runtime_fsd::rebind_private_channel(20).unwrap();
+    assert_eq!(resolution, Resolution::Clean);
+    assert_eq!(frames(op::REBIND).len(), 1);
 }
 
 #[test]
@@ -226,4 +252,266 @@ fn recycle_drains_the_retiring_pair_and_restores_a_standby() {
     let recycle = &frames(op::RECYCLE)[0];
     assert_eq!(recycle.0, STANDBY.0, "sent on the new primary");
     assert_eq!(u64::from_le_bytes(recycle.2[1..9].try_into().unwrap()), 1, "names the retiring generation");
+}
+
+#[test]
+fn lost_rebind_reply_after_effect_never_restarts_either_request() {
+    let _guard = client();
+    with(|s| s.fail_read = Some((OWN.1, status::IO)));
+    let config = Frame::request(op::CONFIG).bytes(b"change").finish();
+    assert_eq!(
+        runtime_fsd::request_on_within(0, config, 20),
+        Err(status::IO)
+    );
+    assert_eq!(runtime_fsd::reconcile_own_channel(20), Err(-116));
+    let seq = last_seq();
+    let mut last = Frame::reply(0).finish();
+    proto::stamp_seq(&mut last, seq);
+    with(|s| {
+        s.rebind = Some(Ok(report(seq, last, vec![])));
+        s.fail_read = Some((STANDBY.1, status::IO));
+    });
+    assert_eq!(
+        runtime_fsd::rebind_private_channel(20).map(|_| ()),
+        Err(status::IO)
+    );
+    assert!(runtime_fsd::rebind_private_channel(20).is_err());
+    assert_eq!(
+        frames(op::REBIND).len(),
+        1,
+        "the standby may already be primary"
+    );
+    assert_eq!(frames(op::CONFIG).len(), 1);
+    assert_eq!(
+        runtime_fsd::request_on(0, Frame::request(op::NOTICE).finish()),
+        Err(-116)
+    );
+}
+
+#[test]
+fn a_foreign_standby_generation_cannot_replace_the_fenced_pair() {
+    let _guard = client();
+    let through = last_seq();
+    with(|s| {
+        s.rebind = Some(Ok(RebindReply {
+            new_gen: 9,
+            ..report(through, vec![], vec![])
+        }))
+    });
+    assert_eq!(
+        runtime_fsd::rebind_private_channel(20).map(|_| ()),
+        Err(CONTRADICTION)
+    );
+    assert_eq!(runtime_fsd::channels(), [OWN]);
+    assert_eq!(
+        runtime_fsd::request_on(0, Frame::request(op::SPACE).finish()),
+        Err(-116)
+    );
+    assert!(!runtime_fsd::standby_available());
+}
+
+#[test]
+fn a_malformed_rebind_success_latches_the_old_channel() {
+    let _guard = client();
+    assert_eq!(
+        runtime_fsd::rebind_private_channel(20).map(|_| ()),
+        Err(-110)
+    );
+    let seq = frames(op::REBIND)[0].1;
+    // A successful envelope with no report cannot establish pair ownership.
+    with(|s| reply_to(s, STANDBY.1, seq, Frame::reply(0).finish()));
+    assert_eq!(
+        runtime_fsd::rebind_private_channel(20).map(|_| ()),
+        Err(CONTRADICTION)
+    );
+    assert_eq!(runtime_fsd::channels(), [OWN]);
+    assert!(!runtime_fsd::standby_available());
+    assert_eq!(
+        runtime_fsd::request_on(0, Frame::request(op::SPACE).finish()),
+        Err(-116),
+        "malformed success left the old channel usable"
+    );
+    assert!(frames(op::SPACE).is_empty());
+}
+
+#[test]
+fn two_fences_keep_held_files_and_never_credit_a_stale_reply_or_replay_an_effect() {
+    let _guard = client();
+    assert_eq!(runtime_fsd::open(b"/home/operator/f", 1), 5);
+    for (generation, old, new, effect) in
+        [(1, OWN, STANDBY, op::NOTICE), (2, STANDBY, OWN, op::CONFIG)]
+    {
+        with(|s| s.fail_read = Some((old.1, status::IO)));
+        let request = Frame::request(effect).bytes(b"once").finish();
+        assert_eq!(runtime_fsd::request_on(0, request), Err(status::IO));
+        let seq = last_seq();
+        assert_eq!(runtime_fsd::reconcile_own_channel(20), Err(-116));
+        let mut last = Frame::reply(0).bytes(b"carried").finish();
+        proto::stamp_seq(&mut last, seq);
+        with(|s| {
+            s.rebind = Some(Ok(RebindReply {
+                old_gen: generation,
+                new_gen: generation + 1,
+                ..report(seq, last, vec![5])
+            }))
+        });
+        let (resolution, _) = runtime_fsd::rebind_private_channel(20).unwrap();
+        assert_eq!(resolution, Resolution::Reconciled(0, b"carried".to_vec()));
+        assert_eq!(runtime_fsd::channels(), [new]);
+        assert!(frames(op::CLOSE).is_empty());
+        assert_eq!(runtime_fsd::read_at(5, 0, &mut [0; 8]), 0);
+        assert_eq!(frames(op::READ_AT).last().unwrap().0, new.0);
+        assert_eq!(frames(effect).len(), 1);
+        assert!(
+            with(|s| !s.replies[&old.1].is_empty()),
+            "old answer still isolated"
+        );
+        assert_eq!(runtime_fsd::recycle_private_channel(20), Ok(generation + 2));
+        if generation == 2 {
+            // Even if a stale reply appears on the new wire, its old sequence cannot answer.
+            with(|s| reply_to(s, new.1, seq, Frame::reply(0).finish()));
+            assert_eq!(
+                runtime_fsd::request_on(0, Frame::request(op::SPACE).finish()),
+                Err(-74)
+            );
+            let through = last_seq();
+            let mut stale = Frame::reply(0).finish();
+            proto::stamp_seq(&mut stale, seq);
+            with(|s| {
+                s.rebind = Some(Ok(RebindReply {
+                    old_gen: 3,
+                    new_gen: 4,
+                    ..report(through, stale, vec![])
+                }))
+            });
+            assert_eq!(
+                runtime_fsd::rebind_private_channel(20).map(|_| ()),
+                Err(CONTRADICTION)
+            );
+            assert_eq!(
+                runtime_fsd::channels(),
+                [new],
+                "contradiction cannot install a pair"
+            );
+            assert!(!runtime_fsd::standby_available());
+        }
+    }
+}
+
+#[test]
+fn settlement_cannot_steal_late_orphan_close_or_recycle_replies() {
+    let _guard = client();
+    let through = last_seq();
+    with(|s| {
+        s.close_status.insert(6, None);
+        s.rebind = Some(Ok(report(through, vec![], vec![6])));
+    });
+    runtime_fsd::rebind_private_channel(20).unwrap();
+    let seq = last_seq();
+    with(|s| reply_to(s, STANDBY.1, seq, Frame::reply(0).finish()));
+    assert_eq!(runtime_fsd::reconcile_own_channel(20), Err(-11));
+    assert_eq!(runtime_fsd::close_orphans(20), 0);
+    assert_eq!(frames(op::CLOSE).len(), 1);
+    with(|s| s.delay_recycle = true);
+    assert_eq!(runtime_fsd::recycle_private_channel(20), Err(-110));
+    let seq = last_seq();
+    with(|s| reply_to(s, STANDBY.1, seq, Frame::reply(0).u64(3).finish()));
+    assert_eq!(runtime_fsd::reconcile_own_channel(20), Err(-11));
+    assert_eq!(runtime_fsd::recycle_private_channel(20), Ok(3));
+    assert_eq!(frames(op::RECYCLE).len(), 1);
+    assert!(runtime_fsd::standby_available());
+}
+
+#[test]
+fn orphan_cleanup_leaves_a_pending_settlement_reply_with_its_owner() {
+    use absd_fsd::generation::{self, Generation, Message, Peer, Request};
+
+    let _guard = client();
+    let through = last_seq();
+    with(|s| {
+        s.close_status.insert(6, Some(status::IO));
+        s.rebind = Some(Ok(report(through, vec![], vec![6])));
+        s.withhold_receipt = true;
+    });
+    runtime_fsd::rebind_private_channel(20).unwrap();
+    assert_eq!(runtime_fsd::orphans_open(), 1);
+    let closes = frames(op::CLOSE);
+    assert_eq!(closes.len(), 1);
+
+    let fence = generation::Frame {
+        request: Request {
+            generation: Generation {
+                boot: [1; 32],
+                service: 1,
+                number: 1,
+            },
+            id: 1,
+        },
+        peer: Peer {
+            endpoint: 1,
+            handle: 1,
+            pid: PID,
+            issuer: [1, 1],
+        },
+        message: Message::Fence,
+    };
+    let receipt = Frame::request(op::SESSION_SEAL)
+        .u8(1)
+        .u8(0)
+        .bytes(&fence.encode())
+        .finish();
+    assert_eq!(runtime_fsd::request_on_within(0, receipt, 20), Err(-110));
+    let seq = frames(op::SESSION_SEAL)[0].1;
+    assert_eq!(runtime_fsd::close_orphans(20), 1);
+    assert_eq!(frames(op::CLOSE), closes, "cleanup sent a CLOSE");
+
+    let payload = b"late receipt";
+    with(|s| {
+        s.close_status.insert(6, Some(0));
+        reply_to(s, STANDBY.1, seq, Frame::reply(0).bytes(payload).finish());
+    });
+    // An in-flight orphan would return AGAIN and prevent this reconciliation.
+    assert_eq!(
+        runtime_fsd::reconcile_own_channel(20),
+        Ok((0, payload.to_vec())),
+        "cleanup claimed the pending settlement reply as its own"
+    );
+    assert_eq!(runtime_fsd::close_orphans(20), 0);
+    assert_eq!(frames(op::CLOSE).len(), closes.len() + 1);
+}
+
+#[test]
+fn rebind_closes_a_reported_orphan_after_the_old_close_never_executed() {
+    let _guard = client();
+    let through = last_seq();
+    with(|s| {
+        s.close_status.insert(6, Some(status::IO));
+        s.rebind = Some(Ok(report(through, vec![], vec![6])));
+    });
+    runtime_fsd::rebind_private_channel(20).unwrap();
+    assert_eq!(runtime_fsd::orphans_open(), 1);
+    assert_eq!(runtime_fsd::recycle_private_channel(20), Ok(3));
+
+    with(|s| s.close_status.insert(6, None));
+    assert_eq!(runtime_fsd::close_orphans(20), 1);
+    let closes = frames(op::CLOSE);
+    assert_eq!(closes.len(), 2);
+    let (old_end, seq, body) = &closes[1];
+    assert_eq!(*old_end, STANDBY.0);
+
+    with(|s| {
+        s.close_status.insert(6, Some(0));
+        s.rebind = Some(Ok(RebindReply {
+            old_gen: 2,
+            new_gen: 3,
+            ..report(seq - 1, vec![], vec![6])
+        }));
+    });
+    let (resolution, _) = runtime_fsd::rebind_private_channel(20).unwrap();
+    assert_eq!(resolution, Resolution::NotExecuted);
+    let closes = frames(op::CLOSE);
+    assert_eq!(closes.len(), 3, "old CLOSE stalled cleanup after rebind");
+    assert_eq!(closes[2].0, OWN.0);
+    assert_eq!(&closes[2].2, body);
+    assert_eq!(runtime_fsd::orphans_open(), 0);
 }

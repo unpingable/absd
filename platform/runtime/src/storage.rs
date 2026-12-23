@@ -364,15 +364,14 @@ pub fn errno(error: Error) -> i64 {
     }
 }
 
-fn rdrand() -> u64 {
-    let mut value = 0u64;
-    for _ in 0..64 {
-        if unsafe { core::arch::x86_64::_rdrand64_step(&mut value) } == 1 && value != 0 {
-            return value;
+fn format_id() -> u64 {
+    let mut bytes = [0; 8];
+    if crate::random_fill(&mut bytes).is_ok() {
+        let id = u64::from_le_bytes(bytes);
+        if id != 0 {
+            return id;
         }
     }
-    // The runner pins a CPU with RDRAND; without it the identity would not
-    // be random, so refuse to invent one.
     crate::__absd_std_exit(104)
 }
 
@@ -451,9 +450,9 @@ fn mount_handle(block: u64, format: bool, writable: bool) -> Result<Mounted, Err
     let fs = match Fs::mount(device(), writable) {
         Err(Error::Unformatted) if format => {
             if device_scanned {
-                absd_fs::format_verified_blank(&mut device(), rdrand())?;
+                absd_fs::format_verified_blank(&mut device(), format_id())?;
             } else {
-                absd_fs::format(&mut device(), rdrand())?;
+                absd_fs::format(&mut device(), format_id())?;
             }
             formatted = true;
             Fs::mount(device(), writable)?

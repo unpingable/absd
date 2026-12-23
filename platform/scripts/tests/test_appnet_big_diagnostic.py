@@ -1,4 +1,4 @@
-"""Host-only controls for the opt-in stock /big fixture trace."""
+"""Host-only controls for appnet image and /big diagnostics."""
 
 import errno
 import importlib.util
@@ -10,12 +10,28 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 SCRIPT = Path(__file__).resolve().parents[1] / "appnet-wire.py"
 SPEC = importlib.util.spec_from_file_location("appnet_wire", SCRIPT)
 wire = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(wire)
+
+
+class ImageDiagnostic(unittest.TestCase):
+    def test_image_failure_keeps_builder_stderr(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            (work / "id_operator.pub").write_bytes(b"fixture")
+            target = Mock(work=work, out=work / "out")
+            target.check.side_effect = RuntimeError("stop before readback")
+            result = Mock(returncode=1, stdout="", stderr="old" + "x" * 1500 + "base link refused")
+            with patch.object(wire.subprocess, "run", return_value=result), self.assertRaises(RuntimeError):
+                wire.Wire.build_image(target, Mock(policy=lambda: b"fixture"))
+            _, passed, detail = target.check.call_args.args
+            self.assertFalse(passed)
+            self.assertIn("base link refused", detail)
+            self.assertNotIn("old", detail)
 
 
 class BigDiagnostic(unittest.TestCase):

@@ -155,8 +155,30 @@ recorded_kernel=$(field build.kernel_root)
 kernel_rustc=$(field toolchain.kernel_rustc.commit_hash)
 step=$(field build.kernel_image.DURABLE_STEP)
 options=$(field build.kernel_image.DURABLE_OPTIONS)
+block_device=
+if has_field build.kernel_image.BLOCK_DEVICE; then
+    block_device=$(field build.kernel_image.BLOCK_DEVICE) || fail "cannot read the recorded BLOCK_DEVICE"
+    test "$block_device" = nvme || fail "unsupported operator ISO BLOCK_DEVICE"
+else
+    has_rc=$?
+    [ "$has_rc" -eq 1 ] || fail "cannot read the manifest for build.kernel_image.BLOCK_DEVICE"
+fi
 worker=$(field build.kernel_image.EXTERNAL_USER_ELF)
 server=$(field build.kernel_image.FILE_SERVER_ELF)
+# Pre-split /3 manifests built a single worker. Keep the selection
+# explicitly empty so the current builder cannot infer a sibling ELF.
+if has_field build.kernel_image.SSH_TRANSPORT_ELF; then
+    transport=$(field build.kernel_image.SSH_TRANSPORT_ELF) || fail "cannot read SSH transport selection"
+else
+    has_rc=$?
+    [ "$has_rc" -eq 1 ] || fail "cannot read the manifest for SSH transport selection"
+    transport=
+fi
+case "$transport" in
+    "") ;;
+    ssh-transport.elf) ;;
+    *) fail "unsupported SSH transport" ;;
+esac
 logger=$(field build.kernel_image.LOGD_ELF) || fail "manifest lacks logger artifact; reconstruct this pre-logging /2 manifest with reconstruct-release.sh at its own platform commit ($(field source.platform_commit 2>/dev/null || echo unrecorded))"
 logd_fault=$(field build.kernel_image.LOGD_FAULT) || fail "manifest lacks logger fault policy; reconstruct this pre-logging /2 manifest with reconstruct-release.sh at its own platform commit ($(field source.platform_commit 2>/dev/null || echo unrecorded))"
 test "$logger" = absd-logd.elf || fail "unsupported logger artifact"
@@ -260,8 +282,16 @@ fi
 # (c) The boot image, as scripts/operator_image.py kernel_iso makes it.
 input=$workdir/empty-input.bin
 : > "$input"
+# Make's variable overrides can replace pinned defaults, including the legacy
+# disk choice when BLOCK_DEVICE is absent. Drop inherited overrides and the
+# optional boot and payload inputs that the operator manifest does not select.
+unset MAKEFLAGS GNUMAKEFLAGS MFLAGS MAKEOVERRIDES MAKEFILES
+unset BLOCK_DEVICE BLOCK_SELECT DURABLE_BOOT_LINE DURABLE_MODULE DURABLE_BATCH_INPUT
+unset EXTERNAL_EXPECTED ENROLL_STREAM BROKER_POLICY OWNER_1_ELF OWNER_2_ELF OWNER_3_ELF OWNER_4_ELF
+unset ABSD_FORMAT_IMPORT ABSD_LINUX_L2_BUSYBOX
 make --no-print-directory -C "$kernel_dir" durable-iso DURABLE_STEP="$step" EXTERNAL_KERNEL_FEATURES="$features" \
-    EXTERNAL_USER_ELF="$platform/$worker" EXTERNAL_INPUT="$input" EXTERNAL_READER_ELF= \
+    ${block_device:+"BLOCK_DEVICE=$block_device"} \
+    SSH_TRANSPORT_ELF="${transport:+$platform/$transport}" EXTERNAL_USER_ELF="$platform/$worker" EXTERNAL_INPUT="$input" EXTERNAL_READER_ELF= \
     EXTERNAL_READER_INPUT= DURABLE_OPTIONS="$options" FILE_SERVER_ELF="$platform/$server" MAINTENANCE_INSPECTOR_ELF="$inspector" \
     NET_WAIT_TICKS="$wait_ticks" ABSD_LOCAL_CONSOLE="$local_console" LOGD_ELF="$platform/$logger" LOGD_FAULT="$logd_fault" \
     ABSD_FSD_ACCOUNTED="$fsd_accounted" >"$workdir/kernel-build.log" 2>&1 || \

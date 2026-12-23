@@ -68,6 +68,4 @@ print(os.path.relpath(sys.argv[1], sys.argv[2]))
 PYREL
 )
 ln -sfn "$sunset_link" "$root/ssh/tree/sunset"
-# absd-net's patched smoltcp; this also links it as ssh/tree/smoltcp.
-"$root/scripts/stage-smoltcp.sh"
 printf '%s\n' 'ABSD SSH SUNSET PATCH APPLY OK'

@@ -25,6 +25,8 @@ pub const SYS_SLEEP: u64 = 18;
 /// Private paired-image root-init presentation control, not an application API.
 /// `(owned Console WRITE, mode 0=kernel/1=managed, reserved=0)`.
 pub const SYS_CONSOLE_PRESENTATION: u64 = 0x7fc4;
+/// Root init's bounded diagnostic write (Console WRITE, address, length).
+pub const SYS_CONSOLE_DIAGNOSTIC: u64 = 0x7fc9;
 /// Complete the current RT instance and wait for its next phase release.
 /// Refused unless already admitted by kernel configuration; grants no priority.
 pub const SYS_RT_NEXT: u64 = 39;
@@ -179,6 +181,17 @@ pub const SPAWN_CONSTRUCT_V1: i64 = 0x535047330001;
 /// Five LE words [prefix, prefix_bytes, image_bytes, ordinary_count, rights].
 /// `rights` may contain only RIGHT_EXECUTE_MEMORY; zero requests no grant.
 pub const SPAWN_CONSTRUCT_REQUEST_BYTES: usize = 40;
+/// Two LE addresses [declared BEGIN record, declared region records].
+/// LOAD uses the declared region LOAD record for this kind of token.
+pub const SPAWN_CONSTRUCT_DECLARED_BYTES: usize = 16;
+pub const SPAWN_CONSTRUCT_DECLARED_PROBE: u64 = 0x4144_494d;
+pub const SPAWN_CONSTRUCT_DECLARED_V1: i64 = 0x4144_494d_0001;
+/// Test builds only: construct(phase, 0, probe) fails the caller's next
+/// successfully reached declared construction phase before publication.
+pub const SPAWN_CONSTRUCT_DECLARED_FAIL_PROBE: u64 = 0x4144_464c;
+pub const SPAWN_CONSTRUCT_DECLARED_FAIL_BEGIN: u64 = 1;
+pub const SPAWN_CONSTRUCT_DECLARED_FAIL_LOAD: u64 = 2;
+pub const SPAWN_CONSTRUCT_DECLARED_FAIL_COMMIT: u64 = 3;
 pub const SPAWN_ATTACH_REQUEST_BYTES: usize = 16;
 pub const SPAWN_BEGIN_REQUEST_BYTES: usize = 40;
 pub const SPAWN_LOAD_REQUEST_BYTES: usize = 24;
@@ -378,6 +391,12 @@ pub const SYS_PIPE_INFO: u64 = 36;
 /// indefinitely; u64::MAX polls (zero mask when idle); finite expiry is -110.
 /// See docs/WAIT-READABLE.md. The current ABI generation is 2.
 pub const SYS_WAIT_READABLE: u64 = 0x7fa8;
+/// Read-only framebuffer terminal geometry in schema 1. Arguments are
+/// (1, 0, 0). The low 16 bits of a positive result are columns and the
+/// next 16 are rows. An unsupported renderer/geometry returns -19.
+// C9 trial: 0x7fd6 is C8's pointer call (src/syscalls/display.rs); the
+// terminal geometry call moves to the next free number. NEEDS-REVIEW.
+pub const SYS_CONSOLE_CELL_SIZE: u64 = 0x7fd7;
 /// Introduced as an additive ABI 2 call; kernels predating it return -38.
 /// `wait_outcome_pc(handle, record, timeout)` is `wait` writing the
 /// `OUTCOME_PC_BYTES` record: the unchanged 32-byte outcome, then the
@@ -687,6 +706,9 @@ pub const SPAWN_ACCOUNTED_ONLY: u64 = 1 << 41;
 /// CONSTRUCT-only record-version flag: append the process rights word. Without
 /// it the request keeps its original four-word, 32-byte layout.
 pub const SPAWN_CONSTRUCT_EXECUTE_MEMORY: u64 = 1 << 44;
+/// CONSTRUCT image-kind flag for a supervised low-base declaration. Requires
+/// an inherited account and exactly NO_FSD and NO_SPAWN alongside this bit.
+pub const SPAWN_CONSTRUCT_DECLARED: u64 = 1 << 45;
 pub const SPAWN_PROGRAM_MASK: u64 = (1 << 32) - 1;
 /// Maximum number of handles copied by one `spawn_many_copy` operation.
 /// This wire-vector bound is independent of per-process handle occupancy.
@@ -813,6 +835,14 @@ impl ProcessInfo {
 /// Console output has a separate 256-byte limit in the kernel.
 pub const MAX_TRANSFER: u64 = 1_024;
 
+/// S16_LE stereo, 48 kHz. The active graphical writer grants submission.
+pub const SYS_PCM_SUBMIT: u64 = 0x7fe1;
+/// Check whether that same writer can use the boot's PCM device.
+/// With a display permit and a zero second argument, selector 1 checks
+/// device readiness and selector 2 returns the boot's HDA underrun count.
+/// A backend without this count returns ERROR_NOT_IMPLEMENTED.
+pub const SYS_PCM_READY: u64 = 0x7fe2;
+
 /// Handle rights, as passed to `duplicate` and checked on every use.
 pub const RIGHT_WRITE: u64 = 1;
 pub const RIGHT_WAIT: u64 = 1 << 1;
@@ -885,6 +915,8 @@ pub const ERROR_NO_MEMORY: i64 = -12;
 /// frames for children and the caller holds no frame-admission authority.
 pub const ERROR_NOT_ADMITTED: i64 = -13;
 pub const ERROR_FAULT: i64 = -14;
+/// The requested device is absent on this boot.
+pub const ERROR_NO_DEVICE: i64 = -19;
 pub const ERROR_INVALID: i64 = -22;
 pub const ERROR_TOO_MANY_HANDLES: i64 = -24;
 /// A write to a pipe that no handle can read from any more.
@@ -910,6 +942,9 @@ pub const ERROR_NO_CARRIER: i64 = -100;
 pub const ERROR_TIMEOUT: i64 = -110;
 /// A conditional transition found the object past the expected version.
 pub const ERROR_STALE: i64 = -116;
+/// A submitted block write has an uncertain media outcome. Reconcile the
+/// affected sectors before attempting another write.
+pub const ERROR_BLOCK_WRITE_UNCERTAIN: i64 = -117;
 pub const FRAME_RDI: usize = 10;
 pub const FRAME_RSI: usize = 11;
 pub const FRAME_RDX: usize = 12;

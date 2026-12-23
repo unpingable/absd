@@ -2,20 +2,16 @@
 //! Grant construction, not request bytes, chooses both exact peers.
 use super::*;
 use crate::stream;
-#[cfg(feature = "smoltcp")]
-use crate::{Link, Stack};
 use alloc::rc::Rc;
 use core::cell::RefCell;
 
-#[cfg(feature = "smoltcp")]
 pub struct Session {
     udp: d::Session,
     tcp: stream::Session,
 }
-#[cfg(feature = "smoltcp")]
 impl Session {
-    pub fn grant<L: Link>(
-        stack: &mut Stack<L>,
+    pub fn grant<S: d::Service + stream::Service>(
+        stack: &mut S,
         udp: d::Grant,
         tcp: stream::Grant,
     ) -> Result<Self, stream::Error> {
@@ -35,34 +31,11 @@ impl Session {
             }
         }
     }
-    /// Explicit experimental TCP v4; the UDP leg retains its v1 bytes.
-    pub fn grant_mtu_refusal<L: Link>(
-        stack: &mut Stack<L>,
-        udp: d::Grant,
-        tcp: stream::Grant,
-    ) -> Result<Self, stream::Error> {
-        if udp.peer != tcp.peer {
-            return Err(stream::Error::Denied);
-        }
-        let mut datagram = d::Session::grant(stack, udp).map_err(|e| match e {
-            d::Error::InUse => stream::Error::InUse,
-            d::Error::Exhausted => stream::Error::Exhausted,
-            _ => stream::Error::Invalid,
-        })?;
-        match stream::Session::grant_mtu_refusal(stack, tcp) {
-            Ok(tcp) => Ok(Self { udp: datagram, tcp }),
-            Err(error) => {
-                datagram.revoke(stack);
-                Err(error)
-            }
-        }
-    }
 }
-#[cfg(feature = "smoltcp")]
-impl<L: Link> stream::channel::Handler<Stack<L>> for Session {
+impl<S: d::Service + stream::Service> stream::channel::Handler<S> for Session {
     fn request(
         &mut self,
-        stack: &mut Stack<L>,
+        stack: &mut S,
         request: &[u8],
         reply: &mut [u8; d::MAX_MESSAGE],
     ) -> usize {
@@ -75,12 +48,11 @@ impl<L: Link> stream::channel::Handler<Stack<L>> for Session {
             self.udp.request(stack, request, reply)
         }
     }
-    fn revoke(&mut self, stack: &mut Stack<L>) {
+    fn revoke(&mut self, stack: &mut S) {
         self.udp.revoke(stack);
         self.tcp.revoke(stack);
     }
 }
-#[cfg(feature = "smoltcp")]
 pub type Channel = stream::channel::Channel<Session>;
 
 struct Shared<P>(Rc<RefCell<P>>);

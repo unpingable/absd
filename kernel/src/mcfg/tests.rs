@@ -27,6 +27,14 @@ fn the_config_page_is_counted_from_bus_zero_of_the_base() {
     let late = parse(&table(&[(0xe000_0000, 0, 4, 0x3f)])).unwrap();
     assert_eq!(late.config_page(5, 0, 1), Some(0xe050_1000));
     assert_eq!(late.config_page(3, 0, 0), None);
+    assert_eq!(
+        regions.spans().collect::<Vec<_>>(),
+        [(0xe000_0000, 0xe400_0000)]
+    );
+    assert_eq!(
+        late.spans().collect::<Vec<_>>(),
+        [(0xe040_0000, 0xe400_0000)]
+    );
 }
 
 #[test]
@@ -154,4 +162,38 @@ fn a_capability_register_past_the_function_refuses() {
     // A capability ABSD does not read may end the space.
     let other = [(0x100, 0xffc0_0001), (0xffc, 0x0001_0001)];
     assert_eq!(extended_facts(space(&other)), Ok(NONE));
+}
+
+#[test]
+fn a_range_overlaps_exactly_the_buses_a_region_describes() {
+    let regions = parse(&table(&[(0xe000_0000, 0, 4, 0x3f)])).unwrap();
+    // Buses 4..=3fh: e040_0000h..=e3ff_ffffh.
+    assert!(!regions.overlaps(0xe000_0000, 0xe03f_ffff));
+    assert!(regions.overlaps(0xe03f_f000, 0xe040_0000));
+    assert!(regions.overlaps(0xe3ff_ffff, 0xe400_0fff));
+    assert!(!regions.overlaps(0xe400_0000, 0xe400_0fff));
+    assert!(regions.overlaps(0, u64::MAX));
+    assert!(!parse(&table(&[])).unwrap().overlaps(0, u64::MAX));
+}
+
+/// Codex bind-migrate r6 blocking 1: a root port's ACS capability and
+/// control are found behind other capabilities, and their absence is
+/// absence, not a capability.
+#[test]
+fn a_ports_acs_registers_are_found_by_the_walk() {
+    let list = [
+        (0x100, 0x1401_000f),
+        (0x140, 0x0001_000d),
+        (0x144, 0x0005_001f),
+    ];
+    assert_eq!(
+        acs(space(&list)),
+        Ok(Some(Acs {
+            register: 0x144,
+            capability: 0x001f,
+            control: 0x0005,
+        }))
+    );
+    assert_eq!(acs(space(&[(0x100, 0x0001_000f)])), Ok(None));
+    assert_eq!(acs(space(&[])), Ok(None));
 }

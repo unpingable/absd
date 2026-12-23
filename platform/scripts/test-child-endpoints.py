@@ -6,8 +6,12 @@ resource.setrlimit(resource.RLIMIT_CORE,(0,0))
 ROOT=Path(__file__).resolve().parents[1]
 p=argparse.ArgumentParser(description=__doc__);p.add_argument('--work',type=Path,required=True);p.add_argument('--mutants',action='store_true');a=p.parse_args();a.work.mkdir(parents=True,exist_ok=True)
 paths={name:ROOT/'runtime/src'/file for name,file in [('CHILD_ENDPOINTS','child_endpoints.rs'),('SESSION','session.rs'),('FOREGROUND','foreground.rs'),('KEYBOARD_WIRE','keyboard_wire.rs'),('NETCHAN','netchan.rs'),('TERMINAL','terminal.rs'),('TERMINAL_WIRE','terminal_wire.rs')]}
+paths['SH_FOREGROUND']=ROOT/'src/sh_foreground.rs'
 fixture=ROOT/'tests/fixtures/child_endpoints.rs.in';text=fixture.read_text()
 for name,path in paths.items():text=text.replace('@'+name+'@',str(path))
+endpoint=paths['SH_FOREGROUND'].read_text().split('use super::sh_keyboard',1)[0]
+(a.work/'sh_foreground_endpoint.rs').write_text(endpoint)
+text=text.replace(str(paths['SH_FOREGROUND']),str(a.work/'sh_foreground_endpoint.rs'))
 (a.work/'SOURCE.json').write_text(json.dumps({'scope':__doc__,'compiler':subprocess.check_output(['rustc','+1.95.0','-Vv'],text=True),'sources':{str(f):hashlib.sha256(f.read_bytes()).hexdigest()for f in [*paths.values(),fixture,ROOT/'broker/src/lib.rs',Path(__file__)]}},indent=2)+'\n')
 subprocess.run(['rustc','+1.95.0','--edition=2024','--crate-type=rlib','--crate-name','absd_broker',str(ROOT/'broker/src/lib.rs'),'-o',str(a.work/'libabsd_broker.rlib')],check=True)
 variants=[None]

@@ -16,6 +16,14 @@ NAMES=('network.conf','sshd.conf','authorized_keys','hostname','net-access.conf'
 # generation may have no file for one. Its path is then what it was before
 # the component existed: the image's own file if there is one, else nothing.
 REQUIRED=4
+# As fsd/src/config_components.rs declares them. The remote-access pair is
+# optional too, inside the established four entries: a generation holds no
+# file for an empty one, and an image without SSH names the pair under
+# /accounts. net-access (index REQUIRED and later) keeps its own rule: it
+# never comes from the physical path.
+OPTIONAL=(False,True,True,False,True)
+NO_SSH_PATHS=('/etc/network.conf','/accounts/remote.conf','/accounts/authorized_keys','/etc/hostname','/etc/net-access.conf')
+NO_SSH_NAMES=('network.conf','remote.conf','authorized_keys','hostname','net-access.conf')
 MAX_FILE=4096
 MAX_U64=(1<<64)-1
 class Refused(ValueError): pass
@@ -50,7 +58,14 @@ class State:
         if not state.valid():raise Refused('invalid configuration selector identities')
         return state
 
-def generation_path(generation,index):return f'{ROOT}/g{generation:016x}/{NAMES[index]}'
+def no_ssh(tree):
+    """Whether the tree is an image without SSH: it keeps accounts under
+    /accounts and has nothing under /ssh (scripts/image_flavor.py)."""
+    return any(path.startswith('/accounts/') for path in tree) and not any(path.startswith('/ssh/') for path in tree)
+def layout(tree):
+    """(logical paths, generation file names) of the tree's selection."""
+    return (NO_SSH_PATHS,NO_SSH_NAMES) if no_ssh(tree) else (PATHS,NAMES)
+def generation_path(generation,index,names=NAMES):return f'{ROOT}/g{generation:016x}/{names[index]}'
 def current(tree):return State.decode(tree[SELECTOR]) if SELECTOR in tree else None
 
 def requires_reader(tree):
@@ -93,11 +108,12 @@ def boot_view(tree):
     requires_reader(tree)
     if state is None or not state.good:return dict(tree)
     output=dict(tree)
-    for index,path in enumerate(PATHS):
-        source=generation_path(state.good,index)
+    paths,names=layout(tree)
+    for index,path in enumerate(paths):
+        source=generation_path(state.good,index,names)
         data=tree.get(source)
         # Absent optional component: the path is as the image left it.
-        if data is None and index>=REQUIRED:continue
+        if data is None and OPTIONAL[index]:continue
         if not isinstance(data,bytes) or not 0<=len(data)<=MAX_FILE:raise Refused(f'incomplete configuration generation: {source}')
         output[path]=data
     return output
@@ -113,7 +129,8 @@ def offline_plan(tree,replacements):
     """
     state=current(tree)
     requires_reader(tree)
-    if state is None or not state.good or not any(path in PATHS for path,_ in replacements):return list(replacements)
+    paths,names=layout(tree)
+    if state is None or not state.good or not any(path in paths for path,_ in replacements):return list(replacements)
     if state.pending:raise Refused('pending configuration trial: boot known-good recovery before offline reconfiguration')
     keep={state.good,state.previous,state.pending}
     present={int(match.group(1),16) for path in tree if (match:=re.match(r'^/absd/config/g([0-9a-f]{16})(?:/|$)',path))}
@@ -125,20 +142,27 @@ def offline_plan(tree,replacements):
     logical=boot_view(tree);logical.update(dict(replacements))
     staged=[]
     explicit=dict(replacements)
-    for index,path in enumerate(PATHS):
+    for index,path in enumerate(paths):
+        # The remote-access pair is carried as the boot view has it; an
+        # empty or absent one has no file, as the file server writes it.
+        if index<REQUIRED and OPTIONAL[index]:
+            data=logical.get(path)
+            if not data:continue
+            if not isinstance(data,bytes) or len(data)>MAX_FILE:raise Refused(f'configuration component outside bounds: {path}')
+            staged.append((generation_path(chosen,index,names),data));continue
         # An optional component comes from an explicit replacement or from the
         # selected generation's own file, never from the physical path: a
         # legacy file stays the machine's own, unstored, and an unrelated
         # change neither stores it nor trips over an unusable one.
-        data=(explicit[path] if path in explicit else tree.get(generation_path(state.good,index))) if index>=REQUIRED else logical[path]
+        data=(explicit[path] if path in explicit else tree.get(generation_path(state.good,index,names))) if index>=REQUIRED else logical[path]
         # An empty replacement would silently return the machine to its own
         # legacy file or to no policy; say what to install instead.
         if index>=REQUIRED and data==b'':raise Refused(f'empty optional component: {path} (write a policy; absd-net-access/1 alone refuses everything)')
         # An absent optional component has no file in the generation.
         if index>=REQUIRED and data is None:continue
         if not isinstance(data,bytes) or not 0<=len(data)<=MAX_FILE:raise Refused(f'configuration component outside bounds: {path}')
-        staged.append((generation_path(chosen,index),data))
-    passthrough=[entry for entry in replacements if entry[0] not in PATHS]
+        staged.append((generation_path(chosen,index,names),data))
+    passthrough=[entry for entry in replacements if entry[0] not in paths]
     return [(SELECTOR,reserved.encode()),*staged,*passthrough,(SELECTOR,selected.encode())]
 
 def affected_names(files):

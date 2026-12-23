@@ -22,6 +22,7 @@ use absd_kernel::dma_policy;
 use absd_kernel::rtl8125::{self, Identity, Io};
 use absd_kernel::rtl8125_pci;
 use absd_kernel::rtl8125_ring::{self as ring, Port};
+use absd_kernel::stop_authority::{self as authority, Path};
 use core::fmt::Write;
 
 const BUS_MASTER: u16 = 1 << 2;
@@ -32,6 +33,9 @@ const INTX_DISABLE: u16 = 1 << 10;
 #[derive(Clone, Copy, Debug)]
 pub enum Error {
     Absent,
+    /// The binding planner binds no RTL8125 for this purpose in this boot
+    /// (`bind::choose` printed why); nothing was claimed or touched.
+    Binding,
     /// A `dma-contain` boot could not take this function.
     NotContained,
     /// Outside the declared externally contained envelope: no DMA.
@@ -70,6 +74,8 @@ impl core::fmt::Display for Mac {
 
 #[derive(Clone, Copy)]
 struct Registers {
+    /// The NIC's function, for the device gate (`device_mmio`).
+    function: pci::Function,
     base: u64,
 }
 impl Registers {
@@ -92,13 +98,13 @@ impl Io for Registers {
         unsafe { core::ptr::read_volatile(self.at(offset, 4) as *const u32) }
     }
     fn write8(&mut self, offset: u32, value: u8) {
-        unsafe { core::ptr::write_volatile(self.at(offset, 1) as *mut u8, value) }
+        crate::device_mmio::write8(self.function, self.at(offset, 1), value);
     }
     fn write16(&mut self, offset: u32, value: u16) {
-        unsafe { core::ptr::write_volatile(self.at(offset, 2) as *mut u16, value) }
+        crate::device_mmio::write16(self.function, self.at(offset, 2), value);
     }
     fn write32(&mut self, offset: u32, value: u32) {
-        unsafe { core::ptr::write_volatile(self.at(offset, 4) as *mut u32, value) }
+        crate::device_mmio::write32(self.function, self.at(offset, 4), value);
     }
     fn delay_ms(&mut self, ms: u32) -> bool {
         crate::i219_device::delay_ms(ms)
@@ -138,6 +144,8 @@ struct Device {
     admitted: rtl8125_pci::Admitted,
     /// ABSD turned memory decode on and must turn it off at release.
     decode_ours: bool,
+    /// BAR2 as this boot assigned it; undone when the device is dropped.
+    _assigned: Option<pci::Assigned>,
 }
 
 fn command(function: pci::Function) -> u16 {
@@ -148,10 +156,36 @@ fn set_command(function: pci::Function, value: u16) {
     pci::write32(function, 4, u32::from(value));
 }
 
+/// What an entry opens the chip for: the planner decides each differently.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Purpose {
+    /// A mode that arms bus mastering (`loopback`, `wire`, the NIC backend):
+    /// the `rtl8125` row, contained or under `dev-vm`.
+    Dma,
+    /// A mode that never arms it (`probe`, `phy`, `linkdiag`): the no-DMA
+    /// `rtl8125-diag` row, wherever the device is.
+    NoDma,
+}
+
+/// The function the planner gives this purpose, refusals printed; `None`
+/// when the planner is not asked (the AMD-Vi test boots).
+fn planned(purpose: Purpose) -> Result<Option<pci::Function>, Error> {
+    let choice = match purpose {
+        Purpose::Dma => crate::bind::choose(dma_policy::RTL8125.owner),
+        Purpose::NoDma => crate::bind::choose_row("rtl8125-diag"),
+    };
+    match choice {
+        absd_kernel::bind_admit::Choice::Today => Ok(None),
+        absd_kernel::bind_admit::Choice::Bind(function) => Ok(Some(function)),
+        absd_kernel::bind_admit::Choice::Absent => Err(Error::Absent),
+        absd_kernel::bind_admit::Choice::Refused => Err(Error::Binding),
+    }
+}
+
 /// Admission, claim, the bus-master fence and the mapping, in that order.
 /// Bus mastering is cleared (and must read back clear) before the first
 /// MMIO access; INTx is masked; nothing else in config space is written.
-fn open() -> Result<Device, Error> {
+fn open(purpose: Purpose) -> Result<Device, Error> {
     crate::kernel_lock::assert_bsp_device_access();
     if crate::smp_user::enabled() || crate::smp_startup::enabled() {
         return Err(Error::QualificationOnly);
@@ -162,16 +196,33 @@ fn open() -> Result<Device, Error> {
     unsafe {
         *core::ptr::addr_of_mut!(ATTEMPTED) = true;
     }
-    // A `dma-contain` boot takes the named function, never the first match.
+    // A `dma-contain` boot takes the named function, never the first match;
+    // any other boot the function the binding planner gives this purpose.
     let function = if crate::contain::active() {
         crate::contain::named(Driver::Rtl8125)
             .filter(|&f| pci::ids(f) == (rtl8125_pci::VENDOR, rtl8125_pci::DEVICE))
             .ok_or(Error::Absent)?
+    } else if let Some(function) = planned(purpose)? {
+        function
     } else {
         pci::find_id(rtl8125_pci::VENDOR, rtl8125_pci::DEVICE).ok_or(Error::Absent)?
     };
-    let admitted =
-        rtl8125_pci::admit(|offset| pci::read32(function, offset)).map_err(Error::Pci)?;
+    let mut claimed = false;
+    let read = |offset| pci::read32(function, offset);
+    // A BAR firmware left unassigned may be given an address
+    // (docs/PCI-RESOURCES.md), which takes the claim first.
+    let mut assigned = None;
+    let admitted = match rtl8125_pci::admit(read) {
+        Err(rtl8125_pci::Refusal::Bar) => {
+            pci::claim(function, "rtl8125").map_err(Error::Claim)?;
+            claimed = true;
+            let (_, guard) = pci::memory_bar_or_assign(function, 2, "rtl8125")
+                .map_err(|_| Error::Pci(rtl8125_pci::Refusal::Bar))?;
+            assigned = guard;
+            rtl8125_pci::admit(read).map_err(Error::Pci)?
+        }
+        other => other.map_err(Error::Pci)?,
+    };
     let _ = writeln!(
         Log,
         "RTL8125 PCI {:02x}:{:02x}.{} id=10ec:8125 rev={:02x} bar2={:#x} command={:04x}",
@@ -182,17 +233,44 @@ fn open() -> Result<Device, Error> {
         admitted.bar,
         admitted.command
     );
-    pci::claim(function, "rtl8125").map_err(Error::Claim)?;
+    if !claimed {
+        pci::claim(function, "rtl8125").map_err(Error::Claim)?;
+    }
     // Design section 5, steps 1 to 3, before the fence: it would hide what
     // firmware left. The DTE stays blocked throughout.
     if crate::contain::active() && !crate::contain::take(Driver::Rtl8125, function) {
         return Err(Error::NotContained);
     }
     let decode_ours = admitted.command & MEMORY == 0;
+    // Codex r5 high 4: the chip's identity and ownership are read before
+    // Bus Master Enable is touched (`rtl8125::take_over`); memory decode is
+    // turned on for the reads, and a refused chip gets the command
+    // register back exactly as firmware left it.
+    set_command(function, admitted.command | MEMORY);
+    let base = match mmio::map(
+        admitted.bar,
+        rtl8125_pci::REGISTER_BYTES,
+        mmio::Cache::Uncached,
+    ) {
+        Ok(base) => base,
+        Err(error) => {
+            set_command(function, admitted.command);
+            return Err(Error::Map(error));
+        }
+    };
     let fenced = (admitted.command & !BUS_MASTER) | MEMORY | INTX_DISABLE;
-    set_command(function, fenced);
-    if command(function) & BUS_MASTER != 0 {
-        return Err(Error::BusMaster);
+    let inherited = admitted.command & BUS_MASTER != 0;
+    let taken = rtl8125::take_over(&mut Registers { function, base }, inherited, || {
+        set_command(function, fenced);
+        command(function) & BUS_MASTER == 0
+    });
+    match taken {
+        Ok(true) => {}
+        Ok(false) => return Err(Error::BusMaster),
+        Err(error) => {
+            set_command(function, admitted.command);
+            return Err(Error::Chip(error));
+        }
     }
     let _ = writeln!(
         Log,
@@ -201,32 +279,20 @@ fn open() -> Result<Device, Error> {
         u8::from(!decode_ours),
         command(function)
     );
-    let base = mmio::map(
-        admitted.bar,
-        rtl8125_pci::REGISTER_BYTES,
-        mmio::Cache::Uncached,
-    )
-    .map_err(Error::Map)?;
     Ok(Device {
         function,
-        io: Registers { base },
+        io: Registers { function, base },
         admitted,
         decode_ours,
+        _assigned: assigned,
     })
 }
 
-/// What CPUID and 00:00.0 say about where this boot runs (CPUID is read by
+/// What CPUID and the host bridge say about where this boot runs (CPUID is read by
 /// `Envelope::probe` in the library; only the host bridge comes from here).
 fn envelope() -> rtl8125_pci::Envelope {
-    let host_bridge = pci::read32(
-        pci::Function {
-            bus: 0,
-            device: 0,
-            function: 0,
-        },
-        0,
-    );
-    rtl8125_pci::Envelope::probe(host_bridge)
+    let host_bridge = pci::host_bridge_id();
+    rtl8125_pci::Envelope::probe(host_bridge, crate::bind::dev_vm_word())
 }
 
 /// Why the physical-check handshake did not give a go.
@@ -248,7 +314,7 @@ const COM2: u16 = 0x2f8;
 const GO_WAIT_MS: u32 = 60_000;
 
 /// The physical-check handshake (owner condition on #109, 6528357691).
-/// Under VFIO the guest sees its own view of Device Control; the larry
+/// Under VFIO the guest sees its own view of Device Control; the development
 /// harness reads the physical register (`setpci -s 02:00.0
 /// CAP_EXP+8.w`) when it sees the line below, and answers `G` on COM2 only
 /// if Relaxed Ordering and No Snoop are clear there. Bounded; anything but
@@ -393,6 +459,17 @@ impl Device {
     /// The PCI-side fence and release: bus mastering off and memory decode
     /// as firmware left it. The only cleanup before the chip is identified.
     fn release(&self) -> u16 {
+        // Bus mastering a refused or unconfirmed stop left on stays on: only
+        // the stop authority's token clears it once the chip was armed
+        // (lane generic-contain-consolidate-20261204).
+        if custody() != Custody::Kernel && command(self.function) & BUS_MASTER != 0 {
+            let after = command(self.function);
+            let _ = writeln!(
+                Log,
+                "RTL8125 RELEASE bus_master=1 kept=stop-not-confirmed command={after:04x}"
+            );
+            return after;
+        }
         let mut value = command(self.function) & !BUS_MASTER;
         if self.decode_ours {
             value &= !MEMORY;
@@ -498,29 +575,49 @@ impl Device {
 /// The function and registers while bus mastering may be on.
 static mut ARMED: Option<(pci::Function, Registers)> = None;
 
-/// Stops an armed chip and fences bus mastering. Returns whether the chip
-/// confirmed its stop (both FIFOs empty and idle, `rtl8125::settle`) and
-/// bus mastering read back clear. Neither shows that writes the chip
-/// already issued have landed, so armed memory becomes `Quarantined` for
-/// the boot whatever this returns (re-review 2); it is never scrubbed or
-/// given back.
-fn disarm(function: pci::Function, io: &mut Registers, what: &str) -> bool {
-    let stopped = rtl8125::quiesce(io);
-    set_command(function, command(function) & !BUS_MASTER);
-    let after = command(function);
-    let master = after & BUS_MASTER != 0;
-    let clean = stopped.is_ok() && !master;
+/// Stops an armed chip and fences bus mastering, only through the one stop
+/// authority (`contain::stop` on `path`, which in a contain boot first drops
+/// the registration and completes the block: audit #1, before this was R4,
+/// then R2, then R3). With its token the chip is quiesced, and bus mastering
+/// is cleared once the chip confirmed its stop (both FIFOs empty and idle,
+/// `rtl8125::settle`), or requested without enforcement in the boot. Refused,
+/// nothing is written. Returns whether the stop was confirmed and bus
+/// mastering read back clear. Neither shows that writes the chip already
+/// issued have landed, so armed memory becomes `Quarantined` for the boot
+/// whatever this returns (re-review 2); it is never scrubbed or given back.
+fn disarm(function: pci::Function, io: &mut Registers, what: &str, path: Path) -> bool {
+    disarm_with(function, io, what, crate::contain::stop(path, function))
+}
+
+fn disarm_with(
+    function: pci::Function,
+    io: &mut Registers,
+    what: &str,
+    decided: Result<authority::Stop, authority::Outcome>,
+) -> bool {
+    let mut stopped = Err(rtl8125::Error::StopUnconfirmed);
+    let outcome = match decided {
+        Ok(token) => {
+            crate::contain::run(token, function, || {
+                stopped = rtl8125::quiesce(io);
+                stopped.is_ok()
+            })
+            .0
+        }
+        Err(outcome) => outcome,
+    };
+    let master = command(function) & BUS_MASTER != 0;
+    let clean = outcome.device_stopped() && !master;
     set_custody(custody().release(stopped.is_ok(), !master));
     if clean {
         unsafe { *core::ptr::addr_of_mut!(ARMED) = None };
     }
-    // After exposure a stop ends the surface: registration gone, DTE blocked.
-    crate::contain::retire(Driver::Rtl8125);
     let _ = writeln!(
         Log,
-        "RTL8125 STOP {what} chip={stopped:?} bus_master={} custody={:?}",
+        "RTL8125 STOP {what} chip={stopped:?} bus_master={} custody={:?} outcome={}",
         u8::from(master),
-        custody()
+        custody(),
+        outcome.word()
     );
     clean
 }
@@ -542,7 +639,7 @@ pub fn shutdown() {
     let Some((function, mut io)) = (unsafe { *core::ptr::addr_of!(ARMED) }) else {
         return;
     };
-    let clean = disarm(function, &mut io, "at-exit");
+    let clean = disarm(function, &mut io, "at-exit", Path::Rtl8125Exit);
     let _ = writeln!(
         Log,
         "RTL8125 SHUTDOWN attempted stop_confirmed_and_bus_master_clear={} (an attempt, not a guarantee: posted-write drain is not shown)",
@@ -579,7 +676,7 @@ fn report(id: &Identity) {
 /// S1: identity by reads only, then release. Returns whether the device was
 /// identified and released with bus mastering off.
 pub fn probe() -> bool {
-    let mut device = match open() {
+    let mut device = match open(Purpose::NoDma) {
         Ok(device) => device,
         Err(error) => {
             let _ = writeln!(Log, "RTL8125 PROBE REFUSED {error:?}");
@@ -691,7 +788,7 @@ fn hold_link(io: &mut Registers, seconds: u32, hold: u32) -> Result<Held, rtl812
 /// whether BMSR showed link, it held without change, the stop was clean and
 /// bus mastering read back clear. The speed is not part of the verdict.
 pub fn phy_link() -> bool {
-    let mut device = match open() {
+    let mut device = match open(Purpose::NoDma) {
         Ok(device) => device,
         Err(error) => {
             let _ = writeln!(Log, "RTL8125 PHY REFUSED {error:?}");
@@ -988,7 +1085,7 @@ fn arm_and_run(
 fn release_after_run(device: &mut Device, what: &str) -> bool {
     let function = device.function;
     let armed = custody() == Custody::Device;
-    let clean = disarm(function, &mut device.io, what);
+    let clean = disarm(function, &mut device.io, what, Path::Rtl8125Fault);
     if !clean && !armed {
         // Bus mastering was never set and no memory was offered: nothing to
         // quarantine, but the chip is not shown stopped either.
@@ -1016,7 +1113,7 @@ fn release_after_run(device: &mut Device, what: &str) -> bool {
 /// (`rtl8125_ring::inspectable`); the memory stays quarantined. Returns
 /// whether every frame matched and the release was clean.
 pub fn loopback(control: Control) -> bool {
-    let mut device = match open() {
+    let mut device = match open(Purpose::Dma) {
         Ok(device) => device,
         Err(error) => {
             let _ = writeln!(Log, "RTL8125 LOOPBACK REFUSED {error:?}");
@@ -1339,7 +1436,7 @@ fn hex_line(index: usize, bytes: &[u8], limit: usize) {
 /// was received and the release was clean (the memory stays quarantined).
 #[allow(clippy::needless_range_loop)]
 pub fn wire() -> bool {
-    let mut device = match open() {
+    let mut device = match open(Purpose::Dma) {
         Ok(device) => device,
         Err(error) => {
             let _ = writeln!(Log, "RTL8125 WIRE REFUSED {error:?}");
@@ -1546,7 +1643,7 @@ pub fn wire() -> bool {
 /// partner abilities (MII 5, 10) and the PHY state (0xa420 & 7). Bus
 /// mastering stays off. Returns true when the run completed.
 pub fn link_diagnostic() -> bool {
-    let mut device = match open() {
+    let mut device = match open(Purpose::NoDma) {
         Ok(device) => device,
         Err(error) => {
             let _ = writeln!(Log, "RTL8125 DIAG REFUSED {error:?}");
@@ -1667,6 +1764,9 @@ impl Port for Hw<'_> {
     fn doorbell(&mut self) {
         rtl8125::doorbell(self.io);
     }
+    fn open_filter(&mut self) -> Result<(), rtl8125::Error> {
+        rtl8125::accept_frames(self.io, true)
+    }
     fn isr(&mut self) -> u32 {
         self.io.read32(rtl8125::ISR)
     }
@@ -1696,7 +1796,7 @@ pub enum ProbeError {
 /// built by `rtl8125_ring`, the validated permanent address installed,
 /// bus mastering armed last; then a bounded wait for a BMSR link.
 pub fn nic_probe() -> Result<NicIdentity, ProbeError> {
-    let mut device = open().map_err(|e| match e {
+    let mut device = open(Purpose::Dma).map_err(|e| match e {
         Error::Absent => ProbeError::Absent,
         e => ProbeError::Open(e),
     })?;
@@ -1730,6 +1830,7 @@ pub fn nic_probe() -> Result<NicIdentity, ProbeError> {
             rx_ring() as u64,
             false,
         )?;
+        rtl8125::accept_frames(&mut device.io, false)?;
         Ok(())
     })();
     if let Err(error) = result {
@@ -1740,7 +1841,12 @@ pub fn nic_probe() -> Result<NicIdentity, ProbeError> {
     }
     if !device.arm() {
         let function = device.function;
-        disarm(function, &mut device.io, "nic-arm-failed");
+        disarm(
+            function,
+            &mut device.io,
+            "nic-arm-failed",
+            Path::Rtl8125Fault,
+        );
         device.release();
         return Err(ProbeError::Open(Error::BusMaster));
     }
@@ -1752,7 +1858,12 @@ pub fn nic_probe() -> Result<NicIdentity, ProbeError> {
             // and keep the rings quarantined; the probe fails. No carrier
             // (`Ok(None)`) is different: the NIC is up without link.
             let function = device.function;
-            disarm(function, &mut device.io, "nic-link-error");
+            disarm(
+                function,
+                &mut device.io,
+                "nic-link-error",
+                Path::Rtl8125Fault,
+            );
             device.release();
             let _ = writeln!(Log, "RTL8125 NIC FAILED link={error:?} custody=quarantined");
             return Err(ProbeError::Chip(error));
@@ -1791,6 +1902,17 @@ impl Nic {
     /// mastering fence, then quarantine the rings for the boot whatever the
     /// stop showed.
     fn settle_fault(&mut self) {
+        let function = self.device.function;
+        self.settle_with(|| crate::contain::stop(Path::Rtl8125Fault, function));
+    }
+
+    /// [`Self::settle_fault`] with the stop authority's decision from
+    /// `decide`, asked only once the ring has faulted (R1: the ring refuses
+    /// every later operation) and only once.
+    fn settle_with(
+        &mut self,
+        decide: impl FnOnce() -> Result<authority::Stop, authority::Outcome>,
+    ) {
         let Some(fault) = self.core.fault() else {
             return;
         };
@@ -1799,7 +1921,7 @@ impl Nic {
         }
         self.stopped = true;
         let function = self.device.function;
-        let clean = disarm(function, &mut self.device.io, "nic-disabled");
+        let clean = disarm_with(function, &mut self.device.io, "nic-disabled", decide());
         // Never given back, whatever the stop showed (`disarm` quarantines):
         // a late write of the chip could still land in them (re-review 1).
         let _ = writeln!(
@@ -1815,6 +1937,12 @@ impl Nic {
 pub fn nic_present() -> bool {
     nic().is_some()
 }
+pub fn describe_stop(record: &mut [u8; 256]) {
+    if let Some(n) = nic() {
+        n.core.describe_stop(record);
+    }
+}
+
 pub fn nic_disabled() -> bool {
     nic().is_some_and(|n| n.core.fault().is_some())
 }
@@ -1861,6 +1989,17 @@ pub fn nic_take_frame(deliver: impl FnOnce(&[u8]) -> bool) -> Result<Option<usiz
     }
 }
 
+pub fn tx_pending() -> bool {
+    let Some(n) = nic() else { return false };
+    if n.core.fault().is_some() || n.core.held().is_none() {
+        return false;
+    }
+    let (mut hw, core) = n.port();
+    core.reap_held(&mut hw);
+    n.settle_fault();
+    n.core.fault().is_none() && n.core.held().is_some()
+}
+
 pub fn nic_info() -> Option<NicInfo> {
     let n = nic()?;
     let (mut hw, core) = n.port();
@@ -1869,14 +2008,25 @@ pub fn nic_info() -> Option<NicInfo> {
     Some(info)
 }
 
-/// The contain path's stop: service closed before anything touches a
-/// descriptor again, custody quarantined, for the boot.
-pub fn contain_stop() {
+/// R1 of the operator's end of the RTL8125 target (`contain::end`): the
+/// ring refuses every later operation before anything touches a descriptor
+/// again. No register access.
+pub fn contain_close() {
+    if let Some(found) = nic() {
+        found.core.disable(ring::Fault::ContainmentLost);
+    }
+}
+
+/// R4 of the operator's end, with what the stop authority decided: the
+/// chip quiesced and fenced only with its token; custody quarantined for
+/// the boot either way.
+pub fn contain_stop(decided: Result<authority::Stop, authority::Outcome>) {
     match nic() {
-        Some(found) => {
-            found.core.disable(ring::Fault::ContainmentLost);
-            found.settle_fault();
+        Some(found) => found.settle_with(|| decided),
+        None => {
+            if let Some((function, mut io)) = unsafe { *core::ptr::addr_of!(ARMED) } {
+                disarm_with(function, &mut io, "contain-end", decided);
+            }
         }
-        None => shutdown(),
     }
 }

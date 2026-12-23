@@ -17,7 +17,7 @@ impl Host for Native {
     type Sink = File;
     fn open_read(&mut self, path: &str) -> io::Result<File> {
         // Only the filesystem boundary is translated; the evaluator still
-        // resolves bare cc through production program_path's /bin lookup.
+        // resolves bare cc through the default PATH.
         if path == "/bin/cc" && let Some(script) = &self.installed_cc {
             return File::open(script);
         }
@@ -77,12 +77,21 @@ impl Host for Native {
         let mut drains = Vec::new();
         let mut feeds = Vec::new();
         for (index, stage) in stages.into_iter().enumerate() {
+            if let Some(error) = stage.lookup_error {
+                drop(previous.take());
+                children.push(None);
+                ran.push(Ran {
+                    exit: Err(error),
+                    redirect: None,
+                });
+                continue;
+            }
             assert!(self.installed_cc.is_none() || stage.program != "/bin/cc",
                 "installed script reached native loader (must not run Linux cc)");
             let mut cmd = Command::new(stage.program);
             cmd.args(stage.args).current_dir(stage.cwd).env_clear().envs(stage.env);
             let feed: Option<Box<dyn Read + Send>> = match stage.stdin {
-                Input::Inherit => { cmd.stdin(Stdio::null()); None },
+                Input::Inherit | Input::Null => { cmd.stdin(Stdio::null()); None },
                 Input::Previous => { cmd.stdin(previous.take().map_or_else(Stdio::null, Stdio::from)); None },
                 Input::File(file) => Some(Box::new(file)),
                 Input::Bytes(bytes) => Some(Box::new(io::Cursor::new(bytes))),
@@ -150,6 +159,165 @@ fn run(shell: &mut Shell<Native>, text: &str) -> (i32, String, String) {
         String::from_utf8(out).unwrap(),
         String::from_utf8(err).unwrap(),
     )
+}
+
+#[test]
+fn command_builtin_probe_reports_shell_names_and_absolute_paths() {
+    let workspace = Workspace::new();
+    workspace.put("tool", "#!/bin/sh\necho WRONG\n");
+    let mut sh = workspace.shell();
+    let (status, out, err) = run(
+        &mut sh,
+        "f() { echo WRONG; }; command -v echo; command -v f; command -v if; \
+         command -v command; command -v cat; command -v -- ./tool",
+    );
+    assert_eq!(status, 0, "{err}");
+    assert_eq!(
+        out,
+        format!(
+            "echo\nf\nif\ncommand\n/bin/cat\n{}/tool\n",
+            workspace.0.display()
+        )
+    );
+    assert!(err.is_empty(), "{err}");
+}
+
+#[test]
+fn command_builtin_probe_misses_silently_and_can_guard_errexit() {
+    let workspace = Workspace::new();
+    let mut sh = workspace.shell();
+    assert_eq!(run(&mut sh, "command -v ."), (0, ".\n".into(), "".into()));
+    for name in ["./missing", "./", "getopts"] {
+        assert_eq!(
+            run(&mut sh, &format!("command -v {name}")),
+            (1, "".into(), "".into())
+        );
+    }
+    assert_eq!(
+        run(
+            &mut sh,
+            "set -e; if command -v ./missing; then echo WRONG; fi; echo alive"
+        ),
+        (0, "alive\n".into(), "".into())
+    );
+}
+
+#[test]
+fn command_builtin_verbose_probe_describes_the_lookup_winner() {
+    let workspace = Workspace::new();
+    let mut sh = workspace.shell();
+    let (status, out, err) = run(
+        &mut sh,
+        "echo() { :; }; command -V echo; command -V true; command -V if; command -V cat",
+    );
+    assert_eq!(status, 0, "{err}");
+    assert_eq!(
+        out,
+        "echo is a shell function\ntrue is a shell builtin\nif is a shell keyword\ncat is /bin/cat\n"
+    );
+    assert!(err.is_empty(), "{err}");
+    assert_eq!(
+        run(&mut sh, "command -V ./missing"),
+        (1, "".into(), "".into())
+    );
+}
+
+#[test]
+fn command_builtin_bypasses_functions_for_builtins_and_native_commands() {
+    let workspace = Workspace::new();
+    workspace.put("input", "native data\n");
+    let mut sh = workspace.shell();
+    let (status, out, err) = run(
+        &mut sh,
+        "echo() { command command -- echo \"fn:$1\"; }; cat() { command echo WRONG; }; \
+         echo 'two words'; command echo 'builtin arg'; command cat < input > copied; echo still",
+    );
+    assert_eq!(status, 0, "{err}");
+    assert_eq!(out, "fn:two words\nbuiltin arg\nfn:still\n");
+    assert_eq!(
+        fs::read(workspace.0.join("copied")).unwrap(),
+        b"native data\n"
+    );
+    assert!(err.is_empty(), "{err}");
+}
+
+#[test]
+fn command_builtin_default_path_uses_bin_and_keeps_the_child_environment() {
+    let workspace = Workspace::new();
+    let mut sh = workspace.shell();
+    let (status, out, err) = run(
+        &mut sh,
+        "export PATH=/nowhere; command -pv printenv; command -p printenv PATH > child-path",
+    );
+    assert_eq!(status, 0, "{err}");
+    assert_eq!(out, "/bin/printenv\n");
+    assert_eq!(
+        fs::read(workspace.0.join("child-path")).unwrap(),
+        b"/nowhere\n"
+    );
+    assert!(err.is_empty(), "{err}");
+}
+
+#[test]
+fn command_builtin_propagates_builtin_script_and_launch_statuses() {
+    let workspace = Workspace::new();
+    workspace.put("script", "#!/bin/sh\nexit 37\n");
+    workspace.put("unlaunchable", "plain file\n");
+    let mut sh = workspace.shell();
+    assert_eq!(run(&mut sh, "command false"), (1, "".into(), "".into()));
+    assert_eq!(
+        run(&mut sh, "command ./script || echo script:$?"),
+        (0, "script:37\n".into(), "".into())
+    );
+    for (script, expected) in [
+        ("command ./unlaunchable", STATUS_REFUSED),
+        (
+            "absd_command_function_only() { echo WRONG; }; command absd_command_function_only",
+            STATUS_NOT_FOUND,
+        ),
+    ] {
+        let (status, out, _) = run(&mut sh, script);
+        assert_eq!(status, expected);
+        assert!(out.is_empty(), "{out}");
+    }
+}
+
+#[test]
+fn command_builtin_preserves_return_and_errexit_flow() {
+    let workspace = Workspace::new();
+    let mut sh = workspace.shell();
+    assert_eq!(
+        run(
+            &mut sh,
+            "f() { command return 7; echo WRONG; }; f || echo return:$?"
+        ),
+        (0, "return:7\n".into(), "".into())
+    );
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let flow = sh.run_line("set -e; command false; echo WRONG", &mut out, &mut err);
+    assert_eq!(flow, Flow::Exit(1));
+    assert_eq!(sh.status, 1);
+    assert!(out.is_empty() && err.is_empty());
+}
+
+#[test]
+fn command_builtin_probe_redirects_output_and_rejects_bad_options() {
+    let workspace = Workspace::new();
+    let mut sh = workspace.shell();
+    assert_eq!(
+        run(&mut sh, "command -v echo > probe"),
+        (0, "".into(), "".into())
+    );
+    assert_eq!(fs::read(workspace.0.join("probe")).unwrap(), b"echo\n");
+    let (status, out, err) = run(&mut sh, "command -v -V echo");
+    assert_eq!(status, STATUS_USAGE);
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains("command: -v and -V"), "{err}");
+    let (status, out, err) = run(&mut sh, "command -z");
+    assert_eq!(status, STATUS_NOT_FOUND);
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains("command: invalid option -z"), "{err}");
+    assert_eq!(run(&mut sh, "command"), (0, "".into(), "".into()));
 }
 
 #[test]
@@ -497,14 +665,14 @@ fn return_rejects_malformed_operands_without_unwinding() {
 }
 
 #[test]
-fn return_does_not_bypass_trap_preflight() {
+fn return_does_not_bypass_unsupported_builtin_preflight() {
     let ws = Workspace::new();
     let (status, out, err) = run(
         &mut ws.shell(),
-        "f() { return 0; }; f; echo WRONG > touched; trap 'return' EXIT",
+        "f() { return 0; }; f; echo WRONG > touched; read value",
     );
     assert_eq!((status, out.as_str()), (2, ""));
-    assert!(err.contains("unsupported builtin `trap`"), "{err}");
+    assert!(err.contains("unsupported builtin `read`"), "{err}");
     assert!(!ws.0.join("touched").exists());
 }
 
@@ -534,7 +702,7 @@ fn exported_environment_and_local_assignments_have_bounded_scope() {
 fn rejected_constructs_produce_usage_errors_and_no_output() {
     let ws = Workspace::new();
     for text in [
-        "echo bad &",
+        "{ echo bad; } &",
         "echo bad 2>&3",
         "echo bad <<EOF\ndata\nEOF",
         "{ echo bad; } | /bin/cat",
@@ -718,8 +886,7 @@ fn operator_replay_script_is_parsed_by_production_language() {
 fn unsupported_control_builtins_fail_before_any_program_effect() {
     let ws = Workspace::new();
     for name in [
-        "read", "trap", "exec", "eval", "wait", "local", "getopts", "ulimit", "umask",
-        "jobs", "fg", "bg",
+        "read", "exec", "eval", "local", "getopts", "ulimit", "umask", "fg", "bg",
     ] {
         let (status, out, err) = run(
             &mut ws.shell(),
@@ -754,7 +921,7 @@ fn unsupported_ast_forms_are_refused_before_redirections_or_earlier_commands() {
         "echo BEFORE > touched; /bin/cat missing 2>&3",
         "echo BEFORE; echo ${name%pattern}",
         "echo BEFORE; echo $((1<<2))",
-        "echo BEFORE; echo $(echo AFTER &)",
+        "echo BEFORE; { echo AFTER; } &",
     ] {
         let (status, out, err) = run(&mut ws.shell(), text);
         assert_eq!(status, 2, "{text}: {err}");
@@ -765,7 +932,7 @@ fn unsupported_ast_forms_are_refused_before_redirections_or_earlier_commands() {
 #[test]
 fn inline_script_errors_become_status_for_the_callers_conditional() {
     let ws = Workspace::new();
-    ws.put("bad", "echo WRONG\ntrap 'echo WRONG' EXIT\n");
+    ws.put("bad", "echo WRONG\nread value\n");
     for call in ["sh bad", ". bad"] {
         let (status, out, err) = run(
             &mut ws.shell(),
@@ -1895,7 +2062,7 @@ fn errexit_cli_session_modes_differential() {
 #[test]
 fn errexit_preserves_preflight_refusal_boundary() {
     for script in [
-        "set -e; echo WRONG > touched; trap 'echo WRONG' EXIT",
+        "set -e; echo WRONG > touched; read value",
         "set -e; echo WRONG > touched; echo $(echo WRONG &)",
         "set -e; echo WRONG > touched; /bin/true 2>&3",
     ] {
@@ -1934,7 +2101,7 @@ fn errexit_cli_classification_and_invalid_flags() {
 #[test]
 #[cfg(target_os = "linux")]
 fn errexit_tested_dot_bash_posix_matches_and_dash_diverges() {
-    // Observed on crow: /bin/sh -> /usr/bin/dash (0.5.12-6ubuntu5),
+    // Observed on development-host: /bin/sh -> /usr/bin/dash (0.5.12-6ubuntu5),
     // /bin/bash -> /usr/bin/bash (5.2.21-2ubuntu4). This deliberately records
     // the disagreement rather than treating dash and Bash POSIX as equivalent.
     let ws = Workspace::new();
@@ -2008,4 +2175,18 @@ fn errexit_compound_redirection_failure_is_a_fresh_failure() {
         "set -e; case x in x) false && true;; esac; echo AFTER",
         "set -e; for i in one; do false && true; done; echo AFTER",
     ]);
+}
+
+#[test]
+fn which_reports_external_programs_without_invoking_them() {
+    let workspace = Workspace::new();
+    workspace.put("tool", "#!/bin/sh\necho WRONG\n");
+    let mut sh = workspace.shell();
+    let (status, out, err) = run(&mut sh, "which absent11 cat ./tool ./absent11");
+    assert_eq!(status, 1, "{err}");
+    assert_eq!(out.lines().next(), Some("/bin/cat"));
+    assert_eq!(out.lines().count(), 2);
+    assert!(out.ends_with("/tool\n"));
+    assert_eq!(run(&mut sh, "which cat"), (0, "/bin/cat\n".into(), "".into()));
+    assert_eq!(run(&mut sh, "which").0, 2);
 }

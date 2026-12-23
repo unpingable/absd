@@ -5,6 +5,9 @@ edition = "2024"
 description = "Freestanding ABSD userspace: syscall wrappers and the embedded programs"
 
 [features]
+# For programs already linked with the platform's Rust runtime.
+linked-runtime = []
+no-ssh = ["absd-abi/no-ssh"]
 linux-l1 = []
 linux-l2 = []
 low-region = []
@@ -19,6 +22,7 @@ input-close-fixture = []
 # the kernel's native-pcm-experiment build (build.rs, ABSD_USER_NATIVE_PCM).
 native-pcm-experiment = []
 mwm-experiment = []
+foreground-graphics = []
 # Private memory-object test program and wrappers; selected only by
 # `make memory-object-test` (scripts/build-user.sh, ABSD_USER_MEMORY_OBJECT).
 memory-object-experiment = ["absd-abi/memory-object-experiment"]

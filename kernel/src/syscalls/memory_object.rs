@@ -294,6 +294,7 @@ impl Machine for Cpu {
 /// The private call block 0x7f90-0x7f97.
 pub(crate) unsafe fn call(current: usize, number: u64, a0: u64, a1: u64, a2: u64) -> i64 {
     let mut wait_retry = false;
+    let mut deadline = None;
     loop {
         let result = {
             let mut machine = Cpu;
@@ -312,7 +313,11 @@ pub(crate) unsafe fn call(current: usize, number: u64, a0: u64, a1: u64, a2: u64
         if result != calls::RUNTIME_WAIT_RETRY {
             return result;
         }
-        crate::kernel_lock::runtime_memory_wait();
+        let deadline = *deadline.get_or_insert_with(|| {
+            crate::kernel_lock::cycles()
+                .wrapping_add(absd_kernel::operator_policy::RETIREMENT_BOUND_TSC)
+        });
+        crate::kernel_lock::runtime_memory_wait(deadline);
         wait_retry = true;
     }
 }

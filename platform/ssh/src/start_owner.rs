@@ -10,7 +10,8 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use crate::conn::{Cancelled, Command, PendingStart};
-use crate::launch::{Launch, Profile, Queued, Source};
+use crate::launch::Profile;
+use crate::session_owner::{Admitted, Queued};
 use crate::tty::Terminal;
 
 /// A construction entered the resumable stage machine or already settled
@@ -365,6 +366,16 @@ impl<K: Construction + 'static, P: 'static, C: 'static, R: 'static> Starts<K, P,
         owner.job = Some(Job { id, prepared: None, construction: None, cancelled: false, outcome: Some(outcome) });
     }
 
+    /// A settlement read found CONTROL permanently fenced. Leave live
+    /// constructions and their late replies to drive. A fenced retirement
+    /// uses the same custody, orphan and recycle bookkeeping as fsd-rebind.
+    pub fn rebind_for_settlement(&mut self, recovery: &mut dyn Recovery, now: Instant) -> Result<(), i64> {
+        if self.contradicted || !self.idle() {
+            return Err(-116);
+        }
+        self.replace_control(recovery, now).map(|_| ()).map_err(|_| -116)
+    }
+
     /// The management word `fsd-rebind` (RELEASE-CONTRACT.md 3.5(b)/(c)):
     /// only while starts are held fenced or unreconciled. On success the
     /// fence lifts; an unreconciled retirement then settles from the
@@ -377,6 +388,19 @@ impl<K: Construction + 'static, P: 'static, C: 'static, R: 'static> Starts<K, P,
             _ => false,
         };
         if !held { return ("fsd-rebind: refused: session starts are not held fenced or unreconciled\n".into(), 1); }
+        match self.replace_control(recovery, now) {
+            Ok((generation, outcome)) => {
+                let pending = if !self.custody.is_empty() || self.orphans > 0 {
+                    format!("; starts resume once the file server releases its reservation and {} old handle(s) are confirmed closed", self.orphans)
+                } else { String::new() };
+                (format!("fsd-rebind: control channel replaced (generation {generation}); the held request was {outcome}{pending}\n"), 0)
+            }
+            Err(RecoveryError::Contradiction(reason)) => (format!("fsd-rebind: contradiction: {reason}; new sessions stay refused until sshd restarts\n"), 1),
+            Err(RecoveryError::Refused(reason)) => (format!("fsd-rebind: refused: {reason}\n"), 1),
+        }
+    }
+
+    fn replace_control(&mut self, recovery: &mut dyn Recovery, now: Instant) -> Result<(u64, &'static str), RecoveryError> {
         match recovery.rebind() {
             Ok(rebound) => {
                 info!("SSH START REBIND generation={} outcome={} custody={:?} recycled={:?} orphans_open={}", rebound.generation, rebound.outcome, rebound.custody, rebound.recycled, rebound.orphans_open);
@@ -389,19 +413,16 @@ impl<K: Construction + 'static, P: 'static, C: 'static, R: 'static> Starts<K, P,
                 // A fenced retirement is settled from the record and resumed;
                 // `drive` carries it to its verdict.
                 if let Some(retiring) = self.retiring.as_mut() { retiring.construction.rebound(); }
-                let pending = if !self.custody.is_empty() || self.orphans > 0 {
-                    format!("; starts resume once the file server releases its reservation and {} old handle(s) are confirmed closed", self.orphans)
-                } else { String::new() };
-                (format!("fsd-rebind: control channel replaced (generation {}); the held request was {}{pending}\n", rebound.generation, rebound.outcome), 0)
+                Ok((rebound.generation, rebound.outcome))
             }
             Err(RecoveryError::Contradiction(reason)) => {
                 info!("SSH START REBIND contradiction: {reason}");
                 self.fenced = true;
                 self.contradicted = true;
                 self.fenced_at.get_or_insert(now);
-                (format!("fsd-rebind: contradiction: {reason}; new sessions stay refused until sshd restarts\n"), 1)
+                Err(RecoveryError::Contradiction(reason))
             }
-            Err(RecoveryError::Refused(reason)) => (format!("fsd-rebind: refused: {reason}\n"), 1),
+            Err(error) => Err(error),
         }
     }
 
@@ -528,15 +549,15 @@ impl<K: Construction + 'static, P: 'static, C: 'static> Starts<K, P, C, Queued> 
         now: Instant,
         backend: &mut B,
         profile: impl FnOnce(&B, &Command, Option<&Terminal>) -> io::Result<(Vec<String>, Profile)>,
-        construct: impl FnOnce(&mut B, &Command, Option<&Terminal>, Vec<String>, Launch)
+        construct: impl FnOnce(&mut B, &Command, Option<&Terminal>, Vec<String>, Admitted)
             -> io::Result<BeginResult<K, P, C>>,
     ) -> bool {
-        let Some((id, Queued { command, terminal, session })) = Self::promote(starts, now, WAIT_LIMIT) else {
+        let Some((id, Queued { command, terminal, reserved })) = Self::promote(starts, now, WAIT_LIMIT) else {
             return false;
         };
         let terminal = terminal.as_ref();
         let outcome = profile(backend, &command, terminal).and_then(|(argv, profile)| {
-            Source::Remote(session).prepare(&command, profile, |launch| {
+            reserved.prepare(&command, profile, |launch| {
                 construct(backend, &command, terminal, argv, launch)
             })
         });

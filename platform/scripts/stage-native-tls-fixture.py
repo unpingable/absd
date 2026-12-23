@@ -11,7 +11,7 @@ import tarfile
 ROOT = Path(__file__).resolve().parent.parent
 PREFIX = "index.crates.io-1949cf8c6b5b557f"
 # What tls/Cargo.toml names, and what those crates name by relative path.
-TREE_CRATES = ("net", "runtime", "broker", "fs", "fsd", "release")
+TREE_CRATES = ("net", "netstack", "runtime", "broker", "fs", "fsd", "release")
 
 
 def file_manifest(directory):

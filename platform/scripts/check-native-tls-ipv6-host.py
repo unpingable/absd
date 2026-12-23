@@ -93,7 +93,7 @@ def main():
     remaps = [f"--remap-path-prefix={ROOT}=/absd", f"--remap-path-prefix={cargo}/registry/src=/cargo/registry/src",
               f"--remap-path-prefix={stage}=/tls-fixture-stage"]
     command = [str(toolchain / "bin/cargo"), "--config", "target.x86_64-unknown-absd.rustflags=" + json.dumps(remaps),
-               "check", "--manifest-path", str(ROOT / "tls/Cargo.toml"), "--bins", "--release",
+               "check", "--manifest-path", str(ROOT / "tls/Cargo.toml"), "--bins", "--features", "native-service", "--release",
                "-Z", "build-std=core,alloc,std,panic_abort", "--locked", "--offline",
                "--target", "x86_64-unknown-absd", "--message-format=json"]
     lock = identity(ROOT / "tls/Cargo.lock")

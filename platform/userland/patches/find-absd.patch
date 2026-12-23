@@ -8,14 +8,12 @@ getumask) umask; the kit refuses fork and exec at link time
 waitpid). C V2 exposes whole-second mtime with zero meaning unknown; atime/ctime
 remain unavailable. Time-comparison behavior remains unadmitted.
 
-Change, under the controller's D4 ruling (port-local ENOSYS stubs,
-in the port's own patch, disclosed here, in userland/README.md and in
-the CPA catalog; never in the kit or adapter): spawn() becomes a stub
-that fails with ENOSYS, and -exec and -ok are refused while the
-expression is parsed, before any path is visited: status 1,
-"find: -exec: cannot run commands on this system: Function not
-implemented" (or -ok). Both builds, so the host reference pins the
-refusal. With ABSD_NO_MTIME (the ABSD build; comparison behavior
+Change: use the accounted spawn unit for -exec and -ok, with PATH search
+and supported shell scripts. The ; form and an approved -ok test the child
+exit status. The {} + form runs serial batches sized against the runtime's
+argument and startup-record bounds and accumulates failed child exits.
+Dispatch errors stop traversal. -ok keeps the prompt input in find.
+With ABSD_NO_MTIME (the ABSD build; comparison behavior
 remains unadmitted) -atime, -ctime, -mtime and -newer are refused the same
 way ("find: -atime/-ctime/-mtime/-newer: file times are not available on
 this system", status 1) and clock_gettime is not called (only those
@@ -31,7 +29,40 @@ defines the time primaries behave as upstream. No adapter or kit change.
 
 --- a/find.c
 +++ b/find.c
-@@ -142,6 +142,7 @@
+@@ -13,8 +13,8 @@
+ #include <unistd.h>
+ 
+ #include <sys/stat.h>
+-#include <sys/wait.h>
+ 
++#include "absd_spawn.h"
+ #include "util.h"
+ 
+ /* because putting integers in pointers is undefined by the standard */
+@@ -91,11 +91,9 @@
+ 			char ***braces; /* NULL terminated list of pointers into argv where {} were */
+ 		} s; /* semicolon */
+ 		struct {
+-			size_t arglen;  /* number of bytes in argv before files are added */
+-			size_t filelen; /* numer of bytes in file names added to argv     */
++			struct absd_spawn_program program;
+ 			size_t first;   /* index one past last arg, where first file goes */
+ 			size_t next;    /* index where next file goes                     */
+-			size_t cap;     /* capacity of argv                               */
+ 		} p; /* plus */
+ 	} u;
+ 	char **argv; /* NULL terminated list of arguments (allocated if isplus) */
+@@ -110,9 +108,6 @@
+ 	ino_t ino;
+ };
+ 
+-/* Utility */
+-static int spawn(char *argv[]);
+-
+ /* Primaries */
+ static int pri_name   (struct arg *arg);
+ static int pri_path   (struct arg *arg);
+@@ -142,6 +137,7 @@
  static char **get_perm_arg (char *argv[], union extra *extra);
  static char **get_type_arg (char *argv[], union extra *extra);
  static char **get_n_arg    (char *argv[], union extra *extra);
@@ -39,7 +70,7 @@ defines the time primaries behave as upstream. No adapter or kit change.
  static char **get_user_arg (char *argv[], union extra *extra);
  static char **get_group_arg(char *argv[], union extra *extra);
  static char **get_size_arg (char *argv[], union extra *extra);
-@@ -184,9 +185,9 @@
+@@ -184,9 +180,9 @@
  	{ "-user"   , pri_user   , get_user_arg , NULL         , 1 },
  	{ "-group"  , pri_group  , get_group_arg, NULL         , 1 },
  	{ "-size"   , pri_size   , get_size_arg , free_extra   , 1 },
@@ -52,7 +83,23 @@ defines the time primaries behave as upstream. No adapter or kit change.
  	{ "-exec"   , pri_exec   , get_exec_arg , free_exec_arg, 1 },
  	{ "-ok"     , pri_ok     , get_ok_arg   , free_ok_arg  , 1 },
  	{ "-print"  , pri_print  , get_print_arg, NULL         , 0 },
-@@ -229,29 +230,42 @@
+@@ -206,15 +202,12 @@
+ 	{ NULL, 0, 0, 0, 0 }
+ };
+ 
+-extern char **environ;
+ 
+ static struct tok *toks; /* holds allocated array of all toks created while parsing */
+ static struct tok *root; /* points to root of expression tree, inside toks array */
+ 
+ static struct timespec start; /* time find was started, used for -[acm]time */
+ 
+-static size_t envlen; /* number of bytes in environ, used to calculate against ARG_MAX */
+-static size_t argmax; /* value of ARG_MAX retrieved using sysconf(3p) */
+ 
+ static struct {
+ 	char ret  ; /* return value from main                             */
+@@ -229,29 +222,70 @@
  /*
   * Utility
   */
@@ -72,20 +119,26 @@ defines the time primaries behave as upstream. No adapter or kit change.
 +}
 +#endif
 +
-+/* ABSD (userland/patches/find-absd.patch; controller ruling D4): the
-+ * port-local stub that replaces fork/execvp/waitpid. A program holds no
-+ * spawn right and the kit refuses fork and exec at link time
-+ * (C-INTERFACE.md 10), so spawning fails with ENOSYS. Both builds, so the
-+ * reference pins the refusal. */
++static void
++resolve(const char *name, struct absd_spawn_program *program)
++{
++	int error = absd_spawn_resolve(name, program);
++
++	if (error)
++		eprintf("%s: %s\n", name, absd_spawn_resolve_reason(error));
++}
++
  static int
- spawn(char *argv[])
+-spawn(char *argv[])
++run(const struct absd_spawn_program *program, char *const *argv, size_t argc,
++    int null_stdin)
  {
 -	pid_t pid;
 -	int status;
-+	(void)argv;
-+	errno = ENOSYS;
-+	return -1;
-+}
++	const char *args[ABSD_SPAWN_MAX_ARGC + 1];
++	struct absd_spawn_request q = { .path = program->path, .argv = args,
++		.argc = argc, .crash_record = absd_spawn_crash_follow, .null_stdin = null_stdin };
++	struct absd_spawn_result r;
  
 -	/* flush stdout so that -print output always appears before
 -	 * any output from the command and does not get cut-off in
@@ -100,45 +153,220 @@ defines the time primaries behave as upstream. No adapter or kit change.
 -		weprintf("exec %s failed:", *argv);
 -		_exit(1);
 -	}
--
++	if (argc > LEN(args))
++		eprintf("%s: %s\n", argv[0], strerror(E2BIG));
++	args[0] = program->path;
++	for (size_t i = 1; i < argc; i++)
++		args[i] = argv[i];
++
++	if (fflush(stdout) == EOF)
++		eprintf("flush stdout:");
++	r = absd_spawn_program_run(program, q);
++	if (r.error_number || r.cleanup_error || r.cleanup_pending ||
++	    r.state == ABSD_SPAWN_RUNTIME_ERROR)
++		eprintf("%s: %s%s\n", argv[0], absd_spawn_reason(&r),
++		        r.cleanup_pending ? "; child cleanup pending" : "");
++	if (r.state != ABSD_SPAWN_EXITED)
++		eprintf("%s: terminated (%s %llu)\n", argv[0],
++		        r.state == ABSD_SPAWN_FAULTED ? "fault" : "killed",
++		        (unsigned long long)r.detail);
++	return r.detail == 0;
++}
++
++static int
++spawn(char **argv, int null_stdin)
++{
++	struct absd_spawn_program program;
++	size_t argc = 0;
+ 
 -	/* FIXME: proper course of action for waitpid() on EINTR? */
 -	waitpid(pid, &status, 0);
 -	return status;
-+/* -exec and -ok are refused while the expression is parsed, before any
-+ * path is visited: nothing is printed or evaluated first. */
-+static void
-+refuse_spawn(const char *primary)
-+{
-+	if (spawn(NULL) < 0)
-+		eprintf("%s: cannot run commands on this system:", primary);
++	while (argv[argc])
++		argc++;
++	resolve(argv[0], &program);
++	return run(&program, argv, argc, null_stdin);
  }
  
  /*
-@@ -581,8 +595,10 @@
- {
- 	char **arg, **new, ***braces;
- 	int nbraces = 0;
--	struct execarg *e = extra->p = emalloc(sizeof(*e));
-+	struct execarg *e;
+@@ -378,77 +412,69 @@
+ 	return n->cmp((start.tv_sec - arg->st->st_mtime) / 86400, n->n);
+ }
  
-+	refuse_spawn("-exec");
-+	e = extra->p = emalloc(sizeof(*e));
++static void
++run_batch(struct execarg *e)
++{
++	if (e->u.p.next == e->u.p.first)
++		return;
++	if (!run(&e->u.p.program, e->argv, e->u.p.next, 0))
++		gflags.ret = 1;
++	while (e->u.p.next > e->u.p.first)
++		free(e->argv[--e->u.p.next]);
++}
++
+ static int
+ pri_exec(struct arg *arg)
+ {
+-	int status;
+-	size_t len;
+-	char **sp, ***brace;
+ 	struct execarg *e = arg->extra.p;
++	char ***brace;
+ 
+ 	if (e->isplus) {
+-		len = strlen(arg->path) + 1;
+-
+-		/* if we reached ARG_MAX, fork, exec, wait, free file names, reset list */
+-		if (len + e->u.p.arglen + e->u.p.filelen + envlen > argmax) {
+-			e->argv[e->u.p.next] = NULL;
+-
+-			status = spawn(e->argv);
+-			gflags.ret = gflags.ret || status;
+-
+-			for (sp = e->argv + e->u.p.first; *sp; sp++)
+-				free(*sp);
+-
+-			e->u.p.next = e->u.p.first;
+-			e->u.p.filelen = 0;
++		size_t next = e->u.p.next;
++		if (!e->u.p.program.path[0])
++			resolve(e->argv[0], &e->u.p.program);
++		/* One extra slot lets us test the candidate without keeping it. */
++		e->argv[next] = arg->path;
++		int error = absd_spawn_program_check(&e->u.p.program,
++		                                     (const char *const *)e->argv, next + 1);
++		if (error && next > e->u.p.first) {
++			run_batch(e);
++			next = e->u.p.next;
++			e->argv[next] = arg->path;
++			error = absd_spawn_program_check(&e->u.p.program,
++			                                (const char *const *)e->argv, next + 1);
+ 		}
+-
+-		/* if we have too many files, realloc (with space for NULL termination) */
+-		if (e->u.p.next + 1 == e->u.p.cap)
+-			e->argv = ereallocarray(e->argv, e->u.p.cap *= 2, sizeof(*e->argv));
+-
++		if (error)
++			eprintf("%s: %s: %s\n", e->argv[0], arg->path, strerror(error));
+ 		e->argv[e->u.p.next++] = estrdup(arg->path);
+-		e->u.p.filelen += len + sizeof(arg->path);
+-
+ 		return 1;
+-	} else {
+-		/* insert path everywhere user gave us {} */
+-		for (brace = e->u.s.braces; *brace; brace++)
+-			**brace = arg->path;
+-
+-		status = spawn(e->argv);
+-		return !!status;
+ 	}
++
++	for (brace = e->u.s.braces; *brace; brace++)
++		**brace = arg->path;
++	return spawn(e->argv, 0);
+ }
+ 
+ static int
+ pri_ok(struct arg *arg)
+ {
+-	int status, reply;
+-	char ***brace, c;
++	int reply, c;
++	char ***brace;
+ 	struct okarg *o = arg->extra.p;
+ 
+ 	fprintf(stderr, "%s: %s ? ", *o->argv, arg->path);
++	fflush(stderr);
+ 	reply = fgetc(stdin);
+-
+-	/* throw away rest of line */
+-	while ((c = fgetc(stdin)) != '\n' && c != EOF)
+-		/* FIXME: what if the first character of the rest of the line is a null
+-		 * byte? */
+-		;
+-
+-	if (feof(stdin)) /* FIXME: ferror()? */
+-		clearerr(stdin);
++	if (reply != '\n' && reply != EOF)
++		while ((c = fgetc(stdin)) != '\n' && c != EOF)
++			;
+ 
+ 	if (reply != 'y' && reply != 'Y')
+ 		return 0;
+ 
+-	/* insert filename everywhere user gave us {} */
+ 	for (brace = o->braces; *brace; brace++)
+ 		**brace = arg->path;
+-
+-	status = spawn(o->argv);
+-	return !!status;
++	return spawn(o->argv, 1);
+ }
+ 
+ static int
+@@ -579,10 +605,9 @@
+ static char **
+ get_exec_arg(char *argv[], union extra *extra)
+ {
+-	char **arg, **new, ***braces;
++	char **arg, ***braces;
+ 	int nbraces = 0;
+ 	struct execarg *e = extra->p = emalloc(sizeof(*e));
+-
  	for (arg = argv; *arg; arg++)
  		if (!strcmp(*arg, ";"))
  			break;
-@@ -627,8 +643,10 @@
- {
+@@ -595,20 +620,20 @@
+ 		eprintf("no terminating ; or {} + for -exec primary\n");
+ 
+ 	e->isplus = **arg == '+';
++	if (arg == argv || (e->isplus && arg == argv + 1))
++		eprintf("-exec requires a command\n");
+ 	*arg = NULL;
+ 
+ 	if (e->isplus) {
+-		*(arg - 1) = NULL; /* don't need the {} in there now */
+-		e->u.p.arglen = e->u.p.filelen = 0;
+-		e->u.p.first = e->u.p.next = arg - argv - 1;
+-		e->u.p.cap = (arg - argv) * 2;
+-		e->argv = ereallocarray(NULL, e->u.p.cap, sizeof(*e->argv));
+-
+-		for (arg = argv, new = e->argv; *arg; arg++, new++) {
+-			*new = *arg;
+-			e->u.p.arglen += strlen(*arg) + 1 + sizeof(*arg);
+-		}
+-		arg++; /* due to our extra NULL */
++		size_t fixed = (size_t)(arg - argv - 1);
++		if (nbraces > 1)
++			eprintf("-exec ... {} + accepts only the final {}\n");
++		if (fixed > ABSD_SPAWN_MAX_ARGC)
++			eprintf("-exec: %s\n", strerror(E2BIG));
++		e->u.p.first = e->u.p.next = fixed;
++		e->u.p.program.path[0] = '\0';
++		e->argv = ereallocarray(NULL, ABSD_SPAWN_MAX_ARGC + 2, sizeof(*e->argv));
++		memcpy(e->argv, argv, fixed * sizeof(*argv));
+ 	} else {
+ 		e->argv = argv;
+ 		e->u.s.braces = ereallocarray(NULL, ++nbraces, sizeof(*e->u.s.braces)); /* ++ for NULL */
+@@ -628,7 +653,6 @@
  	char **arg, ***braces;
  	int nbraces = 0;
--	struct okarg *o = extra->p = emalloc(sizeof(*o));
-+	struct okarg *o;
- 
-+	refuse_spawn("-ok");
-+	o = extra->p = emalloc(sizeof(*o));
+ 	struct okarg *o = extra->p = emalloc(sizeof(*o));
+-
  	for (arg = argv; *arg; arg++)
  		if (!strcmp(*arg, ";"))
  			break;
-@@ -658,12 +676,34 @@
+@@ -637,6 +661,8 @@
+ 
+ 	if (!*arg)
+ 		eprintf("no terminating ; for -ok primary\n");
++	if (arg == argv)
++		eprintf("-ok requires a command\n");
+ 	*arg = NULL;
+ 
+ 	o->argv = argv;
+@@ -658,12 +684,34 @@
  	return argv;
  }
  
@@ -173,10 +401,47 @@ defines the time primaries behave as upstream. No adapter or kit change.
  	if (stat(*argv, &st))
  		eprintf("failed to stat '%s':", *argv);
  
-@@ -1053,8 +1093,11 @@
- 	if ((argmax = sysconf(_SC_ARG_MAX)) == (size_t)-1)
- 		argmax = _POSIX_ARG_MAX;
+@@ -690,23 +738,13 @@
+ static void
+ free_exec_arg(union extra extra)
+ {
+-	int status;
+-	char **arg;
+ 	struct execarg *e = extra.p;
  
+-	if (!e->isplus) {
+-		free(e->u.s.braces);
+-	} else {
+-		e->argv[e->u.p.next] = NULL;
+-
+-		/* if we have files, do the last exec */
+-		if (e->u.p.first != e->u.p.next) {
+-			status = spawn(e->argv);
+-			gflags.ret = gflags.ret || status;
+-		}
+-		for (arg = e->argv + e->u.p.first; *arg; arg++)
+-			free(*arg);
++	if (e->isplus) {
++		run_batch(e);
+ 		free(e->argv);
++	} else {
++		free(e->u.s.braces);
+ 	}
+ 	free(e);
+ }
+@@ -1044,17 +1082,11 @@
+ 
+ 	parse(argc - npaths, argv);
+ 
+-	/* calculate number of bytes in environ for -exec {} + ARG_MAX avoidance
+-	 * libc implementation defined whether null bytes, pointers, and alignment
+-	 * are counted, so count them */
+-	for (argv = environ; *argv; argv++)
+-		envlen += strlen(*argv) + 1 + sizeof(*argv);
+-
+-	if ((argmax = sysconf(_SC_ARG_MAX)) == (size_t)-1)
+-		argmax = _POSIX_ARG_MAX;
+-
 +#ifndef ABSD_NO_MTIME
 +	/* ABSD: only -atime/-ctime/-mtime read start, and they are refused */
  	if (clock_gettime(CLOCK_REALTIME, &start) < 0)

@@ -121,6 +121,41 @@ fn installed_ipv4_follows_only_successful_static_reconfiguration() {
     assert_eq!(stack.effective_ipv4(), old_state);
 }
 
+#[test]
+fn offlink_ipv4_native_adapter_forwards_after_router_reply() {
+    for (prefix, router) in [
+        (24, GATEWAY_IP),
+        (32, GATEWAY_IP),
+        (31, GATEWAY_IP),
+        (24, [192, 0, 2, 1]),
+    ] {
+        let wire = wire();
+        let mut stack = native_at(&wire, 0, OUR_MAC, OUR_IP);
+        let candidate = absd_net::Config {
+            prefix_len: prefix,
+            gateway: Some(Ipv4Address::from(router)),
+            ..Host::config(&stack)
+        };
+        stack.reconfigure_ipv4(candidate).unwrap();
+        assert_eq!(
+            stack.engine().route(router),
+            Ok(crate::NextHop::OnLink(router))
+        );
+        stack.connect(REMOTE_IP, SERVER_PORT, CLIENT_PORT).unwrap();
+        stack.poll();
+        assert_eq!(
+            wire.borrow().captured.as_slice(),
+            &[arp_request(OUR_MAC, OUR_IP, router)]
+        );
+        wire.borrow_mut().queues[0].push_back(arp_reply(GATEWAY_MAC, router));
+        stack.poll();
+        let wire = wire.borrow();
+        let packet = &wire.captured[1];
+        assert_eq!(&packet[..6], &GATEWAY_MAC);
+        assert_eq!(&packet[30..34], &REMOTE_IP);
+    }
+}
+
 /// Impairment applied to each frame in flight, in parts per thousand.
 #[derive(Clone, Copy, Debug)]
 pub struct Impair {
@@ -516,6 +551,42 @@ fn peer_reset_is_reported_truthfully() {
     assert_eq!(server.tcp_error(s).unwrap(), Some(crate::TcpError::Reset));
 }
 
+#[test]
+fn disabling_transport_timeout_preserves_unacked_data_and_recovers() {
+    let wire = wire();
+    let mut server = native_at(&wire, 0, SERVER_MAC, SERVER_IP);
+    let mut client = reference_at(&wire, 1, CLIENT_MAC, CLIENT_IP);
+    let listener = Service::listen(&mut server, SERVER_PORT, 2).unwrap();
+    let remote = client.dial(SERVER_IP, SERVER_PORT, CLIENT_PORT);
+    let mut accepted = None;
+    for _ in 0..100 {
+        server.poll();
+        client.poll();
+        accepted = accepted.or_else(|| Service::accept(&mut server, listener));
+        wire.borrow_mut().now_ms += 1;
+    }
+    let local = accepted.expect("accepted");
+    Service::disable_transport_timeout(&mut server, local).unwrap();
+    Service::disable_transport_timeout(&mut client, remote).unwrap();
+    Service::send(&mut server, local, b"unacked").unwrap();
+    for _ in 0..150 {
+        server.poll();
+        client.poll();
+        wire.borrow_mut().queues.iter_mut().for_each(|queue| queue.clear());
+        wire.borrow_mut().now_ms += 1_000;
+    }
+    assert_eq!(Service::state(&mut server, local), Ok(TcpState::Established));
+    for _ in 0..10_000 {
+        server.poll();
+        client.poll();
+        if Service::send_queue(&mut server, local).unwrap() == 0 {
+            break;
+        }
+        wire.borrow_mut().now_ms += 10;
+    }
+    assert_eq!(Service::send_queue(&mut server, local), Ok(0));
+}
+
 #[path = "../../../net/src/frame_policy.rs"]
 #[allow(dead_code)]
 mod frame_policy;
@@ -728,6 +799,68 @@ fn native_receive_burst(backend: absd_net::NicBackend) -> usize {
         }
     }
     burst
+}
+
+fn bulk_download_ticks<S: Service>(server: &mut S, client: &mut absd_net::Stack<End>, wire: &Rc<RefCell<Wire>>) -> u64 {
+    const TOTAL: usize = 8 * 1024 * 1024;
+    let listener = server.listen(SERVER_PORT, 1).unwrap();
+    let connection = client.dial(SERVER_IP, SERVER_PORT, CLIENT_PORT);
+    let chunk = [0x5au8; 4096];
+    let mut out = [0u8; 8192];
+    let (mut accepted, mut sent, mut received) = (None, 0usize, 0usize);
+    let started = wire.borrow().now_ms;
+    while received < TOTAL {
+        assert!(wire.borrow().now_ms - started < 600_000, "stalled at {received}");
+        if accepted.is_none() {
+            accepted = server.accept(listener);
+            if let Some(c) = accepted {
+                server.disable_nagle(c).unwrap();
+            }
+        }
+        if let Some(c) = accepted {
+            while sent < TOTAL {
+                match server.send(c, &chunk[..(TOTAL - sent).min(chunk.len())]) {
+                    Ok(n @ 1..) => sent += n,
+                    _ => break,
+                }
+            }
+        }
+        server.poll();
+        client.poll();
+        while let Ok(n @ 1..) = client.recv(connection, &mut out) {
+            received += n;
+        }
+        wire.borrow_mut().now_ms += 1;
+    }
+    wire.borrow().now_ms - started
+}
+
+#[test]
+fn native_bulk_download_paces_like_the_reference() {
+    let config = |ip: [u8; 4]| absd_net::Config {
+        address: Ipv4Address::from(ip),
+        prefix_len: 24,
+        gateway: None,
+        rx_buffer: 64 * 1024,
+        tx_buffer: 64 * 1024,
+    };
+    let end = |wire: &Rc<RefCell<Wire>>, side, mac| End { wire: wire.clone(), side, mac };
+    let reference_wire = wire();
+    let mut reference = absd_net::Stack::open(end(&reference_wire, 0, SERVER_MAC), config(SERVER_IP)).unwrap();
+    let mut reference_client = absd_net::Stack::open(end(&reference_wire, 1, CLIENT_MAC), config(CLIENT_IP)).unwrap();
+    let reference_ticks = bulk_download_ticks(&mut reference, &mut reference_client, &reference_wire);
+
+    let native_wire = wire();
+    let mut native = NativeStack::open_net_with(
+        end(&native_wire, 0, SERVER_MAC),
+        config(SERVER_IP),
+        crate::Secret::from_test_seed(0x0156_0264),
+    )
+    .unwrap();
+    let mut native_client = absd_net::Stack::open(end(&native_wire, 1, CLIENT_MAC), config(CLIENT_IP)).unwrap();
+    let native_ticks = bulk_download_ticks(&mut native, &mut native_client, &native_wire);
+    std::println!("reference={reference_ticks} native={native_ticks}");
+    assert!(native_ticks <= reference_ticks * 5 / 4 + 50, "reference={reference_ticks} native={native_ticks}");
 }
 
 /// #263 on this engine: a sshd opened through `open_net` invites no more

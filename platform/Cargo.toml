@@ -4,34 +4,50 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-native-udp-probe = []
-native-dns-probe = ["dep:absd-broker"]
+# The image-wide selection of an operator image without SSH (scripts/
+# prepare-and-build.sh builds every program of this package a second time
+# with it, into no-ssh/). It reaches the file server library's names (the
+# worker's journal source and log), and through the shell's shared request
+# module the service name `svc` accepts. Never a default: the stock build is
+# the SSH image's, with every name its consumers read.
+no-ssh = ["absd-fsd/no-ssh", "absd-runtime/no-ssh"]
+native-udp-probe = ["dep:absd-netstack"]
+native-dns-probe = ["dep:absd-broker", "dep:absd-netstack"]
 # The native DNS client on the ABSD-written engine (#156); opt-in only.
 native-netstack-dns-probe = ["dep:absd-broker", "dep:absd-netstack"]
 # #156 N2: TCP services on the ABSD-written engine for the Linux-peer wire loop.
+native-netd-probe = ["dep:absd-netstack"]
 native-netstack-tcp-probe = ["dep:absd-netstack"]
-native-tcp-probe = ["dep:absd-broker"]
-native-icmp-probe = ["dep:absd-broker"]
-native-ipv6-probe = ["dep:absd-broker"]
-native-ipv6-tcp-probe = ["dep:absd-broker"]
-native-ipv6-feedback-probe = ["dep:absd-broker"]
-native-ipv6-dad-probe = ["dep:absd-broker"]
-native-ipv6-echo-probe = ["dep:absd-broker"]
-native-ipv6-echo-responder-probe = []
-native-ipv6-route-probe = ["dep:absd-broker"]
-native-ipv6-routed-tcp-probe = ["dep:absd-broker"]
-native-dhcpv4-probe = ["dep:absd-broker", "absd-net/dhcpv4"]
-native-sntp-probe = ["dep:absd-broker"]
-native-tcp-server-probe = ["dep:absd-broker"]
-native-ipv6-tcp-server-probe = ["dep:absd-broker"]
-native-echo-probe = ["dep:absd-broker"]
+native-tcp-probe = ["dep:absd-broker", "dep:absd-netstack"]
+native-icmp-probe = ["dep:absd-broker", "dep:absd-netstack"]
+native-ipv6-probe = ["dep:absd-broker", "dep:absd-netstack"]
+native-ipv6-tcp-probe = ["dep:absd-broker", "dep:absd-netstack"]
+native-ipv6-feedback-probe = ["dep:absd-broker", "dep:absd-netstack"]
+native-ipv6-echo-probe = ["dep:absd-broker", "dep:absd-netstack"]
+native-ipv6-echo-responder-probe = ["dep:absd-netstack"]
+native-ipv6-route-probe = ["dep:absd-broker", "dep:absd-netstack"]
+native-ipv6-routed-tcp-probe = ["dep:absd-broker", "dep:absd-netstack"]
+native-dhcpv4-probe = ["dep:absd-broker", "dep:absd-netstack", "absd-netstack/dhcpv4"]
+native-sntp-probe = ["dep:absd-broker", "dep:absd-netstack"]
+native-tcp-server-probe = ["dep:absd-broker", "dep:absd-netstack"]
+native-ipv6-tcp-server-probe = ["dep:absd-broker", "dep:absd-netstack"]
+native-echo-probe = ["dep:absd-broker", "dep:absd-netstack"]
 native-echo-boundary-probe = ["native-echo-probe"]
 native-echo-wire-probe = ["native-echo-probe"]
-native-tcp-mtu-probe = []
-native-tcp-mtu-boundary-probe = []
-native-tcp-mtu-delegated-probe = ["dep:absd-broker"]
 # The region-sizing measurement worker (docs/storage-sizing-20261102).
 fs-sizing = []
+# Native qualification only. The operator image uses the default binaries.
+native-pkg-fixtures = []
+
+[[bin]]
+name = "netd_probe"
+path = "src/bin/netd_probe.rs"
+required-features = ["native-netd-probe"]
+
+[[bin]]
+name = "pkg_ro_fixture"
+path = "src/bin/pkg_ro_fixture.rs"
+required-features = ["native-pkg-fixtures"]
 
 [[bin]]
 name = "fs_sizing"
@@ -82,16 +98,6 @@ path = "src/bin/ipv6_echo_service_probe.rs"
 required-features = ["native-ipv6-echo-probe"]
 
 [[bin]]
-name = "ipv6_dad_dns_client"
-path = "src/bin/ipv6_dad_dns_client.rs"
-required-features = ["native-ipv6-dad-probe"]
-
-[[bin]]
-name = "ipv6_dad_service_probe"
-path = "src/bin/ipv6_dad_service_probe.rs"
-required-features = ["native-ipv6-dad-probe"]
-
-[[bin]]
 name = "ipv6_feedback_client"
 path = "src/bin/ipv6_feedback_client.rs"
 required-features = ["native-ipv6-feedback-probe"]
@@ -120,11 +126,6 @@ required-features = ["native-ipv6-probe"]
 name = "ipv6_service_probe"
 path = "src/bin/ipv6_service_probe.rs"
 required-features = ["native-ipv6-probe"]
-
-[[bin]]
-name = "dhcp_refusal_probe"
-path = "src/bin/dhcp_refusal_probe.rs"
-required-features = ["native-dhcpv4-probe"]
 
 [[bin]]
 name = "dhcp_service_probe"
@@ -197,26 +198,6 @@ path = "src/bin/echo_wire_service_probe.rs"
 required-features = ["native-echo-wire-probe"]
 
 [[bin]]
-name = "tcp_mtu_service_probe"
-path = "src/bin/tcp_mtu_service_probe.rs"
-required-features = ["native-tcp-mtu-probe"]
-
-[[bin]]
-name = "tcp_mtu_boundary_service_probe"
-path = "src/bin/tcp_mtu_boundary_service_probe.rs"
-required-features = ["native-tcp-mtu-boundary-probe"]
-
-[[bin]]
-name = "tcp_mtu_delegated_client"
-path = "src/bin/tcp_mtu_delegated_client.rs"
-required-features = ["native-tcp-mtu-delegated-probe"]
-
-[[bin]]
-name = "tcp_mtu_delegated_service_probe"
-path = "src/bin/tcp_mtu_delegated_service_probe.rs"
-required-features = ["native-tcp-mtu-delegated-probe"]
-
-[[bin]]
 name = "icmp_service_probe"
 path = "src/bin/icmp_service_probe.rs"
 required-features = ["native-icmp-probe"]
@@ -266,7 +247,7 @@ conch-parser = { path = "vendor/conch-parser" }
 glob = { path = "vendor/shell-glob" }
 absd-broker = { path = "broker", optional = true }
 absd-runtime = { path = "runtime" }
-absd-net = { path = "net" }
+absd-net = { path = "net", default-features = false }
 absd-netstack = { path = "netstack", optional = true }
 absd-fs = { path = "fs" }
 absd-fsd = { path = "fsd" }
@@ -281,16 +262,10 @@ serde_json = { version = "1.0", features = ["alloc"] }
 serde = { version = "1.0", features = ["derive", "alloc"] }
 serde_jcs = "0.2"
 sha2 = "0.10"
-# `rand_core 0.6` resolves `getrandom 0.2`, whose only backend for an unknown
-# target is the explicitly selected RDRAND fallback (the 0.3 line is selected
-# through the target cfg in .cargo/config.toml).
-getrandom-0-2 = { package = "getrandom", version = "0.2", features = ["rdrand"] }
-
-# smoltcp 0.14.0 (absd-net) with patches/smoltcp-0.14-absd-isn.patch: RFC 6528
-# initial sequence numbers. scripts/stage-smoltcp.sh (run by stage-utils.sh)
-# stages it inside this workspace, so Cargo hashes the path relatively.
-[patch.crates-io]
-smoltcp = { path = ".staged-smoltcp/smoltcp" }
+flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
+toml = { version = "=0.8.23", default-features = false, features = ["parse"] }
+# Native getrandom uses the checked runtime backend via rustc-staged.sh.
+getrandom-0-2 = { package = "getrandom", version = "0.2" }
 
 [workspace]
 # `sftp` is the SSH sftp worker (absd-sftp): it shares no code with the SSH
@@ -301,7 +276,7 @@ members = ["runtime", "fs", "fsd", "sqlite", "broker", "net", "netstack", "relea
 # projects' code on ABSD (README, "Profiles and inputs"), and
 # `durable`, whose AG image module needs AG's crates, belongs to it. Nothing
 # in this workspace depends on either.
-exclude = ["durable", "integration", "sh", "vendor/conch-parser", "vendor/shell-glob", "target/absd-utils-source"]
+exclude = ["durable", "integration", "sh", "served", "served-core", "vendor/conch-parser", "vendor/shell-glob", "target/absd-utils-source"]
 
 [profile.dev]
 panic = "abort"
@@ -314,3 +289,11 @@ codegen-units = 1
 [[bin]]
 name = "terminal-size"
 path = "src/bin/terminal_size.rs"
+
+[lib]
+name = "absd_monitor"
+path = "src/monitor/lib.rs"
+
+[[bin]]
+name = "absd-top"
+path = "src/bin/absd_top.rs"

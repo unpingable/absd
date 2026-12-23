@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""scripts/boot-mutant-verdict.py against serial logs shaped like the servo observation run (8e3e1d69).
+"""scripts/boot-mutant-verdict.py against serial logs shaped like the test host observation run (8e3e1d69).
 
 Host-only: no QEMU. Each mutant's pinned rejection is KILLED; an escape (status 3 + ABSD BOOT OK) SURVIVED;
 INIT PROFILE REFUSED, an empty log and a hang (124) INVALID; another failing init check, a kernel panic, the

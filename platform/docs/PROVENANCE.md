@@ -46,9 +46,8 @@ inventory and notice obligations separate from this host-tool declaration.
     python3 scripts/test_provenance.py   # the tool's own tests
 
 `scripts/check-all.sh` runs `check` first. `scripts/spdx-check.py` can be run
-on its own (`--mode release` is what a source release must pass; it fails
-today because the first-party licence is pending, which is the recorded
-state, not a defect). `check` compares the working tree
+on its own. A source release must pass `--mode release`. In the component
+repository, `check` compares the working tree
 with the merge base on `main` (`--base REF` to choose another) and takes
 about a second.
 
@@ -98,7 +97,10 @@ The policy is the owner's (2026-10-19; a standing gate since 2026-10-29;
 RC3 plan rule 7a): GPL-family software may serve as external development,
 build and qualification machinery; ABSD's own code and the artifacts it
 distributes are permissive only and never derived from LGPL code; GRUB is
-the one separately distributed exception; derived code is never labelled
+the separately distributed boot exception. The owner's 2026-12-10 Doom
+application exception covers a separately inventoried package or application
+overlay with its own source and notices. See [Doom media](DOOM-MEDIA.md).
+Derived code is never labelled
 with other terms than its upstream's. Classification is by role, not by
 whether a copyleft name appears somewhere in a dependency graph. Its table is
 `[licence_policy]` in `provenance/config.toml`, identical in the kernel and
@@ -365,7 +367,7 @@ separately.**
 
 - `provenance.toml` (repository root): what every tracked file is
   (first-party, adapted, imported, generated) and its terms. First-party
-  files are `license = "pending"`: no licence has been chosen. In-tree
+  files use Apache-2.0. In-tree
   third-party entries also carry what the notice bundle needs
   (`in-artifacts`, `binary-actions`, `notice-files`).
 - `provenance/config.toml`: the reviewed baseline (commit, coverage, limits),
@@ -529,8 +531,7 @@ Picolibc component takes its licence from `c/picolibc/PROVENANCE.tsv`
   following it is adaptation and gets a declaration.
 - If you cannot say where something came from, classify it `unresolved`
   with the reason. Unknown provenance is reviewed, not hidden.
-- Do not add licence identifiers or copyright lines to first-party files
-  while the licence is pending.
+- Preserve third-party notices and record the terms of first-party changes.
 - "Clean-room" may be claimed only for work done under a documented
   separation procedure. None has been used so far.
 - A new dependency: add it, run `update`, commit the inventory change. If its
@@ -550,11 +551,9 @@ changed since, which no review has covered.
 ## Before a release
 
 `report --require source` and `report --require binary` list what blocks each
-and fail until the list is empty. Today both are `NOT_READY`: no licence is
-chosen for ABSD's own code, images carry no third-party notices, the ISO
-carries GRUB and a font with their own terms, and the build depends on paths
-and private checkouts on the development machine. Choosing a licence and the
-questions marked for counsel are the owner's; the tool only tracks them.
+and fail until the list is empty. The component report covers its own
+checkout. Review the assembled source, the actual notices and the
+corresponding sources for each binary separately.
 
 The notice bundle is a candidate. It collects the licence texts the shipped
 components carry and lists, separately, what collecting texts does not
@@ -668,6 +667,15 @@ a symlinked `tls/tree` is refused.
 Dependency rules are checked on their source-side entries; output target paths
 do not establish source identity. Relative TLS library and command entries must
 match their exact declared Cargo entry paths within the selected source tree.
+When the ABSD getrandom adapter compiles from an overlay, the dependency
+entries must name the overlay under the exact target dependency directory.
+The checker uses the build receipt's Cargo home and the adapter from the build
+checkout to verify the overlay identity and its files against the upstream
+registry source and the adapter's selector and bridge. The upstream manifest
+still supplies the Cargo target and licence metadata. The per-crate record
+names the verified compiler overlay. For ordinary registry compiler inputs,
+the recorded build's registry sources take precedence when a supplemental
+notice registry also contains a copy of the same package.
 
 Selection refuses before writing output when the release does not declare
 the app, its ELF differs from the manifest or native build receipt, source,
@@ -717,3 +725,54 @@ introduced cannot satisfy this selected-artifact check. Their earlier native
 results keep their original scope. Generate the document-enabled shipping
 bundle only from a final candidate built with the corrected native builder;
 do not add the field to an old receipt or relabel historical outputs.
+
+### Separately distributed optional applications
+
+The standing policy from owner decision OQ-20261211T134848Z on 2026-12-11
+permits GPL and LGPL applications as optional packages distributed
+separately from ABSD's permissively licensed base. Port recipes may live
+in this repository. The boundary is the source, build dependencies, link
+closure and distributed files. Base binaries and base image contents
+continue to use the base licence policy and its recorded exceptions.
+
+The owner's policy asks three independent questions.
+
+1. **Base eligibility** asks whether the component may ship in the permissive base.
+2. **Package eligibility** asks whether the combined terms are compatible and
+   the distribution includes the required source, patches, scripts, notices
+   and rebuild materials.
+3. **Runtime authority** asks which grants, mounts and devices the installed
+   application may use. The ordinary ABSD grant model answers this question.
+
+Each answer stands on its own. The licence and package checks read distribution
+inputs and leave runtime grants to ABSD's ordinary authority checks.
+
+Explicit SPDX tags in imported base files use the pinned expression parser.
+The tag reader accepts standalone directives and comment-led directives
+after code on the same line, including `REM`, `@c`, `;`, `--` and `%`.
+Every applicable term must be allowed. An `OR` needs a recorded alternative
+whose terms are all allowed. Use `licence_policy.election` with the exact
+expression, `component = "file:/path/in/image"`, the input SHA-256 in
+`versions`, the elected alternative and the decision. Unknown identifiers,
+invalid expressions and missing elections refuse the import.
+
+The assembler's base link check requires a sibling `.map` for each ELF it
+checks. `licence_policy.link` records the ELF and LLD map SHA-256 digests. Its
+`inputs` table keys each object or self-contained archive by the path
+in the map and records its SHA-256. Each input's `sources` table keys
+the source digests by repository-relative path. The assembler checks those paths against
+`provenance.toml` and checks any explicit source tags. An input with missing
+or mismatched provenance refuses the link. The canonical C ports use the
+pinned ELF bytes and their existing member-table checks. The private HTTPS
+fetch opt-in uses its source-bound build receipt. The Rust builds that feed
+the base link check need to provide recorded maps before composition can
+succeed. Declared component and Cargo closure checks still apply.
+
+An optional package declaration names the application licence, upstream
+archive identities, notices and material required for recipient relinking.
+The source gate uses that declaration only for the named recipe inputs.
+The package verifier requires the actual archives and notices, checks the
+upstream notice bytes and verifies the package manifest and file digests.
+Check the exact application link for licence compatibility and keep its
+source and relink material with its distribution. For the DOS case see
+[the optional DOS package](../compat/dosbox/README.md).

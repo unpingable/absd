@@ -17,6 +17,125 @@ import release_record
 
 
 class NativeC(unittest.TestCase):
+    def current_kit(self, directory):
+        root = Path(directory)
+        subprocess.run(['git', 'init', '--quiet', str(root)], check=True)
+        subprocess.run(['git', '-C', str(root), '-c', 'user.name=Fixture',
+                        '-c', 'user.email=fixture@example.invalid', 'commit', '--quiet', '--allow-empty',
+                        '-m', 'kit fixture'], check=True)
+        commit = subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'], text=True).strip()
+        libraries = {name: (name + ' bytes\n').encode() for name in
+                     ('lib/libabs.a', 'lib/libabs_builtins.a', 'lib/crt0.o', 'lib/libm.a')}
+        stream = io.BytesIO()
+        with tarfile.open(fileobj=stream, mode='w') as archive:
+            for name, data in libraries.items():
+                entry = tarfile.TarInfo('share/absd-clang/' + name)
+                entry.size = len(data)
+                archive.addfile(entry, io.BytesIO(data))
+        fields = [
+            ('commit', commit), ('dirty', 'no'), ('source', str(root)),
+            ('rustc', 'rustc 1.95.0'), ('cargo', 'cargo 1.95.0'),
+            ('clang', 'Ubuntu clang version 18.1.3'), ('ld.lld', 'Ubuntu LLD 17.0.6'),
+            ('llvm-ar', '18.1.3'), ('picolibc-libc.a', '1' * 64), ('picolibc-libm.a', '2' * 64),
+            *[('lib/libabs.a', hashlib.sha256(libraries['lib/libabs.a']).hexdigest()),
+              ('lib/libabs_builtins.a', hashlib.sha256(libraries['lib/libabs_builtins.a']).hexdigest()),
+              ('lib/crt0.o', hashlib.sha256(libraries['lib/crt0.o']).hexdigest()),
+              ('lib/libc.a', '3' * 64),
+              ('lib/libm.a', hashlib.sha256(libraries['lib/libm.a']).hexdigest())],
+        ]
+        return root, stream.getvalue(), fields
+
+    def write_current_receipt(self, root, fields):
+        path = root / 'kit/BUILT-FROM'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(''.join(f'{key} {value}\n' for key, value in fields))
+
+    def test_current_kit_receipt_is_canonical_and_bound(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, share, fields = self.current_kit(directory)
+            self.write_current_receipt(root, list(reversed(fields)))
+            receipt = native_c.current_kit_receipt(root, share, {'ABSD_CKIT_BUILD': str(root)})
+            expected = [(key, '(current C kit build directory; local, not recorded)' if key == 'source' else value)
+                        for key, value in fields]
+            expected[0] = ('platform-ls-tree-sha256', hashlib.sha256(b'').hexdigest())
+            self.assertEqual(receipt, ''.join(f'{key} {value}\n' for key, value in expected).encode())
+
+    def test_current_kit_list_only_commit_preserves_receipt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, share, fields = self.current_kit(directory)
+            def read():
+                return native_c.current_kit_receipt(root, share, {'ABSD_CKIT_BUILD': str(root)})
+            def commit(name):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('fixture')
+                git = ['git', '-C', str(root)]
+                subprocess.run([*git, 'add', name], check=True)
+                subprocess.run([*git, '-c', 'user.email=fixture@example.invalid', '-c',
+                                'user.name=Fixture', 'commit', '-qm', name], check=True)
+                with self.assertRaises(native_c.Refused):
+                    read()  # An old producer receipt cannot authorize the new build.
+                fields[0] = ('commit', subprocess.check_output(
+                    [*git, 'rev-parse', 'HEAD'], text=True).strip())
+                self.write_current_receipt(root, fields)
+            self.write_current_receipt(root, fields)
+            before = read()
+            commit('provenance/native-c-release-eligible.tsv')
+            self.assertEqual(before, read())
+            commit('runtime/src/lib.rs')
+            self.assertNotEqual(before, read())
+
+    def test_current_kit_receipt_requires_a_usable_git_revision(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with self.assertRaisesRegex(native_c.Refused, 'platform revision'):
+                native_c.current_kit_receipt(root, b'', {'ABSD_CKIT_BUILD': str(root)})
+
+    def test_current_kit_receipt_refuses_duplicate_and_unknown_fields(self):
+        for label, extra in (('duplicate', ('commit', '0' * 40)), ('unknown', ('surprise', 'value'))):
+            with self.subTest(label), tempfile.TemporaryDirectory() as directory:
+                root, share, fields = self.current_kit(directory)
+                self.write_current_receipt(root, [extra, *fields] if label == 'duplicate' else [*fields, extra])
+                with self.assertRaisesRegex(native_c.Refused, label):
+                    native_c.current_kit_receipt(root, share, {'ABSD_CKIT_BUILD': str(root)})
+
+    def test_current_kit_receipt_refuses_residual_tool_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, share, fields = self.current_kit(directory)
+            fields = [(key, '/opt/local/bin/rustc' if key == 'rustc' else value) for key, value in fields]
+            self.write_current_receipt(root, fields)
+            with self.assertRaisesRegex(native_c.Refused, 'rustc'):
+                native_c.current_kit_receipt(root, share, {'ABSD_CKIT_BUILD': str(root)})
+
+    def test_current_kit_receipt_refuses_blank_tool_version(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, share, fields = self.current_kit(directory)
+            fields = [(key, ' ' if key == 'rustc' else value) for key, value in fields]
+            self.write_current_receipt(root, fields)
+            with self.assertRaisesRegex(native_c.Refused, 'rustc'):
+                native_c.current_kit_receipt(root, share, {'ABSD_CKIT_BUILD': str(root)})
+
+    def test_current_kit_receipt_refuses_control_padded_tool_version(self):
+        for value in ('\t1.95.0', '1.95.0\t'):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as directory:
+                root, share, fields = self.current_kit(directory)
+                fields = [(key, value if key == 'rustc' else item) for key, item in fields]
+                self.write_current_receipt(root, fields)
+                with self.assertRaisesRegex(native_c.Refused, 'rustc'):
+                    native_c.current_kit_receipt(root, share, {'ABSD_CKIT_BUILD': str(root)})
+
+    def test_private_kit_requires_the_current_receipt(self):
+        selection = [('/bin/cc', b'cc'), (oi.native_c_release.PRIVATE, oi.native_c_release.PRIVATE_TEXT)]
+        record = oi.json.dumps([['/bin/cc', hashlib.sha256(b'cc').hexdigest()]], separators=(',', ':')).encode()
+        pin = hashlib.sha256(record).hexdigest()
+        with mock.patch.object(oi, 'PRIVATE_KIT', pin):
+            self.assertFalse(oi.private_kit_digests(selection))
+            with_receipt = [*selection, ('/share/absd-clang/KIT-BUILT-FROM', b'validated receipt\n')]
+            self.assertEqual(oi.private_kit_digests(with_receipt), {
+                '/bin/cc': hashlib.sha256(b'cc').hexdigest(),
+                '/share/absd-clang/KIT-BUILT-FROM': hashlib.sha256(b'validated receipt\n').hexdigest(),
+            })
+
     def test_multifile_script_on_host_with_literal_paths_and_atomic_install(self):
         # Host tools only: native ELF/authority behaviour belongs to the boot plan.
         script = Path(__file__).resolve().parents[1] / 'operator/cc'
@@ -105,7 +224,8 @@ exit 8
                                 PREFIX='/share/absd-clang/lib/', ARCHIVES=('libc.a', 'libm.a'), TABLE='table')
             with mock.patch.object(native_c, 'PINS', pins), \
                     mock.patch.object(native_c, '_members_module', lambda: members):
-                installed = dict(native_c.files(root, root))
+                with mock.patch.dict('os.environ', {'ABSD_CKIT_BUILD': ''}):
+                    installed = dict(native_c.files(root, root))
                 self.assertEqual(installed['/share/absd-clang/include/stdio.h'], b'header bytes\n')
                 self.assertEqual(installed['/share/absd-clang/bin/llc'], b'tool-llc')
                 self.assertEqual(installed['/bin/cc'], b'#!/bin/sh\necho cc\n')
@@ -132,15 +252,29 @@ exit 8
                     (pages / 'whatis').write_bytes(b'base(1) - baseline\ncc(1) - native compiler\n')
                     disabled = dict(release_record.release_layout(oi.system_files(root), 'native-dev'))
                     self.assertEqual(disabled, baseline, 'rendered optional page changed the default image')
-                    with mock.patch.dict('os.environ', {'ABSD_NATIVE_C_TOOLCHAIN': str(root)}):
+                    def fixture_digests(selection):
+                        if not dict(selection).get(native_c.CURRENT_KIT_RECEIPT):
+                            return {}
+                        return {path: hashlib.sha256(data).hexdigest() for path, data in selection
+                                if path != oi.native_c_release.PRIVATE}
+                    with mock.patch.dict('os.environ', {'ABSD_NATIVE_C_TOOLCHAIN': str(root), 'ABSD_CKIT_BUILD': str(root)}), \
+                         mock.patch.object(native_c, 'current_kit_receipt', return_value=b'validated receipt\n'), \
+                         mock.patch.object(oi, 'private_kit_digests', side_effect=fixture_digests):
                         layout = dict(release_record.release_layout(oi.system_files(root), 'native-dev'))
+                    with mock.patch.dict('os.environ', {'ABSD_NATIVE_C_TOOLCHAIN': str(root), 'ABSD_CKIT_BUILD': str(root)}), \
+                         mock.patch.object(native_c, 'current_kit_receipt', return_value=None), \
+                         mock.patch.object(oi, 'private_kit_digests', side_effect=fixture_digests):
+                        with self.assertRaisesRegex(oi.Failed, 'current kit provenance'):
+                            oi.system_files(root)
                 self.assertEqual(layout['/releases/native-dev/bin/cc'], installed['/bin/cc'])
                 self.assertEqual(layout['/releases/native-dev/share/absd-clang/bin/lld'], b'tool-lld')
                 self.assertIn('/releases/native-dev/share/man/cat1/cc.0', layout)
                 self.assertIn(b'cc(1)', layout['/releases/native-dev/share/man/whatis'])
+                self.assertEqual(layout['/releases/native-dev/share/absd-clang/KIT-BUILT-FROM'], b'validated receipt\n')
                 self.assertEqual(set(layout) - set(disabled),
                                  {'/releases/native-dev' + path for path in installed} |
-                                 {'/releases/native-dev/share/man/cat1/cc.0'})
+                                 {'/releases/native-dev/share/man/cat1/cc.0',
+                                  '/releases/native-dev/share/absd-clang/KIT-BUILT-FROM'})
                 (root / 'relink/bin/llc.stripped').write_bytes(b'changed')
                 with self.assertRaisesRegex(native_c.Refused, 'llc.stripped.*digest'):
                     native_c.files(root, root)

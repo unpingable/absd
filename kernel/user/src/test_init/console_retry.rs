@@ -8,7 +8,7 @@
 //! a `transfer` write, and kill, reap and slot reuse of a child waiting in a
 //! retry. The host check (`scripts/check-console-retry.py`) checks that each
 //! retried line reached COM1 exactly once and the killed child's never did.
-use absd_abi::syscall::{SYS_TRANSFER, TRANSFER_WRITE};
+use absd_abi::syscall::{ERROR_TIMEOUT, SYS_TRANSFER, TRANSFER_WRITE};
 use absd_user::{
     Console, Error, INFO_STATE_WAITING, Outcome, Pipe, info, kill, program, sleep, spawn_with,
     syscall3, time, wait, yield_now,
@@ -138,6 +138,31 @@ pub fn run(console: Console) -> Result<(), &'static str> {
     if report(reused) != (0, 0, 0) {
         return Err("retry reuse inherited a retry");
     }
+    // 5. Refusals continue for much longer than this transfer's own
+    // wait. Older kernels eventually admitted this line after 50 retries.
+    let line = b"CONSOLE RETRY EXPIRED WRITE LEAK\n";
+    if fixture(1, me, 50) != 0 {
+        return Err("retry expiry arm");
+    }
+    let record = [line.as_ptr() as u64, line.len() as u64, 7];
+    let written = unsafe {
+        syscall3(
+            SYS_TRANSFER,
+            console.raw(),
+            record.as_ptr() as u64,
+            TRANSFER_WRITE,
+        )
+    };
+    let counters = report(me);
+    if fixture(1, me, 0) != 0
+        || written != ERROR_TIMEOUT
+        || !(6..55).contains(&counters.0)
+        || counters.1 != 0
+        || counters.2 != 2
+    {
+        return Err("console retry did not expire without admission");
+    }
+    let _ = console.write_str("CONSOLE RETRY DEADLINE OK\n");
     let _ = console.write_str("CONSOLE RETRY OK writes=2 killed_waiting=1\n");
     Ok(())
 }

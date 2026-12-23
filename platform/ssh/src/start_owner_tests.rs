@@ -1,8 +1,9 @@
 //! #234 integration: real encrypted Connection pumps, the real start owner
-//! (start_owner.rs, which absd.rs's AbsdSpawner uses), and the real runtime
+//! (start_owner.rs, which absd.rs's ServedOwner uses), and the real runtime
 //! stage machine (runtime/src/spawn_stages.rs). Only the kernel and the file
 //! server's channel are modelled; their state is checked after each outcome.
 use crate::conn::*;
+use crate::session_owner::Queued;
 use crate::tty::Terminal;
 use crate::spawn_stages::{self as stages, Delivery, Exchange, Ops, Request};
 use crate::start_owner::{Construction, Retire, Starts, Step};
@@ -162,7 +163,7 @@ impl SessionChild for Child {
 }
 
 type Owner = Starts<Stage, (), Child, Command>;
-/// Shaped like AbsdSpawner: one owner, a terminal hold refused before
+/// Shaped like ServedOwner: one owner, a terminal hold refused before
 /// admission, a busy owner queueing (DESIGN-B1.md), and the synchronous
 /// paths refused while a construction is outstanding or queued.
 struct Spawn { starts: Rc<RefCell<Owner>>, kernel: Kernel, limit: Duration, promoted: Vec<u64>,
@@ -176,7 +177,7 @@ impl Spawner for Spawn {
         Ok(Child::repeating(b"tick\n"))
     }
     fn cancel_local_start(&mut self) { self.starts.borrow_mut().local_cancelled(); }
-    /// As AbsdSpawner::spawn_session for Origin::Local (#288 R2-2).
+    /// As ServedOwner::spawn_session for Origin::Local (#288 R2-2).
     fn spawn_local(&mut self, _: &Command, _: Option<&Terminal>) -> io::Result<Child> {
         if let Some(refusal) = self.starts.borrow_mut().local_refusal(Instant::now() + self.skew) { return Err(refusal); }
         self.starts.borrow_mut().local_taken();
@@ -905,9 +906,9 @@ fn a_cancelled_local_start_releases_the_turn_at_once() {
     assert_eq!(waiting.stdout, b"started\n");
 }
 
-fn capture_ordinary_start(pair: &mut Pair, world: &World) -> crate::launch::Queued {
+fn capture_ordinary_start(pair: &mut Pair, world: &World) -> crate::session_owner::Queued {
     use crate::capacity::Class;
-    use crate::launch::{Queued, RemoteSession};
+    use crate::launch::RemoteSession;
 
     #[derive(Default)]
     struct Capture(Option<Queued>);
@@ -926,7 +927,9 @@ fn capture_ordinary_start(pair: &mut Pair, world: &World) -> crate::launch::Queu
             session: RemoteSession,
         ) -> io::Result<Start<Child>> {
             assert!(self.0.is_none());
-            self.0 = Some(Queued { command: command.clone(), terminal: terminal.cloned(), session });
+            let mut owner=absd_fsd::session::Owner::new(Some(test_generation()));
+            let reserved=crate::session_owner::Reserved::reserve(&mut owner,crate::launch::Source::Remote(session))?;
+            self.0 = Some(Queued { command: command.clone(), terminal: terminal.cloned(), reserved });
             Err(io::Error::other("start captured for queue fixture"))
         }
     }
@@ -946,7 +949,7 @@ fn capture_ordinary_start(pair: &mut Pair, world: &World) -> crate::launch::Queu
 
 #[test]
 fn promoted_start_requires_its_own_live_authenticated_context() {
-    use crate::launch::{Profile, Queued, RemoteSession, Role};
+    use crate::launch::{Profile, RemoteSession, Role};
 
     let world = World::new();
     let capture = |pair: &mut Pair| capture_ordinary_start(pair, &world);
@@ -955,10 +958,13 @@ fn promoted_start_requires_its_own_live_authenticated_context() {
     let mut unrelated = Pair::new(8, "make");
     let mut retired = Pair::new(9, "make");
     let mut absent = capture(&mut live);
-    absent.session.replace_context(RemoteSession::default());
+    let crate::launch::Source::Remote(session)=&mut absent.reserved.source else {unreachable!()};
+    session.replace_context(RemoteSession::default());
     let mut different_owner = Pair::new(11, "make");
     let mut different = capture(&mut different_owner);
-    different.session.replace_context(capture(&mut unrelated).session);
+    let crate::launch::Source::Remote(session)=&mut different.reserved.source else {unreachable!()};
+    let crate::launch::Source::Remote(other)=capture(&mut unrelated).reserved.source else {unreachable!()};
+    session.replace_context(other);
     let stale = capture(&mut retired);
     let mut wrong_interface_owner = Pair::new(12, "make");
     let mut wrong_interface = capture(&mut wrong_interface_owner);
@@ -991,7 +997,7 @@ fn promoted_start_requires_its_own_live_authenticated_context() {
             },
             |preparations, _, _, _, launch| {
                 *preparations += 1;
-                Ok(Err(Ok(launch)))
+                Ok(Err(Ok(launch.launch)))
             },
         ), "next queued request");
 
@@ -1013,7 +1019,7 @@ fn promoted_start_requires_its_own_live_authenticated_context() {
 }
 
 fn slot_reuse_refuses_the_stale_start(drop_a: bool) {
-    use crate::launch::{Launch, Profile, Queued};
+    use crate::launch::{Launch, Profile};
 
     type Queue = Starts<Stage, Launch, Launch, Queued>;
     let world = World::new();
@@ -1042,7 +1048,7 @@ fn slot_reuse_refuses_the_stale_start(drop_a: bool) {
             |preparations, command, _, _, launch| {
                 let Command::Exec(text) = command else { panic!("expected an exec") };
                 preparations.push(text.clone());
-                Ok(Ok((launch, world.spawn.stage())))
+                Ok(Ok((launch.launch, world.spawn.stage())))
             },
         ), "queued start should have the turn");
     };
@@ -1078,4 +1084,51 @@ fn slot_reuse_refuses_retained_connection_start() {
 #[test]
 fn slot_reuse_refuses_dropped_connection_start() {
     slot_reuse_refuses_the_stale_start(true);
+}
+
+fn test_generation()->absd_fsd::generation::Generation{
+    absd_fsd::generation::Generation{boot:[1;32],service:1,number:1}
+}
+#[test]
+fn remote_fence_blocks_promotion_and_delivery_but_preserves_local_admission(){
+    use crate::launch::{Source,Profile};
+    use crate::session_owner::{Guarded,Reserved};
+    use crate::conn::PendingStart;
+    let world=World::new();
+    let mut owner=absd_fsd::session::Owner::new(Some(test_generation()));
+    let mut pair=Pair::new(1,"make");
+    let Queued{command,reserved,..}=capture_ordinary_start(&mut pair,&world);
+    let remote=Reserved::reserve(&mut owner,reserved.source).unwrap();
+    let local=Reserved::reserve(&mut owner,Source::Console).unwrap();
+    let starts=Rc::new(RefCell::new(Starts::<Stage,(),(),()>::default()));
+    let ticket=Starts::queue(&starts,());
+    let (id,())=Starts::promote(&starts,Instant::now(),crate::start_owner::WAIT_LIMIT).unwrap();
+    Starts::refuse_as(&starts,id,Ok(()));
+    let mut guarded=Guarded(remote.permit.clone(),ticket);
+    assert!(owner.fence(test_generation()));
+    assert!(guarded.poll().unwrap().is_err());
+    assert!(remote.prepare(&command,Profile::default(),|_| -> io::Result<()> {panic!("late launch")}).is_err());
+    local.prepare(&Command::Shell,Profile{accounted:true,..Profile::default()},|a|{
+        assert_eq!(a.origin,crate::session_pool::Origin::Local);
+        assert!(a.launch.accounted);
+        a.permit.commit().unwrap();
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn settlement_rebind_uses_the_existing_custody_and_orphan_owner() {
+    let world = World::new();
+    let mut answer = rebound(vec![112], None);
+    answer.orphans_open = 1;
+    let mut recovery = FakeRecovery::new(Ok(answer));
+    let mut starts = world.spawn.starts.borrow_mut();
+    let now = Instant::now();
+    assert_eq!(starts.rebind_for_settlement(&mut recovery, now), Ok(()));
+    assert!(starts.refusal().is_some());
+    recovery.listed = false;
+    recovery.recycle_ok = true;
+    starts.maintain(&mut recovery, now);
+    assert_eq!(recovery.calls, ["rebind", "custody", "orphans", "recycle"]);
+    assert!(starts.refusal().is_none());
 }

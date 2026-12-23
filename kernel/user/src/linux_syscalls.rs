@@ -1,8 +1,55 @@
+use absd_abi::declared_image::{Kind, Mutation, Permissions, Region};
 use absd_abi::foreign::{ForeignReplyV3, ForeignRequestV3, SUPERVISED_COPY_MAX_BYTES};
 
 pub const COPY_PIECE: usize = SUPERVISED_COPY_MAX_BYTES as usize;
 pub const UTSNAME_BYTES: usize = 6 * 65;
 const WRITE_CHECK_PIECE: usize = 256;
+
+/// Validate the Linux request against the image's immutable permission
+/// ceilings. The kernel separately checks live backing and frame ownership.
+pub fn protection_request(
+    regions: &[Region],
+    address: u64,
+    length: u64,
+    prot: u64,
+) -> Result<Option<Mutation>, i64> {
+    const PAGE: u64 = 4096;
+    if !address.is_multiple_of(PAGE) {
+        return Err(-22);
+    }
+    // On x86, write-only and execute-only requests also permit reads.
+    let permissions = match prot {
+        0 => Permissions::NONE,
+        1 => Permissions::READ,
+        2 | 3 => Permissions::READ_WRITE,
+        4 | 5 => Permissions::READ_EXECUTE,
+        6 | 7 => return Err(-13),
+        _ => return Err(-22),
+    };
+    if length == 0 {
+        return Ok(None);
+    }
+    let pages = length.div_ceil(PAGE);
+    let end = pages
+        .checked_mul(PAGE)
+        .and_then(|bytes| address.checked_add(bytes))
+        .ok_or(-12)?;
+    let mut next = address;
+    while next < end {
+        let region = regions
+            .iter()
+            .find(|region| region.kind != Kind::Guard && (region.start..region.end).contains(&next))
+            .ok_or(-12)?;
+        if (permissions == Permissions::READ_WRITE && region.permissions != permissions)
+            || (permissions == Permissions::READ_EXECUTE
+                && (region.kind != Kind::Image || region.permissions != permissions))
+        {
+            return Err(-13);
+        }
+        next = region.end;
+    }
+    Ok(Some(Mutation::protect(address, pages, permissions)))
+}
 
 pub trait ChildMemory {
     fn read(&mut self, address: u64, output: &mut [u8]) -> Result<(), i64>;
@@ -13,16 +60,22 @@ pub trait ChildMemory {
 pub struct SupervisedMemory {
     child: u64,
     request_id: u64,
+    deadline: u64,
 }
 
 impl SupervisedMemory {
-    pub const fn new(child: u64, request_id: u64) -> Self {
-        Self { child, request_id }
+    pub const fn new(child: u64, request_id: u64, deadline: u64) -> Self {
+        Self {
+            child,
+            request_id,
+            deadline,
+        }
     }
 }
 
 impl ChildMemory for SupervisedMemory {
     fn read(&mut self, address: u64, output: &mut [u8]) -> Result<(), i64> {
+        crate::timeout_before(self.deadline).map_err(|_| -110)?;
         crate::foreign::copy_from_child(self.child, self.request_id, address, output)
             .map_err(|_| -14)
     }
@@ -31,6 +84,7 @@ impl ChildMemory for SupervisedMemory {
         address.checked_add(bytes as u64).ok_or(-14)?;
         let mut done = 0;
         while done < bytes {
+            crate::timeout_before(self.deadline).map_err(|_| -110)?;
             let piece = (bytes - done).min(WRITE_CHECK_PIECE);
             let at = address.checked_add(done as u64).ok_or(-14)?;
             crate::linux::check_memory_write(self.child, self.request_id, at, piece)
@@ -41,6 +95,7 @@ impl ChildMemory for SupervisedMemory {
     }
 
     fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), i64> {
+        crate::timeout_before(self.deadline).map_err(|_| -110)?;
         crate::foreign::copy_to_child(self.child, self.request_id, address, bytes).map_err(|_| -14)
     }
 }
@@ -49,8 +104,9 @@ pub fn linux_reply(request: &ForeignRequestV3, result: u64) -> ForeignReplyV3 {
     ForeignReplyV3::resume(request, result)
 }
 
-pub fn next_request(child: crate::Child) -> Result<ForeignRequestV3, crate::Error> {
+pub fn next_request(child: crate::Child, deadline: u64) -> Result<ForeignRequestV3, crate::Error> {
     for _ in 0..10_000 {
+        crate::timeout_before(deadline)?;
         match crate::foreign::read(child.raw()) {
             Ok(request) => return Ok(request),
             Err(crate::Error::Again) => crate::yield_now(),
@@ -388,8 +444,58 @@ pub fn utsname() -> [u8; UTSNAME_BYTES] {
 
 #[cfg(test)]
 mod tests {
-    use super::{Iovec, ServiceState, decode_iovec, root_getcwd, seek};
+    use super::{
+        Iovec, Kind, Permissions, Region, ServiceState, decode_iovec, protection_request,
+        root_getcwd, seek,
+    };
     use crate::Error;
+
+    #[test]
+    fn protection_checks_the_complete_rounded_declared_span() {
+        let base = 0x518000;
+        let boundary = base + 4096;
+        let regions = [
+            Region {
+                start: base,
+                end: boundary,
+                kind: Kind::Image,
+                permissions: Permissions::READ_WRITE,
+                ..Region::EMPTY
+            },
+            Region {
+                start: boundary,
+                end: boundary + 4096,
+                kind: Kind::Image,
+                permissions: Permissions::READ_EXECUTE,
+                ..Region::EMPTY
+            },
+        ];
+        let read = protection_request(&regions, base, 4097, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.pages, 2);
+        assert_eq!(read.protection(), Some(Permissions::READ));
+        assert_eq!(protection_request(&regions, base, 4097, 3), Err(-13));
+        assert_eq!(protection_request(&regions, base, 4097, 5), Err(-13));
+        assert_eq!(protection_request(&regions, base, 1, 7), Err(-13));
+        assert_eq!(protection_request(&regions, base, 1, 8), Err(-22));
+        assert_eq!(protection_request(&regions, base + 1, 1, 0), Err(-22));
+        assert_eq!(protection_request(&regions, base, 8193, 0), Err(-12));
+        assert_eq!(protection_request(&regions, base, u64::MAX, 0), Err(-12));
+        assert_eq!(protection_request(&regions, base, 0, 0), Ok(None));
+        let none = protection_request(&regions, boundary, 4096, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(none.protection(), Some(Permissions::NONE));
+        let exec = protection_request(&regions, boundary, 4096, 5)
+            .unwrap()
+            .unwrap();
+        assert_eq!(exec.protection(), Some(Permissions::READ_EXECUTE));
+        let write = protection_request(&regions, base, 4096, 3)
+            .unwrap()
+            .unwrap();
+        assert_eq!(write.protection(), Some(Permissions::READ_WRITE));
+    }
 
     #[test]
     fn service_state_replays_only_uncommitted_results() {

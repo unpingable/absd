@@ -2,7 +2,7 @@
 //! Pipe-only finite refusal child. It never sends a valid START.
 #[path = "../echo_boundary.rs"]
 mod fixture;
-use absd_net::echo::{self, KernelPipe, Pipe};
+use absd_netstack::echo::{self, KernelPipe, Pipe};
 fn check(last: &mut u64, until: u64) -> Result<u64, String> {
     let now = absd_runtime::boot_millis();
     fixture::clock(last, until, now)?;

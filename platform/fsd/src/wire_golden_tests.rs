@@ -397,6 +397,9 @@ fn recovery_script() -> Vec<String> {
     rig.assert_last_reply(0, SESSION, waiting, 12);
     assert!(rig.server.take_retry(SESSION).is_none());
     assert_eq!(rig.pass("after-retry"), 0);
+    rig.call("s.FILE_USERS", SESSION, Frame::request(op::FILE_USERS).bytes(b"/home/op/retry"));
+    rig.call("s.VERSIONS", SESSION, Frame::request(op::VERSIONS).bytes(b"status"));
+    rig.call("s.RECOVERY_LOGIN", SESSION, Frame::request(op::RECOVERY_LOGIN));
     rig.lines
 }
 
@@ -434,7 +437,7 @@ fn wire_golden_vectors_cover_every_op() {
         op::SET_READONLY, op::SET_READONLY_PATH, op::MKDIR, op::RMDIR, op::UNLINK, op::RENAME, op::READ_DIR,
         op::CANONICAL, op::LOCK, op::MOUNTS, op::DERIVE, op::UNDERIVE, op::SPACE, op::COMMIT, op::VERSION,
         op::LOGGER_BEGIN, op::CONFIG, op::BIND, op::RELEASE, op::NOTICE, op::LEASE_CHILD, op::LEASE_ROOT,
-        op::EFFECTS, op::REBIND, op::RECYCLE, op::LEASE_CUSTODY, op::HELPER, op::ATTACH, op::DETACH,
+        op::EFFECTS, op::REBIND, op::RECYCLE, op::LEASE_CUSTODY, op::HELPER, op::ATTACH, op::DETACH, op::FILE_USERS, op::VERSIONS, op::RECOVERY_LOGIN,
     ];
     for code in ops {
         assert!(seen.contains(&code), "op {code} has no vector");

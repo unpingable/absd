@@ -1,4 +1,5 @@
-# The C++ runtime's pinned upstream (scripts/stage-llvm.sh). Tab-separated:
+# The pinned upstream for libc++, libc++abi and libunwind. The monorepo
+# archive also supplies their shared CMake modules. Tab-separated:
 # NAME VERSION COMMIT URL SHA256 LICENSE. SHA256 is over the downloaded release
 # tarball and was recorded on 2026-10-12 from the first download, into an empty
 # directory, before the tarball was extracted or read (trust on first use: the

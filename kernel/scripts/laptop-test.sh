@@ -37,12 +37,18 @@ has_re '^LAPTOP SCREEN OK boot ' "$work/suite.result"
 test "$(head -n 1 "$log")" = 'ABSD KERNEL BOOT' || die "transcript does not start at the kernel's first line"
 has_re '^FRAMEBUFFER CONSOLE OK width=[0-9]* height=[0-9]* ' "$log"
 for marker in 'IDT BREAKPOINT OK' 'PAGE MAP OK' 'HEAP OK' 'BLOCK WRITES DISABLED: read-only build' \
-    'NVME NAMESPACE nsid=1 lba_bytes=512 sectors=4096 access=read-only' 'BLOCK BACKEND nvme access=read-only' \
     'SPAWN EXHAUSTION OK' 'PROCESS MODEL OK' 'USER INIT STARTED' 'USERSPACE BOOTSTRAP OK' \
     'OBJECT TABLES EMPTY OK' 'SYSCALL ABI OK' 'PROCESS FAULT ISOLATION OK' 'USER PROCESSES OK' 'ABSD BOOT OK'; do
     has "$marker" "$log"
 done
-has_re '^NVME CONTROLLER pci=[0-9a-f:.]* vendor=1b36 device=0010 .* serial=laptop-witness ' "$log"
+# No dev-vm word and no selection on the physical ISO: the C7 bind planner
+# binds no uncontained storage (docs/GENERIC-X86.md, owner ruling 2026-12-04).
+# The refusal, its quiesce, hint and explanation name one controller, in order,
+# and nothing shows the NVMe in use (scripts/check-nvme-not-bound.py). The
+# controller they name must be QEMU's one nvme device, by the PCI address in
+# its own machine description (no inherited list reaches this screen-only boot).
+python3 -I scripts/check-nvme-not-bound.py --machine "$work/suite.machine" "$log" \
+    || die "suite boot: NVMe refusal evidence"
 ! grep -q 'PANIC\|KERNEL FAULT\|FAILED' "$log" || die "failure text in the transcript"
 test "$before" = "$(sha256sum < "$image")" || die "suite boot changed the NVMe image"
 lines=$(wc -l < "$log")

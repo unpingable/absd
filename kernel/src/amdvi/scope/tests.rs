@@ -36,6 +36,9 @@ fn ahci_shaped() -> ScopeFacts {
             express_type: Some(EXPRESS_ROOT_PORT),
             secondary: 5,
             subordinate: 5,
+            claimants: 1,
+            root_bus: 0,
+            acs_capability: Some(mcfg::ACS_NEEDED),
         }),
         peers: false,
         siblings: [Some(DUMMY), None, None, None, None, None, None],
@@ -56,6 +59,9 @@ fn nic_shaped() -> ScopeFacts {
             express_type: Some(EXPRESS_ROOT_PORT),
             secondary: 1,
             subordinate: 1,
+            claimants: 1,
+            root_bus: 0,
+            acs_capability: Some(mcfg::ACS_NEEDED),
         }),
         siblings: [None; 7],
         ..ahci_shaped()
@@ -79,8 +85,8 @@ fn nic(f: impl FnOnce(&mut ScopeFacts)) -> Result<Scope, ScopeRefusal> {
 #[test]
 fn the_expected_shapes_are_admitted() {
     let scope = ahci(|_| {}).unwrap();
-    assert!(scope.sibling_accepted());
-    assert!(!nic(|_| {}).unwrap().sibling_accepted());
+    assert!(scope.siblings().next().is_some());
+    assert!(nic(|_| {}).unwrap().siblings().next().is_none());
 }
 
 #[test]
@@ -135,6 +141,9 @@ fn the_path_must_be_one_root_port_covering_only_this_bus() {
             express_type,
             secondary,
             subordinate,
+            claimants: 1,
+            root_bus: 0,
+            acs_capability: Some(mcfg::ACS_NEEDED),
         })
     };
     assert_eq!(
@@ -203,54 +212,54 @@ fn an_ivrs_refusal_refuses() {
     );
 }
 
-fn with_sibling(change: impl FnOnce(&mut SiblingFacts)) -> Result<Scope, ScopeRefusal> {
-    let mut sibling = DUMMY;
-    change(&mut sibling);
-    ahci(|f| f.siblings[0] = Some(sibling))
+#[test]
+fn sibling_hold_clears_command_and_requires_a_valid_deny_all_entry() {
+    // Exercise both halves on an inherited function with decode and BME on.
+    let command = hold_command(0x0407);
+    let dte = hold_entry();
+    assert!(hold_verified(command, dte));
+    assert_eq!(command, 0x0400);
+    for command_bit in [1, 2, 4] {
+        assert!(!hold_verified(command | command_bit, dte));
+    }
+    for (word, bit) in [(0, 1), (0, 1 << 61), (0, 1 << 62), (2, 1), (2, 1 << 61)] {
+        let mut bad = dte;
+        bad[word] ^= bit;
+        assert!(!hold_verified(command, bad));
+    }
 }
 
 #[test]
-fn the_ahci_sibling_must_be_the_quiet_dummy_function() {
-    assert_eq!(
-        with_sibling(|s| s.device = 0x1234),
-        Err(ScopeRefusal::Sibling)
-    );
-    assert_eq!(
-        with_sibling(|s| s.class = 0x01_0601),
-        Err(ScopeRefusal::Sibling)
-    );
-    assert_eq!(
-        with_sibling(|s| s.bus_master = true),
-        Err(ScopeRefusal::Sibling)
-    );
-    assert_eq!(
-        with_sibling(|s| s.decode = true),
-        Err(ScopeRefusal::Sibling)
-    );
-    assert_eq!(
-        with_sibling(|s| s.bars_zero = false),
-        Err(ScopeRefusal::Sibling)
-    );
-}
-
-#[test]
-fn a_second_sibling_of_any_kind_is_judged_too() {
-    let mut other = DUMMY;
-    other.function = 2;
-    other.device = 0x9999;
-    assert_eq!(
-        ahci(|f| f.siblings[1] = Some(other)),
-        Err(ScopeRefusal::Sibling)
-    );
-}
-
-#[test]
-fn rtl8125_must_be_alone_on_its_device() {
-    assert_eq!(
-        nic(|f| f.siblings[0] = Some(DUMMY)),
-        Err(ScopeRefusal::Sibling)
-    );
-    assert_eq!(nic(|f| f.header_type = 0x80), Err(ScopeRefusal::Sibling));
+fn scope_retains_every_sibling_without_requiring_firmware_quiescence() {
+    let other = SiblingFacts {
+        function: 3,
+        vendor: 0xabcd,
+        device: 0x1234,
+        class: 0x0c0330,
+        bus_master: true,
+        decode: true,
+        bars_zero: false,
+    };
+    let observed =
+        xhci(|f| f.siblings = [Some(DUMMY), Some(other), None, None, None, None, None]).unwrap();
+    assert_eq!(observed.siblings().collect::<std::vec::Vec<_>>(), [0, 3]);
+    let reread = xhci(|f| {
+        f.siblings = [
+            Some(DUMMY),
+            Some(SiblingFacts {
+                bus_master: false,
+                decode: false,
+                ..other
+            }),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ]
+    })
+    .unwrap();
+    assert_eq!(observed, reread);
 }
 
 #[test]
@@ -289,7 +298,7 @@ fn qemu_shaped() -> ScopeFacts {
 fn without_the_fixture_feature_the_qemu_form_refuses() {
     assert_eq!(
         admit_scope(Driver::Ahci, &qemu_shaped(), OWN),
-        Err(ScopeRefusal::Identity)
+        Err(ScopeRefusal::PortType)
     );
 }
 
@@ -301,7 +310,7 @@ fn the_fixture_feature_admits_only_the_exact_qemu_form() {
     wrong.subsystem = 0;
     assert_eq!(
         admit_scope(Driver::Ahci, &wrong, OWN),
-        Err(ScopeRefusal::Identity)
+        Err(ScopeRefusal::PortType)
     );
     let mut off_bus = qemu_shaped();
     off_bus.bus = 1;
@@ -544,6 +553,14 @@ fn real_machine_tables_and_scope() {
                 express_type: express_type(&p),
                 secondary: p[0x19],
                 subordinate: p[0x1a],
+                claimants: 1,
+                root_bus: 0,
+                // The root port's own ACS capability, when the capture
+                // holds its extended space.
+                acs_capability: (p.len() > 0x100)
+                    .then(|| mcfg::acs(|at| d32(&p, at as usize)).ok().flatten())
+                    .flatten()
+                    .map(|acs| acs.capability),
             }),
             peers,
             siblings,
@@ -564,7 +581,7 @@ fn real_machine_tables_and_scope() {
             fields[0],
             fields[1],
             facts.peers,
-            verdict.map(|s| s.sibling_accepted()),
+            verdict.map(|s| s.siblings().next().is_some()),
             admit_ordering(d32(&cfg(fields[1]), express(&cfg(fields[1])).unwrap() + 8) as u16),
             facts.extended
         );
@@ -576,4 +593,478 @@ fn real_machine_tables_and_scope() {
         amdvi::admit_device(&unit, dev(display)),
         d32(&cfg(display), 8) >> 8
     );
+}
+
+/// The planner's read-only question (`precheck`): every refusal the
+/// conventional facts show is the operator's refusal too, and nothing that
+/// needs ECAM is judged before the operator maps it.
+#[test]
+fn the_precheck_refuses_what_admission_refuses_without_ecam() {
+    let ok = Ok::<(), DeviceRefusal>(());
+    // Igner's shapes pass both.
+    assert!(precheck(Driver::Ahci, &ahci_shaped(), ok).is_ok());
+    assert!(precheck(Driver::Rtl8125, &nic_shaped(), ok).is_ok());
+    // Outside the admitted identity: refused, as admission refuses it.
+    let mut other = ahci_shaped();
+    (other.vendor, other.device) = (0x1b21, 0x1166);
+    assert_eq!(
+        precheck(Driver::Ahci, &other, ok),
+        Err(ScopeRefusal::Identity)
+    );
+    assert_eq!(
+        admit_scope(Driver::Ahci, &other, ok).map(|_| ()),
+        Err(ScopeRefusal::Identity)
+    );
+    // Path, peers, port type and the unit's admission: the same.
+    for (change, why) in [
+        (
+            (|f: &mut ScopeFacts| f.upstream = None) as fn(&mut ScopeFacts),
+            ScopeRefusal::Path,
+        ),
+        (|f| f.peers = true, ScopeRefusal::Peers),
+        (|f| f.express_type = None, ScopeRefusal::PortType),
+    ] {
+        let mut facts = ahci_shaped();
+        change(&mut facts);
+        assert_eq!(precheck(Driver::Ahci, &facts, ok), Err(why));
+        assert_eq!(admit_scope(Driver::Ahci, &facts, ok).map(|_| ()), Err(why));
+    }
+    let ivrs = Err(DeviceRefusal::Undescribed);
+    assert!(precheck(Driver::Ahci, &ahci_shaped(), ivrs).is_err());
+    // ECAM unread: the precheck leaves it to admission, which refuses it.
+    let mut unread = ahci_shaped();
+    unread.extended = Err(ExtError::Unreadable);
+    assert!(precheck(Driver::Ahci, &unread, ok).is_ok());
+    assert_eq!(
+        admit_scope(Driver::Ahci, &unread, ok).map(|_| ()),
+        Err(ScopeRefusal::ExtendedUnreadable)
+    );
+}
+
+fn xhci_shaped() -> ScopeFacts {
+    ScopeFacts {
+        vendor: 0x1912,
+        device: 0x0015,
+        subsystem: 0,
+        class: 0x0c_0330,
+        revision: 2,
+        ..nic_shaped()
+    }
+}
+
+#[test]
+fn trusted_keyboard_preserves_device_checks_without_requiring_peer_isolation() {
+    let mut facts = xhci_shaped();
+    facts.siblings[0] = Some(SiblingFacts {
+        class: 0x03_0000,
+        bus_master: true,
+        decode: true,
+        ..DUMMY
+    });
+    facts.peers = true;
+    assert_eq!(
+        admit_scope(Driver::Xhci, &facts, OWN),
+        Err(ScopeRefusal::Peers)
+    );
+    assert_eq!(trusted_keyboard(&facts).unwrap().siblings().next(), Some(0));
+    facts.extended = Ok(ExtFacts {
+        ats_enabled: true,
+        ..QUIET
+    });
+    assert_eq!(trusted_keyboard(&facts), Err(ScopeRefusal::Translated));
+    assert_eq!(
+        trusted_keyboard(&ahci_shaped()),
+        Err(ScopeRefusal::Identity)
+    );
+}
+
+fn xhci(f: impl FnOnce(&mut ScopeFacts)) -> Result<Scope, ScopeRefusal> {
+    let mut facts = xhci_shaped();
+    f(&mut facts);
+    admit_scope(Driver::Xhci, &facts, OWN)
+}
+
+#[test]
+fn any_xhci_alone_behind_its_root_port_is_admitted_by_class() {
+    assert_eq!(xhci(|_| {}).unwrap().driver(), Driver::Xhci);
+    assert!(xhci(|f| (f.vendor, f.device) = (0x1022, 0x15b6)).is_ok());
+    // EHCI, OHCI and a USB device-mode function are not xHCI.
+    for class in [0x0c_0320, 0x0c_0310, 0x0c_03fe, 0x01_0601] {
+        assert_eq!(xhci(|f| f.class = class), Err(ScopeRefusal::Identity));
+    }
+    assert_eq!(xhci(|f| f.peers = true), Err(ScopeRefusal::Peers));
+    assert_eq!(xhci(|f| f.express_type = None), Err(ScopeRefusal::PortType));
+}
+
+#[test]
+fn only_the_xhci_may_grant_past_the_ordinary_limit() {
+    assert_eq!(Driver::Ahci.grant_limit(), crate::amdvi::MAX_GRANT);
+    assert_eq!(Driver::Rtl8125.grant_limit(), crate::amdvi::MAX_GRANT);
+    assert_eq!(Driver::Xhci.grant_limit(), 102);
+    assert_eq!(Driver::Xhci.owner(), "xhci");
+}
+
+#[cfg(not(feature = "contain-qemu-fixture"))]
+#[test]
+fn without_the_fixture_feature_qemu_xhci_refuses() {
+    let mut facts = qemu_shaped();
+    (facts.vendor, facts.device, facts.class) = (0x1b36, 0x000d, 0x0c_0330);
+    assert_eq!(
+        admit_scope(Driver::Xhci, &facts, OWN),
+        Err(ScopeRefusal::PortType)
+    );
+}
+
+#[cfg(feature = "contain-qemu-fixture")]
+#[test]
+fn the_fixture_feature_admits_qemu_xhci_on_bus_zero_only() {
+    let mut facts = qemu_shaped();
+    (facts.vendor, facts.device, facts.class) = (0x1b36, 0x000d, 0x0c_0330);
+    assert!(admit_scope(Driver::Xhci, &facts, OWN).is_ok());
+    // The AHCI fixture form is not an xHCI fixture, nor the reverse.
+    assert_eq!(
+        admit_scope(Driver::Xhci, &qemu_shaped(), OWN),
+        Err(ScopeRefusal::Identity)
+    );
+    assert!(admit_scope(Driver::Ahci, &facts, OWN).is_err());
+    facts.bus = 1;
+    assert_eq!(
+        admit_scope(Driver::Xhci, &facts, OWN),
+        Err(ScopeRefusal::Path)
+    );
+}
+
+#[test]
+fn a_failure_after_the_take_hands_custody_back() {
+    let mut custody = CustodySequence::NEW;
+    assert_eq!(custody.cleanup(), Cleanup::Nothing);
+    for (step, want) in [
+        (CustodyStep::Eligible, Cleanup::DropTarget),
+        (CustodyStep::BusMasterClear, Cleanup::DropTarget),
+        (CustodyStep::OrderingChecked, Cleanup::DropTarget),
+        (CustodyStep::SurfaceReady, Cleanup::DropTarget),
+        (CustodyStep::Exposed, Cleanup::Retire),
+        (CustodyStep::Admitted, Cleanup::Retire),
+    ] {
+        assert!(custody.advance(step));
+        assert_eq!(custody.cleanup(), want, "{step:?}");
+    }
+}
+
+// ---- Lane nvme-contain-20261203: the NVMe target ------------------------
+
+/// An NVMe controller in an M.2 slot: alone behind its own root port.
+fn nvme_shaped() -> ScopeFacts {
+    ScopeFacts {
+        vendor: 0x144d,
+        device: 0xa808,
+        subsystem: 0xa801_144d,
+        class: 0x01_0802,
+        revision: 0,
+        header_type: 0,
+        bus: 2,
+        upstream: Some(UpstreamPort {
+            express_type: Some(EXPRESS_ROOT_PORT),
+            secondary: 2,
+            subordinate: 2,
+            claimants: 1,
+            root_bus: 0,
+            acs_capability: Some(mcfg::ACS_NEEDED),
+        }),
+        siblings: [None; 7],
+        ..ahci_shaped()
+    }
+}
+
+fn nvme(f: impl FnOnce(&mut ScopeFacts)) -> Result<Scope, ScopeRefusal> {
+    let mut facts = nvme_shaped();
+    f(&mut facts);
+    admit_scope(Driver::Nvme, &facts, OWN)
+}
+
+/// The NVMe driver is generic: any vendor's controller of the NVMe class,
+/// and nothing else, under the same physical shape as every target.
+#[test]
+fn an_nvme_is_admitted_by_its_class_and_its_shape() {
+    assert!(nvme(|_| {}).is_ok());
+    assert!(nvme(|f| (f.vendor, f.device) = (0x15b7, 0x5006)).is_ok());
+    assert_eq!(nvme(|f| f.class = 0x01_0601), Err(ScopeRefusal::Identity));
+    assert_eq!(nvme(|f| f.class = 0x01_0801), Err(ScopeRefusal::Identity));
+    // The AHCI and NIC identities are not NVMe ones, and the reverse.
+    assert_eq!(
+        admit_scope(Driver::Nvme, &ahci_shaped(), OWN),
+        Err(ScopeRefusal::Identity)
+    );
+    assert_eq!(
+        admit_scope(Driver::Ahci, &nvme_shaped(), OWN),
+        Err(ScopeRefusal::Identity)
+    );
+    assert_eq!(nvme(|f| f.express_type = None), Err(ScopeRefusal::PortType));
+    assert_eq!(
+        nvme(|f| f.phantom_enabled = true),
+        Err(ScopeRefusal::Requester)
+    );
+    assert_eq!(
+        nvme(|f| {
+            if let Some(port) = f.upstream.as_mut() {
+                port.subordinate = 3;
+            }
+        }),
+        Err(ScopeRefusal::Path)
+    );
+    assert_eq!(nvme(|f| f.peers = true), Err(ScopeRefusal::Peers));
+    assert_eq!(
+        nvme(|f| {
+            f.extended = Ok(ExtFacts {
+                sriov_vfs_enabled: true,
+                ..QUIET
+            })
+        }),
+        Err(ScopeRefusal::Sriov)
+    );
+    assert_eq!(
+        nvme(|f| {
+            f.extended = Ok(ExtFacts {
+                ats_enabled: true,
+                ..QUIET
+            })
+        }),
+        Err(ScopeRefusal::Translated)
+    );
+    assert_eq!(
+        admit_scope(Driver::Nvme, &nvme_shaped(), Err(DeviceRefusal::Iommu)),
+        Err(ScopeRefusal::Ivrs(DeviceRefusal::Iommu))
+    );
+    // The planner's precheck says the same without the extended space.
+    let mut unread = nvme_shaped();
+    unread.extended = Err(ExtError::Unreadable);
+    assert_eq!(precheck(Driver::Nvme, &unread, OWN), Ok(()));
+    assert_eq!(
+        admit_scope(Driver::Nvme, &unread, OWN),
+        Err(ScopeRefusal::ExtendedUnreadable)
+    );
+    assert_eq!(Driver::Nvme.owner(), "nvme");
+}
+
+/// QEMU's `nvme` on bus 0: refused as a physical target; admitted only in
+/// a fixture build, and only in its exact form.
+#[test]
+fn the_qemu_nvme_takes_only_the_fixture_form() {
+    let qemu = ScopeFacts {
+        vendor: 0x1b36,
+        device: 0x0010,
+        subsystem: 0x1100_1af4,
+        class: 0x01_0802,
+        ..qemu_shaped()
+    };
+    let admitted = admit_scope(Driver::Nvme, &qemu, OWN);
+    if cfg!(feature = "contain-qemu-fixture") {
+        assert!(admitted.is_ok());
+        let mut off_bus = qemu;
+        off_bus.bus = 1;
+        assert_eq!(
+            admit_scope(Driver::Nvme, &off_bus, OWN),
+            Err(ScopeRefusal::Path)
+        );
+    } else {
+        assert_eq!(admitted, Err(ScopeRefusal::PortType));
+    }
+    // The AHCI fixture form is never an NVMe one.
+    assert!(admit_scope(Driver::Nvme, &qemu_shaped(), OWN).is_err());
+}
+
+/// Codex bind-migrate r5 blocking 2: two bridges claiming the target's bus
+/// produced the same facts as one (the last match was kept). A path is
+/// unique and starts on the root complex, or the target is refused.
+#[test]
+fn an_ambiguous_or_indirect_upstream_path_refuses() {
+    let port = |claimants, root_bus| {
+        Some(UpstreamPort {
+            express_type: Some(EXPRESS_ROOT_PORT),
+            secondary: 5,
+            subordinate: 5,
+            claimants,
+            root_bus,
+            acs_capability: Some(mcfg::ACS_NEEDED),
+        })
+    };
+    assert!(ahci(|f| f.upstream = port(1, 0)).is_ok());
+    assert_eq!(ahci(|f| f.upstream = port(2, 0)), Err(ScopeRefusal::Path));
+    assert_eq!(ahci(|f| f.upstream = port(0, 0)), Err(ScopeRefusal::Path));
+    assert_eq!(ahci(|f| f.upstream = port(1, 3)), Err(ScopeRefusal::Path));
+}
+
+/// Codex bind-migrate r6 blocking 1: two endpoints on separate root ports
+/// pass the path and peer checks, but whether the root complex sends their
+/// peer traffic through the unit is unknown. The target's root port must
+/// implement ACS Source Validation, P2P Request and Completion Redirect
+/// and Upstream Forwarding, and the control written must read back.
+#[test]
+fn peer_routing_must_be_verified_on_the_root_port() {
+    let acs = |capability| {
+        Some(UpstreamPort {
+            express_type: Some(EXPRESS_ROOT_PORT),
+            secondary: 5,
+            subordinate: 5,
+            claimants: 1,
+            root_bus: 0,
+            acs_capability: capability,
+        })
+    };
+    assert!(ahci(|f| f.upstream = acs(Some(mcfg::ACS_NEEDED))).is_ok());
+    assert_eq!(
+        ahci(|f| f.upstream = acs(None)),
+        Err(ScopeRefusal::PeerRouting)
+    );
+    for missing in [1u16, 1 << 2, 1 << 3, 1 << 4] {
+        assert_eq!(
+            ahci(|f| f.upstream = acs(Some(mcfg::ACS_NEEDED & !missing))),
+            Err(ScopeRefusal::PeerRouting),
+            "{missing:#x}"
+        );
+    }
+    assert!(acs_latched(mcfg::ACS_NEEDED | 0x40));
+    assert!(!acs_latched(mcfg::ACS_NEEDED & !(1 << 3)));
+    assert!(!acs_latched(0));
+}
+
+#[test]
+fn hda_admits_only_the_named_analog_controller_shape() {
+    let mut facts = ahci_shaped();
+    facts.vendor = 0x1022;
+    facts.device = 0x15e3;
+    facts.class = 0x04_0300;
+    facts.siblings = [None; 7];
+    assert!(admit_scope(Driver::Hda, &facts, Ok(())).is_ok());
+    facts.siblings[0] = Some(DUMMY);
+    assert_eq!(
+        admit_scope(Driver::Hda, &facts, Ok(())),
+        Err(ScopeRefusal::Sibling)
+    );
+    facts.siblings = [None; 7];
+    facts.device = 0x1637;
+    facts.vendor = 0x1002;
+    assert_eq!(
+        admit_scope(Driver::Hda, &facts, Ok(())),
+        Err(ScopeRefusal::Identity)
+    );
+}
+
+#[test]
+fn console_peer_trust_never_replaces_a_requester_or_translation_check() {
+    let mut facts = ahci_shaped();
+    assert!(trusted_console_keyboard(&facts, OWN).is_err());
+    facts.class = CLASS_XHCI;
+    facts.peers = true;
+    assert!(admit_scope(Driver::Xhci, &facts, OWN).is_err());
+    assert!(trusted_console_keyboard(&facts, OWN).is_ok());
+    assert!(trusted_console_keyboard(&facts, Err(DeviceRefusal::SharedRequester(12))).is_err());
+    facts.phantom_enabled = true;
+    assert!(trusted_console_keyboard(&facts, OWN).is_err());
+    facts.phantom_enabled = false;
+    facts.extended.as_mut().unwrap().ats_enabled = true;
+    assert!(trusted_console_keyboard(&facts, OWN).is_err());
+}
+
+#[test]
+fn ahci_class_on_another_slot_still_needs_a_safe_requester() {
+    let mut f = ahci_shaped();
+    f.vendor = 0x1b21;
+    f.device = 0x1166;
+    f.bus = 31;
+    f.upstream.as_mut().unwrap().secondary = f.bus;
+    f.upstream.as_mut().unwrap().subordinate = f.bus;
+    f.siblings = [None; 7];
+    assert!(admit_scope(Driver::Ahci, &f, OWN).is_ok());
+    f.siblings[0] = Some(DUMMY);
+    assert!(admit_scope(Driver::Ahci, &f, OWN).is_err());
+    f.siblings = [None; 7];
+    f.class = 0x01_0600;
+    assert!(admit_scope(Driver::Ahci, &f, OWN).is_err());
+}
+#[test]
+fn portable_ahci_keeps_physical_path_checks() {
+    let mut facts = ahci_shaped();
+    facts.vendor = 0x1b21;
+    facts.device = 0x1166;
+    assert!(storage_ahci(&facts, OWN, true).is_ok());
+    assert_eq!(
+        admit_scope(Driver::Ahci, &facts, OWN),
+        Err(ScopeRefusal::Identity)
+    );
+    facts.peers = true;
+    assert_eq!(storage_ahci(&facts, OWN, true), Err(ScopeRefusal::Peers));
+    facts.class = 0x010400;
+    assert_eq!(storage_ahci(&facts, OWN, true), Err(ScopeRefusal::Identity));
+}
+
+#[test]
+fn storage_direct_conventional_ahci_needs_a_private_requester() {
+    let mut f = ahci_shaped();
+    f.bus = 0;
+    f.express_type = None;
+    f.upstream = None;
+    f.peers = true;
+    f.siblings = [None; 7];
+    assert!(storage_ahci(&f, OWN, true).is_ok());
+    assert!(storage_ahci(&f, Err(DeviceRefusal::Undescribed), true).is_err());
+    f.bus = 3;
+    assert!(storage_ahci(&f, OWN, true).is_err());
+    f.bus = 0;
+    f.phantom_enabled = true;
+    assert!(storage_ahci(&f, OWN, true).is_err());
+}
+
+#[test]
+fn storage_downstream_conventional_ahci_checks_the_port_not_spare_bus_numbers() {
+    let mut f = ahci_shaped();
+    f.express_type = None;
+    f.siblings = [None; 7];
+    f.upstream.as_mut().unwrap().subordinate += 3;
+    assert!(storage_ahci(&f, OWN, false).is_ok());
+    assert!(storage_ahci(&f, OWN, true).is_ok());
+    assert!(admit_scope(Driver::Ahci, &f, OWN).is_err());
+    f.upstream.as_mut().unwrap().acs_capability = None;
+    assert_eq!(storage_ahci(&f, OWN, true), Err(ScopeRefusal::PeerRouting));
+    f.upstream.as_mut().unwrap().claimants = 2;
+    assert_eq!(storage_ahci(&f, OWN, false), Err(ScopeRefusal::Path));
+}
+
+#[test]
+fn storage_root_nvme_still_needs_translation_and_private_requester() {
+    let mut f = nvme_shaped();
+    f.bus = 0;
+    f.upstream = None;
+    f.peers = true;
+    assert!(storage_nvme(&f, OWN, false).is_ok());
+    assert!(storage_nvme(&f, OWN, true).is_ok());
+    assert!(admit_scope(Driver::Nvme, &f, OWN).is_err());
+    assert!(storage_nvme(&f, Err(DeviceRefusal::SharedRequester(5)), true).is_err());
+    f.extended = Err(ExtError::Unreadable);
+    assert_eq!(
+        storage_nvme(&f, OWN, true),
+        Err(ScopeRefusal::ExtendedUnreadable)
+    );
+    f.extended = Ok(ExtFacts {
+        ats_enabled: true,
+        ..QUIET
+    });
+    assert_eq!(storage_nvme(&f, OWN, true), Err(ScopeRefusal::Translated));
+    f.express_type = Some(EXPRESS_ROOT_PORT);
+    assert_eq!(storage_nvme(&f, OWN, false), Err(ScopeRefusal::PortType));
+}
+
+#[test]
+fn unused_requester_requires_initial_deny_and_no_master_or_alias() {
+    let blocked = hold_entry();
+    for command in 0..8 {
+        assert_eq!(unused_requester(command, blocked, true, false), command < 4);
+    }
+    assert!(!unused_requester(0, blocked, false, false));
+    assert!(!unused_requester(0, blocked, true, true));
+    for bit in 0..256 {
+        let mut changed = blocked;
+        changed[bit / 64] ^= 1 << (bit % 64);
+        assert!(!unused_requester(0, changed, true, false));
+    }
 }

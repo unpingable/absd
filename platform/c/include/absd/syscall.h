@@ -7,6 +7,10 @@
 
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define ABSD_SYS_TIME  17
 #define ABSD_SYS_SLEEP 18   /* argument: timer ticks (about 1 ms each); zero yields */
 #define ABSD_SYS_WAIT_READABLE 0x7fa8
@@ -88,4 +92,7 @@ static inline int64_t absd_keyboard_revoke(uint64_t admin) {
     return absd_keyboard_control(admin, ABSD_KEYBOARD_REVOKE, 0);
 }
 
+#ifdef __cplusplus
+}
+#endif
 #endif

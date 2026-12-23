@@ -17,12 +17,14 @@ children cannot mint it, steal input or write to the physical console. No mutati
 process-control, raw memory, device or network transmit authority is granted.
 This is branch-local engineering, not a supported-ABI promotion.
 
-Device queries (256 and 512 through 767) require UP/BSP execution. A caller
-on an AP receives ERROR_NOT_IMPLEMENTED before memory or device access,
-which interfaces reports as unsupported. Holding Diagnostics does not pin
-all operator children to the BSP. Process rows and retained-log reads do
-not acquire hardware through these device query paths. This slice makes no
-SMP interface-availability claim; a BSP query route is separate #125 work.
+On x86-64 the bootstrap CPU performs device queries (256 and 512 through
+767). Other CPUs check the grant and defer the request in the issuing
+process until it leaves its CPU. The bootstrap CPU checks the grant and
+destination again before taking a fresh sample. A stopped process cannot
+receive a completion. The ordinary timed wait returns ERROR_TIMEOUT (-110)
+if the deadline passes before service. Wait code 7 covers NIC receives and
+observations. No extra device rights or permanent CPU pinning are needed.
+The immediate handler still declines direct device access from other CPUs.
 The host dispatch fixture executes the real syscall body and grant helpers
 with controlled CPU, memory and device boundaries. Its scope excludes real
 page-table validation, hardware and scheduler execution.
@@ -51,7 +53,7 @@ runtime executable-memory grant. All other attribute bits are zero in this
 build. Words 23–30 and the remaining bytes after word 31 are zero. These words
 were zero before, so the version stays 1 and earlier readers ignore them. No command arguments,
 fault addresses, kernel pointers or private buffers are exposed. A PID published
-after `SPAWN EXHAUSTION OK` is never reused in the boot (record contract 4;
+after `PROCESS RECORDS READY` is never reused in the boot (record contract 4;
 the kernel's self-test processes before that line are gone before any reader
 exists). An unpublished row's PID is not an identity:
 an aborted construction gives its PID back, and the next spawn can publish a
@@ -208,19 +210,22 @@ These clauses describe the x86_64 kernel. The aarch64 kernel (`arm_main`)
 writes none of these records.
 
 4. **Published pids are not reused (U2).** A pid that appears in a
-   `SPAWN OK` after the boot's `SPAWN EXHAUSTION OK` line is never claimed
-   again in that boot. Before that line, the kernel runs its own
-   construction probe: it publishes one probe process
+   `SPAWN OK` after the boot's `PROCESS RECORDS READY` line is never claimed
+   again in that boot. In builds with `spawn-exhaustion-probe`, the kernel
+   first runs its construction probe and publishes one probe process
    (`SPAWN OK pid=1 parent=0 program=init`), ends it with no end record, and
-   hands its pid back so the real init is pid 1. Under the `smp-user-startup`
+   hands its pid back so the real init is pid 1. The `test-init` and
+   `smp-user-test` qualification builds include the feature. An ordinary
+   build starts its first process after `PROCESS RECORDS READY`. Under the
+   `smp-user-startup`
    self-test option its startup actors are likewise published, run and
    retired, with their pids handed back, before that line (or the boot ends
    inside that self-test and never writes it). So pids published
-   before `SPAWN EXHAUSTION OK` may appear again; the promise starts there.
+   before `PROCESS RECORDS READY` may appear again; the promise starts there.
    A pid that only ever appeared in `SPAWN ABORTED` may be handed back and
    reused at any time.
 5. **Which processes get a terminal record (U4, amended by binding-observe).**
-   From `SPAWN EXHAUSTION OK` on (the construction probe before it ends with
+   From `PROCESS RECORDS READY` on (the construction probe before it ends with
    no end record at all), every published process whose `SPAWN BINDING`
    names a root (the root spawned with `SPAWN_PARENT_BOUND_V1`, and every
    descendant it binds) gets exactly one `BOUND END TERMINAL`, after its own
@@ -278,7 +283,7 @@ writes none of these records.
    - `SPAWN EXHAUSTION FAILED at quota +` (self-test, then a number)
    - `SPAWN EXHAUSTION FAILED: never succeeded` (self-test)
    - `SPAWN EXHAUSTION FAILED: success not reclaimed` (self-test)
-   - `SPAWN EXHAUSTION OK` (self-test)
+   - `SPAWN EXHAUSTION OK` (qualification self-test)
    - `SPAWN EXHAUSTION frames_per_process=` (self-test, then numbers)
    - `SPAWN OK` (self-test, the whole line)
    - `USER MEMORY VALIDATION OK` (self-test)
@@ -308,15 +313,17 @@ writes none of these records.
    `USER FAULT` is followed by exactly one `USER FAULT PC` for the same pid,
    before any other record of that pid. No other profile writes it.
 
-8. **`SPAWN EXHAUSTION OK` comes before every other spawn record (K2).**
-   In the x86_64 kernel's log, the boot's `SPAWN EXHAUSTION OK` line comes
+8. **`PROCESS RECORDS READY` comes before every other spawn record (K2).**
+   In the x86_64 kernel's log, the boot's `PROCESS RECORDS READY` line comes
    before every `SPAWN OK` and `SPAWN ABORTED` record, except those of the
    processes the kernel publishes for its own self-tests first: the
    construction probe, and the `smp-user-startup` actors (clause 4). Until
    the line is written, the boot has published nothing besides those named
-   self-test processes.
+   self-test processes. Older kernels used `SPAWN EXHAUSTION OK` for
+   this boundary. The qualification build still emits that line after a
+   successful probe.
 9. **The kernel's own children after that line (H21).** In the x86_64
-   kernel, from `SPAWN EXHAUSTION OK` on, a production boot has exactly one record with
+   kernel, from `PROCESS RECORDS READY` on, a production boot has exactly one record with
    `parent=0`: root init, `SPAWN OK pid=1 parent=0 program=init`. Only
    qualification boot modes add others, and each needs its own boot word:
    - `smp-user-test` publishes `program=smp-user` (pid 1) in init's place;
@@ -335,7 +342,7 @@ writes none of these records.
     a listing row is **not** promised to follow `SPAWN OK`.
 
 11. **Causes and kill attribution (binding-observe).** In the x86_64
-    kernel, from `SPAWN EXHAUSTION OK` on, every published process whose end
+    kernel, from `PROCESS RECORDS READY` on, every published process whose end
     is recorded gets exactly one cause record, naming its incarnation:
     `BOUND END CAUSE` when its binding names a root, `USER END CAUSE` when
     it is `root=none` (including an unbound parent that ended holding a
@@ -365,7 +372,7 @@ writes none of these records.
     that carry a pid alone (`SPAWN OK`, `USER …`, `BOUND END TERMINAL`)
     belong to the incarnation of that pid's latest `SPAWN BINDING` before
     them; under clause 4 a published pid has only one after
-    `SPAWN EXHAUSTION OK`.
+    `PROCESS RECORDS READY`.
 
 13. **Who can write which entry (source attribution).** Lifecycle records
     are `inferred` entries, and only the kernel's own serial writer makes
@@ -419,7 +426,7 @@ changing the outcomes above):
   (`sched::exhaustion_test`), and the `smp-user-startup` actors
   (`smp_startup::finish`, which rewinds before it returns, and
   `smp_startup::finish_multicore`, which rewinds and then ends the boot).
-  `kernel_main` calls both before it writes `SPAWN EXHAUSTION OK`.
+  `kernel_main` calls the enabled self-tests before it writes `PROCESS RECORDS READY`.
 - The exit and fault paths read whether the process has any end latched
   before the bound end can latch theirs, and `ProcessTable::exit` /
   `ProcessTable::fault` change and record nothing for a later end.
@@ -460,8 +467,8 @@ changing the outcomes above):
   writes `BOUND END CAUSE` between the kill and the terminal.
 - Every ring commit outside the fatal paths holds the kernel lock, so
   lifecycle records do not contend for the ring.
-- `kernel_main` writes `SPAWN EXHAUSTION OK` after the construction probe
-  and the startup actors, and before its first other spawn call.
+- `kernel_main` writes `PROCESS RECORDS READY` after any enabled startup
+  self-tests and before its first ordinary spawn call.
 - `activate_spawn` runs `spawn_transition::publish`, which commits the
   child's `SPAWN OK` before it moves the child from Created to Runnable;
   `abort_spawn` runs `spawn_transition::abort`. The host tests drive those
@@ -499,7 +506,7 @@ supplies the SSH owner's boot/recovery-bound retained address/route sample.
 The latter is historical evidence with an explicit age, not current owner
 liveness or peer reachability. Use a real exchange to establish reachability.
 
-The accepted Igner RTL8125 driver is preserved byte for byte by this slice.
+The accepted the test machine RTL8125 driver is preserved byte for byte by this slice.
 Its existing containment and receive behavior remains attached to that
 accepted source and evidence. This slice adds readout, without importing an
 older driver implementation or establishing new physical results. Cable

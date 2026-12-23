@@ -10,8 +10,13 @@ start = source.index('/// `wait` for an image child:')
 end = source.index('/// `Child::kill`', start)
 production = source[start:end]
 entry = source[source.index('pub unsafe extern "C" fn __absd_std_process_spawn_image'):source.index('unsafe fn spawn(')]
-assert entry.index('let flags = take_child_flags();') < entry.index('let request =')
-assert 'net.as_mut(), flags)' in entry
+def forwards_child_flags(entry):
+    call = 'net.as_mut(), (display, diagnostics), flags)'
+    return entry.index('let flags = take_child_flags();') < entry.index('let request =') and entry.count(call) == 1
+
+
+assert forwards_child_flags(entry)
+assert not forwards_child_flags(entry.replace('(display, diagnostics), flags)', '(display, diagnostics), 0)'))
 assert 'let flags = CHILD_FLAGS.load' not in source
 
 needle = 'crate::fsd::child_reaped(handle);'
@@ -22,13 +27,13 @@ first = production.index(needle)
 second = production.index(needle, first + 1)
 third = production.index(needle, second + 1)
 # #263: a nonblocking wait on a running child is a poll where the process
-# asked for that (sshd does, once, before it serves), and only there.
+# asked for that (the served worker does, once, before it serves), and only there.
 poll = 'if nonblocking && still_running(handle) { return 0; }'
 assert production.count(poll) == 2
 poll_pc = production.index(poll, production.index(poll) + 1)
 opted = 'if !POLLED_WAITS.load(Ordering::Relaxed) { return false; }'
 assert production.count(opted) == 1
-assert (ROOT / 'ssh/src/main.rs').read_text().count('absd_runtime::process::poll_nonblocking_waits(true);') == 1
+assert (ROOT / 'served/src/main.rs').read_text().count('absd_runtime::process::poll_nonblocking_waits(true);') == 1
 outcome_pc = (ROOT / 'runtime/src/outcome_pc.rs').read_text()
 crash_record = (ROOT / 'runtime/src/crash_record.rs').read_text()
 keep = 'crate::crash_record::LAST.keep(pid as u64, &full);'

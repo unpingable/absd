@@ -99,7 +99,7 @@ def iso(kernel, config):
 
 def nd():
     ns=frame(m.HOST,m.original.solicited(m.GUEST),b"\x87\0"+bytes(6)+m.GUEST+b"\x01\x01"+m.HOST_MAC,False,bytes.fromhex("3333ff000015"))
-    na=frame(m.GUEST,m.HOST,b"\x88\0"+bytes(2)+bytes.fromhex("40000000")+m.GUEST+b"\x02\x01"+m.GUEST_MAC)
+    na=frame(m.GUEST,m.HOST,b"\x88\0"+bytes(2)+bytes.fromhex("60000000")+m.GUEST+b"\x02\x01"+m.GUEST_MAC)
     return [ns,na]
 
 
@@ -255,14 +255,14 @@ class BoundaryControls(unittest.TestCase):
         self.assertEqual(result['by_kind'],{'guest-dad-ns':[1],'echo-request':[10],'echo-reply':[11]})
 
     def test_raw_literal_bytes_independently_match_product_fixture(self):
-        actual=dict(line.split('=') for line in (m.ROOT/'fixtures/native-ipv6-echo-responder/boundary-v1.txt').read_text().splitlines())
+        actual=dict(line.split('=') for line in (m.ROOT/'fixtures/native-ipv6-echo-responder/boundary-v2.txt').read_text().splitlines())
         self.assertEqual({n:f.hex() for n,f in m.boundary_frames().items()},actual)
         for name,f in m.boundary_frames().items():
             check=wire_sum(f[22:54]+struct.pack('!I3xB',len(f)-54,58)+f[54:])
             self.assertEqual(check==0,name!='bad-checksum')
         self.assertEqual(len(m.boundary_frames()['short-icmp']),61)
-        self.assertEqual(m.boundary_frames()['warm-na'][58:62],bytes.fromhex('40000000'))
-        old_na=frame(m.GUEST,m.OTHER,b'\x88\0'+bytes(2)+bytes.fromhex('60000000')+m.GUEST+b'\x02\x01'+m.GUEST_MAC,True,hop=255)
+        self.assertEqual(m.boundary_frames()['warm-na'][58:62],bytes.fromhex('60000000'))
+        old_na=frame(m.GUEST,m.OTHER,b'\x88\0'+bytes(2)+bytes.fromhex('40000000')+m.GUEST+b'\x02\x01'+m.GUEST_MAC,True,hop=255)
         self.assertEqual(wire_sum(old_na[22:54]+struct.pack('!I3xB',len(old_na)-54,58)+old_na[54:]),0)
         self.refuse(lambda rows,n,p:rows.__setitem__(4,old_na))
 

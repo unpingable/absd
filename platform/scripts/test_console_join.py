@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Host-only controls for console_join: file-server records that init's console
 arbiter split around a worker frame. The fixtures are verbatim serial excerpts
-from larry runs on the latest pair (FAULT-231.md, REVERIFY.md)."""
+from development runs."""
 import pathlib
 import re
 import sys

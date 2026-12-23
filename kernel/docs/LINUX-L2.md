@@ -24,7 +24,30 @@ An ordinary declaration uses `supervision=0` and wire version zero. A supervised
 
 ## Supervised region mutation
 
-`SYS_REGION_MUTATION` (76) accepts only back and release records for heap and anonymous regions under `RIGHT_SUPERVISE_REGIONS` and the exact blocked request identity. Backing requires page-aligned, writable, nonexecutable, never-backed extents and preserves exact holes in the bounded backing history. Kernel-selected placement (a zero address) is the lowest run the backing history accepts. It is decided from the history alone: every page ever mapped in such a region is in the history, so the kernel tries at most 33 starts (the region start and the two runs adjacent to each of 16 extents) and reads no page table to choose, whatever the region size. One record names at most 512 pages (`MAX_MUTATION_PAGES`), so a single call is bounded work with interrupts disabled; adjacent successful calls can build a larger extent, which the history merges. This cap narrows the private V1 contract without changing its version or probe value: records above 512 pages are now `ERROR_INVALID`, and callers must obey the cap. Atomicity covers one record only. If a later chunk fails, earlier chunks remain mapped; there is no whole-range rollback across calls. Retrying only the failed chunk is allowed because failure leaves its history unchanged. Releasing successful chunks does not erase their backing history, so release is not an undo operation and the original whole range cannot then be backed again. `examples/l2_region_back.rs` runs the production transaction on the host and counts its page-table reads. Release requires every page to be mapped and uses the existing fenced unmap path. Multi-page allocation failure rolls back partial mappings without consuming the request.
+`SYS_REGION_MUTATION` (76) requires `RIGHT_SUPERVISE_REGIONS` and the
+exact blocked request identity. BACK and RELEASE operate on declared heap
+and anonymous regions. BACK requires page-aligned, writable, nonexecutable,
+never-backed extents. For a zero address, placement is decided from the
+backing history in at most 33 trials (the region start and two candidates
+per extent). The placement search does not read page tables. RELEASE
+returns data frames and retains their backing history.
+
+V1 retains the 512-page limit and its existing probe. V2 also accepts
+larger BACK and RELEASE records for a parked V3 child. BACK preflights
+the declared extent and the frame account, including any page tables.
+Atomicity covers one record. An unsuccessful BACK returns all partial
+data and table allocations and retains the preceding history for a retry.
+The V2 cost grows with the admitted range while the child is parked.
+The host example `l2_region_back` exercises the production transaction.
+
+For the low-base x86-64 child, V2 also accepts a protection target of NONE,
+read-only, read/write or read/execute over one contiguous span of backed
+private pages. Each page must fit the declaration. Write access requires a
+writable region and executable access requires a declared executable image
+region. NONE keeps the frame and charge while removing user access. Every
+page is validated before any PTE changes. The BSP completes the translation
+fence before the child returns through the split-root path. A remote user
+CPU does not own this root.
 
 The development personality owns Linux break and mmap policy, including exact flags, fd, offset, protection, and length checks. Its mutation fixture uses an 8 KiB heap and a 68 KiB anonymous window: the released one-page mapping and subsequent disjoint 64 KiB mapping cannot share backing history. The BusyBox declaration uses the same 8 KiB heap and a 72 KiB anonymous window so `sha256sum` can hold its traced 68 KiB and 4 KiB mappings; its child frame budget is 325. The native sequence runs the identical fixture on Linux, checks fixed-collision and unsupported-mapping refusals, released-page faults, stale identities, missing rights, nonduplicable capabilities, allocation rollback, kills with back and release requests outstanding, and 1,024 address-selected back/release pairs with exact final frame return.
 
@@ -68,4 +91,4 @@ The added default state measures `Process=15680` bytes and `ProcessTable=1011936
 
 The native `linux_l2_bulk` fixture checks two-iovec readv input, writable writev/readv/readback content, and an exact 65,537-byte console write on Linux. `make linux-l2-bulk-test` runs the same image through the v3 supervisor and requires the entire byte stream, both completion markers, and exact frame return; this guest is a candidate until its native run is recorded.
 
-Observed in development on gojira with one CPU, 128 MiB RAM, and QEMU 8.2.2. That is not release qualification, general Linux compatibility, a public ABI promise, or proof of arbitrary ELF, thread, signal, mprotect, fork/exec, shell, filesystem, or SMP behavior.
+Observed in development on a build host with one CPU, 128 MiB RAM, and QEMU 8.2.2. That is not release qualification, general Linux compatibility, a public ABI promise, or proof of arbitrary ELF, thread, signal, mprotect, fork/exec, shell, filesystem, or SMP behavior.

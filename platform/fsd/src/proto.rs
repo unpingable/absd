@@ -44,6 +44,10 @@ pub const SPACE_BYTES: usize = 32;
 /// Longest `NOTICE` text.
 pub const MAX_NOTICE: usize = 400;
 
+/// Payload of a negative PASSWD reply when the request did not publish.
+/// The caller must still check that the current record is the one it proved.
+pub const PASSWD_REFUSED: &[u8] = b"unchanged";
+
 pub mod op {
     pub const OPEN: u8 = 1;
     pub const CLOSE: u8 = 2;
@@ -92,6 +96,8 @@ pub mod op {
     pub const LOGGER_BEGIN: u8 = 24;
     /// Private configuration owner operations, control channel only.
     pub const CONFIG: u8 = 25;
+    /// Private CONTROL only. Exact current and replacement local password records.
+    pub const PASSWD: u8 = 26;
     /// Control only: bind a slot to a session (`u8 slot`, `u8 spare
     /// count`, spares, mounts).
     pub const BIND: u8 = 32;
@@ -136,6 +142,14 @@ pub mod op {
     /// End the routed mount at `path` in this channel's view: everywhere it
     /// was passed down when this is the view that attached it.
     pub const DETACH: u8 = 43;
+    /// Private CONTROL only. Seal one remote generation or poll its receipts.
+    pub const SESSION_SEAL: u8 = 44;
+    /// Local visible path. Reply is sorted (u64 lease PID, u64 open count) pairs.
+    /// PID zero denotes file-server channels without a process attribution.
+    pub const FILE_USERS: u8 = 45;
+    /// NUL-separated personal history command and arguments.
+    pub const VERSIONS: u8 = 46;
+    pub const RECOVERY_LOGIN: u8 = 47;
 }
 
 pub mod derive {
@@ -151,6 +165,8 @@ pub mod derive {
 /// Mount access in the wire list.
 pub const MOUNT_RO: u8 = 1;
 pub const MOUNT_RW: u8 = 2;
+/// Read-only access plus atomic replacement of the exact existing file name.
+pub const MOUNT_REPLACE_FILE: u8 = 3;
 
 /// Refusals beyond what `absd-fs` itself reports.
 pub mod status {
@@ -174,11 +190,20 @@ pub struct Mount {
     /// Normalized absolute path, never `/` itself.
     pub path: Vec<u8>,
     pub writable: bool,
+    replace_file: bool,
 }
 
 impl Mount {
     pub fn new(path: &[u8], writable: bool) -> Self {
-        Self { path: path.to_vec(), writable }
+        Self { path: path.to_vec(), writable, replace_file: false }
+    }
+
+    pub fn replace_file(path: &[u8]) -> Self {
+        Self { path: path.to_vec(), writable: false, replace_file: true }
+    }
+
+    pub fn permits_replacement(&self, path: &[u8]) -> bool {
+        self.replace_file && self.path == path
     }
 }
 
@@ -212,22 +237,34 @@ impl<'a> Reader<'a> {
         core::mem::take(&mut self.0)
     }
     pub fn mounts(&mut self) -> Option<Vec<Mount>> {
+        self.mount_list(MAX_MOUNTS)
+    }
+    /// The control channel reports its base mounts, three read-only
+    /// service staging files and, during enrollment, a local-login file.
+    /// This decoder only describes existing rights. Bind and derive use mounts().
+    pub fn mount_reply(&mut self) -> Option<Vec<Mount>> {
+        const CONTROL_MOUNTS: usize = 8 + 3 + 1;
+        self.mount_list(CONTROL_MOUNTS)
+    }
+    fn mount_list(&mut self, limit: usize) -> Option<Vec<Mount>> {
         let count = self.u8()? as usize;
-        if count > MAX_MOUNTS {
+        if count > limit {
             return None;
         }
         let mut mounts = Vec::with_capacity(count);
         for _ in 0..count {
-            let writable = match self.u8()? {
-                MOUNT_RO => false,
-                MOUNT_RW => true,
-                _ => return None,
-            };
+            let access = self.u8()?;
             let length = self.u16()? as usize;
             if length > MAX_PATH {
                 return None;
             }
-            mounts.push(Mount { path: self.take(length)?.to_vec(), writable });
+            let path = self.take(length)?;
+            mounts.push(match access {
+                MOUNT_RO => Mount::new(path, false),
+                MOUNT_RW => Mount::new(path, true),
+                MOUNT_REPLACE_FILE => Mount::replace_file(path),
+                _ => return None,
+            });
         }
         Some(mounts)
     }
@@ -307,7 +344,14 @@ impl Frame {
     pub fn mounts(mut self, mounts: &[Mount]) -> Self {
         self.0.push(mounts.len() as u8);
         for mount in mounts {
-            self.0.push(if mount.writable { MOUNT_RW } else { MOUNT_RO });
+            let access = if mount.replace_file {
+                MOUNT_REPLACE_FILE
+            } else if mount.writable {
+                MOUNT_RW
+            } else {
+                MOUNT_RO
+            };
+            self.0.push(access);
             self.0.extend_from_slice(&(mount.path.len() as u16).to_le_bytes());
             self.0.extend_from_slice(&mount.path);
         }
@@ -399,7 +443,9 @@ pub fn normalize(path: &[u8]) -> Option<Vec<u8>> {
 
 /// The longest of `mounts` covering `path` (both normalized).
 pub fn covering<'a>(mounts: &'a [Mount], path: &[u8]) -> Option<&'a Mount> {
-    mounts.iter().filter(|m| within(path, &m.path)).max_by_key(|m| m.path.len())
+    mounts.iter().filter(|mount| {
+        if mount.replace_file { path == mount.path } else { within(path, &mount.path) }
+    }).max_by_key(|mount| mount.path.len())
 }
 
 /// `path` is a strict ancestor of one of `mounts` and not hidden: a

@@ -1,8 +1,9 @@
-"""Run the real wrapper up to a synthetic, non-booting matrix consumer."""
+"""Check served release preflight at the wrapper and FSD startup."""
 from pathlib import Path
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -50,6 +51,17 @@ class ServedReleasePreflight(unittest.TestCase):
         result = self.run_wrapper("absd-preview-2")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("TEST REACHED MATRIX; NO BOOT", result.stdout)
+
+    def test_fsd_release_entry_is_read_only_until_compatible(self):
+        with tempfile.TemporaryDirectory(prefix="fsd-release-entry-") as directory:
+            work = Path(directory)
+            env = dict(os.environ, CARGO_TARGET_DIR=str(work / "targets"))
+            result = subprocess.run(
+                [sys.executable, "-I", str(SCRIPTS / "test-fsd-release-entry.py"),
+                 "--work", str(work), "--mutants"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

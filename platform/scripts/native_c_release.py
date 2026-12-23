@@ -59,16 +59,16 @@ PRIVATE_TEXT = b'Private development only. Picolibc #121 distribution HOLD. Do n
 SHARE = '/share/absd-clang/'
 RELEASE_SOURCE = 'absd-release-source'
 SELF = 'self'
-# The two shipped records with no tracked source: the public form of the
-# relink receipt (native_c.public_receipt) and the pinned Rust library notice.
-SELF_PATHS = frozenset({SHARE + 'BUILT-FROM', SHARE + 'notices/rust/COPYRIGHT-library.html'})
+# Shipped records with no tracked source: the public relink and current-kit
+# receipts and the pinned Rust library notice.
+SELF_PATHS = frozenset({SHARE + 'BUILT-FROM', SHARE + 'KIT-BUILT-FROM',
+                        SHARE + 'notices/rust/COPYRIGHT-library.html'})
 
-# The platform commit the pinned kit libraries (crt0.o, absd-c.ld,
-# include/absd, libabs.a, libabs_builtins.a, libc.a, libm.a) and the POSIX
-# adapter linked into the tools were built at: relink/BUILT-FROM
-# `platform-commit`. Checked against the receipt by generate. The release's
-# assembled source archive carries the platform at this commit as well as at
-# the release commit (check_bundle reads its SOURCE-MANIFEST.toml).
+# The platform commit for the relink inputs recorded by relink/BUILT-FROM
+# `platform-commit`. Its libabs.a remains the link input of those tools; a
+# refreshed shipped libabs.a has its own current-kit KIT-BUILT-FROM receipt.
+# The release's assembled source archive carries the platform at this commit
+# as well as at the release commit (check_bundle reads SOURCE-MANIFEST.toml).
 KIT_COMMIT = '0258024f24daaf34dca9aa38596095a4a0ac43c9'
 # The platform as the release's assembled source archive carries it: the
 # tracked tree less these exclusions (but TREE_KEEP), the same for both
@@ -211,9 +211,9 @@ def rules(path, tracked):
                 ('NOTICE',) + RUST_NOTICES)
     if name in ('lib/libc.a', 'lib/libm.a') or name.startswith('include/'):
         return 'picolibc (native C share)', ('picolibc', RELEASE_SOURCE), ('NOTICE',) + PICOLIBC_NOTICES
-    if name in ('BUILT-FROM', 'notices/rust/COPYRIGHT-library.html'):
-        # Records not tracked in the platform: the public form of the relink
-        # receipt and the pinned Rust library notice; each is its own text.
+    if name in ('BUILT-FROM', 'KIT-BUILT-FROM', 'notices/rust/COPYRIGHT-library.html'):
+        # Records not tracked in the platform: the public receipts and the
+        # pinned Rust library notice; each is its own text.
         return 'notice/record', (SELF,), (name,)
     if name == 'NOTICE':
         return 'notice/record', (RELEASE_SOURCE,), (name,)
@@ -384,6 +384,25 @@ def marker(list_data, release):
     return (f'Release-eligible native C toolchain for release {release} only.\n'
             f'Every native C file is on {LIST}, sha256 {sha(list_data)},\n'
             'with its corresponding source attachments and notices (#121, owner 2026-12-09).\n').encode()
+
+
+def selected_digests(root, selection, release_id):
+    """Bind the loader's decision to the assembler's own reviewed list."""
+    payload = dict(selection)
+    installed = payload.pop(ELIGIBLE, None)
+    if not release_id or installed is None or PRIVATE in payload:
+        return {}
+    if '/share/absd-clang/KIT-BUILT-FROM' not in payload:
+        return {}
+    # An alternate platform root may carry a different list. Neither its
+    # marker nor a marker found later on disk can authorize those bytes.
+    data = list_bytes(root)
+    if installed != marker(data, release_id):
+        return {}
+    listed, _, _, rows = parse(data.decode())
+    if listed != release_id or payload.keys() != rows.keys():
+        return {}
+    return {path: row[0] for path, row in rows.items()}
 
 
 def eligibility(root, payload, release):

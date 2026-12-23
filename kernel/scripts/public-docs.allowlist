@@ -1,0 +1,9 @@
+# Reviewed exceptions, with tab-separated fields.
+# Component-relative file, rule, SHA-256 of line bytes without newline, match count, reason.
+docs/NETWORK.md	mac	659194985ce76efedda877e2fbdbc0757e462ae2cd687b629fcdf3e59aa1c33f	1	Ethernet protocol multicast or broadcast constant.
+# Round two: exact guest paths, serial placeholders and console labels.
+README.md	device-serial	beed010dacf206e7973a94e8cde57ea316147d1c5ef0de6d5a19698e4e50f75b	1	Documented SERIAL placeholder in both AHCI command-line options.
+docs/NATIVE-WRITE-EXPERIMENT.md	device-serial	30362d597fa174d97369fdba04fda1c93e7ea078971057c8ed9cf496655e1a3c	1	S is the controller serial field placeholder.
+docs/NATIVE-WRITE-EXPERIMENT.md	device-serial	670ff66ac5688935388a52045a5592416bab58d91b36e873938e7091b00bcec5	1	S is the native write marker's serial field placeholder.
+scripts/shutdown-judge202.md	device-serial	5cbcf48f907cff3821f00b9e9579fc5148e19518cb7eff2c677230a91ace772d	1	SERIAL labels judge output for the guest console.
+scripts/shutdown-judge202.md	device-serial	9d60b6d16680d3a4e793a182c8784c6a309b358127e3c8d2bf08c4dad474f787	1	SERIAL labels judge output for the guest console.

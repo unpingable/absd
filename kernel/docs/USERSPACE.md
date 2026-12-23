@@ -517,6 +517,10 @@ serial byte arrives for a blocked console reader.
 
 ## Console input and the shell
 
+Init drains up to one pipeful (1 KiB) of terminal output per supervision
+pass. More data stays in the pipe until init has had a chance to relay
+SSH traffic and check local input. A full pipe blocks the producer.
+
 Console output is queued for COM1 (16 KiB) and drawn on the framebuffer.
 Every byte to COM1 is a port write, and every byte drawn writes a glyph,
 both of which a virtual machine can make slow. So while the local console UI
@@ -582,6 +586,13 @@ existing `xhci-probe` and `xhci-controller` diagnostic boots; it has no effect
 when no xHCI mode is enabled. Only one controller uses the existing static
 DMA/IRQ pool. See [USB selection and E5 reference](NATIVE-USB-STAGE2.md#explicit-controller-selection-2026-11-03)
 for the reference census, lifecycle boundaries and focused runtime recipe.
+
+For a machine whose keyboard is PS/2 and which has no serial port, the
+opt-in word `ps2-keyboard` feeds the same Console FIFO from the i8042
+keyboard port, for example `shell ps2-keyboard`. It is refused together
+with `usb-keyboard`. A controller that does not answer is reported as
+`PS2 KEYBOARD UNAVAILABLE reason=...` and the boot continues. See
+[PS2-KEYBOARD.md](PS2-KEYBOARD.md); it is host-tested only so far.
 
 ## Memory
 
@@ -655,8 +666,8 @@ buffer returns `Fault` and remains byte-for-byte unchanged.
 
 The default-off `acpi-reset-qemu` kernel feature and the exact
 `acpi-reset-qemu` boot option jointly request a FADT-first reset attempt.
-The option alone or feature alone leaves the legacy reset path selected.
-Discovery validates the required ACPI walk and unique FADT before caching
+The option alone or feature alone does not arm this register.
+Discovery validates the ACPI root and unique FADT independently of the MADT before caching
 an immutable boot-local plan. Only a supported, complete System I/O GAS
 with width 8, offset 0, access size 0 or 1, address `0xcf9`, and reset value
 `0x0f` is accepted. Other descriptions never select FADT-specific I/O. This is a
@@ -666,11 +677,11 @@ Discovery never resets the machine. An existing authorized machine reset
 request first completes AP retirement, disables interrupts, then acquires
 the plan. It records `ACPI RESET ATTEMPT`, drains the UART with a finite
 poll bound, and writes the one byte once. If execution continues after the
-finite spin bound, `ACPI RESET RETURNED fallback=legacy` precedes the
-existing legacy reset sequence. Disabled, missing or refused plans report
-`ACPI RESET UNAVAILABLE reason=... fallback=legacy`. A returned attempt is
-not successful reset or rollback. Reset does not require S5 DSDT/PM1
-eligibility and grants no additional machine right.
+finite spin bound, `ACPI RESET RETURNED fallback=halt` ends the attempt.
+Without that plan, only the virtual i440fx and Q35 profiles (hypervisor bit
+and matching host bridge ID) try the chipset CF9 sequence. No keyboard
+controller pulse or forced CPU fault follows. S5 eligibility is independent.
+The older frozen reset observer describes the historical binary only.
 
 The operator option policy admits the exact `acpi-reset-qemu` token with
 `smp-operator=2`, `4` or `6`; it does not enable the default-off reset feature.
@@ -680,29 +691,64 @@ and reset evidence. The focused UP consumer and exact runtime controls are in
 
 <a id="opt-in-two-cpu-operator-boot"></a>
 
-## Opt-in operator boot (2/4/6 CPU candidate)
+## Operator boot and installed CPU selection
 
-The `smp-operator` kernel feature and exactly one canonical `smp-operator=N`
-option, where N is 2, 4 or 6, select the candidate QEMU/OVMF operator profile.
-Four/six-CPU support remains a candidate until each count has independent VM
-acceptance; host tests alone do not promote a count. Build with
-`frame-admission-v0,smp-operator`; the final served image uses
-`durable=0 net fsd served smp-operator=2`. The existing Makefile's
-`nvme-write=absd` token is also admitted without changing its storage serial
-check. `acpi`, `acpi-poweroff`, exact `acpi-reset-qemu` and `halt-on-exit`
-are the only other ordinary options. Diagnostic reset/S5 tokens remain rejected.
-Unknown or duplicate options, missing `net fsd served`, malformed
-counts, USB/native-device/RT/migration/qualification options, and conflicting
-qualification (including `spawn-image-rollback-test`), read-only and PCM build
-features refuse. Compiling the feature alone leaves importer and ordinary
-boots UP. The generic `ap-startup` and
-`ap-userspace` compile-time refusals remain.
+Build the installed kernel with `frame-admission-v0,smp-operator`. The
+installer itself runs on the boot processor (BSP). Guided installation uses
+`durable=0 net fsd served dma-contain=storage halt-on-exit acpi-poweroff smp-operator=auto`
+with the partition GUID and root binding. Its polled console stays on
+the BSP. The separate local-input profile uses
+`durable=0 net fsd served smp-operator=auto local-input`
+plus the selected device and exit options and the new partition's
+`block-partition=GUID`. On every boot, auto selects
+the BSP and as many startable xAPIC processors as the run queue supports
+(currently eight CPUs total). An unavailable build, insufficient processors,
+unusable topology, missing trampoline page or unavailable LAPIC mapping
+prints the reason and `running on 1 CPU` before any AP is attempted.
+After startup begins the retirement and failure rules below apply. A
+processor that does not start then ends the boot. The screen of an installed
+system tells the person to choose the second menu entry, `ABSD with one
+processor`, which leaves the word out.
 
-The launcher owns exactly `-smp N,sockets=1,cores=N,threads=1`, including N=2.
-Before SIPI or MMIO freeze, validated ACPI MADT must describe exactly N
-enabled xAPIC records, IDs 0 through N-1, distinct processor UIDs, BSP ID 0, and a
-LAPIC address matching the APIC MSR. Missing, duplicate, disabled, x2APIC or
-mismatched topology refuses. AP startup and local timer readiness have separate
+Omit the word for the ordinary single-CPU path. On an SMP build use
+`smp-operator=1` for one CPU or a canonical decimal count from 2 through 8
+for an exact request. For an exact-count guest, supply enough processors
+to the launcher. Keep the diagnostic controls separate from auto.
+Installer mode rejects any SMP request. With auto, ordinary UP-only
+options such as legacy ATA or virtio-blk and ordinary modes such as `shell`
+or `xhci-controller` select one CPU and keep their usual device checks.
+Validation precedes fallback even on builds without SMP. Unknown or duplicate
+options, `served` without `fsd`, malformed counts and
+incompatible test profiles still fail validation. Ordinary durable boots
+without the full `net fsd served` profile select one CPU under auto.
+
+An explicit disk selection can use `ahci-disk=`, `ahci-write=` or
+`nvme-write=` with the actual serial, and a named `dma-contain=` list.
+Storage identity, write permission, storage fences and containment are
+validated by their own subsystems.
+
+With `smp-operator=auto local-input`, the BSP discovers the keyboard
+before AP startup. The xHCI driver programs one MSI-X vector or one MSI
+message for the live BSP LAPIC. The destination and any AMD-Vi remapping
+target must agree with the CPU plan. The BSP also handles disconnect,
+re-enumeration and stop. A controller watching for attachment can start
+with the same CPU count as one with a connected keyboard.
+
+An installed USB runtime without local recovery, a destination mismatch
+or a numeric CPU request with that runtime selects one CPU with a reason.
+Explicit `usb-keyboard` with or without `usb-keyboard-recover` still
+selects one CPU. The BSP services IRQ1 for `ps2-keyboard`.
+The `acpi`, `acpi-poweroff`, `no-poweroff`, `acpi-reset-qemu`, `halt-on-exit`
+and development `dev-vm` options retain their independent restrictions.
+
+Before SIPI or MMIO freeze, the validated ACPI MADT must list the BSP and at
+least the selected number N of startable processors (enabled Local APIC entries with an ID below
+255) and a LAPIC address matching the APIC MSR. The BSP and the lowest
+startable APIC IDs are started, exactly N; disabled, online-capable and
+x2APIC-only entries are counted and left alone
+(docs/modern-smp/MADT-AS-FOUND.md; host-tested, not yet booted). A missing
+BSP, duplicate IDs, too few startable processors or a mismatched LAPIC
+address prevents SMP. AP startup and local timer readiness have separate
 bounded waits. The fixed SIPI page remains `0x7000`. Its complete 4 KiB must be type-1
 Multiboot RAM with no reserved-range, kernel, Multiboot-block or module
 overlap; the allocator separately reserves the whole first MiB until shutdown.
@@ -719,7 +765,7 @@ A refusal retains `SMP AP LOW PAGE REFUSED` and adds a preceding
 captured OVMF handoff replayed by `src/ap_page.rs`; a host pass does not by
 itself establish AP startup.
 
-The count is immutable before topology use. Shared-trampoline startup remains
+The selected count and APIC map are immutable before SIPI. Shared-trampoline startup remains
 sequential: each ONLINE fence precedes the next patch. Every admitted AP must
 finish its local calibration and publish READY before native scheduling begins.
 Physical machines, hotplug, migration, RT timing, CPU0 dispatch independence
@@ -785,7 +831,7 @@ fixed through output and halt. A BSP fatal refusal does not establish AP
 quiescence or safe resource reclamation. Ordinary retirement does not consume
 the fatal-entry flag and retains its existing parked-ACK fence.
 
-Serial records after `SPAWN EXHAUSTION OK` are machine-readable:
+Serial records after `PROCESS RECORDS READY` are machine-readable:
 
 - `SMP OPERATOR PLACE cpu=N pid=N epoch=0`: immutable publication.
 - `SMP OPERATOR TRAP cpu=N pid=N epoch=N`: first actual CPL3 syscall trap,
@@ -887,6 +933,9 @@ and retains it through read-only maintenance. Ordinary kernel diagnostics
 continue into the bounded ring but are not replayed unsolicited to COM1 or
 the framebuffer. Userspace Console writes, including init's selected terminal
 and maintenance rendering, still reach the display and do not feed the ring.
+The portable keyboard's fixed loss and availability notices remain visible
+operator messages in either mode. They use the same bounded display queue
+and never include a key, a report or a device description.
 No text parsing or escape-byte convention chooses this policy.
 
 Claim first bounds and accounts any pending transmit prefix before UI output.
@@ -948,3 +997,45 @@ maximum-copy spawn refusals report the actual syscall error code.
 
 The old `EXIT7` maximum-copy success case stopped at entry-ABI refusal and did
 not exercise the valid 64-copy path; that historical result is not a pass.
+
+### Optional served SSH engine
+
+A served network image may set SSH_TRANSPORT_ELF alongside EXTERNAL_USER_ELF
+(the stable constructor) and FILE_SERVER_ELF. A reader remains forbidden.
+Catalog slot 46 is reserved and empty without this input. Frame admission
+includes the supplied ELF's geometry. Init owns the direct child and progress
+cell, independently of the stable worker, file server and logger.
+
+The startup record names only roles 37 (read commands), 38 (write events)
+and 18 (read/write progress). The required console is a private pipe sink.
+The child is born with SPAWN_NO_SPAWN. Roles 35 (write commands) and 36
+(read events) stay with the stable worker. Init and the owner retain a private
+pair. Each child has separate new pipes and a new cell. The first eight
+command bytes give the child its little-endian generation. Init wraps the
+child's output as data. It alone can offer a generation on the worker pipe.
+The handle number in that offer grants no rights.
+
+Each SRL1 record occupies 256 bytes. Bytes 4 and 5 are kind and length,
+6 and 7 are zero, then four little-endian u64 values identify generation,
+child handle, PID and FSD PID. The remaining bytes carry up to 216 bytes
+of data with zero padding. The endpoint belongs to this boot and service.
+Both implementations check the same vector in ssh_bridge.rs. Install
+the kernel and platform together.
+
+The owner bounds Ready from complete Init send at 10000 ticks. The watch
+also observes receipt via the child's first progress value. It checks
+subsequent progress independently with a 60000-tick threshold and
+rebaselines after observation gaps over 2000 ticks. The owner must decode
+Ready for the exact request and install a listener. Only a subsequent
+init publication with live progress permits accepts.
+
+Closing stops dispatch. Init can request exit through the cell, kill after
+2000 ticks and require exact wait within another 1000 ticks. Replacement
+requires that wait plus the owner's route fence, sealed FSD receipt and
+process completion before the 30000-tick settlement deadline. Served boots
+select automatic replacement. Three charges age independently over 600000
+ticks. The original transport is free. The delays are 1000, 2000 and 4000
+ticks for a rapid series. CHECK and ADMIT bind each dispatch to a fresh
+owner policy decision. Construction failure consumes a charge. A missing
+answer leaves SSH offline. ACTIVE confirms that the owner has enabled
+routing following PUBLISH. See Operator service control in PROCESS-STARTUP.md.

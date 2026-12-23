@@ -22,7 +22,7 @@ enum Step {
 }
 
 struct Recorder {
-    table: ProcessTable,
+    table: std::boxed::Box<ProcessTable>,
     steps: Vec<Step>,
     aborting: u64,
     resources_pending: bool,
@@ -33,7 +33,7 @@ struct Recorder {
 impl Recorder {
     fn new() -> Self {
         Self {
-            table: ProcessTable::new(),
+            table: ProcessTable::boxed_for_test(),
             steps: Vec::new(),
             aborting: 0,
             resources_pending: false,

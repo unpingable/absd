@@ -1,5 +1,7 @@
 # Exact-peer directed ARP proof successor
 
+Historical v1 only. See [managed diagnostics and replay scope](NATIVE-DHCP.md).
+
 Native run ebbd8acf remains FAIL. Its original runner, raw capture, serial,
 verdict and every runtime/build input are unchanged. The first rejected frame
 was Linux 192.0.2.1 / 52:55:00:00:03:01 requesting guest 192.0.2.100, with

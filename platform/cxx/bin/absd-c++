@@ -1,11 +1,13 @@
 #!/bin/sh
-# C++ compiler and linker driver for ABSD programs (C++0, cxx/README.md).
+# C++ compiler and linker driver for ABSD programs (cxx/README.md).
 # Compiles with the C kit's clang 18 under the kit's own flags (read from the
 # kit's bin/absd-cc, never restated; for C++ units -fno-builtin replaces
 # -ffreestanding, see below) plus -fno-exceptions -fno-rtti, with
 # libc++'s headers ahead of the kit's Picolibc headers; links like absd-cc
 # (ld.lld-17, static ET_EXEC at the image window, absd-c.ld) with libc++.a and
 # libc++abi.a before the kit's group, and leaves OUT.map and OUT.toolchain.
+# A kit-installed CXX-BUILT-FROM, or a standalone receipt with profile
+# "exceptions", selects RTTI, exception tables and bare-metal libunwind.
 # The runtime is $ABSD_CXX_BUILD, or the directory above this script when
 # it holds lib/libc++.a (the installed copy), or cxx-build beside the
 # repository; the kit is $ABSD_CKIT or the one the runtime's BUILT-FROM
@@ -14,6 +16,8 @@
 # Usage: absd-c++ [-c] [-o OUT] [-O0..3|-Os|-Oz] [-I dir] [-D...] [-std=...] FILE...
 # Inputs: .cpp .cc .cxx .C (C++), .c (C, the kit's flags), .s .S, objects
 # and archives. Set ABSD_CC_VERBOSE=1 to print the commands.
+# An emulator runtime receipt instead selects absd-emulator.ld, enables
+# exceptions/RTTI and links libunwind.a after libc++abi.a.
 set -eu
 here=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 die() { echo "absd-c++: $*" >&2; exit 2; }
@@ -21,21 +25,44 @@ if [ -n "${ABSD_CXX_BUILD:-}" ]; then cxx=$ABSD_CXX_BUILD
 elif [ -f "$here/lib/libc++.a" ]; then cxx=$here
 else cxx=$(dirname "$(dirname "$here")")/cxx-build
 fi
-for f in lib/libc++.a lib/libc++abi.a include/c++/v1/__config_site BUILT-FROM; do
+receipt=$cxx/BUILT-FROM
+default_kit=
+if [ -f "$cxx/CXX-BUILT-FROM" ]; then
+    receipt=$cxx/CXX-BUILT-FROM
+    default_kit=$cxx
+fi
+for f in lib/libc++.a lib/libc++abi.a include/c++/v1/__config_site; do
     [ -f "$cxx/$f" ] || die "$cxx/$f absent: build the runtime with scripts/build-cxx-runtime.sh (or set ABSD_CXX_BUILD)"
 done
-kit=${ABSD_CKIT:-$(sed -n 's/^kit //p' "$cxx/BUILT-FROM")}
+[ -f "$receipt" ] || die "$receipt absent: rebuild the C++ runtime"
+profile=$(sed -n 's/^profile \([^ ]*\).*$/\1/p' "$receipt")
+case $profile in
+    ''|llvm|exceptions|emulator) ;;
+    *) die "unsupported runtime profile $profile in $receipt" ;;
+esac
+[ -z "$default_kit" ] || [ "$profile" = exceptions ] ||
+    die "$receipt does not identify the installed exceptions profile"
+kit=${ABSD_CKIT:-${default_kit:-$(sed -n 's/^kit //p' "$receipt")}}
 [ -x "$kit/bin/absd-cc" ] || die "$kit is not a C kit (ABSD_CKIT)"
-want=$(sed -n 's|^kit-lib/libc.a ||p' "$cxx/BUILT-FROM")
-got=$(sha256sum "$kit/lib/libc.a") || { printf '%s\n' "$got" >&2; exit 1; }
-got=${got%% *}
-[ "$want" = "$got" ] || die "$kit/lib/libc.a is $got; the C++ runtime was built against $want"
+verify_digest() {
+    want=$(awk -v artifact="$1" '$1 == artifact { print $2 }' "$receipt")
+    file=$2
+    got=$(sha256sum "$file") || die "cannot hash $file"
+    got=${got%% *}
+    [ "$want" = "$got" ] || {
+        if [ "$1" = kit-lib/libc.a ]; then
+            die "$file is $got; the C++ runtime was built against $want"
+        fi
+        die "$file is $got; $receipt requires '$want'"
+    }
+}
+verify_digest kit-lib/libc.a "$kit/lib/libc.a"
 clang=${ABSD_CLANG:-clang-18}
 clang_version=$("$clang" -dumpversion 2>/dev/null) || die "$clang not found: the kit needs clang 18 (clang-18, or ABSD_CLANG)"
 [ "${clang_version%%.*}" = 18 ] || die "$clang is clang $clang_version: the kit needs clang 18"
 resource=$("$clang" -print-resource-dir)
 clang_include=$resource/include
-builtins=$resource/lib/linux/libclang_rt.builtins-x86_64.a
+builtins=${ABSD_CXX_BUILTINS:-$resource/lib/linux/libclang_rt.builtins-x86_64.a}
 kit_cflags=$(sed -n 's/^cflags="\(.*\)"$/\1/p' "$kit/bin/absd-cc")
 tail_isystem='-isystem $kit/include -isystem $clang_include'
 case $kit_cflags in
@@ -51,7 +78,18 @@ cflags="$code_flags -isystem $kit/include -isystem $clang_include"
 # (#include_next), so they come first.
 case " $code_flags " in *" -ffreestanding "*) ;; *) die "the kit's cflags no longer carry -ffreestanding" ;; esac
 cxx_code_flags=$(printf '%s' "$code_flags" | sed 's/ -ffreestanding / -fno-builtin /')
-cxxflags="$cxx_code_flags -fno-exceptions -fno-rtti -nostdinc++ -isystem $cxx/include/c++/v1 -isystem $kit/include -isystem $clang_include"
+cxx_features="-fno-exceptions -fno-rtti"
+linker=$kit/absd-c.ld
+if [ "$profile" = exceptions ]; then
+    cxx_features="-fexceptions -frtti -D_GNU_SOURCE"
+    linker=$cxx/absd-cxx.ld
+elif [ "$profile" = emulator ]; then
+    cxx_features="-fexceptions -frtti -D_GNU_SOURCE"
+    linker=$cxx/absd-emulator.ld
+    [ -f "$linker" ] || die "$linker absent: rebuild the emulator runtime"
+    [ -f "$cxx/lib/libunwind.a" ] || die "libunwind.a absent: rebuild the emulator runtime"
+fi
+cxxflags="$cxx_code_flags $cxx_features -nostdinc++ -isystem $cxx/include/c++/v1 -isystem $kit/include -isystem $clang_include"
 compile_only=0 out= opt=-O2 inputs= extra=
 usage() { echo "usage: absd-c++ [-c] [-o OUT] [-O0..3|-Os|-Oz] [-I dir] [-D...] FILE..." >&2; exit 2; }
 while [ "$#" -gt 0 ]; do
@@ -61,9 +99,15 @@ while [ "$#" -gt 0 ]; do
         -O*) opt=$1 ;;
         -Wl,*|-fpic|-fPIC|-fpie|-fPIE|-fstack-protector*|-mcmodel=*|-march=*)
             die "unsupported option $1 (the kit fixes code model, PIC and link form)" ;;
-        -fexceptions|-fcxx-exceptions|-frtti|-pthread|-fthreadsafe-statics|-stdlib=*|-nostdinc++)
-            die "unsupported option $1 (C++0 has no exceptions, RTTI or threads, and one library)" ;;
+        -fexceptions|-fcxx-exceptions|-frtti)
+            [ "$profile" = exceptions ] || [ "$profile" = emulator ] || die "unsupported option $1 for this C++ profile" ;;
+        -fno-exceptions|-fno-cxx-exceptions|-fno-rtti)
+            { [ "$profile" != exceptions ] && [ "$profile" != emulator ]; } || die "unsupported option $1 in the exceptions profile"
+            extra="$extra $1" ;;
+        -pthread|-fthreadsafe-statics|-stdlib=*|-nostdinc++)
+            die "unsupported option $1 (the kit fixes library and threading support)" ;;
         -ffreestanding) die "unsupported option $1 (C++ units are hosted: under it clang mangles main; cxx/README.md)" ;;
+        -I|-D|-U) [ "$#" -ge 2 ] || usage; extra="$extra $1$2"; shift ;;
         -I*|-D*|-U*|-W*|-f*|-g*|-std=*) extra="$extra $1" ;;
         -*) die "unsupported option $1" ;;
         *) inputs="$inputs $1" ;;
@@ -103,12 +147,29 @@ out=${out:-a.out}
 # absd-cc's link with the C++ runtime added: libc++ and libc++abi come
 # before the kit's group, whose libc.a and libabs.a (malloc, aligned_alloc,
 # abort) and Picolibc's __cxa_atexit/__dso_handle they call into.
-run ld.lld-17 -static -no-pie --gc-sections -T "$kit/absd-c.ld" -Map="$out.map" -o "$out" \
-    "$kit/lib/crt0.o" $objs "$cxx/lib/libc++.a" "$cxx/lib/libc++abi.a" \
+set -- "$cxx/lib/libc++.a" "$cxx/lib/libc++abi.a"
+if [ "$profile" = exceptions ]; then
+    for library in libc++.a libc++abi.a libunwind.a; do
+        verify_digest "lib/$library" "$cxx/lib/$library"
+    done
+    verify_digest absd-cxx.ld "$linker"
+    set -- --eh-frame-hdr "$@" "$cxx/lib/libunwind.a"
+elif [ "$profile" = emulator ]; then
+    set -- --eh-frame-hdr "$@" "$cxx/lib/libunwind.a"
+fi
+run ld.lld-17 -static -no-pie --gc-sections -T "$linker" -Map="$out.map" -o "$out" \
+    "$kit/lib/crt0.o" $objs "$@" \
     --start-group "$kit/lib/libabs.a" "$kit/lib/libc.a" "$kit/lib/libm.a" \
     "$kit/lib/libabs_builtins.a" "$builtins" --end-group
 { printf 'clang %s %s\n' "$(command -v "$clang")" "$("$clang" --version | head -n 1)"
   printf 'ld.lld %s %s\n' "$(command -v ld.lld-17)" "$(ld.lld-17 --version)"
+  printf 'linker-script %s\n' "$linker"
   printf 'builtins %s %s\n' "$builtins" "$(sha256sum "$builtins" | cut -d' ' -f1)"
   printf 'libc++.a %s\n' "$(sha256sum "$cxx/lib/libc++.a" | cut -d' ' -f1)"
-  printf 'libc++abi.a %s\n' "$(sha256sum "$cxx/lib/libc++abi.a" | cut -d' ' -f1)"; } > "$out.toolchain"
+  printf 'libc++abi.a %s\n' "$(sha256sum "$cxx/lib/libc++abi.a" | cut -d' ' -f1)"
+  if [ "$profile" = exceptions ]; then
+      printf 'libunwind.a %s\n' "$(sha256sum "$cxx/lib/libunwind.a" | cut -d' ' -f1)"
+      printf 'absd-cxx.ld %s\n' "$(sha256sum "$linker" | cut -d' ' -f1)"
+  elif [ "$profile" = emulator ]; then
+      printf 'libunwind.a %s\n' "$(sha256sum "$cxx/lib/libunwind.a" | cut -d' ' -f1)"
+  fi; } > "$out.toolchain"

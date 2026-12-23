@@ -129,7 +129,7 @@ def iso_tree_expected(kernel_run, profile):
         if p.is_symlink():
             raise m.Refused(f"iso_tree_unexpected {p} is a link")
     cfg = (tree / "boot/grub/grub.cfg").read_text()
-    if profile["expect"]["grub_entry"] not in cfg:
+    if profile["expect"]["grub_entry"] not in [line.strip() for line in cfg.splitlines()]:
         raise m.Refused(f"iso_tree_unexpected grub.cfg lacks {profile['expect']['grub_entry']!r}")
     return tree
 
@@ -342,6 +342,74 @@ def iso_layout(iso):
     return layout
 
 
+def require_operator_grub(cfg, profile):
+    """The served-boot contract on an ISO's own grub.cfg bytes: exactly the
+    recipe's commands around the profile's boot line, nothing else."""
+    import operator_boot_binding as ob
+    m = _media()
+    try:
+        commands = ob.grub_commands(cfg)
+    except ob.BindingError as error:
+        raise m.Refused(f"iso_content grub.cfg {error}") from error
+    expected = ['insmod all_video', 'set timeout=0', 'menuentry "ABSD durable step" {',
+                profile["expect"]["grub_entry"], 'boot', '}']
+    if commands != expected:
+        raise m.Refused(f"iso_content grub.cfg is not exactly the served-boot entry: {commands}")
+
+
+def install_validated_rebuild(rebuilt, out, profile):
+    """Replace OUT's ISO (the one operator_image validated, as its MANIFEST
+    binds it) with the deterministic rebuild, validating the rebuild's own
+    bytes first and refusing unless OUT then holds exactly those bytes.
+    Returns the validated digest and the digest of the predecessor bytes
+    read and checked here (MANIFEST binding, kernel and grub.cfg equal to
+    the validated rebuild's).
+
+    The rebuild is read once; those bytes are validated, hashed and written
+    (validated_artifact.admit) to a private name in OUT, admitted only when
+    they read back as validated, then renamed over OUT's ISO. Nothing
+    reopens the rebuild's path for its digest."""
+    import validated_artifact as va
+    m = _media()
+    checked = (out / ISO).read_bytes()
+    bound = [line.split()[1] for line in (out / MANIFEST).read_text().splitlines() if line.startswith("iso ")]
+    if bound != [hashlib.sha256(checked).hexdigest()]:
+        raise m.Refused("iso_boot_differs the built ISO is not the one its MANIFEST binds")
+    final = pathlib.Path(rebuilt).read_bytes()
+
+    def validate(data):
+        require_same_boot(checked, data)
+        require_operator_grub(__import__("operator_boot_binding").iso_payload(data)[1], profile)
+    pending = out / (ISO + ".validated-rebuild")
+    try:
+        validated = va.admit(final, pending, validate, carry_record=False)
+    except va.Refused as error:
+        raise m.Refused(f"iso_boot_differs {error}") from None
+    os.replace(pending, out / ISO)
+    try:
+        va.verify(out / ISO, validated)
+    except va.Refused as error:
+        raise m.Refused(f"iso_boot_differs {error}") from None
+    return validated, bound[0]
+
+
+def require_same_boot(checked, rebuilt):
+    """The shipped ISO is a rebuild of the kernel's ISO tree, not the ISO
+    operator_image checked: refuse it unless its kernel and grub.cfg are
+    byte-for-byte the ones in that checked ISO (operator_image's
+    check_built_iso accepted that grub.cfg)."""
+    import operator_boot_binding as ob
+    m = _media()
+    try:
+        want, got = ob.iso_payload(checked), ob.iso_payload(rebuilt)
+    except ob.BindingError as error:
+        raise m.Refused(f"iso_boot_differs {error}") from error
+    if got[1] != want[1]:
+        raise m.Refused("iso_boot_differs the rebuilt ISO's grub.cfg is not the checked ISO's")
+    if got[0] != want[0]:
+        raise m.Refused("iso_boot_differs the rebuilt ISO's kernel is not the checked ISO's")
+
+
 def build_iso(tree, out_iso, epoch, profile, kernel_commit, platform_commit, scratch):
     """One deterministic ISO from `tree` (copied first, so the source path
     and its dates cannot matter). Returns the command for the receipt."""
@@ -438,58 +506,94 @@ def operator_image(args):
                "--qemu", selected_qemu]
     if args.etc:
         command += ["--etc", str(pathlib.Path(args.etc).resolve())]
-    with open(out / "operator-image.log", "wb") as log:
-        built = subprocess.run(command + [str(out)], env=env, cwd=str(platform), stdout=log, stderr=subprocess.STDOUT)
-    if built.returncode:
-        raise m.Refused(f"operator_image_failed status {built.returncode} (see {out / 'operator-image.log'})")
-    tree = iso_tree_expected(kernel, profile)
-    binding = operator_binding(platform, kernel, profile)
-    nondeterministic = m.sha(out / ISO)
-    with tempfile.TemporaryDirectory(prefix="media-iso-", dir=out) as scratch:
-        first, second = pathlib.Path(scratch) / "a.iso", pathlib.Path(scratch) / "b.iso"
-        iso_command = build_iso(tree, first, epoch, profile, args.kernel_commit, args.platform_commit, scratch)
-        build_iso(tree, second, epoch, profile, args.kernel_commit, args.platform_commit, scratch)
-        if m.sha(first) != m.sha(second):
-            raise m.Refused("iso_not_reproducible two builds of the same tree differ on this host")
-        os.replace(first, out / ISO)
+    # The kernel build tree belongs to this build from operator_image's make
+    # through the rebuild's read of the ISO tree it left: the lock is taken
+    # here and its descriptor handed to operator_image, which would
+    # otherwise take it itself. Advisory: it keeps cooperating builders out,
+    # not arbitrary writers.
+    import validated_artifact as va
+    with va.build_tree_lock(kernel) as lock_fd:
+        child_env = dict(env, **{va.LOCK_FD_VARIABLE: str(lock_fd)})
+        with open(out / "operator-image.log", "wb") as log:
+            built = subprocess.run(command + [str(out)], env=child_env, cwd=str(platform), stdout=log,
+                                   stderr=subprocess.STDOUT, pass_fds=(lock_fd,))
+        if built.returncode:
+            raise m.Refused(f"operator_image_failed status {built.returncode} (see {out / 'operator-image.log'})")
+        tree = iso_tree_expected(kernel, profile)
+        binding = operator_binding(platform, kernel, profile)
+        with tempfile.TemporaryDirectory(prefix="media-iso-", dir=out) as scratch:
+            first, second = pathlib.Path(scratch) / "a.iso", pathlib.Path(scratch) / "b.iso"
+            iso_command = build_iso(tree, first, epoch, profile, args.kernel_commit, args.platform_commit, scratch)
+            build_iso(tree, second, epoch, profile, args.kernel_commit, args.platform_commit, scratch)
+            if m.sha(first) != m.sha(second):
+                raise m.Refused("iso_not_reproducible two builds of the same tree differ on this host")
+            # The replaced ISO's digest is that of the bytes read and checked
+            # in install_validated_rebuild, not a separate hash of OUT.
+            validated, nondeterministic = install_validated_rebuild(first, out, profile)
     shutil.rmtree(work)
-    iso_sha = m.sha(out / ISO)
+    def make_receipt(artifacts):
+        receipt = {
+            "profile": args.profile, "profile_sha256": m.profile_sha(args.profile),
+            "profile_text": (m.PROFILES / f"{args.profile}.toml").read_text(),
+            "kernel_commit": args.kernel_commit, "platform_commit": args.platform_commit,
+            "release_id": args.release_id, "source_date_epoch": epoch,
+            "artifacts": artifacts,
+            "binding": binding,
+            "iso": {"command": iso_command, "replaced_grub_mkrescue_iso_sha256": nondeterministic,
+                    "efi_serial": f"{efi_serial(profile['iso']['efi_serial_prefix'], args.kernel_commit, args.platform_commit):08x}"},
+            "disk": {"writer": "operator_image.py importer boots under the pinned kernel",
+                     "authorized_keys_sha256": m.sha(keys),
+                     "etc": {p.name: m.sha(p) for p in sorted(pathlib.Path(args.etc).iterdir())} if args.etc else None},
+            "fs_id": f"{fs_id_of(out / IMAGE):016x}",
+            "host_inputs": {"uucore_registry_neighbours": registry_neighbours(),
+                            "note": "the uutils ports in the platform tree embed the locales of these crates; the "
+                                    "ports are inputs here (MANIFEST digests), built by the platform, not this profile"},
+            "environment": env, "umask": "022", "tools": m.tools_used(),
+            "pins_checked": pins, "builder": m.builder_identity(), "toolchain": m.rust_toolchain(profile)[1],
+            "limits": m.LIMITS + [
+                "the platform tree's commands, ports and ELFs are inputs, recorded by digest in MANIFEST (and the three "
+                "ELFs the build embeds in the binding), not rebuilt",
+                "GRUB's files on the ISO are checked against the host's module directories and their inventory digest; "
+                "GRUB's own tools are pinned by package version only",
+                "the disk's fs_id is chosen by rdrand in the guest when it formats, so two builds' disks are equal "
+                "only apart from it (operator-compare checks that)"],
+        }
+        return receipt
+    iso_sha, artifacts = publish_operator_records(out, validated, make_receipt)
+    print(f"MEDIA OPERATOR BUILT iso={iso_sha} img={artifacts[IMAGE]['sha256']} "
+          f"manifest={artifacts[MANIFEST]['sha256']}", flush=True)
+
+
+def publish_operator_records(out, validated, make_receipt):
+    """MANIFEST and the receipt, both from the validated ISO digest, then a
+    readback of every recorded artifact before success."""
+    m = _media()
+    # Continuity: MANIFEST and the receipt take the validated digest, never a
+    # fresh hash of OUT; MANIFEST's own digest is that of the bytes written.
+    iso_sha = validated
     lines = (out / MANIFEST).read_text().splitlines()
     if not lines or not any(line.startswith("iso ") for line in lines):
         raise m.Refused("manifest_unexpected no iso line")
-    (out / MANIFEST).write_text("\n".join(f"iso {iso_sha}" if line.startswith("iso ") else line
-                                          for line in lines) + "\n")
-    artifacts = {name: {"name": name, "sha256": m.sha(out / name), "bytes": (out / name).stat().st_size}
+    manifest_bytes = ("\n".join(f"iso {iso_sha}" if line.startswith("iso ") else line
+                                for line in lines) + "\n").encode()
+    (out / MANIFEST).write_bytes(manifest_bytes)
+    recorded = {ISO: (iso_sha, (out / ISO).stat().st_size),
+                MANIFEST: (hashlib.sha256(manifest_bytes).hexdigest(), len(manifest_bytes))}
+    artifacts = {name: {"name": name, "sha256": recorded[name][0], "bytes": recorded[name][1]}
+                 if name in recorded else
+                 {"name": name, "sha256": m.sha(out / name), "bytes": (out / name).stat().st_size}
                  for name in ARTIFACTS}
-    receipt = {
-        "profile": args.profile, "profile_sha256": m.profile_sha(args.profile),
-        "profile_text": (m.PROFILES / f"{args.profile}.toml").read_text(),
-        "kernel_commit": args.kernel_commit, "platform_commit": args.platform_commit,
-        "release_id": args.release_id, "source_date_epoch": epoch,
-        "artifacts": artifacts,
-        "binding": binding,
-        "iso": {"command": iso_command, "replaced_grub_mkrescue_iso_sha256": nondeterministic,
-                "efi_serial": f"{efi_serial(profile['iso']['efi_serial_prefix'], args.kernel_commit, args.platform_commit):08x}"},
-        "disk": {"writer": "operator_image.py importer boots under the pinned kernel",
-                 "authorized_keys_sha256": m.sha(keys),
-                 "etc": {p.name: m.sha(p) for p in sorted(pathlib.Path(args.etc).iterdir())} if args.etc else None},
-        "fs_id": f"{fs_id_of(out / IMAGE):016x}",
-        "host_inputs": {"uucore_registry_neighbours": registry_neighbours(),
-                        "note": "the uutils ports in the platform tree embed the locales of these crates; the "
-                                "ports are inputs here (MANIFEST digests), built by the platform, not this profile"},
-        "environment": env, "umask": "022", "tools": m.tools_used(),
-        "pins_checked": pins, "builder": m.builder_identity(), "toolchain": m.rust_toolchain(profile)[1],
-        "limits": m.LIMITS + [
-            "the platform tree's commands, ports and ELFs are inputs, recorded by digest in MANIFEST (and the three "
-            "ELFs the build embeds in the binding), not rebuilt",
-            "GRUB's files on the ISO are checked against the host's module directories and their inventory digest; "
-            "GRUB's own tools are pinned by package version only",
-            "the disk's fs_id is chosen by rdrand in the guest when it formats, so two builds' disks are equal "
-            "only apart from it (operator-compare checks that)"],
-    }
+    receipt = make_receipt(artifacts)
     (out / RECEIPT).write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
-    print(f"MEDIA OPERATOR BUILT iso={iso_sha} img={artifacts[IMAGE]['sha256']} "
-          f"manifest={artifacts[MANIFEST]['sha256']}", flush=True)
+    # Readback before success: every recorded artifact against the receipt,
+    # and the receipt against MANIFEST's ISO line. Extra evidence; the ISO
+    # was admitted at install_validated_rebuild.
+    for name, entry in artifacts.items():
+        if m.sha(out / name) != entry["sha256"]:
+            raise m.Refused(f"iso_boot_differs {out / name} is not the recorded {entry['sha256']}")
+    if f"iso {iso_sha}" not in (out / MANIFEST).read_text().splitlines():
+        raise m.Refused("manifest_unexpected MANIFEST does not bind the validated ISO")
+    return iso_sha, artifacts
 
 
 def manifest_parts(text):
@@ -566,9 +670,7 @@ def operator_validate(args):
     _, modules = grub_inventory()
     results["grub_checked"] = check_iso_grub(extracted / "boot/grub", profile, modules,
                                              binding["grub_inventory"]["font_sha256"])
-    cfg = (extracted / "boot/grub/grub.cfg").read_text()
-    if profile["expect"]["grub_entry"] not in cfg:
-        raise m.Refused("iso_content grub.cfg lacks the served-boot entry")
+    require_operator_grub((extracted / "boot/grub/grub.cfg").read_bytes(), profile)
     torito = subprocess.run([m.tool("xorriso"), "-indev", str(iso), "-report_el_torito", "plain"],
                             capture_output=True, text=True, env=env).stdout
     if not re.search(r"El Torito boot img :\s+1\s+BIOS", torito) or not re.search(r"El Torito boot img :\s+2\s+UEFI",

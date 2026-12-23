@@ -3,7 +3,7 @@
 scripts/native_c.files installs and, given the built image's tree, of the
 image itself; then the #121 clearance verdict.
 
-    native-c-image-audit.py PLATFORM MATERIALS PICOLIBC_INSTALL LLVM_SRC [IMAGE [--release ID] [--source-bundle DIR [--release-source FILE=SHA256]... --install-manifest STOCK-PLAN.json]]
+    native-c-image-audit.py PLATFORM MATERIALS PICOLIBC_INSTALL LLVM_SRC [IMAGE [--release ID] [--source-bundle DIR [--release-source FILE=SHA256]... --install-manifest STOCK-PLAN.json [--attended-setup]]]
 
 Expected payload = scripts/native_c.files(PLATFORM, MATERIALS) (what
 operator_image.system_files adds). With IMAGE, the built disk image itself,
@@ -116,7 +116,7 @@ TRUST_BOUNDARY = ('Names and native C bytes are authorized by reviewed source at
                   'by the gated build from that source, as in every release.')
 
 
-def authorized_files(plat, release, list_rows, list_data, document='0'):
+def authorized_files(plat, release, list_rows, list_data, document='0', *, attended=False):
     """{disk path: sha256, or None where the gated build supplies the bytes}
     of the kit route's blank disk, derived from reviewed source at PLAT and
     the committed list, never from a build output (steward ruling
@@ -147,7 +147,16 @@ def authorized_files(plat, release, list_rows, list_data, document='0'):
     out['/absd/selected'] = sha(release_record.selected_bytes(release))
     for path, data in oi.etc_files(root=root):
         out[path] = sha(data)
-    out['/ssh/authorized_keys'] = sha(b'')
+    out[f'{prefix}/share/ports/awk.LICENSE'] = sha((root / oi.AWK_NOTICE).read_bytes())
+    if attended:
+        # The reviewer selects this profile. Never infer it from disk or plan.
+        import native_installer
+        for path, data in native_installer.SETUP_FILES.items():
+            out[path] = sha(data)
+        out['/etc/net-access.conf'] = sha((root / 'docs/PRIVATE-LAN.conf').read_bytes())
+        out['/etc/time.conf'] = sha(b'enabled no\n')
+    else:
+        out['/ssh/authorized_keys'] = sha(b'')
     for path, data in storage_fence_state.fresh_files():
         out[path] = sha(data)
     return out
@@ -204,6 +213,10 @@ def main(argv):
             print(__doc__.split('\n\n')[1]); return 2
         release_sources.append(args[i + 1])
         del args[i:i + 2]
+    attended = '--attended-setup' in args
+    if attended:
+        args.remove('--attended-setup')
+        print('P2 profile: attended setup with local LAN policy')
     install_manifest = None
     if '--install-manifest' in args:
         i = args.index('--install-manifest')
@@ -283,7 +296,7 @@ def main(argv):
         n = p[len('/share/absd-clang/'):] if p.startswith('/share/absd-clang/') else p
         if p == '/bin/cc' or n in ('cc1.rsp', 'lib/crt0.o', 'absd-c.ld', 'lib/absd-c.ld') or n.startswith('include/absd/'):
             return 'ABSD native C first-party parts'
-        if n in ('BUILT-FROM', 'NOT-FOR-PUBLICATION', 'RELEASE-ELIGIBLE', 'NOTICE') or n.startswith('notices/'):
+        if n in ('BUILT-FROM', 'KIT-BUILT-FROM', 'NOT-FOR-PUBLICATION', 'RELEASE-ELIGIBLE', 'NOTICE') or n.startswith('notices/'):
             return 'notice/record'
         if n in ('bin/cc1-fe-o0', 'bin/llc', 'bin/lld'):
             return 'LLVM, Clang and LLD (relinked cc1-fe-o0, llc, lld)'
@@ -292,7 +305,7 @@ def main(argv):
         if n.startswith('lib/clang/18/include/'):
             return 'Clang resource headers'
         if n == 'lib/libabs.a':
-            return 'Rust core and alloc in libabs.a' if sha(d).startswith('fed0b93f') else 'UNKNOWN(libabs hash)'
+            return 'Rust core and alloc in libabs.a' if sha(d).startswith('2866b969') else 'UNKNOWN(libabs hash)'
         if n == 'lib/libabs_builtins.a':
             return 'compiler_builtins with bundled libm (libabs_builtins.a)' if sha(d).startswith('b68948d2') else 'UNKNOWN(builtins hash)'
         if n in ('lib/libc.a', 'lib/libm.a'):
@@ -525,7 +538,7 @@ def main(argv):
                 raise ValueError('no --install-manifest (the kit route\'s STOCK-PLAN.json)')
             plan = stock_plan(install_manifest, chosen)
             allowed = authorized_files(plat, chosen, rows, list_data,
-                                       os.environ.get('ABSD_HTTPS_DOCUMENT', '0'))
+                                       os.environ.get('ABSD_HTTPS_DOCUMENT', '0'), attended=attended)
         except (OSError, ValueError, KeyError, ImportError) as error:
             plan, allowed = None, None
             problems.append(f'unusable: {error}')

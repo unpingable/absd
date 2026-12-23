@@ -35,9 +35,9 @@ ITEMS = [
     ("src/syscalls/staged_spawn.rs", "pub(super) unsafe fn declared_call(", STAGED_GATE),
     ("src/syscalls/staged_spawn.rs", "unsafe fn declared_inner(", STAGED_GATE),
     ("src/syscalls/staged_spawn.rs", "unsafe fn begin_declared_with_probe(", STAGED_GATE),
-    ("src/sched_staged.rs", "pub(crate) struct DeclaredUnpublished {", STAGED_GATE),
     ("src/sched_staged.rs", "pub(crate) unsafe fn begin_declared(", STAGED_GATE),
-    ("src/sched_staged.rs", "pub(crate) unsafe fn complete_declared(", STAGED_GATE),
+    ("src/sched_staged.rs", "unsafe fn begin_declared_image(", STAGED_GATE),
+    ("src/sched_staged.rs", "pub(crate) unsafe fn load_declared(", STAGED_GATE),
     ("src/sched.rs", "pub(crate) unsafe fn construct_declared(", X86_GATE),
 ]
 

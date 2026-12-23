@@ -18,35 +18,52 @@ fn switching_back_after_large_output_preserves_session_identity() {
         });
     }
     let text = String::from_utf8(displayed).unwrap();
-    assert!(text.contains("ABSD local console 1"));
+    assert!(text.contains("Console 1."));
     assert!(text.contains("history replay truncated"));
 }
 #[derive(Default)]
 struct State {
     input: Vec<u8>,
+    stdin_limit: usize,
     interrupted: usize,
     closed: bool,
     ended: bool,
     killed: bool,
     control_closed: bool,
     requests: std::collections::VecDeque<ControlRequest>,
+    path_queries: Vec<crate::tty::completion::Query>,
     replies: Vec<(u8, String)>,
     foreground_events: Vec<crate::keyboard_wire::Frame>,
     fifo_pending: bool,
+    stdout_query_fails: bool,
+    stdout_never_idles: bool,
+    stdout_closed: bool,
     key_outstanding: usize,
     /// The child's stdout pipe as sshd sees it (empty: nothing to read).
     stdout: std::collections::VecDeque<u8>,
+    output_reads: [usize; 2],
+    descendant_holds_stdout: bool,
     /// try_wait's cadence has not come due: it reports no exit yet, while
     /// final_wait (undeferred) sees the real state.
     wait_deferred: bool,
 }
 struct Child(Rc<RefCell<State>>);
 impl SessionChild for Child {
+    fn queued_stdout(&self) -> Option<usize> {
+        let state = self.0.borrow();
+        (!state.stdout_query_fails && !state.stdout_closed).then_some(state.stdout.len())
+    }
     fn read_stdout(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
         let mut state = self.0.borrow_mut();
+        state.output_reads[0] += 1;
+        if state.stdout_closed {
+            return Ok(Some(0));
+        }
+        if state.stdout.is_empty() && state.stdout_never_idles {
+            state.stdout.extend(vec![b'x'; PIPE]);
+        }
         if state.stdout.is_empty() {
-            // An exited program holds no writer: its drained pipe is at EOF.
-            return Ok(state.ended.then_some(0));
+            return Ok((state.ended && !state.descendant_holds_stdout).then_some(0));
         }
         let n = buf.len().min(state.stdout.len());
         for (slot, byte) in buf.iter_mut().zip(state.stdout.drain(..n)) {
@@ -55,11 +72,15 @@ impl SessionChild for Child {
         Ok(Some(n))
     }
     fn read_stderr(&mut self, _: &mut [u8]) -> io::Result<Option<usize>> {
-        Ok(self.0.borrow().ended.then_some(0))
+        let mut state = self.0.borrow_mut();
+        state.output_reads[1] += 1;
+        Ok(state.ended.then_some(0))
     }
     fn write_stdin(&mut self, b: &[u8]) -> io::Result<Option<usize>> {
-        self.0.borrow_mut().input.extend_from_slice(b);
-        Ok(Some(b.len()))
+        let mut state = self.0.borrow_mut();
+        let n = if state.stdin_limit == 0 { b.len() } else { b.len().min(state.stdin_limit) };
+        state.input.extend_from_slice(&b[..n]);
+        Ok(Some(n))
     }
     fn close_stdin(&mut self) {
         self.0.borrow_mut().closed = true;
@@ -83,6 +104,10 @@ impl SessionChild for Child {
     }
     fn control_reply(&mut self, status: u8, text: &str) {
         self.0.borrow_mut().replies.push((status, text.into()));
+    }
+    fn path_query(&mut self, query: &crate::tty::completion::Query) -> bool {
+        self.0.borrow_mut().path_queries.push(query.clone());
+        true
     }
     fn foreground_provenance(&self) -> crate::keyboard_wire::Provenance {
         crate::keyboard_wire::Provenance { stdin: crate::keyboard_wire::InputKind::Terminal, stdout_terminal: true, stderr_terminal: true }
@@ -159,6 +184,15 @@ fn exclusive_retained_sessions_and_unenrolled_refusal() {
     let t = Instant::now() + Duration::from_secs(1);
     let mut s = Spawn::default();
     let mut m = Manager::new(false);
+    let mut shown = Vec::new();
+    render(&mut m, usize::MAX, &mut shown);
+    assert!(
+        shown.ends_with(
+            b"Local sign-in has not been set up.\r\nPress Ctrl-] then k to view system information.\r\n"
+        ),
+        "{}",
+        String::from_utf8_lossy(&shown)
+    );
     send(&mut m, &mut s, b"enrolled-token\r", t);
     assert!(s.children.is_empty());
     let mut m = Manager::new(true);
@@ -260,6 +294,72 @@ fn composition_local_prompt_declares_record_support_unavailable() {
     s.children[0].borrow_mut().requests.push_back(ControlRequest::InputMode(1, Vec::new()));
     m.poll(t, &mut s, true);
     assert_eq!(s.children[0].borrow().replies.last(), Some(&(0, crate::plain_input::CAPABILITY.into())));
+}
+
+fn local_completion_replays_typeahead(switch: bool, repeat_primary: bool) {
+    use crate::tty::completion::{Answer, Matches};
+
+    let now = Instant::now() + Duration::from_secs(1);
+    let mut manager = Manager::new(true);
+    let mut spawner = Spawn::default();
+    send(&mut manager, &mut spawner, b"enrolled-token\r", now);
+    let first = Rc::clone(&spawner.children[0]);
+    first
+        .borrow_mut()
+        .requests
+        .push_back(ControlRequest::InputMode(1, Vec::new()));
+    manager.poll(now, &mut spawner, true);
+    send(&mut manager, &mut spawner, b"ifc\t --help\r", now);
+    let id = {
+        let state = first.borrow();
+        assert_eq!(state.path_queries.len(), 1);
+        assert_eq!(state.path_queries[0].prefix, "ifc");
+        assert!(state.input.is_empty());
+        state.path_queries[0].id
+    };
+
+    if switch {
+        send(&mut manager, &mut spawner, b"\x1d2enrolled-token\r", now);
+        assert_eq!(manager.active, 1);
+    }
+    if repeat_primary {
+        first
+            .borrow_mut()
+            .requests
+            .push_back(ControlRequest::InputMode(1, Vec::new()));
+        manager.poll(now, &mut spawner, true);
+        assert_eq!(first.borrow().replies.len(), 2);
+    }
+    assert!(first.borrow().input.is_empty());
+    first
+        .borrow_mut()
+        .requests
+        .push_back(ControlRequest::PathAnswer(Answer {
+            id,
+            matches: Matches::Unique {
+                start: 0,
+                word: "ifconfig".into(),
+            },
+        }));
+    // The first poll consumes the answer. The next writes the queued line.
+    manager.poll(now, &mut spawner, true);
+    manager.poll(now, &mut spawner, true);
+    assert_eq!(first.borrow().input, b"ifconfig --help\n");
+    if switch {
+        assert_eq!(manager.active, 1);
+        assert!(spawner.children[1].borrow().input.is_empty());
+    }
+}
+
+#[test]
+fn local_path_answer_replays_typeahead_in_its_own_session() {
+    local_completion_replays_typeahead(false, false);
+    local_completion_replays_typeahead(true, false);
+}
+
+#[test]
+fn local_path_answer_replays_typeahead_after_repeated_primary_mode() {
+    local_completion_replays_typeahead(true, true);
 }
 
 #[test]
@@ -511,7 +611,7 @@ fn abandoned_prefix_expires_before_redraw_and_ordinary_command() {
     m.output.clear();
     send(&mut m, &mut s, b"\x1dr", t + Duration::from_secs(1));
     let shown: Vec<_> = m.output.iter().copied().collect();
-    assert!(String::from_utf8_lossy(&shown).contains("ABSD local console 1"));
+    assert!(String::from_utf8_lossy(&shown).contains("Console 1."));
     m.poll(t + Duration::from_secs(1), &mut s, true);
     assert!(s.children[0].borrow().input.is_empty());
 
@@ -524,7 +624,7 @@ fn abandoned_prefix_expires_before_redraw_and_ordinary_command() {
     send(&mut m, &mut s, b"\x1d", t);
     send(&mut m, &mut s, b"r", t + Duration::from_millis(999));
     let shown: Vec<_> = m.output.iter().copied().collect();
-    assert!(String::from_utf8_lossy(&shown).contains("ABSD local console 1"));
+    assert!(String::from_utf8_lossy(&shown).contains("Console 1."));
     assert_eq!(s.children[0].borrow().input, b"echo ok\n");
 }
 
@@ -542,7 +642,7 @@ fn stale_prefix_cannot_cross_a_session_switch() {
     assert_eq!(s.children[0].borrow().input, b"first\n");
     assert_eq!(s.children[1].borrow().input, b"second\n");
     let shown: Vec<_> = m.output.iter().copied().collect();
-    assert!(String::from_utf8_lossy(&shown).contains("ABSD local console 2"));
+    assert!(String::from_utf8_lossy(&shown).contains("Console 2."));
 }
 
 #[test]
@@ -1018,6 +1118,118 @@ fn foreground_kernel_notifications_cross_quarantine_in_split_batches_only() {
     send(&mut m,&mut s,b"\x1d",t);send(&mut m,&mut s,b"r\x1d2\x1dl\recho stale\r",t);
     assert!(!m.maintenance);assert_eq!(m.active,0);assert!(m.sessions[0].child.is_some());
     assert!(m.sessions[0].input.is_empty());assert!(s.children[0].borrow().input.is_empty());
+}
+
+fn terminal_request(m: &mut Manager<Child>, s: &mut Spawn, kind: crate::keyboard_wire::Kind, request: u64, payload: &[u8], t: Instant) -> crate::keyboard_wire::Frame {
+    use crate::keyboard_wire::{Frame, MAX_FRAME};
+    let mut bytes = [0; MAX_FRAME];
+    let count = Frame::new(kind, 1, 1, request, payload).unwrap().encode(&mut bytes).unwrap();
+    s.children[0].borrow_mut().requests.push_back(ControlRequest::Foreground(bytes[..count].to_vec()));
+    m.poll(t, s, true);
+    assert!(m.sessions[0].child.is_some() && !s.children[0].borrow().killed, "{kind:?} ended the console session");
+    s.children[0].borrow_mut().foreground_events.pop().expect("an answer")
+}
+
+fn shown(m: &mut Manager<Child>) -> Vec<u8> {
+    let mut out = Vec::new();
+    while !m.output.is_empty() { m.output(|bytes| { out.extend_from_slice(bytes); bytes.len() }); }
+    out
+}
+
+#[test]
+fn a_raw_program_keeps_the_console_session_and_restores_its_line_discipline() {
+    use crate::keyboard_wire::{InputKind, Kind, Provenance};
+    let t = Instant::now() + Duration::from_secs(1);
+    let (mut s, mut m) = (Spawn::default(), Manager::new(true));
+    send(&mut m, &mut s, b"enrolled-token\r", t);
+    for mode in [1, 0] {
+        s.children[0].borrow_mut().requests.push_back(ControlRequest::InputMode(mode, Vec::new()));
+        m.poll(t, &mut s, true);
+    }
+    shown(&mut m);
+    let role = Provenance { stdin: InputKind::Terminal, stdout_terminal: true, stderr_terminal: true }.encode();
+    // Raw: no echo, interrupt key, input or output translation.
+    assert_eq!(terminal_request(&mut m, &mut s, Kind::PrepareTerminal, 1, &[role[0], role[1], role[2], 0], t).kind, Kind::Prepared);
+    assert_eq!(terminal_request(&mut m, &mut s, Kind::Commit, 2, &[], t).kind, Kind::Ready);
+    send(&mut m, &mut s, b"q\r\x03", t);
+    assert_eq!(s.children[0].borrow_mut().foreground_events.pop().unwrap().payload(), b"q\r\x03");
+    assert_eq!(s.children[0].borrow().interrupted, 0);
+    s.children[0].borrow_mut().stdout.extend(b"RAW\nRAW");
+    m.poll(t, &mut s, true);
+    assert_eq!(shown(&mut m), b"RAW\nRAW", "no echo and no added carriage return");
+    assert!(!String::from_utf8_lossy(m.sessions[0].history.make_contiguous()).contains("RAW"),
+        "a full-screen program's output is not replayed as console history");
+    // Echo, interrupt key, CR to LF, LF to CRLF.
+    assert_eq!(terminal_request(&mut m, &mut s, Kind::TerminalMode, 3, &[15], t).kind, Kind::TerminalModeSet);
+    send(&mut m, &mut s, b"w\r", t);
+    assert_eq!(s.children[0].borrow_mut().foreground_events.pop().unwrap().payload(), b"w\n");
+    s.children[0].borrow_mut().stdout.extend(b"C\nD");
+    m.poll(t, &mut s, true);
+    assert_eq!(shown(&mut m), b"w\r\nC\r\nD");
+    send(&mut m, &mut s, b"\x03", t);
+    assert_eq!(s.children[0].borrow().interrupted, 1);
+    assert_eq!(terminal_request(&mut m, &mut s, Kind::Retire, 4, &[], t).kind, Kind::Restored);
+    assert!(m.sessions[0].foreground.cooked());
+    for mode in [0, 1] {
+        s.children[0].borrow_mut().requests.push_back(ControlRequest::InputMode(mode, Vec::new()));
+        m.poll(t, &mut s, true);
+    }
+    let prompt = m.sessions[0].terminal.prompt_bytes().to_vec();
+    s.children[0].borrow_mut().stdout.extend(prompt);
+    m.poll(t, &mut s, true);
+    shown(&mut m);
+    s.children[0].borrow_mut().input.clear();
+    send(&mut m, &mut s, b"echp\x7fo ok\r", t);
+    m.poll(t, &mut s, true);
+    assert_eq!(s.children[0].borrow().input, b"echo ok\n");
+    assert!(shown(&mut m).starts_with(b"echp"));
+}
+
+#[test]
+fn terminal_foreground_death_and_focus_cut_restore_the_presenter() {
+    use crate::keyboard_wire::{Frame, InputKind, Kind, MAX_FRAME, Provenance};
+
+    for focus_cut in [false, true] {
+        let t = Instant::now() + Duration::from_secs(1);
+        let mut spawn = Spawn::default();
+        let mut manager = Manager::new(true);
+        manager.set_cell_size(Some((128, 59)));
+        send(&mut manager, &mut spawn, b"enrolled-token\r", t);
+        manager.output(|bytes| bytes.len());
+
+        let mut prepare = vec![];
+        prepare.extend(Provenance {
+            stdin: InputKind::Terminal,
+            stdout_terminal: true,
+            stderr_terminal: true,
+        }.encode());
+        prepare.push(2);
+        let mut frame = [0; MAX_FRAME];
+        for (kind, request, payload) in [(Kind::PrepareTerminal, 1, prepare.as_slice()), (Kind::Commit, 2, &[])] {
+            let count = Frame::new(kind, 1, 1, request, payload).unwrap().encode(&mut frame).unwrap();
+            spawn.children[0].borrow_mut().requests.push_back(ControlRequest::Foreground(frame[..count].to_vec()));
+            manager.poll(t, &mut spawn, true);
+        }
+        assert!(manager.sessions[0].foreground.terminal_mode());
+        spawn.children[0].borrow_mut().stdout.extend(b"\x1b[?1049h\x11\x13ALT");
+        manager.poll(t, &mut spawn, true);
+        let mut shown = Vec::new();
+        manager.output(|bytes| { shown.extend_from_slice(bytes); bytes.len() });
+        assert_eq!(shown, b"\x11\x1b[?1049hALT");
+        assert!(!manager.sessions[0].history.make_contiguous().ends_with(b"ALT"));
+
+        if focus_cut {
+            send(&mut manager, &mut spawn, b"\x1d2", t);
+        } else {
+            spawn.children[0].borrow_mut().ended = true;
+            spawn.children[0].borrow_mut().control_closed = true;
+            manager.poll(t, &mut spawn, true);
+        }
+        shown.clear();
+        manager.output(|bytes| { shown.extend_from_slice(bytes); bytes.len() });
+        assert_eq!(shown.first(), Some(&0x13));
+        assert!(!manager.presented_foreground);
+    }
 }
 
 fn aged_local_retirement_case(committed:bool,full_queue:bool) {
@@ -1622,13 +1834,17 @@ struct Queue {
     hidden: bool,
     reads: Vec<Result<usize, i64>>,
     shown: Vec<u8>,
+    seat: Option<Seat>,
 }
 impl Queue {
     fn new(bytes: &[u8], writers: u64) -> Self {
-        Self { bytes: bytes.iter().copied().collect(), writers, hidden: false, reads: Vec::new(), shown: Vec::new() }
+        Self { bytes: bytes.iter().copied().collect(), writers, hidden: false, reads: Vec::new(), shown: Vec::new(), seat: None }
     }
 }
 impl Console for Queue {
+    fn physical_seat(&mut self) -> Option<&mut dyn crate::foreground::PhysicalSeat> {
+        self.seat.as_mut().map(|seat| seat as &mut dyn crate::foreground::PhysicalSeat)
+    }
     fn info(&mut self) -> Result<[u64; 4], i64> {
         if self.hidden {
             return Err(-9);
@@ -1654,8 +1870,72 @@ impl Console for Queue {
     }
 }
 fn pass(m: &mut Manager<Child>, s: &mut Spawn, t: Instant, queue: &mut Queue) {
-    m.pass(t, |token| token == b"enrolled-token", s, queue);
+    m.pass(t, |token| Some(token.unwrap() == b"enrolled-token"), s, queue);
 }
+
+#[test]
+fn offline_notice_precedes_the_prompt_even_with_short_writes() {
+    for offline in [false, true] {
+        let mut m: Manager<Child> = Manager::new(true);
+        if offline {
+            m.announce_offline();
+        }
+        let mut shown = Vec::new();
+        while !m.output.is_empty() {
+            m.output(|b| {
+                shown.push(b[0]);
+                1
+            });
+        }
+        let text = String::from_utf8(shown).unwrap();
+        let notice = "Network off. Local console remains available.";
+        assert_eq!(text.matches(notice).count(), usize::from(offline));
+        assert!(text.ends_with("operator token: "));
+        assert_eq!(m.output_lost, 0);
+    }
+}
+
+#[test]
+fn failed_enrollment_shows_recovery_actions_and_closes_sign_in() {
+    let mut spawn = Spawn::default();
+    let mut manager = Manager::new(true);
+    manager.login_mode(true, false);
+    let now = Instant::now();
+    let mut queue = Queue::new(b"long password phrase\rlong password phrase\r", 1);
+    manager.pass(
+        now,
+        |token| {
+            assert_eq!(token, Some(b"long password phrase".as_slice()));
+            None
+        },
+        &mut spawn,
+        &mut queue,
+    );
+    assert!(manager.auth_pending.is_some(), "matching passwords reached enrollment");
+    manager.pass(
+        now,
+        |token| {
+            assert_eq!(token, None);
+            Some(false)
+        },
+        &mut spawn,
+        &mut queue,
+    );
+
+    let shown = String::from_utf8_lossy(&queue.shown);
+    assert!(
+        shown.contains(concat!(
+            "Could not verify that the password was saved.\r\n",
+            "Restart the machine. Follow any disk recovery prompts.\r\n",
+            "Sign in with the password you chose, or set a password if setup returns.\r\n",
+        )),
+        "{shown}"
+    );
+    assert!(!shown.contains("Password saved."));
+    assert!(!manager.enabled);
+    assert!(spawn.children.is_empty());
+}
+
 #[test]
 fn console_pass_issues_no_timed_read_while_nothing_is_typed() {
     let (t, mut s, mut m) = logged_in();
@@ -1724,8 +2004,27 @@ fn a_busy_local_start_is_retried_each_pass_without_backoff() {
     while !m.output.is_empty() { m.output(|b| { shown.extend_from_slice(b); b.len() }); }
     let text = String::from_utf8_lossy(&shown);
     assert_eq!(text.matches("this console's session starts next").count(), 1, "{text}");
-    assert!(text.contains("Authenticated operator."), "{text}");
+    assert!(text.contains("Signed in."), "{text}");
     assert!(!text.contains("unavailable"), "{text}");
+}
+
+/// UAT R24: no persona found how to change the password. Sign-in itself
+/// says so, on its own plain line after "Signed in.", and names help.
+#[test]
+fn sign_in_names_passwd_and_help_on_one_plain_line() {
+    let t = Instant::now() + Duration::from_secs(1);
+    let mut s = Spawn::default();
+    let mut m = Manager::new(true);
+    m.output.clear();
+    send(&mut m, &mut s, b"enrolled-token\r", t);
+    let mut shown = Vec::new();
+    while !m.output.is_empty() { m.output(|b| { shown.extend_from_slice(b); b.len() }); }
+    let text = String::from_utf8_lossy(&shown);
+    assert!(
+        text.contains("Signed in.\r\nTo change your password, type passwd. For commands, type help.\r\n"),
+        "{text}"
+    );
+    assert_eq!(text.matches("passwd").count(), 1, "{text}");
 }
 
 /// Ctrl-C gives a due start up; a later token starts afresh.
@@ -1773,4 +2072,1039 @@ fn end_all_reports_a_due_local_start() {
     assert!(m.end_all(t), "a due start was not reported");
     assert!(!m.sessions[0].start_due);
     assert!(!m.end_all(t), "nothing was due the second time");
+}
+
+#[derive(Default)]
+struct Seat {
+    active: bool,
+    edge: Option<[u8; 4]>,
+    retirements: usize,
+    before_retire: Option<Box<dyn FnOnce()>>,
+    fail_retire: bool,
+}
+impl crate::foreground::PhysicalSeat for Seat {
+    fn acquire(&mut self) -> Result<bool, ()> {
+        assert!(!self.active);
+        self.active = true;
+        Ok(true)
+    }
+    fn retire(&mut self) -> Result<(), ()> {
+        assert!(self.active);
+        if let Some(check) = self.before_retire.take() {
+            check();
+        }
+        if self.fail_retire {
+            return Err(());
+        }
+        self.active = false;
+        self.edge = None;
+        self.retirements += 1;
+        Ok(())
+    }
+    fn active(&self) -> bool {
+        self.active
+    }
+    fn edge(&mut self) -> Result<Option<[u8; 4]>, ()> {
+        Ok(self.edge.take())
+    }
+}
+
+fn queue_graphics(
+    spawn: &mut Spawn,
+    kind: crate::keyboard_wire::Kind,
+    generation: u64,
+    request: u64,
+    payload: &[u8],
+) {
+    use crate::keyboard_wire::{Frame, MAX_FRAME};
+    let frame = Frame::new(kind, generation, generation, request, payload).unwrap();
+    let mut bytes = [0; MAX_FRAME];
+    let size = frame.encode(&mut bytes).unwrap();
+    spawn.children[0]
+        .borrow_mut()
+        .requests
+        .push_back(ControlRequest::Foreground(bytes[..size].to_vec()));
+}
+
+fn graphics_provenance() -> [u8; 3] {
+    use crate::keyboard_wire::{InputKind, Provenance};
+    Provenance {
+        stdin: InputKind::Terminal,
+        stdout_terminal: true,
+        stderr_terminal: true,
+    }
+    .encode()
+}
+
+#[test]
+fn graphical_retirement_redraws_without_a_release_from_the_child() {
+    use crate::keyboard_wire::Kind;
+    let mut spawn = Spawn::default();
+    let mut console = Manager::new(true);
+    let now = Instant::now();
+    let mut seat = Seat::default();
+    send(&mut console, &mut spawn, b"enrolled-token\r", now);
+    let mut painted = Vec::new();
+    console.output(|bytes| { painted.extend_from_slice(bytes); bytes.len() });
+    painted.clear();
+
+    for generation in 1..=2 {
+        queue_graphics(
+            &mut spawn,
+            Kind::PrepareGraphics,
+            generation,
+            generation * 3 - 2,
+            &graphics_provenance(),
+        );
+        console.poll_with_seat(now, &mut spawn, true, Some(&mut seat));
+        queue_graphics(&mut spawn, Kind::Commit, generation, generation * 3 - 1, &[]);
+        seat.edge = Some([1, 26, 0, 0]);
+        console.poll_with_seat(now, &mut spawn, true, Some(&mut seat));
+        assert!(seat.active);
+        let press = *spawn.children[0].borrow().foreground_events.last().unwrap();
+        assert_eq!(press.kind, Kind::RawKey);
+        assert_eq!(press.payload(), &[1, 26, 0, 0]);
+
+        send(&mut console, &mut spawn, b"\x03", now);
+        assert_eq!(spawn.children[0].borrow().interrupted, generation as usize);
+        // The release has not occurred. Seed replay with an old prompt while
+        // the real shell still owns mode 0 for the interrupted job.
+        console.remember(0, b"\r\nabsd$ echo historical\r\n");
+        console.sessions[0].terminal.set_prompt_mode(0);
+        queue_graphics(&mut spawn, Kind::Retire, generation, generation * 3, &[]);
+        console.poll_with_seat(now, &mut spawn, true, Some(&mut seat));
+        assert!(!seat.active);
+        assert_eq!(seat.retirements, generation as usize);
+        assert_eq!(spawn.children[0].borrow().foreground_events.last().unwrap().kind, Kind::Restored);
+        console.output(|bytes| { painted.extend_from_slice(bytes); bytes.len() });
+        assert!(painted.windows(b"absd$ echo historical".len()).any(|w| w == b"absd$ echo historical"));
+        assert!(painted.ends_with(b"LOCAL GRAPHICAL INTERRUPT RESTORED\r\n"), "{painted:?}");
+        assert_eq!(painted.windows(b"LOCAL GRAPHICAL INTERRUPT RESTORED".len())
+            .filter(|w| *w == b"LOCAL GRAPHICAL INTERRUPT RESTORED").count(), 1);
+        painted.clear();
+    }
+    send(&mut console, &mut spawn, b"echo console-back\r", now);
+    console.poll(now, &mut spawn, true);
+    assert_eq!(spawn.children[0].borrow().input, b"echo console-back\n");
+}
+
+#[test]
+fn dead_graphical_supervisor_retires_seat_while_descendant_holds_stdout() {
+    for control_closed in [true, false] {
+        graphical_supervisor_exit(control_closed, false);
+    }
+}
+
+#[test]
+fn failed_graphical_seat_retirement_closes_local_console() {
+    for control_closed in [true, false] {
+        graphical_supervisor_exit(control_closed, true);
+    }
+}
+
+fn graphical_supervisor_exit(control_closed: bool, fail_retire: bool) {
+    use crate::keyboard_wire::Kind;
+
+    let (now, mut spawn, mut console) = logged_in();
+    let mut seat = Seat::default();
+    queue_graphics(&mut spawn, Kind::PrepareGraphics, 1, 1, &graphics_provenance());
+    console.poll_with_seat(now, &mut spawn, true, Some(&mut seat));
+    queue_graphics(&mut spawn, Kind::Commit, 1, 2, &[]);
+    seat.edge = Some([1, 26, 0, 0]);
+    console.poll_with_seat(now, &mut spawn, true, Some(&mut seat));
+    let child = Rc::clone(&spawn.children[0]);
+    let live_events = child.borrow().foreground_events.clone();
+    assert!(seat.active);
+    let press = live_events.last().unwrap();
+    assert_eq!(press.kind, Kind::RawKey);
+    assert_eq!(press.payload(), &[1, 26, 0, 0]);
+
+    {
+        let mut state = child.borrow_mut();
+        state.ended = true;
+        state.control_closed = control_closed;
+        state.wait_deferred = control_closed;
+        state.descendant_holds_stdout = true;
+        state.stdout.extend(b"last output\n");
+    }
+    let reads_at_retire = Rc::new(std::cell::Cell::new(None));
+    seat.fail_retire = fail_retire;
+    seat.before_retire = Some(Box::new({
+        let child = Rc::clone(&child);
+        let reads_at_retire = Rc::clone(&reads_at_retire);
+        move || {
+            let state = child.borrow();
+            reads_at_retire.set(Some(state.output_reads));
+            if control_closed {
+                // EOF observes the exit before any stdout read in this pass.
+                assert!(!state.stdout.is_empty(), "drained before seat retirement");
+            }
+        }
+    }));
+    // The key was held across death. Its release reaches the relay
+    // before sshd learns that the shell is gone.
+    seat.edge = Some([0, 26, 0, 0]);
+    let mut terminal = Queue::new(b"", 1);
+    terminal.seat = Some(seat);
+    pass(&mut console, &mut spawn, now, &mut terminal);
+    let seat = terminal.seat.as_ref().unwrap();
+    if fail_retire {
+        let reads = reads_at_retire.get().expect("retirement attempted");
+        assert_eq!(child.borrow().output_reads, reads, "read followed failed retirement");
+        assert!(seat.active);
+        assert_eq!(seat.edge, Some([0, 26, 0, 0]));
+        assert_eq!(child.borrow().foreground_events, live_events);
+        assert!(child.borrow().closed && child.borrow().killed);
+        assert!(console.sessions[0].child.is_none());
+        assert!(terminal.shown.is_empty(), "redrew after failed retirement");
+
+        terminal.bytes.extend(b"enrolled-token\r");
+        pass(&mut console, &mut spawn, now + Duration::from_secs(2), &mut terminal);
+        assert_eq!(spawn.children.len(), 1, "reopened with no acknowledgement");
+        assert!(terminal.shown.is_empty(), "later pass redrew without retirement");
+        assert_eq!(child.borrow().output_reads, reads);
+        return;
+    }
+
+    let ending = console.sessions[0].ending.as_ref().expect("still draining");
+    assert_eq!(ending.eof, [false, true], "descendant still holds stdout");
+    assert!(
+        !seat.active,
+        "observed shell death must restore the seat in this pass"
+    );
+    assert_eq!(seat.retirements, 1);
+    assert!(seat.edge.is_none(), "the pending physical edge must be discarded");
+    assert_eq!(child.borrow().foreground_events, live_events);
+    assert!(child.borrow().stdout.is_empty(), "buffered output still drains");
+}
+
+#[test]
+fn graphical_console_selector_waits_for_retirement_and_requires_a_fresh_lease() {
+    use crate::keyboard_wire::Kind;
+
+    for (selector, active, maintenance) in [(b'2', 1, false), (b'k', 0, true)] {
+        let (now, mut spawn, mut console) = logged_in();
+        let mut seat = Seat::default();
+        queue_graphics(&mut spawn, Kind::PrepareGraphics, 1, 1, &graphics_provenance());
+        console.poll_with_seat(now, &mut spawn, true, Some(&mut seat));
+        queue_graphics(&mut spawn, Kind::Commit, 1, 2, &[]);
+        console.poll_with_seat(now, &mut spawn, true, Some(&mut seat));
+        assert!(seat.active);
+
+        send(&mut console, &mut spawn, b"\x1d1", now);
+        assert_eq!(spawn.children[0].borrow().interrupted, 0);
+        send(&mut console, &mut spawn, &[ESCAPE, selector], now);
+        assert_eq!(spawn.children[0].borrow().interrupted, 1);
+        assert_eq!(console.active, 0, "switch published before revoke");
+        assert!(!console.maintenance);
+        let events = spawn.children[0].borrow().foreground_events.len();
+        seat.edge = Some([1, 26, 0, 0]);
+        console.poll_with_seat(now, &mut spawn, true, Some(&mut seat));
+        assert_eq!(spawn.children[0].borrow().foreground_events.len(), events);
+        assert_eq!(seat.retirements, 0, "retirement has no shell proof");
+
+        queue_graphics(&mut spawn, Kind::Retire, 1, 3, &[]);
+        console.poll_with_seat(now, &mut spawn, true, Some(&mut seat));
+        assert_eq!(seat.retirements, 1);
+        assert_eq!(console.active, active);
+        assert_eq!(console.maintenance, maintenance);
+        assert_eq!(spawn.children[0].borrow().foreground_events.last().unwrap().kind, Kind::Restored);
+
+        send(&mut console, &mut spawn, if maintenance { b"\x1dr" } else { b"\x1d1" }, now);
+        assert_eq!(console.active, 0);
+        assert!(!console.maintenance);
+        assert!(console.sessions[0].foreground.cooked());
+        assert!(!seat.active, "return must not reopen a retired lease");
+
+        queue_graphics(&mut spawn, Kind::PrepareGraphics, 2, 4, &graphics_provenance());
+        console.poll_with_seat(now, &mut spawn, true, Some(&mut seat));
+        queue_graphics(&mut spawn, Kind::Commit, 2, 5, &[]);
+        console.poll_with_seat(now, &mut spawn, true, Some(&mut seat));
+        assert!(seat.active);
+        assert!(console.sessions[0].foreground.graphical());
+    }
+}
+
+#[test]
+fn unconfirmed_graphical_switch_closes_the_seat_without_changing_focus() {
+    use crate::keyboard_wire::Kind;
+
+    let (now, mut spawn, mut console) = logged_in();
+    let mut seat = Seat::default();
+    queue_graphics(&mut spawn, Kind::PrepareGraphics, 1, 1, &graphics_provenance());
+    console.poll_with_seat(now, &mut spawn, true, Some(&mut seat));
+    queue_graphics(&mut spawn, Kind::Commit, 1, 2, &[]);
+    console.poll_with_seat(now, &mut spawn, true, Some(&mut seat));
+
+    send(&mut console, &mut spawn, b"\x1d2", now);
+    spawn.children[0].borrow_mut().control_closed = true;
+    console.poll_with_seat(now, &mut spawn, true, Some(&mut seat));
+    assert!(console.seat_failed);
+    assert_eq!(console.active, 0);
+    assert!(spawn.children[0].borrow().killed);
+}
+
+#[test]
+fn first_local_login_requires_confirmation_and_fresh_input() {
+    let t=Instant::now()+Duration::from_secs(1);
+    let mut s=Spawn::default();
+    let mut m=Manager::new(true);
+    m.login_mode(true,false);
+    let mut saved=Vec::new();
+    m.input(b"short\rfirst long pass\rsecond long pass\r",t,|_|panic!("unexpected save"),&mut s);
+    assert!(s.children.is_empty());
+    m.input(b"first long pass\rfirst long pass\rignored\r",t,|pass|{saved.extend_from_slice(pass);true},&mut s);
+    assert_eq!(saved,b"first long pass");
+    assert!(s.children.is_empty());
+    let displayed:Vec<_>=m.output.iter().copied().collect();
+    assert!(!displayed.windows(saved.len()).any(|w|w==saved));
+    m.input(b"first long pass\r",t,|pass|pass==saved,&mut s);
+    assert_eq!(s.children.len(),1);
+}
+
+#[test]
+fn password_progress_is_shown_once_only_for_pending_work() {
+    let now = Instant::now() + Duration::from_secs(1);
+    let mut spawn = Spawn::default();
+    let cue = "Checking password. Please wait.\r\n";
+    for pending in [false, true] {
+        let mut manager = Manager::new(true);
+        manager.login_mode(false, true);
+        let mut queue = Queue::new(b"hidden test input\r", 1);
+        manager.pass(now, |_| (!pending).then_some(false), &mut spawn, &mut queue);
+        assert_eq!(manager.checking_login(), pending);
+        let shown = std::str::from_utf8(&queue.shown).unwrap();
+        assert_eq!(shown.matches(cue).count(), usize::from(pending));
+        assert!(!shown.contains("hidden test input"));
+        if pending {
+            manager.pass(now, |_| None, &mut spawn, &mut queue);
+            manager.pass(now, |_| Some(false), &mut spawn, &mut queue);
+            assert!(!manager.checking_login());
+            let shown = std::str::from_utf8(&queue.shown).unwrap();
+            assert_eq!(shown.matches(cue).count(), 1);
+        }
+    }
+}
+
+#[test]
+fn pending_passphrase_yields_without_starting_or_switching_sessions() {
+    let now=Instant::now()+Duration::from_secs(1);
+    let mut spawn=Spawn::default();
+    let mut m=Manager::new(true);
+    m.login_mode(false,true);
+    let mut queue=Queue::new(b"correct long phrase\r",1);
+    m.pass(now,|token|{assert_eq!(token.unwrap(),b"correct long phrase"); None},&mut spawn,&mut queue);
+    assert!(m.checking_login());
+    assert!(m.sessions[0].token.is_empty());
+    queue.bytes.extend(b"\x1d2ignored\r");
+    m.pass(now,|token|{assert!(token.is_none()); None},&mut spawn,&mut queue);
+    assert!(spawn.children.is_empty());
+    m.pass(now,|_|Some(true),&mut spawn,&mut queue);
+    assert_eq!(spawn.children.len(),1);
+    assert_eq!(m.active,0);
+    assert!(!m.checking_login());
+}
+
+#[test]
+fn passwd_proof_confirmation_custody_and_backoff() {
+    use crate::local_auth::Verifier;
+    let current = Verifier::enroll(b"existing password", [4; 16]).unwrap();
+    for (input, outcome) in [
+        ("incorrect password", "Authentication failed"),
+        ("existing password|too short", "Invalid password"),
+        ("existing password|another password|different password", "did not match"),
+        ("existing password|another password|another password", "Password changed."),
+        ("existing password|partial\x1d2secret", "cancelled"),
+    ] {
+        let (t, mut s, mut m) = logged_in();
+        m.passphrase = true;
+        let child = s.children[0].clone();
+        child.borrow_mut().requests.push_back(ControlRequest::Passwd);
+        let mut q = Queue::new(&[], 1);
+        pass(&mut m, &mut s, t, &mut q);
+        assert!(m.changing());
+        let mut saved = None;
+        for line in input.split('|') {
+            q.bytes.extend(line.as_bytes());
+            q.bytes.push_back(b'\r');
+            for _ in 0..600 {
+                if !m.changing() { break; }
+                m.password_pass(t, &current, |next| {
+                    assert!(saved.replace(next).is_none());
+                    Publication::Changed
+                }, &mut s, &mut q);
+            }
+        }
+        assert!(!m.changing());
+        assert_eq!(m.active, 0);
+        let state = child.borrow();
+        assert_eq!(state.replies.len(), 1);
+        let (code, text) = &state.replies[0];
+        assert!(text.contains(outcome), "{text}");
+        assert_eq!(*code == 0, outcome == "Password changed.");
+        assert_eq!(saved.is_some(), *code == 0);
+        if let Some(Verifier::Passphrase(salt, hash)) = saved {
+            assert_ne!(salt, [4; 16]);
+            assert!(Verifier::Passphrase(salt, hash).matches(&Verifier::enroll(b"another password", salt).unwrap()));
+        }
+        assert_eq!(m.auth_after > t, outcome == "Authentication failed");
+        assert!(state.input.is_empty());
+        let shown = String::from_utf8(q.shown).unwrap();
+        assert!(shown.contains("Current password"));
+        for word in ["existing", "incorrect", "another", "different", "partial", "secret"] {
+            assert!(!shown.contains(word));
+            assert!(!m.sessions[0].history.make_contiguous().windows(word.len()).any(|w| w == word.as_bytes()));
+        }
+    }
+}
+
+#[test]
+fn passwd_requires_a_live_quiet_local_owner() {
+    use crate::local_auth::Verifier;
+    let (t, mut s, mut m) = logged_in();
+    let state = s.children[0].clone();
+    let ask = || state.borrow_mut().requests.push_back(ControlRequest::Passwd);
+    ask();
+    m.poll(t, &mut s, true);
+    assert!(!m.changing(), "a token is not an enrolled password");
+    m.passphrase = true;
+    ask();
+    m.poll(t, &mut s, false);
+    assert!(!m.changing(), "pending input");
+    ask();
+    m.poll(t, &mut s, true);
+    assert!(m.changing());
+    state.borrow_mut().control_closed = true;
+    let mut q = Queue::new(b"late password\r", 1);
+    m.password_pass(t, &Verifier::Passphrase([0; 16], [0; 32]), |_| panic!(), &mut s, &mut q);
+    assert!(!m.changing());
+    assert!(m.sessions[0].child.is_none());
+    assert!(state.borrow().input.is_empty());
+}
+
+fn submit_password_change(
+    mut publish: impl FnMut(crate::local_auth::Verifier) -> Publication,
+) -> (Instant, Spawn, Manager<Child>, Queue) {
+    let (now, mut spawn, mut manager) = logged_in();
+    manager.passphrase = true;
+    spawn.children[0]
+        .borrow_mut()
+        .requests
+        .push_back(ControlRequest::Passwd);
+    let mut console = Queue::new(b"", 1);
+    pass(&mut manager, &mut spawn, now, &mut console);
+    assert!(manager.changing());
+    let current = crate::local_auth::Verifier::enroll(b"existing password", [4; 16]).unwrap();
+    let answers: [&[u8]; 3] = [b"existing password\r", b"another password\r", b"another password\r"];
+    for answer in answers {
+        assert!(manager.changing());
+        console.bytes.extend(answer);
+        for _ in 0..600 {
+            manager.password_pass(now, &current, &mut publish, &mut spawn, &mut console);
+            if !manager.checking_login() {
+                break;
+            }
+        }
+        assert!(
+            !manager.checking_login(),
+            "password derivation did not finish"
+        );
+    }
+    assert!(!manager.changing());
+    (now, spawn, manager, console)
+}
+
+#[test]
+fn passwd_failed_publication_is_unverified_and_disables_sign_in() {
+    let mut attempts = 0;
+    let (_, spawn, manager, console) = submit_password_change(|_| {
+        attempts += 1;
+        Publication::Unverified
+    });
+    assert_eq!(attempts, 1);
+    let state = spawn.children[0].borrow();
+    let [(status, text)] = state.replies.as_slice() else {
+        panic!("expected exactly one passwd reply");
+    };
+    assert_eq!(*status, 1);
+    assert!(text.starts_with("Password change unverified."));
+    assert!(!text.contains("Password changed."));
+    assert!(
+        !String::from_utf8(console.shown)
+            .unwrap()
+            .contains("Password changed.")
+    );
+    assert!(
+        !manager.enabled,
+        "unverified publication must disable local sign-in"
+    );
+}
+
+#[test]
+fn passwd_discards_typeahead_after_reply() {
+    let (now, mut spawn, mut manager, mut console) =
+        submit_password_change(|_| Publication::Changed);
+    let child = spawn.children[0].clone();
+    assert_eq!(child.borrow().replies[0].0, 0);
+
+    // Bytes queued after the final answer and before the normal shell pass.
+    console.bytes.extend(b"queued password tail\r");
+    pass(&mut manager, &mut spawn, now, &mut console);
+    assert!(console.bytes.is_empty());
+    assert!(
+        child.borrow().input.is_empty(),
+        "queued password tail reached the shell"
+    );
+    assert!(find(&console.shown, b"queued password tail").is_none());
+
+    console.bytes.extend(b"normal command\r");
+    pass(&mut manager, &mut spawn, now, &mut console);
+    assert_eq!(child.borrow().input, b"normal command\n");
+}
+
+#[test]
+fn passwd_refuses_retry_during_backoff() {
+    let (now, mut spawn, mut manager) = logged_in();
+    manager.passphrase = true;
+    let delay = manager.failed_attempt(now);
+    let child = spawn.children[0].clone();
+    let request = || child.borrow_mut().requests.push_back(ControlRequest::Passwd);
+    request();
+    manager.poll(now, &mut spawn, true);
+    assert!(!manager.changing(), "passwd opened during backoff");
+    assert_eq!(
+        child.borrow().replies.as_slice(),
+        [(1, "passwd: wait before trying again.\n".into())]
+    );
+
+    request();
+    manager.poll(now + Duration::from_secs(delay), &mut spawn, true);
+    assert!(manager.changing(), "passwd must reopen when backoff expires");
+}
+
+#[test]
+fn passwd_refuses_an_inactive_seat() {
+    let (now, mut spawn, mut manager) = logged_in();
+    send(&mut manager, &mut spawn, b"\x1d2enrolled-token\r", now);
+    assert_eq!(spawn.children.len(), 2);
+    assert_eq!(manager.active, 1);
+    let mut banner = Vec::new();
+    render(&mut manager, usize::MAX, &mut banner);
+    manager.passphrase = true;
+
+    spawn.children[0]
+        .borrow_mut()
+        .requests
+        .push_back(ControlRequest::Passwd);
+    manager.poll(now, &mut spawn, true);
+    assert!(!manager.changing(), "inactive seat opened the password prompt");
+    assert_eq!(
+        spawn.children[0].borrow().replies.as_slice(),
+        [(1, "passwd: run at the active local prompt and wait for each question.\n".into())]
+    );
+    assert!(find(manager.output.make_contiguous(), b"Current password").is_none());
+
+    spawn.children[1]
+        .borrow_mut()
+        .requests
+        .push_back(ControlRequest::Passwd);
+    manager.poll(now, &mut spawn, true);
+    assert!(manager.changing(), "the active seat must be able to start");
+}
+
+#[test]
+fn passwd_clean_refusal_preserves_sign_in_with_the_current_password() {
+    let (now, mut spawn, mut manager, mut console) =
+        submit_password_change(|_| Publication::Unchanged);
+    assert_eq!(
+        spawn.children[0].borrow().replies.as_slice(),
+        [(1, "Password unchanged. Keep using your current password.\n".into())]
+    );
+    assert!(manager.enabled);
+
+    spawn.children[0].borrow_mut().ended = true;
+    pass(&mut manager, &mut spawn, now, &mut console);
+    let later = now + Duration::from_secs(2);
+    console.bytes.extend(b"existing password\r");
+    manager.pass(
+        later,
+        |input| Some(input == Some(b"existing password")),
+        &mut spawn,
+        &mut console,
+    );
+    assert_eq!(spawn.children.len(), 2, "the current password still signs in");
+}
+
+#[test]
+fn passwd_requires_matching_readback_even_after_fsd_replies() {
+    use absd_fsd::proto::{PASSWD_REFUSED, status};
+    let previous = b"saved record";
+    let replacement = b"replacement record";
+    let checked = |code, payload: &[u8], observed: Option<&[u8]>| {
+        Publication::checked_reply(code, payload, previous, replacement, || observed.map(Vec::from))
+    };
+    assert_eq!(checked(0, b"", Some(replacement)), Publication::Changed);
+    assert_eq!(checked(0, b"", Some(previous)), Publication::Unverified);
+    assert_eq!(
+        checked(status::DENIED, PASSWD_REFUSED, Some(previous)),
+        Publication::Unchanged
+    );
+    for (code, payload, observed) in [
+        (status::DENIED, PASSWD_REFUSED, Some(replacement.as_slice())),
+        (status::DENIED, PASSWD_REFUSED, None),
+        (status::DENIED, b"", Some(previous.as_slice())),
+        (status::IO, b"", Some(previous.as_slice())),
+        (0, PASSWD_REFUSED, Some(previous.as_slice())),
+    ] {
+        assert_eq!(checked(code, payload, observed), Publication::Unverified);
+    }
+}
+#[test]
+fn remote_fence_keeps_the_local_foreground_child_and_input(){
+    use crate::keyboard_wire::Kind;
+    use crate::session_owner::Reserved;
+    let generation=absd_fsd::generation::Generation{boot:[1;32],service:1,number:1};
+    let mut owner=absd_fsd::session::Owner::new(Some(generation));
+    let remote=owner.remote().unwrap();
+    let now=Instant::now()+Duration::from_secs(1);
+    let mut spawn=Spawn::default();
+    let mut manager=Manager::new(true);
+    let local=Reserved::reserve(&mut owner,crate::launch::Source::Console).unwrap();
+    local.prepare(&Command::Shell,crate::launch::Profile::default(),|start|{
+        send(&mut manager,&mut spawn,b"enrolled-token\r",now);
+        foreground_request(&mut manager,&mut spawn,0,Kind::Prepare,1,now);
+        foreground_request(&mut manager,&mut spawn,0,Kind::Commit,2,now);
+        start.permit.commit().unwrap();
+        assert!(owner.fence(generation));
+        assert!(!remote.live() && start.permit.live());
+        send(&mut manager,&mut spawn,b"q",now);
+        assert_eq!(spawn.children.len(),1);
+        assert_eq!(spawn.children[0].borrow().foreground_events.last().unwrap().payload(),b"q");
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn transport_eof_preserves_foreground_and_open_file() {
+    use absd_fsd::generation::{Generation,Peer};
+    use std::io::{Read,Write,Seek};
+    let mut sessions=absd_fsd::session::Owner::new(Some(Generation{boot:[b'a';32],service:1,number:1}));
+    let local=sessions.local();
+    let remote=sessions.remote().unwrap();
+    let now=Instant::now()+Duration::from_secs(1);
+    let mut manager=Manager::new(true);
+    let mut spawn=Spawn::default();
+    send(&mut manager,&mut spawn,b"enrolled-token\rbefore\r",now);
+    manager.poll(now,&mut spawn,true);
+    let original=spawn.children[0].clone();
+    let path=std::env::temp_dir().join(format!("local-open-{}",std::process::id()));
+    let mut file=std::fs::OpenOptions::new().create_new(true).read(true).write(true).open(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    file.write_all(b"before").unwrap();
+    let peer=Peer{pid:7,handle:23,endpoint:42,issuer:[2,1]};
+    let mut ledger=crate::split::lost(&mut sessions,peer,||assert!(!remote.live())).unwrap();
+    assert!(ledger.process(&remote));
+    assert!(!remote.live() && local.live() && sessions.remote().is_err());
+    send(&mut manager,&mut spawn,b"after\r",now);
+    manager.poll(now,&mut spawn,true);
+    assert_eq!(original.borrow().input,b"before\nafter\n");
+    assert_eq!(spawn.children.len(),1);
+    file.write_all(b"after").unwrap();
+    file.rewind().unwrap();
+    let mut bytes=Vec::new();
+    file.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes,b"beforeafter");
+}
+
+#[test]
+fn ssh_notice_preserves_edited_line_without_logd(){
+    let t=Instant::now()+Duration::from_secs(1);
+    let mut s=Spawn::default();
+    let mut m=Manager::new(true);
+    send(&mut m,&mut s,b"enrolled-token\rab",t);
+    m.poll(t,&mut s,true);
+    m.notice("SSH stopped. Remote session cleanup is pending.");
+    let displayed:Vec<_>=m.output.iter().copied().collect();
+    assert!(String::from_utf8_lossy(&displayed).contains("cleanup is pending."));
+    send(&mut m,&mut s,b"\x7fc\r",t);
+    m.poll(t,&mut s,true);
+    assert_eq!(s.children[0].borrow().input,b"ac\n");
+}
+
+#[test]
+fn local_input_echoes_when_the_foreground_program_reads() {
+    let (t, mut s, mut m) = logged_in();
+    let mut shown = Vec::new();
+    send(&mut m, &mut s, b"cat > out\r", t);
+    m.poll(t, &mut s, true);
+    render(&mut m, usize::MAX, &mut shown);
+    shown.clear();
+
+    send(&mut m, &mut s, b"milk\r", t);
+    assert!(!String::from_utf8_lossy(&m.output.iter().copied().collect::<Vec<_>>()).contains("milk"));
+    m.poll(t, &mut s, true);
+    render(&mut m, usize::MAX, &mut shown);
+    assert!(String::from_utf8_lossy(&shown).contains("milk\r\n"));
+    shown.clear();
+
+    send(&mut m, &mut s, b"more\r", t);
+    assert!(!String::from_utf8_lossy(&m.output.iter().copied().collect::<Vec<_>>()).contains("more"));
+    m.poll(t, &mut s, true);
+    render(&mut m, usize::MAX, &mut shown);
+    assert!(String::from_utf8_lossy(&shown).contains("more\r\n"));
+}
+
+#[test]
+fn local_input_echo_follows_queued_program_output() {
+    let (t, mut s, mut m) = logged_in();
+    let mut shown = Vec::new();
+    send(&mut m, &mut s, b"cat > out\r", t);
+    m.poll(t, &mut s, true);
+    render(&mut m, usize::MAX, &mut shown);
+    shown.clear();
+
+    s.children[0].borrow_mut().stdout.extend(b"program output\n");
+    send(&mut m, &mut s, b"milk\r", t);
+    m.poll(t, &mut s, true);
+    render(&mut m, usize::MAX, &mut shown);
+    assert_eq!(shown, b"program output\r\nmilk\r\n");
+}
+
+#[test]
+fn local_multiline_input_echoes_as_the_foreground_program_reads() {
+    let (t, mut s, mut m) = logged_in();
+    let mut shown = Vec::new();
+    send(&mut m, &mut s, b"cat > out\r", t);
+    m.poll(t, &mut s, true);
+    render(&mut m, usize::MAX, &mut shown);
+    shown.clear();
+
+    send(&mut m, &mut s, b"milk\rmore\r", t);
+    m.poll(t, &mut s, true);
+    render(&mut m, usize::MAX, &mut shown);
+    assert_eq!(s.children[0].borrow().input, b"cat > out\nmilk\nmore\n");
+    assert_eq!(shown, b"milk\r\nmore\r\n");
+}
+
+#[test]
+fn local_partial_input_echo_follows_queued_program_output() {
+    let (t, mut s, mut m) = logged_in();
+    let mut shown = Vec::new();
+    send(&mut m, &mut s, b"cat > out\r", t);
+    m.poll(t, &mut s, true);
+    render(&mut m, usize::MAX, &mut shown);
+    shown.clear();
+
+    {
+        let mut child = s.children[0].borrow_mut();
+        child.stdout.extend(b"program output\n");
+        child.stdin_limit = 2;
+    }
+    send(&mut m, &mut s, b"milk\r", t);
+    m.poll(t, &mut s, true);
+    render(&mut m, usize::MAX, &mut shown);
+    assert!(s.children[0].borrow().input.ends_with(b"mi"));
+    assert_eq!(shown, b"program output\r\n");
+
+    s.children[0].borrow_mut().stdin_limit = 0;
+    shown.clear();
+    m.poll(t, &mut s, true);
+    render(&mut m, usize::MAX, &mut shown);
+    assert!(s.children[0].borrow().input.ends_with(b"milk\n"));
+    assert_eq!(shown, b"milk\r\n");
+}
+
+#[test]
+fn local_short_write_releases_each_completed_line() {
+    let (t, mut s, mut m) = logged_in();
+    let mut shown = Vec::new();
+    send(&mut m, &mut s, b"cat > out\r", t);
+    m.poll(t, &mut s, true);
+    render(&mut m, usize::MAX, &mut shown);
+    shown.clear();
+
+    s.children[0].borrow_mut().stdin_limit = 5;
+    send(&mut m, &mut s, b"milk\rmore\r", t);
+    m.poll(t, &mut s, true);
+    render(&mut m, usize::MAX, &mut shown);
+    assert_eq!(shown, b"milk\r\n");
+
+    s.children[0].borrow_mut().stdin_limit = 0;
+    shown.clear();
+    m.poll(t, &mut s, true);
+    render(&mut m, usize::MAX, &mut shown);
+    assert_eq!(shown, b"more\r\n");
+}
+
+#[test]
+fn local_edited_input_echo_releases_the_whole_line() {
+    let (t, mut s, mut m) = logged_in();
+    let mut shown = Vec::new();
+    send(&mut m, &mut s, b"cat > out\r", t);
+    m.poll(t, &mut s, true);
+    render(&mut m, usize::MAX, &mut shown);
+    shown.clear();
+
+    s.children[0].borrow_mut().stdout.extend(b"program output\n");
+    send(&mut m, &mut s, b"ab\x7fc\x01\r", t);
+    m.poll(t, &mut s, true);
+    render(&mut m, usize::MAX, &mut shown);
+    assert!(s.children[0].borrow().input.ends_with(b"ac\x01\n"));
+    assert_eq!(shown, b"program output\r\nab\x08 \x08c^A\r\n");
+}
+
+#[test]
+fn local_mode3_shell_read_keeps_multiline_typeahead_for_the_prompt() {
+    let (t, mut s, mut m) = logged_in();
+    let mut shown = Vec::new();
+    plain179_mode(&mut m, &mut s, t, 1);
+    s.children[0].borrow_mut().stdout.extend(b"absd$ ");
+    m.poll(t, &mut s, true);
+    render(&mut m, usize::MAX, &mut shown);
+    shown.clear();
+
+    plain179_mode(&mut m, &mut s, t, 3);
+    send(&mut m, &mut s, b"first\rsecond\r", t);
+    s.children[0].borrow_mut().stdout.extend(b"program output\n");
+    m.poll(t, &mut s, true);
+    render(&mut m, usize::MAX, &mut shown);
+    assert_eq!(shown, b"first\r\nprogram output\r\n");
+}
+
+#[test]
+fn local_typeahead_follows_the_next_prompt_even_across_reads() {
+    for first in [b"sync\rs".as_slice(), b"sync\r", b"sync\rsha256sum file\r"] {
+        let (t, mut s, mut m) = logged_in();
+        let mut shown = Vec::new();
+        plain179_mode(&mut m, &mut s, t, 1);
+        s.children[0].borrow_mut().stdout.extend(b"absd$ ");
+        m.poll(t, &mut s, true);
+        render(&mut m, usize::MAX, &mut shown);
+        shown.clear();
+        send(&mut m, &mut s, first, t);
+        plain179_mode(&mut m, &mut s, t, 3);
+        plain179_mode(&mut m, &mut s, t, 0);
+        if first == b"sync\r" {
+            send(&mut m, &mut s, b"s", t);
+        }
+        s.children[0].borrow_mut().stdout.extend(b"commit 562\n");
+        if first.len() != 6 {
+            m.poll(t, &mut s, true);
+        }
+        s.children[0].borrow_mut().fifo_pending = first.len() > 6;
+        plain179_mode(&mut m, &mut s, t, 1);
+        s.children[0].borrow_mut().stdout.extend(b"abs");
+        m.poll(t, &mut s, true);
+        if first.len() <= 6 {
+            send(&mut m, &mut s, b"ha", t);
+        }
+        s.children[0].borrow_mut().stdout.extend(b"d$ ");
+        m.poll(t, &mut s, true);
+        if first.len() <= 6 {
+            send(&mut m, &mut s, b"256sum file\r", t);
+        }
+        m.poll(t, &mut s, true);
+        render(&mut m, usize::MAX, &mut shown);
+        assert_eq!(
+            String::from_utf8(shown).unwrap(),
+            "sync\r\ncommit 562\r\nabsd$ sha256sum file\r\n"
+        );
+        assert_eq!(s.children[0].borrow().input, b"sync\nsha256sum file\n");
+    }
+}
+
+#[test]
+fn failed_stdout_query_echoes_before_the_whole_queued_output() {
+    let (t, mut s, mut m) = logged_in();
+    let mut shown = Vec::new();
+    plain179_mode(&mut m, &mut s, t, 1);
+    s.children[0].borrow_mut().stdout.extend(b"absd$ ");
+    m.poll(t, &mut s, true);
+    render(&mut m, usize::MAX, &mut shown);
+    shown.clear();
+
+    send(&mut m, &mut s, b"sync\rsha256sum file\r", t);
+    plain179_mode(&mut m, &mut s, t, 3);
+    plain179_mode(&mut m, &mut s, t, 0);
+    {
+        let mut child = s.children[0].borrow_mut();
+        child.stdout.extend(b"commit 562\n");
+        child.fifo_pending = true;
+        child.stdout_query_fails = true;
+    }
+    plain179_mode(&mut m, &mut s, t, 1);
+    s.children[0].borrow_mut().stdout.extend(b"absd$ ");
+    m.poll(t, &mut s, true);
+    render(&mut m, usize::MAX, &mut shown);
+    assert_eq!(s.children[0].borrow().input, b"sync\nsha256sum file\n");
+    assert_eq!(
+        String::from_utf8(shown).unwrap(),
+        "sync\r\nsha256sum file\r\ncommit 562\r\nabsd$ "
+    );
+}
+
+#[test]
+fn held_prompts_do_not_block_control_or_merge_pasted_echo() {
+    let (t, mut s, mut m) = logged_in();
+    let mut shown = Vec::new();
+    plain179_mode(&mut m, &mut s, t, 1);
+    s.children[0].borrow_mut().stdout.extend(b"absd$ ");
+    m.poll(t, &mut s, true);
+    render(&mut m, usize::MAX, &mut shown);
+    send(&mut m, &mut s, b"first\rsecond\rthird\r", t);
+    plain179_mode(&mut m, &mut s, t, 3);
+    plain179_mode(&mut m, &mut s, t, 0);
+    s.children[0].borrow_mut().fifo_pending = true;
+    m.emit(&vec![b'x'; QUEUE]);
+    plain179_mode(&mut m, &mut s, t, 1);
+    s.children[0].borrow_mut().stdout.extend(b"absd$ ");
+    let before = s.children[0].borrow().replies.len();
+    plain179_mode(&mut m, &mut s, t, 3);
+    assert_eq!(s.children[0].borrow().replies.len(), before + 1);
+    plain179_mode(&mut m, &mut s, t, 0);
+    s.children[0].borrow_mut().stdout.extend(b"ok\n");
+    plain179_mode(&mut m, &mut s, t, 1);
+    s.children[0].borrow_mut().stdout.extend(b"absd$ ");
+    render(&mut m, usize::MAX, &mut shown);
+    shown.clear();
+    m.poll(t, &mut s, true);
+    render(&mut m, usize::MAX, &mut shown);
+    assert_eq!(shown, b"absd$ second\r\nok\r\nabsd$ third\r\n");
+}
+
+#[test]
+fn failed_stdout_query_only_releases_this_line_before_the_next_measured_prompt() {
+    let (t, mut s, mut m) = logged_in();
+    let mut shown = Vec::new();
+    plain179_mode(&mut m, &mut s, t, 1);
+    s.children[0].borrow_mut().stdout.extend(b"absd$ ");
+    m.poll(t, &mut s, true);
+    send(&mut m, &mut s, b"first\rsecond\rthird\r", t);
+    plain179_mode(&mut m, &mut s, t, 3);
+    plain179_mode(&mut m, &mut s, t, 0);
+    m.emit(&vec![b'x'; QUEUE]);
+    {
+        let mut child = s.children[0].borrow_mut();
+        child.fifo_pending = true;
+        child.stdout_query_fails = true;
+        child.stdout.extend(b"absd$ old output\n");
+    }
+    let before = s.children[0].borrow().replies.len();
+    plain179_mode(&mut m, &mut s, t, 1);
+    assert_eq!(s.children[0].borrow().replies.len(), before + 1);
+    s.children[0].borrow_mut().stdout.extend(b"absd$ ");
+    plain179_mode(&mut m, &mut s, t, 3);
+    plain179_mode(&mut m, &mut s, t, 0);
+    s.children[0].borrow_mut().stdout_query_fails = false;
+    s.children[0].borrow_mut().stdout.extend(b"ok\n");
+    plain179_mode(&mut m, &mut s, t, 1);
+    s.children[0].borrow_mut().stdout.extend(b"absd$ ");
+    render(&mut m, usize::MAX, &mut shown);
+    assert!(shown.ends_with(b"second\r\n"));
+    shown.clear();
+    m.poll(t, &mut s, true);
+    render(&mut m, usize::MAX, &mut shown);
+    assert_eq!(s.children[0].borrow().input, b"first\nsecond\nthird\n");
+    assert_eq!(shown, b"absd$ old output\r\nabsd$ ok\r\nabsd$ third\r\n");
+}
+
+#[test]
+fn failed_stdout_query_at_eof_does_not_wait_for_an_impossible_prompt() {
+    let (t, mut s, mut m) = logged_in();
+    let mut shown = Vec::new();
+    render(&mut m, usize::MAX, &mut shown);
+    shown.clear();
+    send(&mut m, &mut s, b"first\rsecond\r", t);
+    plain179_mode(&mut m, &mut s, t, 0);
+    s.children[0].borrow_mut().fifo_pending = true;
+    s.children[0].borrow_mut().stdout_closed = true;
+    plain179_mode(&mut m, &mut s, t, 1);
+    render(&mut m, usize::MAX, &mut shown);
+    assert_eq!(s.children[0].borrow().input, b"first\nsecond\n");
+    assert_eq!(shown, b"first\r\nsecond\r\n");
+}
+
+#[test]
+fn failed_stdout_query_replies_before_a_full_pass_of_earlier_output() {
+    let (t, mut s, mut m) = logged_in();
+    let mut shown = Vec::new();
+    render(&mut m, usize::MAX, &mut shown);
+    shown.clear();
+    send(&mut m, &mut s, b"first\rsecond\r", t);
+    plain179_mode(&mut m, &mut s, t, 0);
+    let before = s.children[0].borrow().replies.len();
+    {
+        let mut child = s.children[0].borrow_mut();
+        child.fifo_pending = true;
+        child.stdout_query_fails = true;
+        child.stdout.extend(vec![b'x'; PASS_READ]);
+        child.stdout.extend(b"end\n");
+    }
+    plain179_mode(&mut m, &mut s, t, 1);
+    assert_eq!(s.children[0].borrow().replies.len(), before + 1);
+    s.children[0].borrow_mut().stdout.extend(b"absd$ ");
+    m.poll(t, &mut s, true);
+    render(&mut m, usize::MAX, &mut shown);
+    assert_eq!(s.children[0].borrow().input, b"first\nsecond\n");
+    assert_eq!(
+        String::from_utf8(shown).unwrap(),
+        format!("first\r\nsecond\r\n{}end\r\nabsd$ ", "x".repeat(PASS_READ))
+    );
+}
+
+#[test]
+fn failed_stdout_query_with_continuous_output_replies_immediately() {
+    let (t, mut s, mut m) = logged_in();
+    let mut shown = Vec::new();
+    render(&mut m, usize::MAX, &mut shown);
+    shown.clear();
+    send(&mut m, &mut s, b"first\rsecond\r", t);
+    plain179_mode(&mut m, &mut s, t, 0);
+    let before = s.children[0].borrow().replies.len();
+    {
+        let mut child = s.children[0].borrow_mut();
+        child.fifo_pending = true;
+        child.stdout_query_fails = true;
+        child.stdout_never_idles = true;
+        child
+            .requests
+            .push_back(ControlRequest::InputMode(1, Vec::new()));
+    }
+    for _ in 0..16 {
+        m.poll(t, &mut s, true);
+        assert_eq!(s.children[0].borrow().replies.len(), before + 1);
+        render(&mut m, usize::MAX, &mut shown);
+    }
+    assert_eq!(s.children[0].borrow().input, b"first\nsecond\n");
+    let output = shown.strip_prefix(b"first\r\nsecond\r\n").unwrap();
+    assert!(!output.is_empty() && output.iter().all(|&b| b == b'x'));
+}
+
+#[test]
+fn failed_stdout_query_does_not_wait_behind_an_earlier_measured_prompt() {
+    let (t, mut s, mut m) = logged_in();
+    let mut shown = Vec::new();
+    render(&mut m, usize::MAX, &mut shown);
+    shown.clear();
+    send(&mut m, &mut s, b"first\rsecond\rthird\r", t);
+    plain179_mode(&mut m, &mut s, t, 0);
+    s.children[0].borrow_mut().fifo_pending = true;
+    plain179_mode(&mut m, &mut s, t, 1);
+    s.children[0].borrow_mut().stdout_closed = true;
+    plain179_mode(&mut m, &mut s, t, 2);
+    render(&mut m, usize::MAX, &mut shown);
+    assert_eq!(shown, b"first\r\nsecond\r\nthird\r\n");
+    assert_eq!(s.children[0].borrow().input, b"first\nsecond\nthird\n");
+}
+
+#[test]
+fn dhcp_listener_is_visible_after_local_handoff() {
+    let mut local: Manager<Child> = Manager::new(true);
+    let mut shown = Vec::new();
+    render(&mut local, usize::MAX, &mut shown);
+    assert!(shown.ends_with(b"operator token: "));
+    shown.clear();
+    crate::ssh_transport::report_listener(22, 1, Some(&mut local));
+    render(&mut local, usize::MAX, &mut shown);
+    assert_eq!(shown, b"\r\nSSH LISTENING port=22 authorized_keys=1 preauth_per_source=2\r\noperator token: ");
 }

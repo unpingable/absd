@@ -296,6 +296,23 @@ class InstallTests(unittest.TestCase):
         self.assertIn("target_missing", err)
         self.assertFalse((self.root / "missing.img").exists())
 
+    def test_rejects_prebuilt_rehearsal_kernel_even_when_pinned(self):
+        kernel = self.root / "fixture.elf"
+        multiboot2_stub(kernel)
+        with kernel.open('ab') as output:
+            output.write(b"TEST ONLY lifecycle-qemu-fixture enabled.")
+        with self.assertRaisesRegex(inst.Refused, 'lifecycle-qemu-fixture'):
+            inst.check_kernel(kernel, media.sha(kernel), media.clean_env(0))
+    def test_esp_readback_refuses_rendered_partition_drift(self):
+        target = self.fresh("wrong-partition.img")
+        render = inst.grub_config
+
+        def wrong_partition(profile, line):
+            return render(profile, line).replace(line.split()[-2], "block-partition=11111111-2222-3333-4444-555555555555")
+
+        with unittest.mock.patch.object(inst, "grub_config", side_effect=wrong_partition):
+            self.assert_refused(target, contains="GRUB config differs from installed-system")
+
     def test_refuses_a_non_multiboot_kernel(self):
         bad = self.root / "notakernel.elf"
         bad.write_bytes(bytes(8192))
@@ -999,6 +1016,10 @@ class PureTests(unittest.TestCase):
                      "image:path=/x,bytes=1,first-mib-sha256=" + "a" * 64):
             with self.assertRaises(inst.Refused):
                 inst.parse_token(text)
+
+    def test_installed_operator_default(self):
+        words = inst.check_options("ser-1", inst.DEFAULT_BOOT_OPTIONS)
+        self.assertEqual(words, ["durable=0", "net", "fsd", "served", "smp-operator=auto"])
 
     def test_kernel_line(self):
         line = inst.kernel_line(["durable=0", "net", "fsd", "served"], "65F1BA2F-CF09-4589-B7BD-D72BE33A2E87", "ser-1")

@@ -29,8 +29,12 @@ In particular,
 .Ql chmod 444
 is not equivalent to making one channel's mount read-only.
 .Sh CURRENTLY AVAILABLE
-The following shipped commands inspect the two different kinds of state:
-.Bl -tag -width "ls -l path"
+These commands inspect the caller's view and the object's own flag:
+.Bl -tag -width "access show path"
+.It Ic access show Op Ar path
+Show the caller's effective mount list, or the effective view access and
+object read-only flag for a path. See
+.Xr access 1 .
 .It Xr df 1
 Print this session's mount paths and their read-only or read-write access.
 .It Xr ls 1 Fl l Ar path
@@ -41,7 +45,13 @@ Print the object read-only flag and identity as well as the covering mount
 and this session's access when an active FSD channel is available.
 .El
 .Pp
-To launch a native program with its visible mounts made read-only, use the
+In
+.Xr absd-sh 1 ,
+.Ic access run --ro Ar path Ic -- Ar command
+launches a native command with a narrower view. It can also hide mounts
+with
+.Fl Fl hide .
+To make all visible mounts read-only, use the
 .Ic ro
 prefix in
 .Xr absd-sh 1 .
@@ -66,17 +76,11 @@ builtins or scripts.
 restores a regular file's native read-only flag during extraction.
 An archive member without owner-write is extracted as read-only.
 .Sh LIMITS
-There is no general-purpose command to toggle the flag on an existing
-object, choose grants for individual mounts, or set per-file read,
-write, or execute mode bits.
-.Sh PLANNED
-Under absd-coord issue #261,
-.Ql access show
-is planned to inspect the caller's effective FSD view and
-.Ql access run
-is planned to select a narrower view for a launch.
-These commands are planned and not currently available.
+Object flags on existing files have no general-purpose management command.
+The launch controls change a child's view within the caller's grants.
+Unix per-file read, write and execute mode changes are unavailable.
 .Sh SEE ALSO
+.Xr access 1 ,
 .Xr chown 1 ,
 .Xr df 1 ,
 .Xr ls 1 ,

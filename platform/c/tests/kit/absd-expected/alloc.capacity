@@ -1,0 +1,8 @@
+# Live heap (bytes) at alloc's first refused malloc on the embedded route at
+# default QEMU RAM. C8 deck1 (kernel 9f1ef513) refused at 19419, 12.19% below
+# C6's 119216169. K 6e1ef311 and 50f76ac3 reserve 33 four-slot xHCI DMA sets
+# statically (~13.1 MiB), even without a bound controller. C7 measured 118144166.
+# run-c-kit.sh fails more than 3% below this anchor. Replace only in a reviewed
+# change that explains the cost. scripts/c-kit-capacity.py replays correctness.
+workload=alloc
+baseline_live_bytes=104688129

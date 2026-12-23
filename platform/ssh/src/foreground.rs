@@ -8,7 +8,17 @@ use crate::tty::LineDiscipline;
 pub struct Foreground {
     pub producer: Producer,
     raw_active: bool,
+    graphical: bool,
+    mode: Option<wire::TerminalMode>,
+    mode_request: u64,
 }
+pub trait PhysicalSeat {
+    fn acquire(&mut self) -> Result<bool, ()>;
+    fn retire(&mut self) -> Result<(), ()>;
+    fn active(&self) -> bool;
+    fn edge(&mut self) -> Result<Option<[u8; 4]>, ()>;
+}
+
 fn decode(bytes: &[u8]) -> Result<Frame, ()> {
     let mut decoder = wire::Decoder::new(Direction::OwnerToProducer);
     let mut result = None;
@@ -49,6 +59,18 @@ fn reason(reason: Refusal) -> wire::Refusal {
     }
 }
 impl Foreground {
+    pub fn terminal_mode(&self) -> bool {
+        self.raw_active && self.mode.is_some()
+    }
+
+    pub fn output(&self, bytes: &[u8], into: &mut Vec<u8>) {
+        if self.terminal_mode() && self.mode.is_some_and(|mode| !mode.onlcr()) {
+            into.extend_from_slice(bytes);
+        } else {
+            crate::tty::output(bytes, into);
+        }
+    }
+
     pub fn cooked(&self) -> bool {
         self.producer.phase() == Phase::Cooked
     }
@@ -60,6 +82,20 @@ impl Foreground {
         queue_empty: bool,
         echo: &mut Vec<u8>,
         now: u64,
+    ) -> Result<(), ()> {
+        self.request_with_seat(bytes, child, tty, queue_empty, echo, now, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_with_seat(
+        &mut self,
+        bytes: &[u8],
+        child: &mut impl SessionChild,
+        tty: Option<&mut LineDiscipline>,
+        queue_empty: bool,
+        echo: &mut Vec<u8>,
+        now: u64,
+        physical: Option<&mut dyn PhysicalSeat>,
     ) -> Result<(), ()> {
         let frame = decode(bytes)?;
         let lease = Lease {
@@ -78,8 +114,18 @@ impl Foreground {
                     return Err(());
                 }
             }
-            Kind::Prepare => {
-                let claimed = wire::Provenance::decode(frame.payload()).map_err(|_| ())?;
+            Kind::Prepare | Kind::PrepareGraphics | Kind::PrepareTerminal => {
+                let graphical = frame.kind == Kind::PrepareGraphics;
+                if graphical && physical.is_none() {
+                    if !send(child, Kind::Refused, lease, &[wire::Refusal::Unavailable as u8], false)? {
+                        return Err(());
+                    }
+                    return Ok(());
+                }
+                let mode = if frame.kind == Kind::PrepareTerminal {
+                    Some(wire::TerminalMode::decode(frame.payload()[3]).map_err(|_| ())?)
+                } else { None };
+                let claimed = wire::Provenance::decode(&frame.payload()[..3]).map_err(|_| ())?;
                 let terminal = tty.is_some() && actual.stdin == wire::InputKind::Terminal;
                 // Shell routes can narrow terminal provenance but cannot widen it.
                 let eligible = terminal
@@ -88,6 +134,9 @@ impl Foreground {
                 let empty = queue_empty && tty.as_ref().is_some_and(|tty| !tty.keyboard_pending());
                 match self.producer.prepare(lease, eligible, empty, now) {
                     Ok(()) => {
+                        self.graphical = graphical;
+                        self.mode = mode;
+                        self.mode_request = 0;
                         if !send(child, Kind::Prepared, lease, &[], false)? {
                             return Err(());
                         }
@@ -134,6 +183,16 @@ impl Foreground {
                 });
                 match self.producer.ready(lease, empty, live, now) {
                     Ok(()) => {
+                        if self.graphical && !physical.ok_or(())?.acquire()? {
+                            if !self.producer.retire(lease, now) || !self.producer.restored(lease) {
+                                return Err(());
+                            }
+                            self.graphical = false;
+                            if !send(child, Kind::Refused, lease, &[wire::Refusal::Unavailable as u8], false)? {
+                                return Err(());
+                            }
+                            return Ok(());
+                        }
                         self.raw_active = true;
                         if !send(child, Kind::Ready, lease, &[], false)? {
                             return Err(());
@@ -156,10 +215,32 @@ impl Foreground {
                     }
                 }
             }
+            Kind::TerminalMode => {
+                let eligible = self.producer.lease().is_some_and(|current|
+                    self.raw_active && self.mode.is_some() && self.producer.phase() == Phase::Keys
+                        && current.child == lease.child && current.generation == lease.generation
+                        && lease.correlation > current.correlation && lease.correlation > self.mode_request
+                );
+                if !eligible {
+                    if !send(child, Kind::Refused, lease, &[wire::Refusal::Stale as u8], false)? {
+                        return Err(());
+                    }
+                } else {
+                    self.mode = Some(wire::TerminalMode::decode(frame.payload()[0]).map_err(|_| ())?);
+                    self.mode_request = lease.correlation;
+                    if !send(child, Kind::TerminalModeSet, lease, &[], false)? {
+                        return Err(());
+                    }
+                }
+            }
             Kind::Retire => {
                 if !self.producer.retire(lease, now) {
                     return Err(());
                 }
+                if self.graphical && self.raw_active {
+                    physical.ok_or(())?.retire()?;
+                }
+                self.graphical = false;
                 if self.raw_active {
                     if let Some(tty) = tty.as_mut() {
                         tty.keyboard_restored(echo);
@@ -176,6 +257,24 @@ impl Foreground {
             _ => return Err(()),
         }
         Ok(())
+    }
+    pub fn graphical(&self) -> bool {
+        self.graphical && self.raw_active && self.producer.keys_enabled()
+    }
+
+    pub fn raw_edge(&self, child: &mut impl SessionChild, event: [u8; 4]) -> Result<(), ()> {
+        if !self.graphical() {
+            return Err(());
+        }
+        let (outstanding, free) = child.foreground_outstanding().map_err(|_| ())?;
+        let framed = wire::HEADER_BYTES + event.len() + 3;
+        if outstanding.saturating_add(framed) > wire::KEY_BUDGET
+            || free < framed + wire::CONTROL_RESERVE
+        {
+            return Err(());
+        }
+        let lease = self.producer.lease().ok_or(())?;
+        send(child, Kind::RawKey, lease, &event, true)?.then_some(()).ok_or(())
     }
     pub fn input(
         &mut self,
@@ -196,7 +295,13 @@ impl Foreground {
             child.terminate();
             return true;
         }
-        let event = tty.key_input(bytes, echo, |payload| {
+        if self.graphical {
+            if bytes.contains(&3) && !child.interrupt() {
+                child.terminate();
+            }
+            return true;
+        }
+        let emit = |payload: &[u8]| {
             let Ok((outstanding, free)) = child.foreground_outstanding() else {
                 return false;
             };
@@ -209,7 +314,12 @@ impl Foreground {
                 return false;
             }
             matches!(send(child, Kind::Key, lease, payload, true), Ok(true))
-        });
+        };
+        let event = match self.mode {
+            Some(mode) => tty.terminal_key_input(bytes, echo, mode.echo(), mode.interrupt(),
+                                                 mode.carriage_return(), emit),
+            None => tty.key_input(bytes, echo, emit),
+        };
         if event.interrupt || event.overflow {
             self.restore_local(tty, echo, now);
             // Interrupt/control progresses independently of a nonreading child.
@@ -237,6 +347,7 @@ impl Foreground {
             }
             self.raw_active = false;
         }
+        self.graphical = false;
         self.producer.released();
     }
     pub fn end(&mut self, tty: Option<&mut LineDiscipline>, echo: &mut Vec<u8>) {
@@ -246,6 +357,7 @@ impl Foreground {
             }
             self.raw_active = false;
         }
+        self.graphical = false;
         self.producer.end();
     }
 }

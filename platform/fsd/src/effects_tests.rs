@@ -561,3 +561,59 @@ fn an_aborted_write_gets_no_reachability_record() {
     );
     assert!(listing_text(&mut h.server).contains("op=7.2 authority=12 lease=0.100 state=aborted reachable=-\n"));
 }
+
+#[test]
+fn file_users_tracks_open_objects_not_reused_paths() {
+    let disk = image();
+    let mut h = Harness { server: lease_server(&disk), pipes: quiet, now: 1 };
+    h.server.enable_lease_mode().unwrap();
+    let a = served_lease(&mut h.server, lease_observation(0, 100, 11, 12, None), b"holder");
+    let b = served_lease(&mut h.server, successor_observation(1), b"observer");
+    let query = |path: &[u8]| Frame::request(op::FILE_USERS).bytes(path).finish();
+    assert!(h.open(a, 2 | 8, FILE) > 0);
+    assert!(h.open(a, 1, FILE) > 0);
+    let (status, bytes) = h.call(b, query(FILE));
+    assert_eq!(status, 0);
+    assert_eq!(bytes, [12u64.to_le_bytes(), 2u64.to_le_bytes()].concat());
+    assert_eq!(h.status(b, query(b"/ssh")), -2);
+    assert_eq!(h.status(b, query(b"relative")), -22);
+    assert_eq!(h.status(CONTROL, query(FILE)), -13);
+    assert_eq!(h.status(a, Frame::request(op::UNLINK).bytes(FILE).finish()), 0);
+    assert_eq!(h.status(b, query(FILE)), -2);
+    let handle = h.open(b, 2 | 8, FILE);
+    assert!(handle > 0);
+    assert_eq!(h.call(b, query(FILE)), (0, [22u64.to_le_bytes(), 1u64.to_le_bytes()].concat()));
+    assert_eq!(h.status(b, Frame::request(op::CLOSE).u64(handle as u64).finish()), 0);
+    assert_eq!(h.call(b, query(FILE)), (0, vec![]));
+}
+
+#[test]
+fn personal_history_records_lease_publication_only_after_confirmation() {
+    let disk = image();
+    let mut h = Harness { server: lease_server(&disk), pipes: quiet, now: 1 };
+    h.server.fs.mkdir(b"/var").unwrap();
+    h.server.fs.mkdir(b"/home/operator").unwrap();
+    crate::personal_history::provision(&mut h.server.fs).unwrap();
+    let path = b"/home/operator/Documents/test";
+    put(&mut h.server.fs, path, b"initial");
+    h.server.enable_lease_mode().unwrap();
+    h.server.enable_effect_records(BOOT, 7);
+    let old = lease_observation(0, 100, 11, 12, None);
+    let channel = served_lease_with(&mut h.server, old, vec![Mount::new(b"/home/operator", true)]);
+    let request = |args: &[&[u8]]| Frame::request(op::VERSIONS).bytes(&args.join(&0)).finish();
+    assert_eq!(h.status(channel, request(&[b"save", b"first", path])), 0);
+    assert_eq!(records(&mut h.server), [
+        "effect op=1 authority=12 event=accepted",
+        "effect op=1 authority=12 event=committed",
+    ]);
+    let report = String::from_utf8(h.call(channel, request(&[b"drop", b"first"])).1).unwrap();
+    let token = report.lines().last().unwrap().as_bytes();
+    assert!(records(&mut h.server).is_empty());
+    assert_eq!(h.status(channel, request(&[b"drop", b"first", token])), 0);
+    assert_eq!(records(&mut h.server), [
+        "effect op=2 authority=12 event=accepted",
+        "effect op=2 authority=12 event=committed",
+    ]);
+    let mut reopened = Fs::mount(disk, true).unwrap();
+    assert!(crate::personal_history::versions(&mut reopened).is_empty());
+}

@@ -8,6 +8,10 @@
 .Sh SYNOPSIS
 .Nm
 .Op Fl A Op Fl -json
+.Nm
+.Fl -init-status
+.Nm
+.Fl -incarnation Ar boot:number
 .Sh DESCRIPTION
 To see which processes are present across the machine, including services
 and processes outside the current shell session, run
@@ -18,7 +22,10 @@ runs the shipped
 program and reports the kernel's boot-scoped process identities, parent,
 running/runnable/waiting/terminal state, wait class, handle count and CPU
 claim. It works in pipelines and does not acquire state through SSH or FSD.
-Each row is a separate snapshot. The IMAGE column is the kernel's program
+The kernel takes one process and allocator snapshot. With an inherited
+Diagnostics read grant, it covers all published processes. Otherwise it
+covers the current account, or the caller alone when unbound.
+The IMAGE column is the kernel's program
 index for the row: a name from the kernel's embedded program catalog (for
 example
 .Ql init ,
@@ -30,15 +37,26 @@ the word
 .Ql filesystem-image
 for a program loaded from a file, or
 .Ql embedded:N
-for an index this ps does not know. Command arguments, CPU percentages and per-process memory
-are not reported. No process-control right is granted.
+for an index this ps does not know.
+CPU time is combined scheduled time in milliseconds. On v2 kernels,
+resident bytes count private user-page backing, shared bytes count
+shared-object backing charged to the custodian, and charged bytes also
+include page tables and the kernel stack. Allocated virtual bytes and
+unavailable measurements display
+.Ql n/a .
+On v1 kernels the resident column carries the r1 charged-frame count.
+The observation omits command arguments and environment and grants no
+process control.
+Older kernels can supply per-slot rows through Diagnostics and show
+.Ql n/a
+for unavailable figures.
 .Pp
 When the kernel reports it, a row ends with
 .Li incarnation= Ns Ar N ,
 the number the kernel issued when it created that process. A pid can be
 given out again (a process that never started may hand its pid back), an
-incarnation never is, so a pid and its incarnation together name one
-process. A process the kernel binds to an account (a parent-bound subtree:
+incarnation never is within a boot. Use the reported boot identity and
+incarnation together as the key. A process the kernel binds to an account (a parent-bound subtree:
 its end ends the subtree under it) also shows
 .Li bound-root= Ns Ar P
 and
@@ -58,13 +76,15 @@ text is not authenticated as a spawn event.
 .Pp
 .Fl -json
 prints one JSON object per line instead of the table and the closing note,
-one per process record, in slot order. Each object has
+one per process or obligation record. Each process object has
 .Li v
-(always 1) and
+and
 .Li snapshot
-(always
-.Qq per-slot :
-rows are read one slot at a time, not atomically), then
+(
+.Qq atomic
+for one coherent snapshot or
+.Qq per-slot
+for legacy rows), then
 .Li slot , pid , ppid , state , wait , handles ,
 .Li cpu
 (null when the kernel reports no CPU claim),
@@ -88,6 +108,36 @@ or null when the kernel does not report it
 and
 .Li bound_root_incarnation
 (null unless bound).
+Atomic rows add
+.Li cpu_ms
+and
+.Li resident_bytes ,
+with null for unmeasured values.
+On v2 kernels process objects use version 2 and add
+.Li allocated_bytes , shared_bytes
+and
+.Li charged_bytes
+along with the boot identity. Earlier kernels use version 1.
+V2 obligation objects carry
+.Li kind
+set to
+.Qq obligation
+and include the consumer incarnation, resource issue, payer and blocker.
+.Pp
+.Fl -incarnation
+selects one incarnation under the same read scope, using the printed
+32-digit hexadecimal boot identity and decimal incarnation.
+An outliving lease or device generation can appear after its consumer has
+been reaped. An empty selection means there are no visible records for the
+key in the current snapshot. Exact selection requires a v2 kernel.
+.Pp
+.Fl -init-status
+reads current init custody for sshd, fsd and logd using an explicit
+Diagnostics read grant. A running row identifies the exact process
+incarnation. The report includes its boot and observation ticks.
+An unconfirmed service displays
+.Ql n/a .
+The command measures custody rather than listener readiness or health.
 Unknown values, including an unrecognised
 state or wait code, are null, never a default. Every field comes from the
 kernel record.
@@ -141,7 +191,6 @@ session control channel is absent or the service did not answer.
 The kernel-view program returns 0 after reading the process snapshots,
 or 1 when a snapshot is unavailable.
 Check the command's exit status before using its output as a census.
-If a slot read fails, earlier rows may already have been printed.
 Unsupported arguments return 2; the supported kernel-view options are
 .Fl A
 and
@@ -174,7 +223,7 @@ They are a snapshot; a leftover process may end at any moment.
 The process table bound is queried from the kernel. If that query is unsupported
 or malformed, ps exits with status 1 and reports that no partial census was
 produced. An older ps that assumes sixteen slots can miss upper-half processes
-on the 32-slot profile. Snapshots remain independent per row.
+on the 32-slot profile. This capacity query applies to the legacy row reader.
 .Pp
 A row shows a process that exists now. It does not show that a process
 which is gone ended completely: whether a bound process's end has been

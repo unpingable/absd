@@ -1,4 +1,4 @@
-.Dd November 16, 2026
+.Dd December 2, 2026
 .Dt PATCH 1
 .Os ABSD
 .Sh NAME
@@ -46,7 +46,10 @@ reports what would happen without writing anything.
 is accepted and ignored.
 .Pp
 A file is changed only when every hunk for it applies; it is then replaced
-through a temporary file in the same directory.
+through a temporary file in the same directory by default.
+See
+.Sx ENVIRONMENT
+for package staging.
 Other files in the patch are still applied when one fails, so earlier
 files may already be changed.
 Before anything is written the whole patch is parsed and its names
@@ -66,6 +69,17 @@ By default every context line must match;
 allows up to that many leading and trailing context lines to differ.
 Offsets and fuzz used are reported.
 New files are created only in existing directories.
+.Sh ENVIRONMENT
+.Bl -tag -width ABSD_PATCH_STAGE
+.It Ev ABSD_PATCH_STAGE
+An operator package launcher can set this to the absolute path of an existing
+private staging directory on the target filesystem.
+The path must have no trailing slash and must fit with the temporary filename
+and terminating NUL in 4096 bytes.
+On ABSD, the launcher must grant access to the staging directory and
+replacement of the named target entry.
+A failure in staging or replacement is reported with status 2.
+.El
 .Sh EXIT STATUS
 0 when every hunk applied, 1 when a hunk or file failed, 2 for usage
 errors, malformed or refused patches, and input or output errors.

@@ -308,6 +308,103 @@ The client is built with the `root-store` feature of the `tls` package,
 which links `webpki-roots`. No other program built from that package
 selects it.
 
+## Use HTTPS in an ordinary interactive session
+
+An authenticated operator session on a new QEMU installation can fetch
+directly under the installed default policy. Inspect the policy and the TLS
+trust in force before fetching:
+
+```sh
+config show net-access
+net https-fetch --trust
+date --status
+net https-fetch https://www.lua.org/ftp/lua-5.4.9.tar.gz lua-5.4.9.tar.gz
+sha256sum lua-5.4.9.tar.gz
+```
+
+The default names the eligible interactive session contexts and granted
+ports. It carries the configured connection, lifetime and byte bounds.
+It applies to the shell's `net` command path. Services, builders and other
+unattended workers keep their own separately configured authority. The
+QEMU resolver is part of the default for that network. On a network without
+a configured resolver the operator supplies the resolver for that network.
+
+## Narrow or remove the interactive grant
+
+Replace the existing policy when you want an exact allowlist or no outbound
+connections. A stored header-only `absd-net-access/1` policy refuses every
+destination. Use that explicit policy for an offline profile. An authenticated
+operator can replace either policy on an installed machine without rebuilding
+the image.
+
+For example, use the Lua project’s source mirror from an SSH session. The
+resolver below is for QEMU user networking. Use the resolver supplied for
+your actual network.
+
+```sh
+cd /home/operator
+printf '%s\n' 'absd-net-access/1' 'resolver 10.0.2.3' \
+    'allow www.lua.org 443 for remote' > downloads.conf
+config check net-access downloads.conf
+config show
+```
+
+Use the current selector revision from `config show` in place of `REV`.
+
+```sh
+config apply REV net-access downloads.conf
+config show net-access
+net https-fetch --trust
+date --status
+```
+
+The allow rule authorizes a connection to one exact hostname and port from
+an authenticated SSH session. It does not establish the server’s identity.
+The trust report shows the built-in public roots or the provisioned
+pinned issuer. For a private mirror, provision the issuer through the
+existing image configuration described below. Use a correct hardware or
+operator-set clock before fetching. An unauthenticated network time estimate
+cannot supply the certificate check.
+
+```sh
+net https-fetch https://www.lua.org/ftp/lua-5.4.9.tar.gz lua-restricted.tar.gz
+sha256sum lua-restricted.tar.gz
+```
+
+Compare the digest to an independently obtained source pin. For this
+example the [ports catalog](../cports/programs.tsv) records
+`2335b6c582a52654f94612bf10d2f4672805d05329aa6568b1d8cd9e5c6fb8e6`.
+The digest identifies the file contents. It neither authorizes a connection
+nor determines which certificate the client trusts.
+
+A direct request to an unlisted hostname must fail without publishing an
+output file. The direct command refuses redirects. For one empty HTTP 302
+from a public release link, explicitly authorize both names, including
+the exact destination host on port 443. Set `url` to the original release
+URL and `sha` to the independently obtained SHA-256, then run
+
+```sh
+host=release-assets.githubusercontent.com
+net https-fetch --redirect "$host" "$url" | net https-fetch --follow "$host" "$sha" asset
+```
+
+Each stage uses its own request channel, trust check, DNS lookup and
+connection. Neither stage transfers a grant, credential header or cookie.
+Keep the commands together. The pipe carries a temporary URL that can
+contain a signed query. Both commands check its exact destination before
+the second lookup. A missing newline, multiple URLs, another redirect or
+a digest mismatch prevents publication. The first response requires one
+absolute HTTPS Location and Content-Length 0. It admits 8 KiB of headers
+with lines up to 6 KiB to accommodate the release site's security policy.
+Each stage has ten seconds for its network operation. The second reads the
+bounded pipe input before starting its own timer.
+
+Add or remove exact `allow` lines in the candidate file and apply it with the
+new current revision. Apply replaces the policy as a whole. To return
+to offline operation, apply a file containing only `absd-net-access/1`,
+then verify that a previously allowed fetch is refused. Neither changing
+the allowlist nor returning to offline operation requires rebuilding ABSD.
+
 ## Provision a pinned issuer
 
 This is the optional restriction. Without it the client uses the
@@ -392,7 +489,7 @@ budget.
 
 ## Output and failure
 
-The initial response profile is one HTTP/1.1 200 with one explicit
+The file response profile is one HTTP/1.1 200 with one explicit
 Content-Length and identity encoding. The client refuses redirects,
 a short body, extra bytes and incomplete TLS closure. Each response
 has at most 4 MiB of body, 4 KiB of headers and the existing bounded

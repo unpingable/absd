@@ -1,0 +1,872 @@
+#![allow(dead_code)]
+extern crate alloc;
+extern crate self as absd_runtime;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
+use std::fs::File;
+use std::io::{self, Write};
+use std::os::unix::process::ExitStatusExt as _;
+use std::process::ExitStatus;
+#[path="@CHILD_ENDPOINTS@"] mod child_endpoints;
+#[path="@CONTROL@"] mod control;
+#[path="@FOREGROUND@"] mod foreground;
+#[path="@KEYBOARD_WIRE@"] mod keyboard_wire;
+#[path="@SH_KEYBOARD@"] mod sh_keyboard;
+#[path="@SH_FOREGROUND@"] mod sh_foreground;
+use keyboard_wire as key_wire;
+use fsd::ChildFs;
+
+const RIGHT_READ:u64=4;
+const RIGHT_WRITE:u64=1;
+#[derive(Default)]struct Facts{next:u64,object:u64,handles:BTreeMap<u64,(u64,u64)>,calls:Vec<(u64,u64)>}
+thread_local!{static FACTS:RefCell<Facts>=RefCell::new(Facts{next:100,..Default::default()});}
+unsafe fn syscall3(op:u64,token:u64,class:u64,reserved:u64)->i64{
+ FACTS.with(|f|{let mut f=f.borrow_mut();match op{
+ 16=>-12,
+ 59=>{assert_eq!((token,reserved),(123,0));f.calls.push((token,class));f.object+=1;f.next+=1;let(handle,object)=(f.next,f.object);f.handles.insert(handle,(object,RIGHT_READ|RIGHT_WRITE));handle as i64},
+ _=>panic!("unexpected syscall {op}"),
+ }})
+}
+fn duplicate(handle:u64,rights:u64)->Result<u64,i64>{FACTS.with(|f|{let mut f=f.borrow_mut();let(object,held)=*f.handles.get(&handle).unwrap();assert_eq!(rights&held,rights);f.next+=1;let new=f.next;f.handles.insert(new,(object,rights));Ok(new)})}
+fn close(handle:u64)->Result<(),i64>{FACTS.with(|f|{f.borrow_mut().handles.remove(&handle).unwrap_or_else(||panic!("close exact live owned handle {handle}"));});Ok(())}
+
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]enum SpawnMode{#[default]KeepOpen,CloseBeforeHello,CloseDuringWrite,SkipMaterialization}
+#[derive(Default)]struct State{
+ account_calls:usize,fail_arm:bool,terminal_stdin:bool,extra_event_writer:bool,mode:SpawnMode,
+ spawns:usize,end_intents:usize,kills:usize,reaps:usize,drain_rounds:usize,
+ start_blocked:bool, finish_on_resume:bool, resumes:usize,child_ends:Vec<foreground::ChildEnds>,writes:Vec<u8>,
+ clock:u64, request:VecDeque<u8>, graphics_live:bool, retired:bool, input_revoked:bool,
+ stuck_in_present:bool, end_status:i32, end_probes:usize, authority_at_stop:Option<(bool,bool)>,
+ authority_during_reap:bool, reaps_at_retire:usize,
+ package_events:u64, package_wait_refused:bool, authority_at_package_signal:Option<(bool,bool)>,
+ package_selected: bool, deny_graphics: bool, display_armed: bool,
+ no_spawn: bool, omit_diagnostics: bool, readonly_mounts: Vec<absd_fsd::proto::Mount>,
+ package_starting: Vec<String>, package_registered: Vec<String>, package_finished: Vec<String>,
+ package_spawn: Option<PackageSpawn>,
+}
+#[derive(Debug, PartialEq, Eq)]
+struct PackageSpawn {
+ program: String, args: Vec<String>, mounts: Vec<absd_fsd::proto::Mount>,
+ display: bool, no_spawn: bool, omit_diagnostics: bool,
+}
+thread_local!{static STATE:RefCell<State>=RefCell::new(State{terminal_stdin:true,..Default::default()});}
+fn reset(mode:SpawnMode,terminal_stdin:bool,fail_arm:bool){
+ STATE.with(|s|{*s.borrow_mut()=State{mode,terminal_stdin,fail_arm,end_status:9,..Default::default()};});
+ foreground::cancel_next_child();
+ FACTS.with(|f|{assert!(f.borrow().handles.is_empty());*f.borrow_mut()=Facts{next:100,..Default::default()};});
+}
+fn finish(){
+ STATE.with(|s|s.borrow_mut().child_ends.clear());foreground::cancel_next_child();
+ FACTS.with(|f|assert!(f.borrow().handles.is_empty()));
+}
+fn state<T>(f:impl FnOnce(&mut State)->T)->T{STATE.with(|s|f(&mut s.borrow_mut()))}
+
+mod process{
+ use super::*;
+ pub fn account_mode()->Result<bool,i64>{state(|s|{s.account_calls+=1;if s.fail_arm&&s.account_calls>1{Err(-12)}else{Ok(true)}})}
+ pub struct ConstructionScope;
+ impl ConstructionScope{pub fn begin()->Result<Self,i64>{Ok(Self)}pub fn finish(self)->Option<FailedStart>{None}}
+ pub struct FailedStart;
+ impl FailedStart{pub fn request_end(&self)->Result<(),i64>{Ok(())}pub fn try_reap(&mut self)->Result<Option<ExitStatus>,i64>{Ok(Some(ExitStatus::from_raw(0)))}}
+ pub fn with_end_intents(f:impl FnOnce())->Result<(),i64>{f();Ok(())}
+ pub fn merge_output_for_children(_:bool){}
+ pub fn deny_spawn_to_children(next:bool)->bool{state(|s| std::mem::replace(&mut s.no_spawn,next))}
+ pub fn omit_diagnostics_next_child(){state(|s|s.omit_diagnostics=true);}
+ pub fn cancel_omit_diagnostics_next_child(){state(|s|s.omit_diagnostics=false);}
+ pub fn retain_spawn_next_child(){state(|s|s.no_spawn=false);}
+}
+mod fsd{
+ use super::*;
+ #[derive(Clone)]pub enum ChildFs{SpareOnly,Inherit,ReadOnly,None,Mounts(Vec<absd_fsd::proto::Mount>),MountsWithSpares(Vec<absd_fsd::proto::Mount>)}
+ pub fn mounts()->Result<Vec<absd_fsd::proto::Mount>,i64>{panic!("fixture pipeline does not derive package mounts")}
+ pub fn set_next_child(policy:ChildFs){
+  if let ChildFs::Mounts(mounts)=policy {state(|s|s.readonly_mounts=mounts);}
+ }
+ pub fn cancel_next_child(){}
+ pub fn pipe_info(handle:u64)->Result<[u64;4],i64>{
+  if handle == 999 { return Ok([0,4096,1,1]); }
+  let (object,_)=FACTS.with(|f|f.borrow().handles.get(&handle).copied().ok_or(-9))?;
+  let(readers,writers)=FACTS.with(|f|{let f=f.borrow();f.handles.values().filter(|(id,_)|*id==object).fold((0,0),|(r,w),(_,rights)|(r+u64::from(rights&RIGHT_READ!=0),w+u64::from(rights&RIGHT_WRITE!=0)))});
+  let (extra, available) = state(|s| {
+   let request_pipe = s.child_ends.first().is_some_and(|child| {
+    FACTS.with(|f| f.borrow().handles[&child.requests].0 == object)
+   });
+   (u64::from(s.extra_event_writer), if request_pipe { s.request.len() as u64 } else { 0 })
+  });
+  Ok([available,4096,readers,writers+extra])
+ }
+}
+mod absd_fsd {
+ pub mod proto {
+  #[derive(Clone,Debug,PartialEq,Eq)]pub struct Mount(pub Vec<u8>, pub bool);
+  impl Mount{pub fn new(path:&[u8],writable:bool)->Self{Self(path.to_vec(),writable)}}
+  pub fn visible_under(_: &[Mount],_: &[u8])->bool{true}
+ }
+}
+mod netchan{
+ pub const MAX:usize=2;
+ pub fn count()->usize{0}
+ pub fn give_next_child(_:usize)->Result<(),i64>{Err(-38)}
+ pub fn cancel_next_child(){}
+ pub fn channel(_:usize)->Option<(u64,u64)>{None}
+}
+mod session {
+ pub fn give_next_child()->Result<(u64,u64),i64>{panic!("the package test supplies its own channel")}
+ pub fn cancel_next_child(){}
+}
+mod graphics {
+ use super::*;
+ pub enum Stop { Revoked }
+ impl Stop { pub const fn status(self) -> i32 { 130 } }
+ pub struct Reservation;
+ impl Reservation {
+  pub fn reserve() -> Result<Self, i64> { if state(|s|s.deny_graphics) {Err(-13)} else {Ok(Self)} }
+  pub fn grant_next_child(&self) {state(|s|s.display_armed=true);}
+  pub fn activate(&self, child: u64) -> Result<(), i64> {
+   assert_eq!(child, 1);
+   state(|s| s.graphics_live = true);
+   Ok(())
+  }
+  pub fn revoke(self) -> Result<(), i64> {
+   state(|s| s.graphics_live = false);
+   Ok(())
+  }
+  pub fn revoke_with_input(self, events: u64) -> Result<(), i64> {
+   self.revoke()?;
+   state(|s| s.input_revoked = true);
+   close(events)
+  }
+ }
+ pub fn cancel_next_grant() {state(|s|s.display_armed=false);}
+}
+mod terminal{pub struct Size{pub columns:u32,pub rows:u32}pub fn size()->Option<Size>{None}}
+mod authority_trace{pub struct Capture;impl Capture{pub fn new(_:u64)->Self{Self}}}
+fn wait_readable(_: &[u64], _: u64) -> Result<u64, i64> {
+    panic!("this fixture does not exercise timed foreground reads")
+}
+fn ticks()->u64{state(|s| { s.clock += 1; s.clock })}
+fn sleep_ticks(ticks:u64){state(|s| s.clock += ticks)}
+fn standard_stream_handles()->(u64,u64){(999,0)}
+fn read_within(_:u64, b:&mut[u8], _:u64)->Result<usize,i64>{
+ state(|s| {
+  let byte = s.request.pop_front().ok_or(-110)?;
+  b[0] = byte;
+  Ok(1)
+ })
+}
+fn write_within(handle:u64,bytes:&[u8],_:u64)->Result<usize,i64>{
+ if !FACTS.with(|f|f.borrow().handles.contains_key(&handle)){return Err(-9)}
+ if state(|s|s.package_events==handle) {
+  assert_eq!(bytes, control::interrupt());
+  state(|s|s.authority_at_package_signal=Some((s.graphics_live,!s.input_revoked)));
+  return Ok(bytes.len());
+ }
+ if state(|s|s.mode==SpawnMode::CloseDuringWrite){state(|s|s.child_ends.clear());return Err(-32)}
+ state(|s|s.writes.extend_from_slice(bytes));Ok(bytes.len())
+}
+
+#[derive(Debug,PartialEq,Eq)]enum Authority{Shell,ReadOnly,None,Mounts(Vec<(String,bool)>)}
+enum Input<S>{Inherit,Null,Previous,Bytes(Vec<u8>),File(S)}
+enum Output<W>{Inherit,ParentStdout,ParentStderr,SameAsStdout,Discard,Next,Capture(Capture),Shared(SharedSink<W>)}
+struct Stage<S,W>{program:String,lookup_error:Option<io::Error>,args:Vec<String>,cwd:String,env:Vec<(String,String)>,authority:Authority,network:bool,graphical:bool,stdin:Input<S>,stdout:Output<W>,stderr:Output<W>}
+impl<S,W> Stage<S,W>{fn copies_files(&self)->bool{matches!(self.stdin,Input::File(_))||matches!(self.stdout,Output::Shared(_))||matches!(self.stderr,Output::Shared(_))}}
+struct Sink;
+impl Write for Sink{fn write(&mut self,b:&[u8])->io::Result<usize>{Ok(b.len())}fn flush(&mut self)->io::Result<()>{Ok(())}}
+struct Capture;
+impl Write for Capture{fn write(&mut self,b:&[u8])->io::Result<usize>{Ok(b.len())}fn flush(&mut self)->io::Result<()>{Ok(())}}
+struct SharedSink<W>(W);
+impl<W:Write> Write for SharedSink<W>{fn write(&mut self,b:&[u8])->io::Result<usize>{self.0.write(b)}fn flush(&mut self)->io::Result<()>{self.0.flush()}}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]struct Fault{vector:u64,address:Option<u64>,error:Option<u64>,pc:Option<u64>}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]enum Exit{Code(i32),Fault(Fault),Other,Interrupted,DisplayRevoked}
+struct Ran{exit:io::Result<Exit>,redirect:Option<io::Error>}
+struct Observation;
+struct AbsdFault;
+impl AbsdFault{fn vector(&self)->u64{0}fn address(&self)->Option<u64>{None}fn error_code(&self)->Option<u64>{None}fn pc(&self)->Option<u64>{None}}
+trait AbsdExitStatusExt{fn fault(&self)->Option<AbsdFault>;}
+impl AbsdExitStatusExt for ExitStatus{fn fault(&self)->Option<AbsdFault>{None}}
+
+struct ChildStdin;
+struct ChildStdout;
+struct ChildStderr;
+struct Child{pid:u32,stdin:Option<ChildStdin>,stdout:Option<ChildStdout>,stderr:Option<ChildStderr>,status:Option<ExitStatus>,reaped:bool,exit_after_pending_wait:bool}
+impl Child{
+ fn id(&self)->u32{self.pid}
+ fn try_wait(&mut self)->io::Result<Option<ExitStatus>>{
+  if self.status.is_none() && state(|s|s.finish_on_resume && s.resumes > 0) {
+   self.status = Some(ExitStatus::from_raw(23 << 8));
+  }
+  if self.status.is_none() && self.exit_after_pending_wait {
+   self.status = Some(ExitStatus::from_raw(0));
+   return Ok(None);
+  }
+  if self.status.is_none() && state(|s|s.authority_at_package_signal.is_some()) {
+   if state(|s|s.package_wait_refused) {
+    return Err(io::Error::new(io::ErrorKind::PermissionDenied,"package wait refused"));
+   }
+   self.status = Some(ExitStatus::from_raw(state(|s|s.end_status)));
+  }
+  if self.status.is_some(){
+   assert!(!self.reaped,"terminal wait read twice");
+   self.reaped=true;
+   state(|s|s.reaps+=1);
+  }
+  Ok(self.status)
+ }
+ fn try_reap(&mut self)->io::Result<Option<ExitStatus>>{
+  state(|s| if s.stuck_in_present {
+   s.authority_during_reap |= s.graphics_live || !s.input_revoked;
+   s.end_probes += 1;
+  });
+  self.try_wait()
+ }
+ fn request_end(&mut self)->io::Result<()>{
+  let ignored = state(|s| {
+   s.end_intents += 1;
+   if s.stuck_in_present {
+    s.authority_at_stop = Some((s.graphics_live, !s.input_revoked));
+   }
+   s.stuck_in_present
+  });
+  if !ignored { self.status=Some(ExitStatus::from_raw(state(|s| s.end_status))); }
+  Ok(())
+ }
+ fn kill(&mut self)->io::Result<()>{state(|s|s.kills+=1);self.status=Some(ExitStatus::from_raw(0));Ok(())}
+ fn wait(&mut self)->io::Result<ExitStatus>{self.try_wait()?;Ok(self.status.unwrap())}
+}
+#[derive(Clone,Copy)]enum StdioKind{Inherit,Null,Piped,Parent}
+struct Stdio(StdioKind);
+impl Stdio{fn inherit()->Self{Self(StdioKind::Inherit)}fn null()->Self{Self(StdioKind::Null)}fn piped()->Self{Self(StdioKind::Piped)}}
+impl From<io::Stdout> for Stdio{fn from(_:io::Stdout)->Self{Self(StdioKind::Parent)}}
+impl From<io::Stderr> for Stdio{fn from(_:io::Stderr)->Self{Self(StdioKind::Parent)}}
+impl From<ChildStdout> for Stdio{fn from(_:ChildStdout)->Self{Self(StdioKind::Parent)}}
+impl From<ChildStderr> for Stdio{fn from(_:ChildStderr)->Self{Self(StdioKind::Parent)}}
+struct Command{program:String,args:Vec<String>,stdin:StdioKind,stdout:StdioKind,stderr:StdioKind}
+impl Command{
+ fn new(program:impl AsRef<str>)->Self{Self{program:program.as_ref().to_owned(),args:vec![],stdin:StdioKind::Inherit,stdout:StdioKind::Inherit,stderr:StdioKind::Inherit}}
+ fn args(&mut self,args:&[String])->&mut Self{self.args=args.to_vec();self}
+ fn current_dir(&mut self,_:&String)->&mut Self{self}
+ fn env_clear(&mut self)->&mut Self{self}
+ fn envs(&mut self,_:Vec<(String,String)>)->&mut Self{self}
+ fn env_remove(&mut self,_:&str)->&mut Self{self}
+ fn env(&mut self,_:&str,_:impl AsRef<str>)->&mut Self{self}
+ fn stdin(&mut self,stdio:Stdio)->&mut Self{self.stdin=stdio.0;self}
+ fn stdout(&mut self,stdio:Stdio)->&mut Self{self.stdout=stdio.0;self}
+ fn stderr(&mut self,stdio:Stdio)->&mut Self{self.stderr=stdio.0;self}
+ fn spawn(&mut self)->io::Result<Child>{
+  let (pid, mode, blocked) = state(|s| { s.spawns += 1; (s.spawns as u32, s.mode, s.start_blocked) });
+  if state(|s|s.package_selected) {
+   state(|s|s.package_spawn=Some(PackageSpawn{
+    program:self.program.clone(),args:self.args.clone(),mounts:s.readonly_mounts.clone(),
+    display:s.display_armed,no_spawn:s.no_spawn,omit_diagnostics:s.omit_diagnostics,
+   }));
+  }
+  let mut ends=foreground::take_next();
+  if let Some(child)=ends.as_mut(){if mode!=SpawnMode::SkipMaterialization{child.materialize(123).map_err(|code|io::Error::other(format!("materialize {code}")))?;}}
+  if let Some(child)=ends{if mode==SpawnMode::CloseBeforeHello{drop(child)}else{state(|s|s.child_ends.push(child));}}
+  Ok(Child{
+   pid,
+   stdin:if matches!(self.stdin,StdioKind::Piped){Some(ChildStdin)}else{None},
+   stdout:if matches!(self.stdout,StdioKind::Piped){Some(ChildStdout)}else{None},
+   stderr:if matches!(self.stderr,StdioKind::Piped){Some(ChildStderr)}else{None},
+   status:(!blocked).then_some(ExitStatus::from_raw(23<<8)),reaped:false,exit_after_pending_wait:false,
+  })
+ }
+}
+enum Source{Bytes(Vec<u8>,usize),File(File)}
+struct Feed{stage:usize,to:ChildStdin,from:Source,buffer:[u8;4096],start:usize,end:usize}
+enum Pipe{Out(ChildStdout),Err(ChildStderr)}
+enum DrainTarget{File(SharedSink<Sink>),Immediate(Box<dyn Write>)}
+impl Write for DrainTarget{fn write(&mut self,b:&[u8])->io::Result<usize>{match self{Self::File(w)=>w.write(b),Self::Immediate(w)=>w.write(b)}}fn flush(&mut self)->io::Result<()>{match self{Self::File(w)=>w.flush(),Self::Immediate(w)=>w.flush()}}}
+struct Drain{stage:usize,target:DrainTarget}
+impl Drain{fn new(stage:usize,_:Pipe,to:DrainTarget)->Self{Self{stage,target:to}}fn finish(&mut self,_:bool)->io::Result<()>{Ok(())}}
+fn copy_round(feeds:&mut Vec<Feed>,drains:&mut Vec<Drain>,_:&mut[Ran],_:u64)->bool{
+ feeds.clear();
+ if drains.is_empty(){return false;}
+ if state(|s|{s.drain_rounds+=1;s.drain_rounds})>=2{drains.clear();}
+ true
+}
+fn copy_all(mut feeds:Vec<Feed>,mut drains:Vec<Drain>,_:&mut[Ran]){feeds.clear();drains.clear();}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+@INTERRUPT_DISPOSITION@
+@JOB_ID@
+struct Control {
+    prompt_cancelled: bool,
+    foreground_retired: u64,
+    terminating: bool,
+    interrupt_with_key: bool,
+    interrupt_disposition: InterruptDisposition,
+    events: std::collections::VecDeque<Heard>,
+}
+enum Heard{Nothing,Interrupt,Foreground(key_wire::Frame),End,Gone}
+impl Control{
+ fn new() -> Self {
+    Self {
+        prompt_cancelled: false,
+        foreground_retired: 0,
+        terminating: false,
+        interrupt_with_key: false,
+        interrupt_disposition: InterruptDisposition::Default,
+        events: Default::default(),
+    }
+ }
+ fn ask_foreground_with_keys(&mut self, request: &key_wire::Frame,
+    _: impl FnMut(key_wire::Frame) -> io::Result<()>) -> io::Result<key_wire::Frame> {
+    self.ask_foreground(request)
+ }
+ fn ask_foreground(&mut self,request:&key_wire::Frame)->io::Result<key_wire::Frame>{
+  let provenance=key_wire::Provenance{stdin:if state(|s|s.terminal_stdin){key_wire::InputKind::Terminal}else{key_wire::InputKind::Stream},stdout_terminal:true,stderr_terminal:true};
+  use key_wire::Kind;
+  let encoded = provenance.encode();
+  let (kind, payload) = match request.kind {
+   Kind::Provenance => (Kind::Provenance, encoded.as_slice()),
+   Kind::PrepareGraphics => (Kind::Prepared, &[][..]),
+   Kind::Commit => (Kind::Ready, &[][..]),
+   Kind::Retire => {
+    state(|s| {
+     s.reaps_at_retire = s.reaps;
+     s.retired = true;
+    });
+    (Kind::Restored, &[][..])
+   }
+   other => panic!("unexpected request {other:?}"),
+  };
+  key_wire::Frame::new(kind, request.child_id, request.lease, request.request_id, payload)
+   .map_err(|_| io::Error::other("foreground reply"))
+ }
+ fn poll(&mut self) -> Heard { self.listen(0) }
+ fn listen(&mut self, _: u64) -> Heard {
+  if std::mem::take(&mut self.interrupt_with_key) {
+   // Control::decode can latch an interrupt and return the next raw key
+   // when both arrive in the same read.
+   self.prompt_cancelled = true;
+   return Heard::Foreground(key_wire::Frame::new(
+    key_wire::Kind::RawKey, 1, 1, 2, &[1, 0x52, 0, 0],
+   ).unwrap());
+  }
+    let event = self.events.pop_front().unwrap_or(Heard::Nothing);
+    self.prompt_cancelled |= matches!(event, Heard::Interrupt);
+    self.terminating |= matches!(event, Heard::End);
+    event
+ }
+ fn resume_ignored_interrupt(&mut self) -> io::Result<()> {
+    state(|s| s.resumes += 1);
+    Ok(())
+ }
+ @EXECUTION_EVENT@
+}
+struct Absd{control:Option<Control>,ended:bool,key_children:sh_keyboard::Counter,key_leases:sh_keyboard::Counter,key_requests:sh_keyboard::Counter,net_free:[bool;netchan::MAX],background:BTreeMap<u32,Background>}
+impl Absd{
+ fn new()->Self{Self{control:Some(Control::new()),ended:false,key_children:sh_keyboard::Counter::new(),key_leases:sh_keyboard::Counter::new(),key_requests:sh_keyboard::Counter::new(),net_free:[false;netchan::MAX],background:BTreeMap::new()}}
+ fn release_net(&mut self,_:&[usize]){}
+ @SET_INTERRUPT_DISPOSITION@
+ @INTERRUPTED@
+ @REFRESH_JOBS@
+ @RUN_PIPELINE@
+ @END_JOBS@
+ @KILL_JOB@
+ @WAIT_JOB@
+ @JOBS@
+ @REPORT_JOB_FAULTS@
+}
+const END_OBSERVATION_TICKS:u64=5_000;
+const CONTROL_TICKS:u64=4;
+const COPY_STREAK:u32=8;
+const INTERLEAVE_TICKS:u64=1;
+fn capture_child(_: &mut Option<Vec<authority_trace::Capture>>,_:usize,_:&Child){}
+fn awaiting_end(_: &Option<Vec<authority_trace::Capture>>,_:usize)->bool{false}
+fn capture_until_end(_: &mut Option<Vec<authority_trace::Capture>>,_:usize,_:&Child){}
+fn finish_observations(captures:Option<Vec<authority_trace::Capture>>)->Vec<Observation>{captures.map_or_else(Vec::new,|c|c.into_iter().map(|_|Observation).collect())}
+fn kernel_result<T>(result: Result<T, i64>) -> io::Result<T> {
+    result.map_err(|code| io::Error::other(code.to_string()))
+}
+mod shell {
+    pub fn describe_native_fault(fault: &super::Fault) -> String {
+        format!("vector {}", fault.vector)
+    }
+    pub const STATUS_INTERRUPTED: i32 = 130;
+    pub const STATUS_ABNORMAL: i32 = 128;
+}
+@BACKGROUND@
+@BACKGROUND_IMPL@
+@ADVANCE_BACKGROUND@
+@END_BACKGROUND_CHILDREN@
+@EXIT_OF@
+@APPEND_CLEANUP@
+@SUBMIT_END@
+@REAP_ENDED@
+@STRICT_CLEANUP@
+@PACKAGE_CONTROL@
+@PACKAGE_LAUNCH@
+@FORCED_EXIT@
+@GRAPHICAL_PACKAGE@
+mod package {
+ use super::*;
+ #[derive(PartialEq,Eq)]pub enum Authority{Graphical,None}
+ #[derive(PartialEq,Eq)]pub enum Kind{Program,Data}
+ pub struct Binding{pub package:String,pub path:String,pub argument:String,pub sha256:String}
+ pub struct Manifest{pub authority:Authority,pub kind:Kind,pub entrypoint:String,
+                     pub data:Option<Binding>,pub files:BTreeMap<String,String>}
+ pub fn component(name:&str)->bool{!name.is_empty() && !name.contains('/')}
+ pub fn invalid(message:impl Into<String>)->io::Error{io::Error::other(message.into())}
+}
+mod store {
+ use super::*;
+ use std::path::PathBuf;
+ pub struct Store{pub artifacts:PathBuf}
+ impl Store{
+  pub fn selected_metadata(name:&str)->io::Result<Option<package::Manifest>>{
+   Ok((name=="doom" && state(|s|s.package_selected)).then(doom))
+  }
+  pub fn open_mut()->io::Result<Self>{Ok(Self{artifacts:"/store".into()})}
+  pub fn selected(&self,name:&str)->io::Result<(String,package::Manifest)>{
+   match name {
+    "doom"=>Ok(("engine-id".into(),doom())),
+    "freedoom"=>Ok(("data-id".into(),package::Manifest{
+     kind:package::Kind::Data,authority:package::Authority::None,entrypoint:String::new(),
+     data:None,files:BTreeMap::from([("root/data/freedoom1.wad".into(),"data-digest".into())]),
+    })),
+    _=>Err(package::invalid("no selected fixture")),
+   }
+  }
+  pub fn start_run(&self,artifact:&str)->io::Result<String>{
+   state(|s|s.package_starting.push(artifact.into()));Ok(artifact.into())
+  }
+  pub fn register_run(&self,run:&str,pid:u64)->io::Result<bool>{
+   assert_eq!(pid,1);state(|s|s.package_registered.push(run.into()));Ok(true)
+  }
+  pub fn finish_run(&self,run:&str)->io::Result<bool>{
+   state(|s|s.package_finished.push(run.into()));Ok(true)
+  }
+  pub fn finish_refused_run(&self,run:&str)->io::Result<bool>{
+   assert_eq!(state(|s|s.reaps),usize::from(state(|s|s.spawns)!=0));
+   self.finish_run(run)
+  }
+ }
+ fn doom()->package::Manifest{
+  package::Manifest{kind:package::Kind::Program,authority:package::Authority::Graphical,
+   entrypoint:"root/bin/doom".into(),files:BTreeMap::new(),data:Some(package::Binding{
+    package:"freedoom".into(),path:"root/data/freedoom1.wad".into(),
+    argument:"-iwad".into(),sha256:"data-digest".into(),
+   })}
+ }
+}
+@RETIRE_PACKAGE@
+@SUPERVISE@
+
+fn stage(stdin:Input<File>,stdout:Output<Sink>)->Stage<File,Sink>{Stage{program:"/bin/true".into(),lookup_error:None,args:vec![],cwd:"/".into(),env:vec![],authority:Authority::Shell,network:false,graphical:false,stdin,stdout,stderr:Output::ParentStderr}}
+fn run(mode:SpawnMode,terminal_stdin:bool,fail_arm:bool,stages:Vec<Stage<File,Sink>>)->(Absd,Vec<Ran>){
+ reset(mode,terminal_stdin,fail_arm);let mut shell=Absd::new();let(ran,observations)=shell.run_pipeline(stages,false,None);assert!(observations.is_empty());(shell,ran)
+}
+#[test]fn ordinary_exit_survives_events_closed_before_hello(){
+ let(shell,ran)=run(SpawnMode::CloseBeforeHello,true,false,vec![stage(Input::Inherit,Output::Inherit)]);
+ assert!(matches!(ran[0].exit,Ok(Exit::Code(23))));assert!(!shell.ended,"ordinary peer close ended the login session");assert_eq!(state(|s|s.end_intents),0);finish();
+}
+#[test]fn ordinary_exit_survives_events_closed_during_hello_write(){
+ let(shell,ran)=run(SpawnMode::CloseDuringWrite,true,false,vec![stage(Input::Inherit,Output::Inherit)]);
+ assert!(matches!(ran[0].exit,Ok(Exit::Code(23))));assert!(!shell.ended,"peer close during write ended the login session");assert_eq!(state(|s|s.end_intents),0);finish();
+}
+#[test]fn terminal_arm_failure_refuses_stage_and_cleans_previous_child(){
+ let(shell,ran)=run(SpawnMode::KeepOpen,false,true,vec![stage(Input::Inherit,Output::Next),stage(Input::Previous,Output::Inherit)]);
+ assert_eq!(state(|s|s.spawns),1,"the stage spawned without its selected foreground endpoint");assert_eq!(state(|s|s.end_intents),1,"existing pipeline cleanup did not run");
+ assert!(ran[1].exit.as_ref().unwrap_err().to_string().contains("foreground endpoint allocation failed"));assert!(!shell.ended,"recoverable pre-spawn refusal ended the session");finish();
+}
+#[test]fn no_eligible_terminal_stream_still_spawns_normally(){
+ let(shell,ran)=run(SpawnMode::KeepOpen,false,false,vec![stage(Input::Inherit,Output::Next)]);
+ assert!(matches!(ran[0].exit,Ok(Exit::Code(23))));assert!(!shell.ended);assert_eq!(state(|s|s.account_calls),1);assert_eq!(state(|s|s.spawns),1);finish();
+}
+#[test]fn materialization_failure_is_reported_before_strict_cleanup(){
+ let(shell,ran)=run(SpawnMode::SkipMaterialization,false,false,vec![stage(Input::Inherit,Output::Inherit)]);
+ assert!(shell.ended);assert_eq!(state(|s|s.end_intents),1);finish();
+ assert!(ran[0].exit.as_ref().is_err_and(|error|error.to_string().contains("foreground endpoint materialization failed")),"startup materialization failure was lost, stage result {:?}",ran[0].exit);
+}
+#[test]fn writer_exclusivity_failure_is_reported_before_strict_cleanup(){
+ reset(SpawnMode::KeepOpen,false,false);state(|s|s.extra_event_writer=true);let mut shell=Absd::new();let(ran,_)=shell.run_pipeline(vec![stage(Input::Inherit,Output::Inherit)],false,None);
+ assert!(shell.ended);assert_eq!(state(|s|s.end_intents),1);finish();
+ assert!(ran[0].exit.as_ref().is_err_and(|error|error.to_string().contains("foreground events writer is not exclusive")),"startup writer exclusivity failure was lost, stage result {:?}",ran[0].exit);
+}
+
+fn selected_doom_stage() -> Stage<File, Sink> {
+ let mut stage = stage(Input::Inherit, Output::Inherit);
+ stage.program = "/bin/pkg".into();
+ stage.args = vec!["run".into(), "doom".into()];
+ stage
+}
+
+#[test]
+fn selected_graphical_package_uses_the_foreground_child_and_one_readonly_file() {
+ reset(SpawnMode::CloseBeforeHello, true, false);
+ state(|s|s.package_selected=true);
+ let (ran, _) = Absd::new().run_pipeline(vec![selected_doom_stage()], false, None);
+ assert!(matches!(ran[0].exit, Ok(Exit::Code(23))));
+ let wad = "/store/data-id/root/data/freedoom1.wad";
+ state(|s| {
+  assert_eq!(s.package_spawn.as_ref(), Some(&PackageSpawn {
+   program: "/store/engine-id/root/bin/doom".into(), args: vec!["-iwad".into(), wad.into()],
+   mounts: vec![absd_fsd::proto::Mount::new(wad.as_bytes(), false)],
+   display: true, no_spawn: true, omit_diagnostics: true,
+  }));
+  assert_eq!(s.package_starting, ["engine-id", "data-id"]);
+  assert_eq!(s.package_registered, s.package_starting);
+  assert_eq!(s.package_finished, s.package_starting);
+  assert!(!s.no_spawn && !s.omit_diagnostics);
+ });
+ finish();
+}
+
+#[test]
+fn selected_graphical_package_refuses_by_name_without_child_or_stale_reference() {
+ reset(SpawnMode::CloseBeforeHello, true, false);
+ state(|s| {
+  s.package_selected=true;
+  s.deny_graphics=true;
+ });
+ let (ran, _) = Absd::new().run_pipeline(vec![selected_doom_stage()], false, None);
+ assert_eq!(ran[0].exit.as_ref().unwrap_err().to_string(), "doom: graphical display grant refused (-13)");
+ state(|s| {
+  assert_eq!(s.spawns, 0);
+  assert!(s.package_registered.is_empty());
+  assert_eq!(s.package_finished, ["engine-id", "data-id"]);
+  assert!(!s.display_armed && !s.no_spawn && !s.omit_diagnostics);
+ });
+ finish();
+}
+
+fn graphical_supervision(interrupted: bool, stuck: bool, end_status: i32, expected: Option<Exit>, legacy_package: bool) {
+ use key_wire::{Frame, InputKind, Kind, Provenance};
+ let provenance = Provenance {
+  stdin: InputKind::Terminal, stdout_terminal: true, stderr_terminal: true,
+ };
+ reset(SpawnMode::KeepOpen, true, false);
+ let mut endpoint = sh_foreground::Endpoint::arm(1, provenance).unwrap();
+ endpoint.graphics = Some(graphics::Reservation::reserve().unwrap());
+ let mut child = Command::new("/bin/graphics").spawn().unwrap();
+ child.status = None;
+ let mut children = [Some(child)];
+ let mut ran = [Ran { exit: Ok(Exit::Other), redirect: None }];
+ let mut leases = sh_keyboard::Counter::new();
+ let mut requests = sh_keyboard::Counter::new();
+ let mut pipeline = sh_foreground::Pipeline::new(
+  vec![Some(endpoint)], vec![sh_keyboard::Route { terminal_input: true, terminal_output: true }], vec![provenance],
+  &mut leases, &mut requests,
+ );
+ if !legacy_package { pipeline.use_strict_cleanup(); }
+ let mut package_controls = [legacy_package.then(|| {
+  let events = unsafe { syscall3(59, 123, 0, 0) } as u64;
+  let requests = unsafe { syscall3(59, 123, 0, 0) } as u64;
+  state(|s|s.package_events=events);
+  PkgControl { events, requests }
+ })];
+ let mut control = Some(Control::new());
+ let acquisition = Frame::new(Kind::AcquireGraphics, 1, 0, 1, &[]).unwrap();
+ state(|s| s.request.extend(sh_foreground::encoded(&acquisition).unwrap()));
+ pipeline.poll(control.as_mut().unwrap(), &mut children, &mut ran).unwrap();
+ assert!(state(|s| s.graphics_live), "graphical acquisition did not complete");
+
+ if interrupted {
+  control.as_mut().unwrap().interrupt_with_key = true;
+  state(|s| {
+   s.stuck_in_present = stuck;
+   s.end_status = end_status;
+   s.package_wait_refused = expected.is_none();
+   s.writes.clear(); // Discard the already-consumed Hello and Ready.
+  });
+ } else {
+  state(|s| s.child_ends.clear());
+  children[0].as_mut().unwrap().exit_after_pending_wait = true;
+ }
+ let ending = supervise(
+  &mut control, &mut children, (vec![], vec![]), &mut ran, &mut pipeline, &mut package_controls, &mut None, &mut BTreeMap::new(),
+ );
+ drop(pipeline);
+ drop(package_controls);
+ finish();
+ assert!(state(|s| s.retired));
+ assert_eq!(ending, stuck);
+ if legacy_package {
+  assert_eq!(state(|s| s.authority_at_package_signal), Some((false, false)),
+   "package received a stop signal before display and input withdrawal");
+  assert!(state(|s|s.kills==0 && s.writes.is_empty()),"package failed to settle through its own control");
+  assert!(children[0].is_none());
+  match expected {
+   Some(exit) => {
+    assert_eq!(state(|s|s.reaps),1);
+    assert_eq!(*ran[0].exit.as_ref().unwrap(),exit);
+   }
+   None => {
+    assert_eq!(state(|s|s.reaps),0);
+    assert_eq!(ran[0].exit.as_ref().unwrap_err().kind(),io::ErrorKind::PermissionDenied);
+   }
+  }
+ } else if stuck {
+  assert_eq!(state(|s| s.authority_at_stop), Some((false, false)), "stuck child retained display or unread input when stop was requested");
+  assert!(!state(|s| s.authority_during_reap));
+  assert!(state(|s| s.writes.is_empty()), "a key decoded after interrupt reached the child");
+  assert!(children[0].is_some());
+  assert!(state(|s| s.end_probes > 1 && s.reaps == 0 && s.end_intents == 1));
+  assert!(ran[0].exit.as_ref().unwrap_err().to_string().contains("end observation deadline"));
+ } else if interrupted {
+  assert!(children[0].is_none());
+  assert_eq!(state(|s| s.reaps), 1);
+  assert_eq!(*ran[0].exit.as_ref().unwrap(), expected.unwrap());
+ } else {
+  assert!(!ending);
+  assert_eq!(state(|s| s.reaps_at_retire), 1, "ordinary retirement preceded reap");
+  assert!(matches!(ran[0].exit, Ok(Exit::Code(0))));
+  assert_eq!(state(|s| s.end_intents), 0);
+ }
+}
+
+#[test]
+fn forced_interrupt_revokes_before_an_unresponsive_present_can_end() {
+ graphical_supervision(true, true, 9, Some(Exit::DisplayRevoked), false);
+}
+
+#[test]
+fn ordinary_graphical_peer_close_waits_for_reap_before_retirement() {
+ graphical_supervision(false, false, 0, Some(Exit::Code(0)), false);
+}
+
+#[test]
+fn confirmed_revocation_is_recorded_after_forced_reap() {
+ graphical_supervision(true, false, 9, Some(Exit::DisplayRevoked), false);
+}
+
+#[test]
+fn reaping_a_self_exit_during_withdrawal_preserves_the_exit_code() {
+ graphical_supervision(true, false, 0, Some(Exit::Code(0)), false);
+ graphical_supervision(true, false, 2 << 8, Some(Exit::Code(2)), false);
+}
+
+#[test]
+fn reaping_a_cooperative_revoked_client_records_the_forced_end() {
+ graphical_supervision(true, false, 130 << 8, Some(Exit::DisplayRevoked), false);
+}
+
+
+#[test]
+fn legacy_package_uses_the_confirmed_graphical_reap_result() {
+ graphical_supervision(true, false, 9, Some(Exit::DisplayRevoked), true);
+ graphical_supervision(true, false, 130 << 8, Some(Exit::DisplayRevoked), true);
+}
+
+#[test]
+fn legacy_package_preserves_a_self_exit_and_a_wait_refusal() {
+ graphical_supervision(true, false, 23 << 8, Some(Exit::Code(23)), true);
+ graphical_supervision(true, false, 0, None, true);
+}
+
+#[test]
+fn legacy_graphical_package_preserves_130_without_confirmed_revocation() {
+ use key_wire::{InputKind, Provenance};
+ reset(SpawnMode::KeepOpen, true, false);
+ let provenance = Provenance {
+  stdin: InputKind::Terminal, stdout_terminal: true, stderr_terminal: true,
+ };
+ let mut endpoint = sh_foreground::Endpoint::arm(1, provenance).unwrap();
+ endpoint.graphics = Some(graphics::Reservation::reserve().unwrap());
+ let mut child = Command::new("/bin/graphics").spawn().unwrap();
+ child.status = None;
+ let mut children = [Some(child)];
+ let mut ran = [Ran { exit: Ok(Exit::Other), redirect: None }];
+ let mut leases = sh_keyboard::Counter::new();
+ let mut requests = sh_keyboard::Counter::new();
+ let mut pipeline = sh_foreground::Pipeline::new(
+  vec![Some(endpoint)], vec![sh_keyboard::Route { terminal_input: true, terminal_output: true }], vec![provenance],
+  &mut leases, &mut requests,
+ );
+ // The interrupt arrives before AcquireGraphics. The stage is graphical,
+ // but the pipeline has no active lease to revoke.
+ assert!(pipeline.graphical_stage(0));
+ assert_eq!(pipeline.force_revoke().unwrap(), None);
+ let events = unsafe { syscall3(59, 123, 0, 0) } as u64;
+ let requests = unsafe { syscall3(59, 123, 0, 0) } as u64;
+ state(|s| {
+  s.package_events = events;
+  s.end_status = 130 << 8;
+ });
+ let mut package_controls = [Some(PkgControl { events, requests })];
+ let mut channel = Control::new();
+ channel.events.push_back(Heard::Interrupt);
+ assert!(!supervise(
+  &mut Some(channel), &mut children, (vec![], vec![]), &mut ran, &mut pipeline,
+  &mut package_controls, &mut None, &mut BTreeMap::new(),
+ ));
+ assert_eq!(state(|s| s.authority_at_package_signal), Some((false, true)));
+ assert_eq!(state(|s| (s.reaps, s.kills)), (1, 0));
+ assert!(children[0].is_none());
+ drop(pipeline);
+ drop(package_controls);
+ finish();
+ assert_eq!(*ran[0].exit.as_ref().unwrap(), Exit::Code(130));
+}
+
+#[test]
+fn background_launch_retains_status_without_arming_the_foreground_endpoint() {
+    reset(SpawnMode::KeepOpen, true, false);
+    let mut shell = Absd::new();
+    let mut id = None;
+    let (ran, observations) = shell.run_pipeline(
+        vec![stage(Input::Null, Output::Inherit)],
+        false,
+        Some(("true".into(), false, &mut id)),
+    );
+    let launch = state(|s| (s.spawns, s.reaps, s.child_ends.len()));
+    let result = id.and_then(|id| {
+        shell.refresh_jobs().unwrap();
+        shell.background.remove(&id)
+    });
+    let reaps = state(|s| s.reaps);
+    // Drop fixture endpoints before checking the observation. A mutant
+    // retaining one must fail the assertion, not abort during TLS teardown.
+    finish();
+
+    assert!(ran.is_empty() && observations.is_empty());
+    assert_eq!(launch, (1, 0, 0));
+    let job = result.expect("reaped status remains available");
+    assert!(!job.pending());
+    assert_eq!(job.status().unwrap(), 23);
+    assert_eq!(reaps, 1);
+}
+
+
+#[test]
+fn r3_background_wait_interrupt_then_exact_kill() {
+    reset(SpawnMode::KeepOpen, true, false);
+    let mut shell = Absd::new();
+    let mut id = None;
+    shell.run_pipeline(vec![stage(Input::Null, Output::Inherit)], false,
+        Some(("sleep".into(), false, &mut id)));
+    let id = id.unwrap();
+    shell.background.get_mut(&id).unwrap().children[0].as_mut().unwrap().status = None;
+    shell.control.as_mut().unwrap().prompt_cancelled = true;
+    assert_eq!(shell.wait_job(Some(id), &mut io::sink()).unwrap_err().kind(),
+        io::ErrorKind::Interrupted);
+    assert_eq!(shell.kill_job(JobId::Pid(id + 1)).unwrap_err().kind(), io::ErrorKind::NotFound);
+    assert_eq!(state(|s| (s.end_intents, s.reaps)), (0, 0));
+    shell.kill_job(JobId::Pid(id)).unwrap();
+    assert_eq!(state(|s| (s.end_intents, s.reaps)), (1, 1));
+    assert_eq!(shell.wait_job(Some(id), &mut io::sink()).unwrap(), 128);
+    finish();
+}
+
+#[test]
+fn r3_background_logout_finishes_finished_jobs_output() {
+    reset(SpawnMode::KeepOpen, true, false);
+    let mut shell = Absd::new();
+    let mut id = None;
+    shell.run_pipeline(vec![stage(Input::Null, Output::Discard)], false,
+        Some(("output".into(), false, &mut id)));
+    assert!(id.is_some());
+    shell.end_jobs().unwrap();
+    assert!(shell.background.is_empty());
+    assert_eq!(state(|s| (s.end_intents, s.reaps, s.drain_rounds)), (0, 1, 2));
+    finish();
+}
+
+#[test]
+fn r3_finished_job_and_fault_report_once_without_collecting_status() {
+    reset(SpawnMode::KeepOpen, true, false);
+    let mut shell = Absd::new();
+    let mut id = None;
+    shell.run_pipeline(vec![stage(Input::Null, Output::Inherit)], false,
+        Some(("fault".into(), false, &mut id)));
+    let id = id.unwrap();
+    shell.refresh_jobs().unwrap();
+    let job = shell.background.get_mut(&id).unwrap();
+    job.ran[0].exit = Ok(Exit::Fault(Fault {
+        vector: 14, address: None, error: None, pc: None,
+    }));
+    let mut err = Vec::new();
+    shell.report_job_faults(&mut err);
+    shell.report_job_faults(&mut err);
+    assert_eq!(err, format!("absd-sh: job {id} (fault), stage 1: fault: vector 14\n").as_bytes());
+    assert_eq!(shell.jobs(), [(1, id, "done\tfault".into())]);
+    assert!(shell.jobs().is_empty());
+    assert_eq!(shell.wait_job(Some(id), &mut err).unwrap(), 128);
+    assert_eq!(err.iter().filter(|&&byte| byte == b'\n').count(), 1);
+    finish();
+}
+
+#[test]
+fn r4_ignored_int_leaves_foreground_child_running_but_end_reaps_it() {
+    for forced in [false, true] {
+        reset(SpawnMode::KeepOpen, true, false);
+        state(|s| {
+            s.start_blocked = true;
+            s.finish_on_resume = !forced;
+        });
+        let mut shell = Absd::new();
+        shell.set_interrupt_disposition(InterruptDisposition::Ignored);
+        let control = shell.control.as_mut().unwrap();
+        control.events.push_back(Heard::Interrupt);
+        if forced {
+            control.events.push_back(Heard::End);
+        }
+        let (ran, _) = shell.run_pipeline(vec![stage(Input::Inherit, Output::Inherit)], false, None);
+        let custody = state(|s| (s.resumes, s.end_intents, s.reaps));
+        finish();
+        assert_eq!(shell.ended, forced);
+        assert_eq!(ran[0].exit.as_ref().unwrap(), if forced { &Exit::Interrupted } else { &Exit::Code(23) });
+        assert_eq!(custody, (1, usize::from(forced), 1));
+    }
+}
+
+#[test]
+fn r4_wait_and_builtin_poll_honor_live_disposition() {
+    reset(SpawnMode::KeepOpen, true, false);
+    let mut shell = Absd::new();
+    let control = shell.control.as_mut().unwrap();
+    control.events.push_back(Heard::Interrupt);
+    shell.set_interrupt_disposition(InterruptDisposition::Ignored);
+    assert!(!shell.interrupted());
+    assert!(!shell.ended);
+    assert_eq!(state(|s| s.resumes), 1);
+    state(|s| { s.start_blocked = true; s.resumes = 0; s.finish_on_resume = true; });
+    let mut id = None;
+    shell.run_pipeline(vec![stage(Input::Null, Output::Inherit)], false,
+        Some(("sleep".into(), false, &mut id)));
+    shell.control.as_mut().unwrap().events.push_back(Heard::Interrupt);
+    assert_eq!(shell.wait_job(id, &mut io::sink()).unwrap(), 23);
+    assert_eq!(state(|s| (s.resumes, s.end_intents)), (1, 0));
+
+    shell.set_interrupt_disposition(InterruptDisposition::Default);
+    let control = shell.control.as_mut().unwrap();
+    control.events.push_back(Heard::Interrupt);
+    assert!(shell.interrupted());
+    shell.control.as_mut().unwrap().events.push_back(Heard::End);
+    assert!(!shell.interrupted(), "a latched INT cannot hide a newer END");
+    assert!(shell.ended);
+    finish();
+}
+
+#[test]
+fn r4_jobs_retain_stable_numbers_until_wait() {
+    reset(SpawnMode::KeepOpen, true, false);
+    state(|s| { s.start_blocked = true; s.spawns = 40; });
+    let mut shell = Absd::new();
+    let launch = |shell: &mut Absd| {
+        let mut id = None;
+        shell.run_pipeline(vec![stage(Input::Null, Output::Inherit)], false,
+            Some(("sleep".into(), false, &mut id)));
+        id.unwrap()
+    };
+    let first = launch(&mut shell);
+    let second = launch(&mut shell);
+    assert_eq!(shell.jobs(), [(1, first, "sleep".into()), (2, second, "sleep".into())]);
+    shell.set_interrupt_disposition(InterruptDisposition::Ignored);
+    let unknown = shell.kill_job(JobId::Number(first));
+    let owned = shell.kill_job(JobId::Number(1));
+    if unknown.as_ref().err().map(io::Error::kind) != Some(io::ErrorKind::NotFound) || owned.is_err() {
+        shell.end_jobs().unwrap();
+        finish();
+        panic!("job numbers must address the shell table: unknown={unknown:?}, owned={owned:?}");
+    }
+    assert!(shell.background[&second].pending());
+    assert_eq!(shell.wait_job(Some(first), &mut io::sink()).unwrap(), 128);
+    let third = launch(&mut shell);
+    assert_eq!(shell.jobs(), [(2, second, "sleep".into()), (1, third, "sleep".into())]);
+    shell.end_jobs().unwrap();
+    assert_eq!(state(|s| (s.end_intents, s.reaps)), (3, 3));
+    finish();
+}

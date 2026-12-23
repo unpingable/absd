@@ -64,6 +64,18 @@ The command's own name
 is the path it was found at, such as
 .Pa /bin/echo ,
 not the name as given.
+.Pp
+A script beginning with
+.Ql #!/bin/sh
+or
+.Ql #!/bin/absd-sh
+runs through
+.Pa /bin/sh
+with the script path as its first operand.
+Use either shebang without flags.
+The script path counts toward the runtime's argument limit.
+Spawning requires an accounted FSD session with spawn authority
+.Pq Xr process 7 .
 .Sh OPTIONS
 .Bl -tag -width Ds
 .It Fl n Ar num
@@ -111,7 +123,8 @@ list or environment too large, or no right to run commands here
 .Pq Dq cannot run commands here: process accounting is not enabled .
 Nothing more ran.
 .It 126
-The command was found but is not a program or not a regular file.
+The command was found but is not a program or regular file, or has an
+unsupported shebang.
 .It 127
 The command was not found.
 .It 1

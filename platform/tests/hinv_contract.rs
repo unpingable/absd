@@ -57,6 +57,68 @@ fn managed_memory_is_not_installed_ram_or_the_test_allocation_limit() {
 #[test]
 fn boot_controller_parser_requires_whole_producer_format_and_source() {
     assert!(boot_fact(b"NVME",b"NVME CONTROLLER pci=00:04.0 vendor=1b36 device=0010 version=00010400 vwc=1 serial=D model=Disk").is_some());
+    // A contain boot's containment fields (kernel block.rs) come before the
+    // device's serial and model: a live domain, or none.
+    for fields in [
+        " containment=vt-d domain=5",
+        " containment=amd-vi domain=0",
+        " containment=not-live",
+        " containment=none",
+    ] {
+        let line = format!(
+            "NVME CONTROLLER pci=00:08.0 vendor=1b36 device=0010 version=00010400 vwc=0{fields} serial=D model=QEMU NVMe Ctrl"
+        );
+        let fact = boot_fact(b"NVME", line.as_bytes()).expect(fields);
+        let word = fields
+            .split(' ')
+            .nth(1)
+            .unwrap()
+            .strip_prefix("containment=")
+            .unwrap();
+        assert!(
+            fact.text.contains(&format!(
+                "model \"QEMU NVMe Ctrl\"; DMA containment {word} ("
+            )),
+            "{fields}"
+        );
+    }
+    for fields in [
+        " containment=",
+        " containment=vt-d",
+        " containment=none domain=1",
+        " containment=amd-vi domain=",
+        " containment=amd-vi domain=x",
+        " containment=amd-vi domain=70000",
+        " containment=contained",
+        " containment=vt-d domain=5 extra",
+        " domain=5 containment=vt-d",
+        " containment=none containment=none",
+    ] {
+        let line = format!(
+            "NVME CONTROLLER pci=00:08.0 vendor=1b36 device=0010 version=00010400 vwc=0{fields} serial=D model=Disk"
+        );
+        assert!(boot_fact(b"NVME", line.as_bytes()).is_none(), "{fields}");
+    }
+    // Device text is never containment (Codex r2 finding 2): a model or serial
+    // that spells the fields is reported verbatim as the model, with no fact.
+    for (serial, model) in [
+        ("D", "Disk containment=vt-d domain=7"),
+        ("D", "Disk containment=none"),
+        ("containment=vt-d", "Disk"),
+        ("D", "QEMU containment=amd-vi domain=0"),
+    ] {
+        let line = format!(
+            "NVME CONTROLLER pci=00:08.0 vendor=1b36 device=0010 version=00010400 vwc=0 serial={serial} model={model}"
+        );
+        let fact = boot_fact(b"NVME", line.as_bytes()).expect(model);
+        assert!(
+            fact.text.contains(&format!("model \"{model}\" (")),
+            "{model}"
+        );
+        assert!(!fact.text.contains("DMA containment"), "{model}");
+    }
+    assert!(boot_fact(b"AHCI", b"AHCI CONTROLLER pci=00:1f.2 vendor=8086 device=2922 port=3 serial=D model=Disk containment=none")
+        .is_some_and(|fact| !fact.text.contains("DMA containment")));
     assert!(
         boot_fact(
             b"AHCI",

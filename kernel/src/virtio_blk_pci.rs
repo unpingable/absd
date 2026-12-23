@@ -28,6 +28,7 @@ use absd_kernel::dma_policy::{self, VmEnvelopeObserved};
 use absd_kernel::pci_interrupt::{self, ConfigSpace};
 use absd_kernel::rtl8125_pci;
 use absd_kernel::sound_pci::{self, Bar, Capabilities};
+use absd_kernel::stop_authority::Path;
 use absd_kernel::syscall::BLOCK_SECTOR_BYTES;
 use absd_kernel::virtio_blk::{self, Driver, Ring, Transport};
 use core::ptr::{addr_of_mut, read_volatile, write_volatile};
@@ -61,6 +62,9 @@ pub enum Refusal {
     Identify(virtio_blk::Error),
     /// The device's serial is not the one the boot named.
     NotSelected,
+    /// The binding planner binds no virtio-blk function in this boot
+    /// (`bind::choose` printed why); nothing was claimed or touched.
+    Binding,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -207,41 +211,88 @@ impl ConfigSpace for Config {
     }
 }
 
-fn refused(function: pci::Function, refusal: Refusal) -> VirtioError {
-    pci::disable_dma(function);
+fn refused(function: pci::Function, refusal: Refusal, reset_confirmed: bool) -> VirtioError {
+    fence(function, Path::VirtioFailure, reset_confirmed);
     VirtioError::Refused(refusal)
+}
+
+/// A refusal before the driver started: nothing of this boot reached the
+/// device, so its command register stays as firmware left it (Codex
+/// bind-migrate r3 #5).
+fn refused_as_found(refusal: Refusal) -> VirtioError {
+    VirtioError::Refused(refusal)
+}
+
+/// Bus mastering off through the one stop authority. The virtio-blk is
+/// bound only under the virtual development profile and never contained,
+/// so the token's basis is `Unenforced` and the bit, the only fence, is
+/// cleared; in a contain boot the authority refuses and nothing is
+/// written. The device's own stop (`Driver::quarantine`, a status reset)
+/// has run first where the driver had started.
+fn fence(function: pci::Function, path: Path, reset_confirmed: bool) {
+    if let Ok(token) = crate::contain::stop(path, function) {
+        crate::contain::run(token, function, || reset_confirmed);
+    }
 }
 
 /// Finds, initializes and identifies the one virtio-blk function; it becomes
 /// the backend only if its serial is the selected one.
-pub fn probe(selection: Selection) -> Result<Identity, VirtioError> {
+pub fn probe(
+    selection: Selection,
+    refusals: &mut crate::block::Refusals,
+) -> Result<Identity, VirtioError> {
     crate::kernel_lock::assert_bsp_device_access();
     if backend().is_some() {
         return Err(VirtioError::Failed);
     }
-    let function = DEVICE_IDS
-        .iter()
-        .find_map(|&id| pci::find_id(VENDOR, id))
-        .ok_or(VirtioError::Absent)?;
+    // The planner names the function before anything is claimed or read
+    // beyond identity: only under the virtual development profile (`dev-vm`
+    // with the hypervisor bit); the VM-envelope witness below still applies.
+    let function = match refusals.choose(dma_policy::VIRTIO_BLK.owner) {
+        absd_kernel::bind_admit::Choice::Today => DEVICE_IDS
+            .iter()
+            .find_map(|&id| pci::find_id(VENDOR, id))
+            .ok_or(VirtioError::Absent)?,
+        absd_kernel::bind_admit::Choice::Bind(function) => function,
+        absd_kernel::bind_admit::Choice::Absent => return Err(VirtioError::Absent),
+        absd_kernel::bind_admit::Choice::Refused => {
+            return Err(VirtioError::Refused(Refusal::Binding));
+        }
+    };
+    probe_function(function, selection).inspect_err(|error| {
+        use crate::block::DriverRefusal;
+        use absd_kernel::native_installer::storage::Cause;
+        if let VirtioError::Refused(reason) = *error
+            && reason != Refusal::NotSelected
+        {
+            refusals.record(
+                "virtio-blk",
+                function,
+                Cause::Controller(DriverRefusal::Virtio(reason)),
+            );
+        }
+    })
+}
+
+fn probe_function(function: pci::Function, selection: Selection) -> Result<Identity, VirtioError> {
     let (_, device) = pci::ids(function);
     pci::claim(function, "virtio-blk")
         .map_err(|error| VirtioError::Refused(Refusal::Claim(error)))?;
-    pci::disable_dma(function);
-    let host_bridge = pci::read32(
-        pci::Function {
-            bus: 0,
-            device: 0,
-            function: 0,
-        },
-        0,
-    );
-    let observed = rtl8125_pci::containment(&rtl8125_pci::Envelope::probe(host_bridge))
-        .map_err(|why| refused(function, Refusal::Envelope(why)))?;
+    // Bus mastering firmware left on stays as found until the envelope is
+    // checked and the device's reset is acknowledged (Codex bind-migrate r3
+    // #5: before, it was cleared here, ahead of both).
+    let inherited = pci::bus_master(function);
+    let host_bridge = pci::host_bridge_id();
+    let observed = rtl8125_pci::containment(&rtl8125_pci::Envelope::probe(
+        host_bridge,
+        crate::bind::dev_vm_word(),
+    ))
+    .map_err(|why| refused_as_found(Refusal::Envelope(why)))?;
     match pci_interrupt::discover(&mut Config(function)) {
         Ok(caps)
             if !caps.msi.is_some_and(|msi| msi.enabled)
                 && !caps.msix.is_some_and(|msix| msix.enabled) => {}
-        _ => return Err(refused(function, Refusal::Interrupts)),
+        _ => return Err(refused_as_found(Refusal::Interrupts)),
     }
     let mut config = [0u8; 256];
     for i in (0..256).step_by(4) {
@@ -254,15 +305,15 @@ pub fn probe(selection: Selection) -> Result<Identity, VirtioError> {
         let wide = raw & 1 == 0 && (raw >> 1) & 3 == 2;
         if let Ok(base) = pci::memory_bar(function, i as u8) {
             let size = pci::memory_bar_size(function, i as u8)
-                .map_err(|_| refused(function, Refusal::Bar))?;
+                .map_err(|_| refused_as_found(Refusal::Bar))?;
             bars[i] = Some(Bar { base, size });
         }
         i += if wide { 2 } else { 1 };
     }
     let mut caps = Capabilities::parse(&config, bars)
-        .map_err(|error| refused(function, Refusal::Capabilities(error)))?;
+        .map_err(|error| refused_as_found(Refusal::Capabilities(error)))?;
     if caps.device.length < CONFIG_BYTES {
-        return Err(refused(function, Refusal::Region));
+        return Err(refused_as_found(Refusal::Region));
     }
     for region in [
         &mut caps.common,
@@ -271,14 +322,14 @@ pub fn probe(selection: Selection) -> Result<Identity, VirtioError> {
         &mut caps.device,
     ] {
         if region.length > REGION_LIMIT {
-            return Err(refused(function, Refusal::Region));
+            return Err(refused_as_found(Refusal::Region));
         }
         region.address = mmio::map(
             region.address,
             u64::from(region.length),
             mmio::Cache::Uncached,
         )
-        .map_err(|_| refused(function, Refusal::Map))?;
+        .map_err(|_| refused_as_found(Refusal::Map))?;
     }
     pci::enable_memory(function);
     let transport = Mmio {
@@ -289,18 +340,24 @@ pub fn probe(selection: Selection) -> Result<Identity, VirtioError> {
         start_ticks: 0,
         start_tsc: 0,
     };
+    let mut transport = transport;
+    if inherited && !virtio_blk::handoff(&mut transport, || pci::disable_dma(function)) {
+        return Err(VirtioError::Refused(Refusal::Init(
+            virtio_blk::Refusal::ResetTimeout,
+        )));
+    }
     let mut driver = Driver::start(transport, &RING)
-        .map_err(|refusal| refused(function, Refusal::Init(refusal)))?;
+        .map_err(|refusal| refused(function, Refusal::Init(refusal), false))?;
     let serial = match driver.identify() {
         Ok(serial) => serial,
         Err(error) => {
-            driver.quarantine();
-            return Err(refused(function, Refusal::Identify(error)));
+            let idle = driver.quarantine();
+            return Err(refused(function, Refusal::Identify(error), idle));
         }
     };
     if !ahci_command::serial_matches(&serial, selection.serial) {
-        driver.quarantine();
-        return Err(refused(function, Refusal::NotSelected));
+        let idle = driver.quarantine();
+        return Err(refused(function, Refusal::NotSelected, idle));
     }
     // Writable only when selected for writing, in a build that writes, on a
     // device that is not read-only and can make writes stable (FLUSH).
@@ -330,8 +387,8 @@ pub fn probe(selection: Selection) -> Result<Identity, VirtioError> {
 /// Quarantine after a failed proving read; the ring stays pinned.
 pub fn withdraw_failed_probe() {
     if let Some(found) = backend() {
-        found.driver.quarantine();
-        pci::disable_dma(found.function);
+        let idle = found.driver.quarantine();
+        fence(found.function, Path::VirtioFailure, idle);
     }
 }
 
@@ -341,8 +398,9 @@ fn with_backend(
     let found = backend().ok_or(VirtioError::Absent)?;
     let result = op(&mut found.driver, found.writable);
     if found.driver.failed() {
-        // Bus mastering off after any quarantine (a fault in this call).
-        pci::disable_dma(found.function);
+        // Retrieve the reset result from the original quarantine.
+        let idle = found.driver.quarantine();
+        fence(found.function, Path::VirtioFailure, idle);
     }
     result.map_err(|error| match error {
         virtio_blk::Error::OutOfRange => VirtioError::OutOfRange,
@@ -380,4 +438,15 @@ pub fn flush() -> Result<(), VirtioError> {
         }
         driver.flush()
     })
+}
+
+/// The exit stop (`exit_qemu`, audit #9): a live backend is quarantined
+/// (status reset) and fenced through the one stop authority.
+pub fn shutdown() {
+    if let Some(found) = backend()
+        && !found.driver.failed()
+    {
+        let idle = found.driver.quarantine();
+        fence(found.function, Path::VirtioExit, idle);
+    }
 }

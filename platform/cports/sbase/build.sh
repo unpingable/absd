@@ -7,7 +7,7 @@ name=$1
 archive=$2
 out=$3
 case "$name" in
-    cal|tsort|fold|cols|rev|mktemp|pathchk|basename|sha512sum|yes) ;;
+    cal|tsort|fold|cols|rev|mktemp|pathchk|basename|sha512sum|yes|dd|sha1sum) ;;
     *) exit 2 ;;
 esac
 kit=${ABSD_CKIT_BUILD:?}/kit
@@ -25,6 +25,8 @@ case "$name" in
     mktemp) patch -d "$out/src" -p1 --fuzz=0 < "$recipe/mktemp-dry-directory.patch" ;;
     basename) patch -d "$out/src" -p1 --fuzz=0 < "$recipe/basename-empty-suffix.patch" ;;
     yes) patch -d "$out/src" -p1 --fuzz=0 < "$recipe/yes-stop-on-write-error.patch" ;;
+    dd) patch -d "$out/src" -p1 --fuzz=0 < "$recipe/dd-output-offset-overflow.patch" ;;
+    sha1sum) patch -d "$out/src" -p1 --fuzz=0 < "$recipe/sha1sum-check-listing.patch" ;;
 esac
 
 build() {

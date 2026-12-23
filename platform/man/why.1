@@ -11,6 +11,12 @@
 .Op Cm network | storage | interface | filesystem | sshd
 .Op Fl Fl json
 .Op Fl Fl verbose
+.Nm
+.Cm item
+.Ar boot incarnation
+.Op Cm process | frames | escrow Ar issue | device Ar issue
+.Op Fl Fl system
+.Op Fl Fl json
 .Sh DESCRIPTION
 .Pa /bin/why
 contains exactly the bytes of
@@ -35,5 +41,32 @@ See
 .Xr alibi 1
 for the exact predicates, UNKNOWN cases, acquisition limits, receipt format
 and exit status.
+.Ss Graphical session
+In
+.Xr absd-sh 1 ,
+the standalone command
+.Cm why graphical
+reads the shell supervisor's last graphical termination record.
+It prints the program, status and whether the child quit, failed, was
+interrupted, or was forcibly ended after confirmed display authority
+revocation. The record is scoped to the current shell.
+A second line indicates the boot's currently available pointer producer
+.Pq Li usb-hid , Li ps2-aux , or Li none .
+When the boot successfully probed a PS/2 pointer, the report includes its
+count of completed packet resynchronizations, including after a fence.
+The pointer stream belongs to the active graphical child and ends with its
+display reservation.
+.Ss Selected items
+For an incarnation selected from an accounting or init custody record,
+use
+.Cm item
+with its boot nonce and incarnation.
+An escrow or device item also takes its provider issue.
+The answer echoes those keys and is scoped to the caller's account unless
+.Fl Fl system
+supplies the inherited Diagnostics READ grant.
+An unavailable selection stays tied to the original key.
+The item answer reports observed state or a blocking step when available.
 .Sh SEE ALSO
-.Xr alibi 1
+.Xr alibi 1 ,
+.Xr absd-sh 1

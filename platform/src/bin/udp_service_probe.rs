@@ -5,7 +5,12 @@ use absd_net::datagram::{
     self as d,
     channel::{Channel, KernelPipe},
 };
-use absd_net::{Config, Connection, NicLink, Stack};
+use absd_net::{
+    Config, Link, NicLink,
+    datagram::Service as _,
+    serve::{Host, Service},
+};
+use absd_netstack::{TcpHandle as Connection, adapter::NativeStack as Stack};
 use absd_runtime::{
     RIGHT_READ, RIGHT_WRITE,
     process::{SPAWN_NO_SPAWN, spawn_image_raw},
@@ -104,7 +109,8 @@ fn spawn(stack: &mut Stack<NicLink>, index: u16, mode: u8) -> Result<Client, Str
 fn run() -> Result<(), String> {
     absd_runtime::link_anchor();
     let link = NicLink::from_startup().map_err(|e| format!("NIC {e:?}"))?;
-    let mut stack = Stack::open(link, Config::qemu_user()).map_err(|e| format!("stack {e:?}"))?;
+    let mut stack =
+        Stack::open_net(link, Config::qemu_user()).map_err(|e| format!("stack {e:?}"))?;
     if absd_runtime::step() != 1 {
         return link_case(&mut stack);
     }
@@ -193,9 +199,9 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("unlisten {e:?}"))?;
     println!(
         "UDP SERVICE DONE native=2 partial=1 interrupted=1 tcp_bytes={tcp_bytes} sockets={}",
-        stack.socket_count()
+        stack.socket_count() + stack.endpoint_count()
     );
-    if stack.socket_count() != 0 {
+    if stack.socket_count() + stack.endpoint_count() != 0 {
         return Err("sockets retained".into());
     }
     Ok(())
@@ -213,7 +219,7 @@ fn link_case(stack: &mut Stack<NicLink>) -> Result<(), String> {
         .datagram_bind(grant)
         .map_err(|e| format!("bind {e:?}"))?;
     if absd_runtime::step() == 2 {
-        if stack.link_up() {
+        if stack.link().link_up() {
             return Err("expected carrier down".into());
         }
         if stack.datagram_send(endpoint, grant.peer, b"down") != Err(d::Error::LinkDown) {
@@ -222,11 +228,11 @@ fn link_case(stack: &mut Stack<NicLink>) -> Result<(), String> {
         stack.poll();
         println!("UDP LINK DOWN FENCED");
         let end = absd_runtime::boot_millis() + 10_000;
-        while !stack.link_up() && absd_runtime::boot_millis() < end {
+        while !stack.link().link_up() && absd_runtime::boot_millis() < end {
             stack.poll();
             stack.wait(10);
         }
-        if !stack.link_up() {
+        if !stack.link().link_up() {
             return Err("carrier return deadline".into());
         }
         if stack.datagram_send(endpoint, grant.peer, b"old") != Err(d::Error::Stale) {
@@ -240,12 +246,15 @@ fn link_case(stack: &mut Stack<NicLink>) -> Result<(), String> {
             .map_err(|e| format!("close {e:?}"))?;
         println!(
             "UDP LINK UP FRESH GRANT ONLY sockets={}",
-            stack.socket_count()
+            stack.socket_count() + stack.endpoint_count()
         );
     } else {
         stack.poll();
-        if !stack.disabled() {
-            return Err("device did not disable".into());
+        if !stack.link().disabled() || stack.endpoint_count() != 0 {
+            return Err("disabled device did not fence during poll".into());
+        }
+        if stack.datagram_send(endpoint, grant.peer, b"old") != Err(d::Error::DeviceFailed) {
+            return Err("missing terminal device failure".into());
         }
         if stack.datagram_send(endpoint, grant.peer, b"old") != Err(d::Error::Stale) {
             return Err("disabled authority survived".into());
@@ -262,7 +271,7 @@ fn link_case(stack: &mut Stack<NicLink>) -> Result<(), String> {
         }
         println!(
             "UDP DEVICE FAILED FENCED passes={passes} sockets={}",
-            stack.socket_count()
+            stack.socket_count() + stack.endpoint_count()
         );
     }
     Ok(())

@@ -165,15 +165,7 @@ impl Terminal {
     }
 
     pub fn job_wait_failed(&mut self, number: u64, error: i64) {
-        if let Some(job) = self
-            .jobs
-            .iter_mut()
-            .find(|job| job.active && job.number == number)
-        {
-            job.active = false;
-            let _ = writeln!(self.canvas, "shell: job {number} wait failed error={error}");
-            let _ = self.canvas.write_str("> ");
-        }
+        self.job_note(number, "wait failed, stop pending", error);
     }
 
     pub fn job_note(&mut self, number: u64, note: &str, error: i64) {

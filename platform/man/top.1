@@ -9,13 +9,18 @@
 .Op Fl b
 .Op Fl n Ar count
 .Op Fl d Ar seconds
-.Op Fl o Cm pid | handles
+.Op Fl o Cm cpu | pid | handles
 .Nm
 .Fl -memory
 .Op Fl n Ar count
 .Op Fl d Ar seconds
 .Sh DESCRIPTION
-Print successive read-only process tables and allocator frame counts.
+With no options and terminal input and output, open the interactive
+.Xr absd-top 1
+monitor in the Processes view. Press q to quit or ? for help.
+.Pp
+With any display option or without an interactive terminal, print
+successive read-only process tables and allocator frame counts.
 Each snapshot appends to the output stream.
 .Fl b
 selects this batch display explicitly.
@@ -26,25 +31,31 @@ stops after a positive number of snapshots.
 sets the interval between snapshots in whole seconds, from 1 to 3600
 with a default of 2.
 Intervals use the ABSD boot clock.
+.Fl o Cm cpu
+sorts by descending utilization, the default. When no comparable interval
+exists, order uses cumulative CPU time.
 .Fl o Cm pid
-sorts by ascending PID, the default.
+sorts by ascending PID.
 .Fl o Cm handles
 sorts by descending handle count with PID as the tie-breaker.
 .Pp
 Process rows use the same reads and scope as
 .Xr ps 1 .
-The capacity query requires its existing Diagnostics read right.
 With
 .Fl -memory ,
-sample allocator frames only, without requesting process capacity or
-rows. This mode can run when the process query is refused.
-The observations are taken one slot at a time and can span process changes.
-The CPU column is the kernel's CPU assignment.
-CPU time, utilization, load average, and per-process resident memory
-are unavailable.
+sample allocator frames only, without requesting process rows.
+The CPU column shows the kernel's current CPU assignment.
+CPU time, the memory fields and outstanding custody rows follow
+.Xr ps 1 .
+CPU percentages compare cumulative scheduled time for the same boot and
+process incarnation across consecutive snapshots. 100 percent represents
+one fully occupied logical CPU. The first sample, a new process and a
+missing clock display
+.Ql n/a .
+The three load averages describe system-wide runnable and running demand.
+They require a Diagnostics read grant and enough samples.
 Allocator frames are system-wide counts as in
 .Xr sysinfo 1 .
-The current display is line-oriented.
 .Sh EXIT STATUS
 0 after all requested snapshots succeed,
 1 for a refused or malformed observation or an output failure,

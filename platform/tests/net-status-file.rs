@@ -355,3 +355,52 @@ fn application_lines_name_the_policy_source_and_grants_against_capacity() {
         assert_eq!(lines[1], format!("application grants: {live} live of 6 at sample"));
     }
 }
+
+#[path = "../src/net_summary.rs"]
+mod summary;
+
+#[test]
+fn operator_summary_distinguishes_requested_unknown_and_expired() {
+    use absd_fsd::net_status::{Dhcp, Ipv4Source};
+    let mut r = sample();
+    assert!(summary::summary(&r, 55, 100, false).contains("Requested only: 10.0.2.15/24"));
+    assert!(summary::summary(&r, 55, 100, true).contains(r#""address":"10.0.2.15/24""#));
+    r.ipv4_source = Ipv4Source::Unknown;
+    r.disabled = Some(true);
+    let text = summary::summary(&r, 55, 100, false);
+    assert!(!text.contains("10.0.2."));
+    assert!(text.lines().all(|line| line.len()<=40));
+    assert!(text.contains("Driver      disabled"));
+    assert!(summary::summary(&r,55,100,true).contains(r#""address":null,"gateway":null"#));
+    r.ipv4_source = Ipv4Source::Dhcp;
+    r.origin = Origin::File;
+    assert!(summary::summary(&r, 55, 100, false).contains("DHCP        phase unavailable"));
+    r.ipv4_source = Ipv4Source::Engine;
+    r.origin = Origin::Dhcp(Dhcp::Bound, 100);
+    assert!(summary::summary(&r, 55, 100, true).contains(r#""source":"effective""#));
+    assert!(summary::summary(&r,55,100,false).contains("deadline passed"));
+}
+
+#[test]
+fn report_omits_identifiers_and_distinguishes_link_from_listener() {
+    let mut r = sample();
+    r.port = 42221;
+    r.listener = Listener::Absent;
+    assert!(summary::report(&r, 12, 100).contains("no remote transport"));
+    r.listener = Listener::Fault;
+    let before = summary::report(&r, 12, 100);
+    assert!(before.contains("help ssh"));
+    assert!(before.contains("not tested"));
+    r.address = [192, 168, 0, 99];
+    r.gateway = None;
+    r.boot = [b'9'; 32];
+    r.port = 22;
+    assert_eq!(summary::report(&r, 12, 100), before);
+    r.disabled = Some(true);
+    r.carrier = Carrier::Unknown;
+    let failure = summary::report(&r, 12, 100);
+    assert!(failure.contains("Driver: disabled"));
+    assert!(failure.contains("Link: unknown"));
+    assert!(failure.contains("interfaces"));
+    assert!(!failure.contains("help ssh"));
+}

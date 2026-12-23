@@ -50,17 +50,19 @@ BOOT1 = "fedcba9876543210fedcba9876543210"
 
 # -- a real format-2 operator image -------------------------------------------
 
-def layout_sector():
-    half = DEVICE_SECTORS // 2
+def layout_sector(device_sectors=None):
+    if device_sectors is None:
+        device_sectors = DEVICE_SECTORS
+    half = device_sectors // 2
     slot = half // 4
     segment = slot // 4
     regions = [(1, 1, 1, 2), (2, 2, 16, slot - 16), (3, 3, half - 2 * slot, slot), (4, 3, half - slot, slot),
                (5, 4, slot, segment), (6, 4, slot + segment, segment), (7, 4, slot + 2 * segment, segment),
-               (8, 4, slot + 3 * segment, segment), (9, 5, half, DEVICE_SECTORS - half)]
+               (8, 4, slot + 3 * segment, segment), (9, 5, half, device_sectors - half)]
     sector = bytearray(SECTOR)
     sector[:8] = b"ABSDLAY1"
     struct.pack_into("<II", sector, 8, 3, len(regions))
-    struct.pack_into("<Q", sector, 16, DEVICE_SECTORS)
+    struct.pack_into("<Q", sector, 16, device_sectors)
     for index, region in enumerate(regions):
         struct.pack_into("<IIQQ", sector, 24 + index * 32, *region)
     struct.pack_into("<Q", sector, SECTOR - 8, guard.fnv1a(bytes(sector[:SECTOR - 8])))
@@ -89,13 +91,16 @@ def encode_superblock(slot, fs_id, seq, image, geo):
     return bytes(sector)
 
 
-def build_image(path, files, *, fs_id=7, seq=11, mtimes=None, directories=()):
+def build_image(path, files, *, fs_id=7, seq=11, mtimes=None, directories=(), device_sectors=None):
     """Writes `files` ({path: bytes}, directories implied) as a committed
     format-2 filesystem in the v3 layout's region, both superblocks
-    consecutive (seq-1 in the other slot), to a sparse 64 MiB file.
+    consecutive (seq-1 in the other slot), to a sparse operator disk file.
     `directories` optionally adds explicit empty directories."""
     mtimes = mtimes or {}
-    geo = absd_fs.geometry(FS_SECTORS)
+    if device_sectors is None:
+        device_sectors = DEVICE_SECTORS
+    fs_first = device_sectors // 2
+    geo = absd_fs.geometry(device_sectors - fs_first)
     names = set(directories)
     for name in [*files, *directories]:
         parent = pathlib.PurePosixPath(name).parent
@@ -123,10 +128,10 @@ def build_image(path, files, *, fs_id=7, seq=11, mtimes=None, directories=()):
             records.append((serial[name], parent, 0, 2, leaf, [], mtimes.get(name, 0)))
     path = pathlib.Path(path)
     with open(path, "wb") as handle:
-        handle.truncate(sfr.IMAGE_BYTES)
+        handle.truncate(device_sectors * SECTOR)
         handle.seek(0)
-        handle.write(layout_sector())
-        base = FS_FIRST * SECTOR
+        handle.write(layout_sector(device_sectors))
+        base = fs_first * SECTOR
         for n in (seq - 1, seq):
             image = encode_image(fs_id, n, records, len(objects) + 1, geo)
             half = (absd_fs.META_FIRST + (n % 2) * geo["half_sectors"]) * SECTOR
@@ -212,7 +217,7 @@ def set_record_flag(path, leaf, flags):
     """Rewrites one record's flags byte (1 = read-only) in the selected
     metadata image and re-signs the superblock: the guest's view of a
     read-only object, made on the host."""
-    region = absd_fs.fs_region(path, DEVICE_SECTORS)
+    region = absd_fs.fs_region(path, sfr.image_sectors(path))
     selected = absd_fs.select(region)
     geo = selected["geometry"]
     slot = selected["seq"] % 2
@@ -254,6 +259,8 @@ class Lines:
 
 
 class Base(unittest.TestCase):
+    device_sectors = None
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="resume-")
         self.addCleanup(self.temp.cleanup)
@@ -270,7 +277,8 @@ class Base(unittest.TestCase):
     def target(self, name="out", previous="failed", **kw):
         out = self.work / name
         out.mkdir(parents=True, exist_ok=True)
-        build_image(out / sfr.IMAGE, machine_files(previous, **kw), mtimes={"/home/operator/notes": 1761000000})
+        build_image(out / sfr.IMAGE, machine_files(previous, **kw),
+                    mtimes={"/home/operator/notes": 1761000000}, device_sectors=self.device_sectors)
         (out / "TARGET").write_text("lab-1\n")
         (out / sfr.LEDGER).write_text("2026-10-20T00:00:00Z installed rel-a\n")
         sfr.ensure_lock(out)
@@ -1141,6 +1149,17 @@ def oracle(f, slot, records):
 
 
 class Totality(Base):
+    # The decision table hashes the whole disk repeatedly. Exact production
+    # profile admission is covered separately in test_operator_geometry_resume.
+    image_bytes = (8 if os.environ.get("ABSD_RESUME_SMOKE") == "1" else 128) << 20
+    device_sectors = image_bytes // SECTOR
+    fs_first = device_sectors // 2
+    fs_sectors = device_sectors - fs_first
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.dict(sfr.operator_geometry.PROFILES, {"host-fixture": self.image_bytes}))
+
     def combination(self, index, f, slot, records, guard_readonly=False, **disk):
         out = self.target(f"c{index}", **disk)
         image = out / sfr.IMAGE
@@ -1175,8 +1194,8 @@ class Totality(Base):
         elif slot == "corrupt":
             write_slot(image, (here.parent / "fixtures/storage-fence/resume-v1-torn-200.bin").read_bytes())
         elif slot == "unreadable":
-            geo = absd_fs.geometry(FS_SECTORS)
-            flip_byte(image, (FS_FIRST + absd_fs.META_FIRST + geo["half_sectors"]) * SECTOR + 300)
+            geo = absd_fs.geometry(self.fs_sectors)
+            flip_byte(image, (self.fs_first + absd_fs.META_FIRST + geo["half_sectors"]) * SECTOR + 300)
         if f == "unreadable":
             image.rename(out / "moved.img")
             image.symlink_to(out / "moved.img")
@@ -1251,7 +1270,7 @@ class Totality(Base):
                 self.assertEqual(self.status(out)[0].final.row, want_final)
                 count += 1
         self.assertEqual(count, 150)
-        print(f"RESUME TABLE OK case=b8 combinations={count}", flush=True)
+        print(f"RESUME TABLE OK case=b8 combinations={count} bytes={self.image_bytes}", flush=True)
 
     def test_status_never_advises_recover_when_the_act_refuses(self):
         # F4 ruling: for every final row the table produces, under every guard
@@ -1298,8 +1317,8 @@ class Totality(Base):
         supplemental = 0
         for records, row in (("intent-only", 7), ("active-authorized", 9)):
             out = self.combination(200 + row, "equal", "R-matching", records)
-            geo = absd_fs.geometry(FS_SECTORS)
-            flip_byte(out / sfr.IMAGE, (FS_FIRST + geo["data_first"] + 3 * 8) * SECTOR + 1)
+            geo = absd_fs.geometry(self.fs_sectors)
+            flip_byte(out / sfr.IMAGE, (self.fs_first + geo["data_first"] + 3 * 8) * SECTOR + 1)
             decision, text = self.status(out, reconcile=False)
             self.assertEqual((decision.final.row, decision.final.name), (row, "mismatch"))
             self.assertIn("recovery_image_changed (hm)", text)

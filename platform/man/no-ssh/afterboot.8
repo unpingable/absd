@@ -1,0 +1,146 @@
+.\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh
+.\" into the manual of an operator image built with --no-ssh, in place of
+.\" man/afterboot.8.
+.Dd December 11, 2026
+.Dt AFTERBOOT 8
+.Os ABSD
+.Sh NAME
+.Nm afterboot
+.Nd booting and checking an operator image without a remote transport
+.Sh DESCRIPTION
+This page is for the operator of an ABSD system built without a remote
+transport: how to boot it, log in at the local console, check it, and look
+after it.
+It describes the
+.Ql net fsd served acpi-poweroff usb-keyboard
+operator composition, whose file server holds the disk and whose session
+service, the worker
+.Nm served ,
+provides two enrolled local text sessions.
+Nothing listens on the network.
+The machine still has a network interface: programs you start may fetch
+over HTTP and HTTPS within the application network policy.
+.Ss Build the image
+On a Linux host, from the ABSD platform repository and a disposable
+checkout of the paired ABSD kernel:
+.Bd -literal -offset indent
+$ export ABSD_PROFILE=core
+$ ABSD_KERNEL_RUN=/path/to/kernel \e
+      scripts/build-operator-image.sh --no-ssh --etc SITE OUT
+.Ed
+.Pp
+.Pa SITE
+holds the
+.Pa /etc
+files to install; a
+.Pa network.conf
+of the single line
+.Ql address dhcp
+asks for a lease
+.Pq Xr network.conf 5 .
+The build refuses keys and any remote-transport configuration, writes
+.Pa OUT/absd-operator.iso ,
+.Pa OUT/absd-operator.img
+and
+.Pa OUT/MANIFEST ,
+and checks the finished image before it writes the manifest.
+The local console token is written beside
+.Pa OUT ,
+never into it; only its verifier is installed
+.Pq Xr local-console 7 .
+.Ss Boot
+.Bd -literal -offset indent
+$ scripts/boot-operator.sh --console OUT
+.Ed
+.Pp
+The launcher reads the image's own manifest: this image gets a network
+interface and no forwarded port.
+The worker prints, in order,
+.Ql SERVED RECOVERY streak=N ,
+.Ql SERVED NET link=... ,
+and
+.Ql SERVED READY boot=ID listener=none enrolled=1 authorized_keys=0 .
+Readiness never waits for the network.
+With no cable, no DHCP server or no lease the same lines appear and the
+local console works; the address is installed when a lease arrives:
+.Bd -literal -offset indent
+SERVED NET CONFIG source=dhcp state=bound address=10.0.2.15/24 gateway=10.0.2.2 resolver=10.0.2.3 generation=2
+.Ed
+.Pp
+A renewal that changes nothing prints nothing.
+A lease that expires prints
+.Ql state=unbound ,
+ends application network grants made under the lost address, and leaves
+the local console as it was.
+.Ss Log in
+Press Enter at the console, then give the token from
+.Pa OUT.local-console-token
+when asked.
+The session is the operator's shell,
+.Xr absd-sh 1 ,
+in
+.Pa /home/operator .
+Alt-F2 is a second local session.
+.Ss Look around
+.Bd -literal -offset indent
+absd$ health
+absd$ net-status
+absd$ svc status
+absd$ logs -u served -n 20
+absd$ fetch http://example.com/ page.html
+.Ed
+.Pp
+.Xr net-status 1
+shows the lease and
+.Ql listener: absent (no remote transport) .
+.Xr svc 8
+names the worker
+.Cm served .
+.Ss Configuration
+.Xr config 8
+shows and applies the network, hostname and application network policy.
+The built-in policy of a machine that takes its address from DHCP has the
+line
+.Ql resolver dhcp :
+lookups use the resolver of the lease in force, and are refused while
+there is none
+.Pq Xr net-access.conf 5 .
+.Ss What is persistent
+Everything under
+.Pa /home/operator
+and the configuration.
+.Pa /tmp
+is emptied at each boot.
+.Ss How the boot ends
+.Bd -literal -offset indent
+absd$ shutdown
+absd$ reboot
+.Ed
+.Pp
+Either ends both local sessions, stops the worker and the file server in
+order, and powers the machine off through ACPI S5 or restarts it
+.Pq Xr shutdown 8 .
+After an orderly end the next boot prints
+.Ql SERVED RECOVERY streak=0 .
+.Sh DIAGNOSTICS
+.Bl -tag -width Ds
+.It Ql served: /etc/FILE: line N: REASON; fix the file ...
+A configuration file does not parse; the network is not started and the
+local console remains available.
+.It Ql SERVED NETWORK UNAVAILABLE ...; local console remains available
+The interface could not be opened.
+.It Ql SERVED RECOVERY END FACT FAILED ...
+An orderly end could not be recorded; the next boot counts it as unclean.
+.El
+.Sh SEE ALSO
+.Xr absd-sh 1 ,
+.Xr fetch 1 ,
+.Xr health 1 ,
+.Xr intro 1 ,
+.Xr logs 1 ,
+.Xr net-status 1 ,
+.Xr network.conf 5 ,
+.Xr local-console 7 ,
+.Xr config 8 ,
+.Xr shutdown 8 ,
+.Xr svc 8

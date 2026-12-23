@@ -560,3 +560,36 @@ fn a_route_needs_ipv6_on_both_engines() {
     assert_eq!(b.configure_ipv6_route(ROUTE), Ok(()));
     assert_eq!(a.ipv6_route(), b.ipv6_route());
 }
+
+#[test]
+fn revoked_routed_packets_do_not_follow_the_reused_port() {
+    use absd_net::ipv6::Service as _;
+    let near = wire();
+    let mut stack = native6(&near);
+    let mut net = Net::new(near);
+    net.settle(&mut stack, DAD_MS + 10);
+    let grant = ipv6::Grant { local_port: 7100, peer: ROUTED };
+    assert_eq!(stack.ipv6_bind(grant), Err(ipv6::Error::Denied));
+    stack.configure_ipv6_route(ROUTE).unwrap();
+    let old = stack.ipv6_bind(grant).unwrap();
+    let before = stack.stats().tx_frames;
+    let ns = stack.counters().nd_solicits;
+    stack.ipv6_send(old, ROUTED, b"one").unwrap();
+    stack.ipv6_send(old, ROUTED, b"two").unwrap();
+    assert_eq!(stack.ipv6_send(old, ROUTED, b"three"), Err(ipv6::Error::Again));
+    assert_eq!(stack.stats().tx_frames, before + 1);
+    assert_eq!(stack.counters().nd_solicits, ns + 1);
+    stack.ipv6_close(old).unwrap();
+    assert!(stack.service_resources_idle());
+    let fresh = stack.ipv6_bind(grant).unwrap();
+    assert_eq!(stack.ipv6_send(old, ROUTED, b"late"), Err(ipv6::Error::Stale));
+    net.settle(&mut stack, 20);
+    assert_eq!(net.router.solicited.last(), Some(&ROUTER6));
+    assert!(net.router.submitted_udp.is_empty());
+    stack.ipv6_send(fresh, ROUTED, b"fresh").unwrap();
+    net.settle(&mut stack, 50);
+    assert_eq!(net.router.submitted_udp.len(), 1);
+    assert!(net.router.submitted_udp[0].ends_with(b"fresh"));
+    stack.ipv6_close(fresh).unwrap();
+    assert!(stack.service_resources_idle());
+}

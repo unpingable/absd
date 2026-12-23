@@ -17,6 +17,11 @@ use absd_user::{
 };
 
 const POLICY: &str = include_str!(env!("ABSD_BROKER_POLICY_EMBED"));
+use super::remaining_wait;
+use absd_user::time;
+
+const RECLAIM_TICKS: u64 = 1000;
+
 const MAX_REQUESTERS: usize = 4;
 const MAX_SLOTS: usize = 4;
 const MAX_BROKERED: usize = 8;
@@ -186,6 +191,7 @@ struct Requester {
     active: bool,
     /// Whether init still reads requests from it.
     open: bool,
+    /// The owner ended and at least one direct child still needs a reap.
     name: &'static str,
     /// The process that holds the other end: its requests are served only
     /// while it lives.
@@ -390,10 +396,10 @@ pub fn open_worker_channel(block: u64) -> Result<ChannelEnds, &'static str> {
 
 /// Serves every open channel once and collects every ended child. Called on
 /// each turn of init's loop while the worker lives.
-pub fn service(console: Console) {
+pub fn service(console: Console, deadline: u64) -> Result<(), &'static str> {
     for index in 0..MAX_REQUESTERS {
         if broker().requesters[index].active && broker().requesters[index].open {
-            read_requests(console, index);
+            read_requests(console, index, deadline);
         }
     }
     for index in 0..MAX_BROKERED {
@@ -405,7 +411,15 @@ pub fn service(console: Console) {
         if terminal != Ok(INFO_STATE_TERMINAL) {
             continue;
         }
-        let Ok(outcome) = wait_timeout(Some(entry.child), 1) else {
+        let ticks = remaining_wait(deadline, 1).map_err(|_| "external workload deadline")?;
+        // Hold the entry until its subtree is confirmed, so the worker's
+        // cleanup can still reach it if this sweep expires.
+        if let Some(channel) = entry.channel {
+            close_requester(console, channel, deadline)?;
+            broker().brokered[index].channel = None;
+        }
+        let ticks = remaining_wait(deadline, ticks).map_err(|_| "external workload deadline")?;
+        let Ok(outcome) = wait_timeout(Some(entry.child), ticks) else {
             continue;
         };
         broker().brokered[index].active = false;
@@ -415,11 +429,16 @@ pub fn service(console: Console) {
             "BROKER EXITED pid={} slot={} status={status}\n",
             entry.pid, entry.slot
         ));
-        reply(entry.requester, REPLY_EXITED, entry.slot, 0, status);
-        if let Some(channel) = entry.channel {
-            close_requester(console, channel);
-        }
+        reply(
+            entry.requester,
+            REPLY_EXITED,
+            entry.slot,
+            0,
+            status,
+            deadline,
+        );
     }
+    Ok(())
 }
 
 fn status_of(outcome: Outcome) -> i64 {
@@ -430,7 +449,7 @@ fn status_of(outcome: Outcome) -> i64 {
     }
 }
 
-fn reply(requester: usize, kind: u8, slot: u8, code: u32, value: i64) {
+fn reply(requester: usize, kind: u8, slot: u8, code: u32, value: i64, deadline: u64) {
     let requester = &mut broker().requesters[requester];
     if !requester.active || requester.reply.raw() == 0 {
         return;
@@ -441,19 +460,24 @@ fn reply(requester: usize, kind: u8, slot: u8, code: u32, value: i64) {
     // stalling init: it reads every reply that was written whole (and at
     // most a fragment), then end-of-file, never a torn reply followed by
     // later ones. Init reads nothing more from it.
-    if requester.reply.write_timeout(&bytes, 1) != Ok(bytes.len()) {
+    if remaining_wait(deadline, 1).and_then(|ticks| requester.reply.write_timeout(&bytes, ticks))
+        != Ok(bytes.len())
+    {
         let _ = close(requester.reply.raw());
         requester.reply = Pipe::from_raw(0);
         requester.open = false;
     }
 }
 
-fn read_requests(console: Console, index: usize) {
+fn read_requests(console: Console, index: usize, deadline: u64) {
+    let Ok(ticks) = remaining_wait(deadline, 1) else {
+        return;
+    };
     let requester = &mut broker().requesters[index];
     let length = requester.length;
     match requester
         .request
-        .read_timeout(&mut requester.buffer[length..], 1)
+        .read_timeout(&mut requester.buffer[length..], ticks)
     {
         Ok(0) => {
             requester.open = false;
@@ -468,18 +492,18 @@ fn read_requests(console: Console, index: usize) {
     }
     loop {
         let requester = &mut broker().requesters[index];
-        if !requester.open {
+        if !requester.open || time() >= deadline {
             return;
         }
         match parse_request(&requester.buffer[..requester.length]) {
             Parsed::Incomplete => {
                 if requester.length == MAX_REQUEST_BYTES {
-                    refuse_malformed(console, index);
+                    refuse_malformed(console, index, deadline);
                 }
                 return;
             }
             Parsed::Malformed => {
-                refuse_malformed(console, index);
+                refuse_malformed(console, index, deadline);
                 return;
             }
             Parsed::Request {
@@ -499,6 +523,7 @@ fn read_requests(console: Console, index: usize) {
                     slot,
                     &request[path.0..path.1],
                     &request[args..length],
+                    deadline,
                 );
             }
         }
@@ -506,23 +531,23 @@ fn read_requests(console: Console, index: usize) {
 }
 
 /// A requester whose stream cannot be parsed is not read again.
-fn refuse_malformed(console: Console, index: usize) {
+fn refuse_malformed(console: Console, index: usize, deadline: u64) {
     broker().requesters[index].open = false;
     broker().stats.refused += 1;
     let _ = console.line(format_args!(
         "BROKER REFUSED requester={} code={REFUSED_MALFORMED}\n",
         broker().requesters[index].name
     ));
-    reply(index, REPLY_REFUSED, 0xff, REFUSED_MALFORMED, 0);
+    reply(index, REPLY_REFUSED, 0xff, REFUSED_MALFORMED, 0, deadline);
 }
 
-fn refuse(console: Console, index: usize, slot: u8, code: u32) {
+fn refuse(console: Console, index: usize, slot: u8, code: u32, deadline: u64) {
     broker().stats.refused += 1;
     let _ = console.line(format_args!(
         "BROKER REFUSED requester={} slot={slot} code={code}\n",
         broker().requesters[index].name
     ));
-    reply(index, REPLY_REFUSED, slot, code, 0);
+    reply(index, REPLY_REFUSED, slot, code, 0, deadline);
 }
 
 /// Names the process behind a channel, once it exists.
@@ -530,7 +555,7 @@ pub fn set_owner(index: usize, owner: Child) {
     broker().requesters[index].owner = owner;
 }
 
-fn handle(console: Console, index: usize, slot: u8, path: &[u8], args: &[u8]) {
+fn handle(console: Console, index: usize, slot: u8, path: &[u8], args: &[u8], deadline: u64) {
     let name = broker().requesters[index].name;
     let owner = broker().requesters[index].owner;
     if info(Some(owner)).map(|record| record.state) != Ok(absd_user::INFO_STATE_LIVE)
@@ -546,10 +571,10 @@ fn handle(console: Console, index: usize, slot: u8, path: &[u8], args: &[u8]) {
     let usable = (slot as usize) < broker().requesters[index].slot_count
         && !broker().requesters[index].slots[slot as usize].spent;
     if !usable {
-        return refuse(console, index, slot, REFUSED_SLOT);
+        return refuse(console, index, slot, REFUSED_SLOT, deadline);
     }
     let Some(rule) = permitted(name, path, args) else {
-        return refuse(console, index, slot, REFUSED_NOT_PERMITTED);
+        return refuse(console, index, slot, REFUSED_NOT_PERMITTED, deadline);
     };
     match start(index, slot, &rule, args) {
         Ok((pid, _)) => {
@@ -560,9 +585,9 @@ fn handle(console: Console, index: usize, slot: u8, path: &[u8], args: &[u8]) {
                 program::NAMES[rule.program as usize],
                 if rule.block { "read" } else { "none" }
             ));
-            reply(index, REPLY_STARTED, slot, 0, pid as i64);
+            reply(index, REPLY_STARTED, slot, 0, pid as i64, deadline);
         }
-        Err(_) => refuse(console, index, slot, REFUSED_RESOURCES),
+        Err(_) => refuse(console, index, slot, REFUSED_RESOURCES, deadline),
     }
 }
 
@@ -739,44 +764,63 @@ fn discard_requester(index: usize) {
     *requester = Requester::EMPTY;
 }
 
-/// The process behind requester `index` is gone: nothing it asked for may
-/// outlive it. Every child started for it (and, through their channels,
-/// for them) is killed and reaped, and its channel and slots are closed.
-pub fn close_requester(console: Console, index: usize) {
+/// Stop admitting requests before descending. Keep every unconfirmed
+/// child reachable from the worker for a retry, even on deadline expiry.
+/// A channel is detached only after all of its children have been reaped.
+fn close_requester(console: Console, index: usize, deadline: u64) -> Result<(), &'static str> {
     if !broker().requesters[index].active {
-        return;
+        return Ok(());
     }
+    broker().requesters[index].open = false;
     for entry in 0..MAX_BROKERED {
         let brokered = broker().brokered[entry];
         if !brokered.active || brokered.requester != index {
             continue;
         }
+        if time() >= deadline {
+            return Err("broker cleanup deadline");
+        }
+        // Send the stop before descending, but preserve the parent link
+        // until its whole subtree and its own exact reap are confirmed.
         let _ = kill(brokered.child);
-        let outcome = wait_timeout(Some(brokered.child), 1000);
+        if let Some(channel) = brokered.channel {
+            close_requester(console, channel, deadline)?;
+            broker().brokered[entry].channel = None;
+        }
+        let ticks =
+            remaining_wait(deadline, RECLAIM_TICKS).map_err(|_| "broker cleanup deadline")?;
+        let Ok(outcome) = wait_timeout(Some(brokered.child), ticks) else {
+            let _ = console.line(format_args!(
+                "BROKER RECLAIM PENDING pid={} slot={}\n",
+                brokered.pid, brokered.slot,
+            ));
+            return Err("broker cleanup reap");
+        };
         broker().brokered[entry].active = false;
         broker().stats.reclaimed += 1;
         let _ = console.line(format_args!(
             "BROKER RECLAIMED pid={} slot={} outcome={}\n",
             brokered.pid,
             brokered.slot,
-            outcome.map(status_of).unwrap_or(i64::MIN)
+            status_of(outcome)
         ));
-        if let Some(channel) = brokered.channel {
-            close_requester(console, channel);
-        }
     }
     discard_requester(index);
+    Ok(())
 }
 
-/// The worker ended: reclaim everything started for it.
-pub fn close_worker(console: Console) {
+/// The worker ended: reclaim everything started for it within a separate
+/// cleanup window, capped by the former maximum number of child waits.
+pub fn close_worker(console: Console) -> Result<(), &'static str> {
     if let Some(index) = broker()
         .requesters
         .iter()
         .position(|requester| requester.active && requester.name == "worker")
     {
-        close_requester(console, index);
+        let deadline = time().saturating_add(MAX_BROKERED as u64 * (RECLAIM_TICKS + 1));
+        close_requester(console, index, deadline)?;
     }
+    Ok(())
 }
 
 pub fn stats() -> Stats {

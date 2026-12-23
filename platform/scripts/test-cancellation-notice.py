@@ -28,15 +28,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TTY = 'ssh/terminal/src/tty.rs'
 CONN = 'ssh/src/conn.rs'
-LOCAL = 'ssh/src/local_console.rs'
+LOCAL = 'served-core/src/local_console.rs'
 CARGO = ['cargo', '+1.95.0', 'test', '--offline', '--locked', '--release',
          '--target', 'x86_64-unknown-linux-gnu']
 TERMINAL_FILTER = 'cancellation_notice_tests'
 CONN_FILTERS = ['controlled_shell_rearm_reports_input_dropped_while_cancelled_ahead_of_the_prompt',
                 'uncontrolled_shell_resume_reports_the_same_batch_tail_it_dropped',
                 'a_count_pending_at_session_end_is_shown_before_eof_and_only_once',
-                'cancellation_notice_follows_pending_stdout_and_precedes_the_prompt',
-                'local_rearm_shows_the_dropped_typeahead_once_after_output_and_before_the_prompt',
+                'cancellation_notice_follows_pending_stdout_and_precedes_the_prompt']
+LOCAL_FILTERS = ['local_rearm_shows_the_dropped_typeahead_once_after_output_and_before_the_prompt',
                 'local_source_refusal_replacement_carries_and_shows_the_count',
                 'local_rearm_replacement_carries_and_shows_the_count',
                 'local_session_end_reports_a_pending_count_before_the_end_notice']
@@ -53,7 +53,8 @@ MUTANTS = [
     ('refusal-recounts', TTY,
      '        self.discarded = core::mem::take(&mut self.ignored);\n', '        self.discarded = 0;\n'),
     ('no-input-fallback', TTY,
-     '        self.cancellation_notice(echo);\n', ''),
+     '        // anything this batch echoes.\n        self.cancellation_notice(echo);\n',
+     '        // anything this batch echoes.\n'),
     ('shown-twice', TTY,
      '        let count = core::mem::take(&mut self.ignored_notice);\n', '        let count = self.ignored_notice;\n'),
     ('replacement-loses-latched', TTY,
@@ -73,12 +74,20 @@ MUTANTS = [
     ('conn-end-not-called', CONN, '        s.end_cancellation_notice(&self.log_prefix);\n', ''),
     ('conn-drop-not-logged', CONN, '            let count = tty.take_cancellation_count();\n', '            let count = 0u64; let _ = &tty;\n'),
     ('local-rearm-silent', LOCAL, '                        session.terminal.cancellation_notice(&mut foreground_echo);\n', ''),
+    # reset_plain_lines now carries the count for both callers. Discard it
+    # after the reset to exercise each recovery path independently.
     ('local-mode4-carry-lost', LOCAL,
-     '                            session.terminal = LineDiscipline::plain_lines();\n                            session.terminal.restore_cancellation_count(count);\n',
-     '                            session.terminal = LineDiscipline::plain_lines();\n                            let _ = count;\n'),
+     '                            session.wake_pending = false;\n'
+     '                            session.terminal.reset_plain_lines();\n',
+     '                            session.wake_pending = false;\n'
+     '                            session.terminal.reset_plain_lines();\n'
+     '                            let _ = session.terminal.take_cancellation_count();\n'),
     ('local-rearm-carry-lost', LOCAL,
-     '                                session.terminal = LineDiscipline::plain_lines();\n                                session.terminal.restore_cancellation_count(count);\n',
-     '                                session.terminal = LineDiscipline::plain_lines();\n                                let _ = count;\n'),
+     '                                session.terminal.reset_plain_lines();\n'
+     '                            }\n',
+     '                                session.terminal.reset_plain_lines();\n'
+     '                                let _ = session.terminal.take_cancellation_count();\n'
+     '                            }\n'),
     ('local-end-silent', LOCAL, '            if cancelled != 0 {\n                self.emit(b"\\r\\n");', '            if cancelled == u64::MAX {\n                self.emit(b"\\r\\n");'),
 ]
 
@@ -154,6 +163,8 @@ def cargo(cwd, target, filters, log):
         log.append(r.stdout + r.stderr)
         # A filter that matches no test must not pass vacuously.
         passed = sum(int(n) for n in re.findall(r'test result: \w+\. (\d+) passed', r.stdout))
+        if r.returncode == 0 and passed == 0:
+            sys.exit(f'NO TEST RAN for {name} in {cwd}')
         ok &= r.returncode == 0 and passed > 0
         if r.returncode != 0 and 'panicked' not in r.stdout and 'test result: FAILED' not in r.stdout:
             # A build failure proves nothing about the mutant.
@@ -162,22 +173,19 @@ def cargo(cwd, target, filters, log):
 
 
 def shadow(root, temp):
-    """A private copy of ssh/ whose tree links point at this checkout."""
-    copy = temp / 'ssh'
-    shutil.copytree(root / 'ssh', copy, symlinks=True,
-                    ignore=shutil.ignore_patterns('target', 'tree'))
-    (copy / 'tree' / 'target').mkdir(parents=True)
-    for name in ['runtime', 'broker', 'fs', 'fsd', 'release', 'net', 'netstack']:
-        (copy / 'tree' / name).symlink_to(root / name)
-    (copy / 'tree' / 'sunset').symlink_to((root / 'ssh/tree/sunset').resolve())
-    # smoltcp with the ISN patch, as stage-ssh.sh links it (scripts/stage-smoltcp.sh).
-    (copy / 'tree' / 'smoltcp').symlink_to((root / 'ssh/tree/smoltcp').resolve())
-    (copy / 'tree/target/absd-utils-source').symlink_to((root / 'ssh/tree/target/absd-utils-source').resolve())
-    # Sources outside ssh/ (runtime wire modules, sh, staged utils) by relative path.
+    """Keep all mutation targets private, including the shared local console."""
+    for name in ('ssh', 'served-core'):
+        shutil.copytree(root / name, temp / name, symlinks=True,
+                        ignore=shutil.ignore_patterns('target', 'tree'))
+    (temp / 'tree').mkdir()
+    for entry in (root / 'tree').iterdir():
+        # Both workspaces must compile the private terminal, including mutants.
+        target = temp / 'ssh/terminal' if entry.name == 'terminal' else entry.resolve(strict=True)
+        (temp / 'tree' / entry.name).symlink_to(target)
     for entry in root.iterdir():
-        if entry.name not in ('ssh', '.git'):
+        if entry.name not in ('ssh', 'served-core', 'tree', '.git'):
             (temp / entry.name).symlink_to(entry)
-    return copy
+
 
 
 def run(root, target_base):
@@ -185,27 +193,27 @@ def run(root, target_base):
     log = []
     ok = cargo(root / 'ssh/terminal', target_base / 'terminal', [TERMINAL_FILTER], log)
     ok &= cargo(root / 'ssh', target_base / 'ssh', CONN_FILTERS, log)
+    ok &= cargo(root / 'served-core', target_base / 'served-core', LOCAL_FILTERS, log)
     return ok, log
 
 
 def mutants(target_base, behaviour_only=False, only=None):
-    if not (ROOT / 'ssh/tree/sunset').exists():
-        sys.exit('stage ssh first (scripts/stage-ssh.sh; scripts/build-ssh.sh links absd-utils-source)')
-    with tempfile.TemporaryDirectory(prefix='absd-cancel-notice-') as t:
-        copy = shadow(ROOT, Path(t))
-        structure(Path(t))
-        log = []
-        if not (cargo(copy / 'terminal', target_base / 'terminal', [TERMINAL_FILTER], log)
-                and cargo(copy, target_base / 'ssh', CONN_FILTERS, log)):
+    target_base.mkdir(parents=True, exist_ok=True)
+    if not (ROOT / 'tree/sunset').exists():
+        sys.exit('stage served first (scripts/stage-served.sh and scripts/stage-utils.sh)')
+    with tempfile.TemporaryDirectory(prefix='absd-cancel-notice-') as t, tempfile.TemporaryDirectory(dir=target_base.resolve()) as build:
+        shadow(ROOT, Path(t))
+        ok, log = run(Path(t), Path(build))
+        if not ok:
             sys.exit('BASELINE FAILED in the shadow copy:\n' + '\n'.join(log)[-3000:])
     print('BASELINE ok in the shadow copy', flush=True)
     failed = False
     for name, path, old, new in MUTANTS:
         if only and name not in only:
             continue
-        with tempfile.TemporaryDirectory(prefix='absd-cancel-notice-') as t:
+        with tempfile.TemporaryDirectory(prefix='absd-cancel-notice-') as t, tempfile.TemporaryDirectory(dir=target_base.resolve()) as build:
             temp = Path(t)
-            copy = shadow(ROOT, temp)
+            shadow(ROOT, temp)
             text = (temp / path).read_text()
             assert text.count(old) == 1, (name, text.count(old))
             (temp / path).write_text(text.replace(old, new))
@@ -216,9 +224,11 @@ def mutants(target_base, behaviour_only=False, only=None):
                 ok = False
                 log.append(r.stdout + r.stderr)
             elif path == TTY:
-                ok = cargo(copy / 'terminal', target_base / 'terminal', [TERMINAL_FILTER], log)
+                ok = cargo(temp / 'ssh/terminal', Path(build), [TERMINAL_FILTER], log)
+            elif path == LOCAL:
+                ok = cargo(temp / 'served-core', Path(build), LOCAL_FILTERS, log)
             else:
-                ok = cargo(copy, target_base / 'ssh', CONN_FILTERS, log)
+                ok = cargo(temp / 'ssh', Path(build), CONN_FILTERS, log)
             failed |= ok
             lines = '\n'.join(log).splitlines()
             reason = next((l.strip() for l in lines if 'panicked at' in l or l.startswith('STRUCTURE')), '')

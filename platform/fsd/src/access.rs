@@ -10,6 +10,7 @@ use crate::proto::{self, Mount};
 pub enum Selection {
     ReadOnly(String),
     Hide(String),
+    Only(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,6 +52,7 @@ pub fn parse_run(args: &[&str]) -> Result<Run, String> {
         let selection = match args[at] {
             "--ro" => Selection::ReadOnly,
             "--hide" => Selection::Hide,
+            "--only" => Selection::Only,
             "--rw" => return Err("--rw would broaden authority and is not supported".into()),
             option => return Err(format!("unknown or misplaced option {option:?}")),
         };
@@ -72,7 +74,10 @@ pub fn parse_run(args: &[&str]) -> Result<Run, String> {
         return Err("run needs a nonempty command".into());
     }
     if selections.is_empty() {
-        return Err("run needs at least one --ro or --hide selection".into());
+        return Err("run needs a --ro, --hide, or --only selection".into());
+    }
+    if selections.len() != 1 && selections.iter().any(|s| matches!(s, Selection::Only(_))) {
+        return Err("--only must be the sole selection".into());
     }
     Ok(Run {
         selections,
@@ -130,6 +135,19 @@ pub fn narrow(parent: &[Mount], selections: &[Selection], cwd: &str) -> Result<V
         let (path, hide) = match selection {
             Selection::ReadOnly(path) => (normalize(path, cwd)?, false),
             Selection::Hide(path) => (normalize(path, cwd)?, true),
+            Selection::Only(path) => {
+                let path = normalize(path, cwd)?;
+                let Some(covering) =
+                    proto::covering(&child, &path).filter(|_| !crate::release::hidden(&path))
+                else {
+                    return Err(format!(
+                        "{} is not covered by this process's mounts",
+                        String::from_utf8_lossy(&path)
+                    ));
+                };
+                child = alloc::vec![Mount::new(&path, covering.writable)];
+                continue;
+            }
         };
         if !proto::visible_under(&child, &path) {
             return Err(format!(
@@ -171,7 +189,7 @@ pub fn narrow(parent: &[Mount], selections: &[Selection], cwd: &str) -> Result<V
         }
     }
     if !narrows(parent, &child) {
-        return Err("internal narrowing check refused the child view".into());
+        return Err("selection would expand access beyond the parent view".into());
     }
     Ok(child)
 }

@@ -26,6 +26,18 @@ class Dmesg(unittest.TestCase):
         r=self.run_cmd();self.assertEqual(r.returncode,0);self.assertIn(b'early marker',r.stdout)
         self.assertIn(b'bad\\x1b[2J\\x0atext',r.stdout);self.assertNotIn(b'\x1b',r.stdout)
         self.assertEqual(len(r.stdout.splitlines()),3)
+    def test_inferred_boot_text_and_diagnostic_metadata(self):
+        self.assertIn(b'early marker',self.run_cmd(PLAIN_BOOT='1').stdout.splitlines())
+        for args in [('-v',),('--trace',),('--source','nic'),('--level','info')]:
+            self.assertIn(b'nic inferred: early marker',self.run_cmd(*args,PLAIN_BOOT='1').stdout)
+
+    def test_operational_and_trace_histories(self):
+        self.assertNotIn(b'ticks=',self.run_cmd().stdout)
+        self.assertIn(b'ticks=',self.run_cmd('-v').stdout)
+        self.assertEqual(self.run_cmd(EVENTS_DENIED='1').returncode,1)
+        self.assertEqual(self.run_cmd('--verbose',EVENTS_DENIED='1').returncode,1)
+        self.assertIn(b'ticks=',self.run_cmd('--trace',EVENTS_DENIED='1').stdout)
+        self.assertEqual(self.run_cmd('--frames','--trace').returncode,2)
     def test_filters_and_since(self):
         r=self.run_cmd('--level','warn');self.assertEqual(r.returncode,0);self.assertNotIn(b'early marker',r.stdout);self.assertIn(b'bad',r.stdout)
         r=self.run_cmd('--source','nic');self.assertIn(b'early marker',r.stdout);self.assertNotIn(b'bad',r.stdout)

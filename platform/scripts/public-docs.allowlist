@@ -1,0 +1,225 @@
+# Reviewed exceptions, with tab-separated fields.
+# Component-relative file, rule, SHA-256 of line bytes without newline, match count, reason.
+README.md	ipv4	01fdfb9fe6d87657b199ea349270668281cbafac9d97b24169d7e93877603e6e	1	QEMU guest network or documented QEMU configuration/refusal example.
+README.md	ipv4	26cc241cba0b4ffeb8d8ce6998ad668b254effed765e7600a559375a1c76ada7	1	QEMU guest network or documented QEMU configuration/refusal example.
+README.md	ipv4	5e7713d6955bf8e6295cef7173e8d9468f6c2a6e4fc51e059b5fac2dc7daeaa4	1	QEMU guest network or documented QEMU configuration/refusal example.
+README.md	ipv4	610b39197365f8bae9cbb2cfc975475c34c5166b7ab78069e357c11d45c11db9	1	QEMU guest network or documented QEMU configuration/refusal example.
+README.md	ssh-access	c5742535deaf678aa0964fb2f2b8aa0d3fe3ca722a73317c05fab8aafa68e882	1	Documented ABSD guest account and loopback or placeholder destination and key.
+README.md	ssh-access	c70197290ceb7e45f82dfcd2652aa42a419f27e801e20accc377e035f8addc24	1	Documented ABSD guest account and loopback or placeholder destination and key.
+README.md	ssh-access	cdf174438af5c214535e467ffeb68449c9ed98c6a1ae053ec303b6134f80d482	1	Documented ABSD guest account and loopback or placeholder destination and key.
+README.md	ssh-access	d99cee4ab4ec4c09ef57412395aabbaa71aa0bfad028afe1e87590b7eec1bc33	1	Documented ABSD guest account and loopback or placeholder destination and key.
+docs/NATIVE-DHCP-DIRECTED-ARP.md	mac	09c60208bf49c9534b8c1919726032863b514366f6495b9304b53bb021dc7bdb	1	Synthetic MAC address used by the isolated network fixture.
+docs/NATIVE-DHCP-DIRECTED-ARP.md	mac	1bf42d32900681a8cd64428ff924869a6506824c4c6e1bc77e26b476539504db	1	Synthetic MAC address used by the isolated network fixture.
+docs/NATIVE-HTTPS-DOCUMENT.md	ssh-access	3dff25a39e0f2a973d3d31b877ebe98c06b6624d97819404bb362dec02d104e9	1	Documented ABSD guest account and loopback or placeholder destination and key.
+docs/NATIVE-HTTPS-DOCUMENT.md	ssh-access	5a11a483756c55f70b212b020c14d0cd06e5b5eefffeffd889c47ef147781342	1	Documented ABSD guest account and loopback or placeholder destination and key.
+docs/NATIVE-ICMP-ECHO-ARP-PROOF.md	mac	b5238a41ed0b6cb87f7d8c0746d631ed08bab988dc491c689de10765d9f1c8c7	1	Ethernet protocol multicast or broadcast constant.
+docs/NATIVE-ICMP-ECHO-ARP-PROOF.md	mac	bb4a92af758eed448781fff0e6b900a7f48b6701d3cca000f5d068bd0c70b9ba	1	Ethernet protocol multicast or broadcast constant.
+docs/NATIVE-ICMPV6-FEEDBACK-PROOF.md	ipv6	5cc3395a970750e1cd49324ab28677062aef61c63b6286fc3715826fb210a30b	1	Static address in the isolated native networking fixture.
+docs/NATIVE-ICMPV6-FEEDBACK-PROOF.md	ipv6	9f705e7ecb6d10a93579b29cfdc4d5adf17f929028df777940578af7a0cebee7	1	Static address in the isolated native networking fixture.
+docs/NATIVE-ICMPV6-FEEDBACK-PROOF.md	mac	5cc3395a970750e1cd49324ab28677062aef61c63b6286fc3715826fb210a30b	1	Synthetic MAC address used by the isolated network fixture.
+docs/NATIVE-ICMPV6-FEEDBACK-PROOF.md	mac	9f705e7ecb6d10a93579b29cfdc4d5adf17f929028df777940578af7a0cebee7	1	Synthetic MAC address used by the isolated network fixture.
+docs/NATIVE-ICMPV6-FEEDBACK.md	ipv6	d8dfd0838ef83b27d93485fa5155564ad5b975241980c5a05492d062f0aaef62	1	Static address in the isolated native networking fixture.
+docs/NATIVE-ICMPV6-FEEDBACK.md	ipv6	fd6137ffd5f6faeaea9ac252568d411a796a94699061e2962fae12e6fc69f6aa	1	Static address in the isolated native networking fixture.
+docs/NATIVE-IPV6-ACCOUNTING-CASE.md	ipv6	0d130e497198f80102bd55892673fdd971399f5e653df9df25f229b6ac4651ae	1	Static address in the isolated native networking fixture.
+docs/NATIVE-IPV6-ACCOUNTING-CASE.md	ipv6	6d2245804f5e5fdd7a5a4455b3f0fd6af5d6f1c2030db2e45b3ce1fe80bd0de3	1	Static address in the isolated native networking fixture.
+docs/NATIVE-IPV6-ACCOUNTING-CASE.md	mac	8413cd05a79908d54064ef4fbe515b5c4baf2ff0929e5e52a4f8dc8c8f9baf80	1	Ethernet protocol multicast or broadcast constant.
+docs/NATIVE-IPV6-ACCOUNTING-CASE.md	mac	b3b713a54af9db315493556f21a7bdabe1d17d235c0d150ced56b58a6725e4e1	1	Ethernet protocol multicast or broadcast constant.
+docs/NATIVE-IPV6-DAD.md	ipv6	231475a1ae774d7f2a357b24498d2c537afafcf8f863f3c4e37fecb6445fa295	1	Static address in the isolated native networking fixture.
+docs/NATIVE-IPV6-DAD.md	mac	0877fcbb55aba5a66a25fa7da10c5513bba176599bcfd8bca6f23194b95948b7	1	Ethernet protocol multicast or broadcast constant.
+docs/NATIVE-IPV6-ECHO-BOUNDARY-PROOF.md	ipv6	4221ce7029f8541b91959992ba5a5992ee513118ebac836670486da4cce4ab2a	1	Static address in the isolated native networking fixture.
+docs/NATIVE-IPV6-ECHO-BOUNDARY-PROOF.md	ipv6	8f10e0173c5474f0b7d5f784445840f131ce2487859ecfb0149a1c7a88c72b31	1	Static address in the isolated native networking fixture.
+docs/NATIVE-IPV6-ECHO-BOUNDARY.md	ipv6	c326cda2d4a871d9f7de713680e4f6e8015faa9953a55addd8cbef634a40e4ce	1	Static address in the isolated native networking fixture.
+docs/NATIVE-IPV6-ECHO-RESPONDER-PROOF.md	ipv6	966581549dc17d6fc0398817c618a0de23ba90deda912f3e17529fa3896d7ba6	1	Static address in the isolated native networking fixture.
+docs/NATIVE-IPV6-ECHO-RESPONDER-PROOF.md	ipv6	f5cf9642882a06d51107597627097ba162f74a6218b4ac62a00a411484292117	1	Static address in the isolated native networking fixture.
+docs/NATIVE-IPV6-ECHO-RESPONDER-PROOF.md	mac	43561fe36c4365560fbea6b993d75efe19a74664b563326405737e42b6597f70	1	Synthetic MAC address used by the isolated network fixture.
+docs/NATIVE-IPV6-ECHO-RESPONDER-PROOF.md	mac	b9778efccf51d15d05960d33c3a07cd09d9cb753803332f91a03e8db02d7797a	1	Synthetic MAC address used by the isolated network fixture.
+docs/NATIVE-IPV6-ECHO-RESPONDER.md	ipv6	4ba00f634f3d9673c916c928e46f8821072983e5ada9d84b8007aa9743f47698	1	Static address in the isolated native networking fixture.
+docs/NATIVE-IPV6-ECHO-RESPONDER.md	ipv6	d76f620a6d210278b570557da45ad5388f08b9d9a1c380c5d7c7a057a01dbb1b	1	Static address in the isolated native networking fixture.
+docs/NATIVE-IPV6-ECHO.md	ipv6	45b138ee300f00a4cc2b73c50e2bb93ee59250c3c5081ae36402be89a290bf2a	1	Static address in the isolated native networking fixture.
+docs/NATIVE-IPV6-ROUTED-DNS-PROOF.md	ipv6	0d85c2ea96f4eafee0e99181f38b25e70e4e42d9ba3c05917b2ed2ab627a4710	1	Static address in the isolated native networking fixture.
+docs/NATIVE-IPV6-ROUTED-DNS-PROOF.md	ipv6	47ea9b47971fec16d2df7a8470d4eab0943342c3c3b1a1256fcc12fd621d67ba	1	Static address in the isolated native networking fixture.
+docs/NATIVE-IPV6-ROUTED-DNS-PROOF.md	ipv6	740c92403ca30d2b9fe5ad41ab8052d41f2fd84029cfca5280ff02b8e1b09038	1	Static address in the isolated native networking fixture.
+docs/NATIVE-IPV6-ROUTED-DNS-PROOF.md	ipv6	854e18f5f9d5aa625d3283eb6ac6c8143581f84872c8d60a198a98f3495d1c38	1	Static address in the isolated native networking fixture.
+docs/NATIVE-IPV6-ROUTED-DNS.md	ipv6	ba2178f4fb23d72ac2718fb2a965097efbfc289b8e2a01114e79446d32cdc742	1	Static address in the isolated native networking fixture.
+docs/NATIVE-IPV6-ROUTED-DNS.md	ipv6	e5524f58e5ba90ccb9b2ba6f20d1a0a9d6ceb1769fd5de6a3a9b0e09687c1cd4	1	Static address in the isolated native networking fixture.
+docs/NATIVE-IPV6-ROUTED-HTTPS.md	ipv6	057a15b6791dc665f014029997027fd2080eccdfffdad7ab62d32ac4b1025612	1	Static address in the isolated native networking fixture.
+docs/NATIVE-IPV6-ROUTED-HTTPS.md	ipv6	f10f11ba7326702e74a3db52c719fa5c4a7da3893d6b66f284bfe874c8e17d6d	1	Static address in the isolated native networking fixture.
+docs/NATIVE-IPV6-ROUTED-TCP-PEER.md	ipv6	32c839b7f10f828b0883761f8cf3f1631a48f2cef73788d21fb5d9f6419f0f55	1	Static address in the isolated native networking fixture.
+docs/NATIVE-IPV6-ROUTED-TCP-PEER.md	ipv6	47b8f5da956ccc19655fe0efb406f5cdf0fc79184c37d47d2e67cc60469e06aa	1	Static address in the isolated native networking fixture.
+docs/NATIVE-IPV6-ROUTED-TCP-PROOF.md	ipv6	8d7b87aebb1205fa8806ac6f3db3e7c99d27fe9109e52fac250896e101b4d781	1	Static address in the isolated native networking fixture.
+docs/NATIVE-IPV6-TCP-ACCOUNTING-CASE.md	ipv6	c45db836926d2e1cfb1adf198b6f464f4071c4dda4cc90023307778bc11e5ac0	1	Static address in the isolated native networking fixture.
+docs/NATIVE-IPV6-TCP-SERVER-BOUNDARY-PROOF.md	ipv6	56e93451d84437bcca9187c856343bca2790687172d171ee1c2ab31e01e1c357	1	Static address in the isolated native networking fixture.
+docs/NATIVE-IPV6-TCP-SERVER-PEER-ACTIVATION.md	ipv6	7935231fec0f07b69d071b59e84c8921c9675df358a1e8d697cc8670912bc811	1	Static address in the isolated native networking fixture.
+docs/NATIVE-IPV6-TCP-SERVER-PROOF.md	ipv6	6e0322cb4f8fbfdb9f31b07bdf45d13d21ce904e40ddc75921f3b632440a02d5	1	Static address in the isolated native networking fixture.
+docs/NATIVE-IPV6-TCP-SERVER-PROOF.md	ipv6	b88698690e4a84b85fdbe5c12c68012fe36a18788fcf80f05b5c388b13607d43	1	Static address in the isolated native networking fixture.
+docs/NATIVE-IPV6-TCP-SERVER.md	ipv6	55b2a79224726b80bc9129df6b9f0fb9f4285d9e2060b41811ef225766c14952	1	Static address in the isolated native networking fixture.
+docs/NATIVE-IPV6.md	ipv6	cd0727002816d8181ce189eaae301a8d8ba0721acbd280919593323fa63a38a7	1	Static address in the isolated native networking fixture.
+docs/NATIVE-TCP-SERVER-PROOF.md	mac	d0227ce7c8f58132726efcff124e3939c2fa9b8b85f731c953a3c93b5a72d444	1	Synthetic MAC address used by the isolated network fixture.
+docs/NATIVE-TLS-IPV6-PROOF.md	ipv6	0196ada5bed34d149276b51d2eb69f399a0af6f39deda4dfe863200f51f263b1	1	Static address in the isolated native networking fixture.
+docs/NATIVE-TLS-IPV6-PROOF.md	ipv6	89203b7d3ab478411f71a3e09abb5d8467068cb77a2fa5387a9beca2ba5e06b7	1	Static address in the isolated native networking fixture.
+docs/NATIVE-TLS-IPV6-PROOF.md	ipv6	be337cbb663027576acc2a8588913d8383938429ab0ea0752e0d4e82c097cf91	1	Static address in the isolated native networking fixture.
+docs/OPERATOR-RUNBOOK.md	ssh-access	77941a098d8f631bb716e85daaa68a761045e7f1bc210b63601527dc4820b11d	1	Documented ABSD guest account and loopback or placeholder destination and key.
+docs/OPERATOR-RUNBOOK.md	ssh-access	7a392327e56c6b9ad5aa4d3da9e37e79a4ae869e2f3aabcfe3032760e01aff87	1	Documented ABSD guest account and loopback or placeholder destination and key.
+docs/OPERATOR-RUNBOOK.md	ssh-access	cbb2dd99cd1b352d9afc3fd807ffaecbb69560a4ec52ce66f2655856afff9088	2	Documented ABSD guest account and loopback or placeholder destination and key.
+docs/OPERATOR-RUNBOOK.md	ssh-access	d30e8e5c1802237407b33fdfc51a0030e28ff87a40aa08cb26c90a8fefa9f6c3	1	Documented ABSD guest account and loopback or placeholder destination and key.
+docs/preview/QUICKSTART.md	ssh-access	449eb7205626a2ed1ea6818cb97afeb1a73e0b6683a2caf74dd65eff04b3b015	1	Documented ABSD guest account and loopback or placeholder destination and key.
+docs/preview/QUICKSTART.md	ssh-access	541453652509e34d50a0b1d0b7100b0f16ba13a8f3060315901c91c18169b9e7	1	Documented ABSD guest account and loopback or placeholder destination and key.
+fixtures/native-dhcp/dnsmasq.conf	mac	505a9236c696e27bedf201d337aa7ce286060173644dc3ace37fb3a0111d4331	1	Synthetic MAC address used by the isolated network fixture.
+man/access.1	private-path	6208342ef3593c06c74f5d97fc10e100686cad69cc83627f4ad1a0b8f4411c78	1	Documented ABSD guest home directory or guest test fixture.
+man/access.1	private-path	997e7945b5b6198764e3d56ac0f31c30d6b87a17f69993771b113fae49806a0b	1	Documented ABSD guest home directory or guest test fixture.
+man/access.1	private-path	a36f17ce61ac702d228e0df4eef32f109aab0aa70cf6eaa018c2efc85315396f	1	Documented ABSD guest home directory or guest test fixture.
+man/absd-sftp.8	ssh-access	786ecad2748dec0c211664727996188f8ea410428def3942070deea46c2d56c0	1	Documented ABSD guest account and loopback or placeholder destination and key.
+man/absd-sftp.8	ssh-access	81dc530f203e8b3e444a9dfbe3b2e4d024c4ce41629db28e2c265e92030bc2c8	1	Documented ABSD guest account and loopback or placeholder destination and key.
+man/absd-sftp.8	ssh-access	bff626c641d7249f8127b901b5a5447e97108c1568b430a72c42693b1fec0e7b	1	Documented ABSD guest account and loopback or placeholder destination and key.
+man/afterboot.8	ipv4	103a3f8e358ee92bae5ba7db841dff72877f93960561bb8e99f59b6ad35311e9	1	QEMU guest network or documented QEMU configuration/refusal example.
+man/afterboot.8	ssh-access	2c266f96fe97f1d66fd389bbb02d2bfb6955fd7d20f88a70a437a6a4f91fea49	1	Documented ABSD guest account and loopback or placeholder destination and key.
+man/afterboot.8	ssh-access	3c85a36bc35ee58447d6bb604bc05ac2d41a528230505dc8b0a2b9eb0418a454	1	Documented ABSD guest account and loopback or placeholder destination and key.
+man/afterboot.8	ssh-access	6fe72eb0fa81f8a643e7abf4b203a5774a0327dacb81f306b3f8370ab17af67b	1	Documented ABSD guest account and loopback or placeholder destination and key.
+man/afterboot.8	ssh-access	9ce566affc8fbe002fed6d53c1d2dc1934ae54fded63b05f5f209af4be32593a	1	Documented ABSD guest account and loopback or placeholder destination and key.
+man/e1000.4	ipv4	2ea452dddb6fd4ccf7cf011b7abd01745bcf62ee2afa28eb7cb0084bcbe26dc6	1	QEMU guest network or documented QEMU configuration/refusal example.
+man/ed.1	ssh-access	d44d7550a1ad16779da6fb36ad1a3f8873adeb5ac1a809f40988ad11b90f8be7	1	Documented ABSD guest account and loopback or placeholder destination and key.
+man/intro.1	ssh-access	2c266f96fe97f1d66fd389bbb02d2bfb6955fd7d20f88a70a437a6a4f91fea49	1	Documented ABSD guest account and loopback or placeholder destination and key.
+man/intro.1	ssh-access	6fe72eb0fa81f8a643e7abf4b203a5774a0327dacb81f306b3f8370ab17af67b	1	Documented ABSD guest account and loopback or placeholder destination and key.
+man/net-access.conf.5	ipv4	0cce2ca9fb926936559d1b7649b92d95deb3b94cd994fcf6d466b98b6b90e880	2	QEMU guest network or documented QEMU configuration/refusal example.
+man/network.conf.5	ipv4	103a3f8e358ee92bae5ba7db841dff72877f93960561bb8e99f59b6ad35311e9	1	QEMU guest network or documented QEMU configuration/refusal example.
+man/network.conf.5	ipv4	1661f05f7afb0320668134f534fd2a934471b720cabba14bbfe081218783249c	1	QEMU guest network or documented QEMU configuration/refusal example.
+man/network.conf.5	ipv4	192c7ccb8a3dc3890e52811596f74606664abed88378555d1fe4b0e783906ba1	1	QEMU guest network or documented QEMU configuration/refusal example.
+man/network.conf.5	ipv4	2dc72f07a519bece7a2ce315fbb13f2099f61b323ba7188dda1b9396ac06b988	1	QEMU guest network or documented QEMU configuration/refusal example.
+man/network.conf.5	ipv4	35758709bbe1b27b27d0af464936a342639e48a336451baac9d25f7c2a5014b4	1	QEMU guest network or documented QEMU configuration/refusal example.
+man/network.conf.5	ipv4	742e8d2201fe3cbb76d513e4e95bb18396e1e2b162a31211dcb326a344bc025f	1	QEMU guest network or documented QEMU configuration/refusal example.
+man/network.conf.5	ipv4	7f0a8b18dc0acbd0868d1f248db350271598d811a4c27d74166e36aca91e9e18	1	QEMU guest network or documented QEMU configuration/refusal example.
+man/network.conf.5	lan-layout	192c7ccb8a3dc3890e52811596f74606664abed88378555d1fe4b0e783906ba1	1	Policy description for QEMU user networking.
+man/rg.1	ssh-access	845a0b3b6a2068c0b963e881dd9f38aa71d6b05fc2d73aacd992526e18932352	1	Documented ABSD guest account and loopback or placeholder destination and key.
+man/time.conf.5	ipv4	91570227d0591bd54a16bf812ddc3a4b7ebeecc9a93725906eacabff330261f9	1	QEMU guest network or documented QEMU configuration/refusal example.
+operator/etc/network.conf	ipv4	2fde8a75ba795ed8ffec4d776bff0aaa86a325edeb30b9b10298949b69bc82cd	1	QEMU guest network or documented QEMU configuration/refusal example.
+operator/etc/network.conf	ipv4	528dfc73f5f38a500b4da0de82133c3cfc4b6ef3d90f2b61642912a2b3d83bfe	1	QEMU guest network or documented QEMU configuration/refusal example.
+operator/etc/network.conf	ipv4	84f815dec796c038a60b117f603d2a9512686b4df5a0ca5ff65a689f119610c7	1	QEMU guest network or documented QEMU configuration/refusal example.
+operator/etc/time.conf	ipv4	e52612a0efa28fffdc67b6f7b8b6f00fa5b0e6a5434ed0856ba5d0bd05ce973e	1	QEMU guest network or documented QEMU configuration/refusal example.
+tls/README.md	ipv4	d97b68882766f3f1c8ff6d0e95bb47693c4528e91e4ca1f2c2959e9df6dbde2f	1	QEMU guest network or documented QEMU configuration/refusal example.
+# Round two: exact guest paths, serial placeholders and console labels.
+README.md	private-path	0c9e6b4d946e9afd391d1419ce42a88d2020af0c5d1df9fbf2bece0bbc14a31e	1	Documented ABSD guest home directory or guest test fixture.
+README.md	private-path	3e0a02f37008195700d73b17991b9d9825e94d80d12020bfc38ee780e43dc0b8	1	Documented ABSD guest home directory or guest test fixture.
+README.md	private-path	4c43f130fd9029bcd7122879546c13323d46d54cf19060a5036c9eeda7f3ca44	1	Documented ABSD guest home directory or guest test fixture.
+README.md	private-path	8f0afef5f73ccd7e961b90625e03a43aee375c453884b282a460fd702a1d174d	1	Documented ABSD guest home directory or guest test fixture.
+README.md	private-path	a9b09a60e484a2c254a2dc7a5185590828e4dc4b67de5c69895247cb19b8fef1	1	Documented ABSD guest home directory or guest test fixture.
+README.md	private-path	acb6494b9ee2c24a48659ffd322a39ec35b70cb2adcd7a1dcd59c2bf5b03651c	1	Documented ABSD guest home directory or guest test fixture.
+README.md	private-path	bebc3b2700a359a74e865ca12b9bb93f3693b209ee7a3e627724a2ff7a895300	1	Documented ABSD guest home directory or guest test fixture.
+README.md	private-path	c2394fbb7850e625d9b46a883581e415e444db2bfbe161ac4f06b44b2848828e	1	Documented ABSD guest home directory or guest test fixture.
+README.md	private-path	cdf174438af5c214535e467ffeb68449c9ed98c6a1ae053ec303b6134f80d482	1	Documented ABSD guest home directory or guest test fixture.
+README.md	private-path	d99cee4ab4ec4c09ef57412395aabbaa71aa0bfad028afe1e87590b7eec1bc33	1	Documented ABSD guest home directory or guest test fixture.
+README.md	private-path	dc59610203ed7f96501d43d77f530befbdf31318a938fa5477c3caf6693e58c7	1	Documented ABSD guest home directory or guest test fixture.
+README.md	private-path	ed6b04b338a9434daa3b6adaae8f71278f1d45516bb7aba36389be6e74fb39b9	1	Documented ABSD guest home directory or guest test fixture.
+docs/C-INTERFACE.md	private-path	91894130487ed9d6f87477477d683689bc577235f55fcda6b21bb4309ee87949	1	Documented ABSD guest home directory or guest test fixture.
+docs/C-INTERFACE.md	private-path	ea53cd9a960a5beac2572a604d7c30e01be2294a4a762760219fea3fad4b0b87	1	Documented ABSD guest home directory or guest test fixture.
+docs/FILESYSTEM.md	private-path	3160af456bd8b893111538f0495599930e455f5ab59cf1621ae419f23a59983c	1	Documented ABSD guest home directory or guest test fixture.
+docs/HOST-SDK.md	private-path	055147bf2240b817f01102479cb073200cb15ea22ced74a243d63e3bd3b26341	1	Documented ABSD guest home directory or guest test fixture.
+docs/HOST-SDK.md	private-path	601d3cc7bc0d6dcc4daf68d8f563293b9499b9efa2e28a21cd513c4bf2caeb7b	1	Documented ABSD guest home directory or guest test fixture.
+docs/HOST-SDK.md	ssh-access	edcaf91c55d6902adcd83c10ebfbe528532a4e4aa76ed954ccc7c1909215718c	2	Documented ABSD guest login with a generated example key.
+docs/LOCAL-CONSOLE.md	private-path	79e1c39fd306f60e7a701acb5d6bfc09520674157b5a0a170a3b9a6de332fae4	1	Documented ABSD guest home directory or guest test fixture.
+docs/NATIVE-HTTPS-DOCUMENT.md	private-path	1b95b9fdd8112a6a21b139b0495e5c9cf7a310258d7be84c2a04e452318d62aa	1	Documented ABSD guest home directory or guest test fixture.
+docs/NATIVE-HTTPS-DOCUMENT.md	private-path	fc95f7bc92ee21d991ebda4bf3422edb4adc9125c9918d93c5b8388e496fb6c4	1	Documented ABSD guest home directory or guest test fixture.
+docs/NATIVE-ICMPV6-FEEDBACK.md	device-serial	046c823e74ab9ffdd43eea2e779b933df1ec7ced1a3a28d93e852c191c2beddc	1	Serial refers to the captured guest console.
+docs/NATIVE-INSTALLER.md	device-serial	b5845925a5ebb039805a64f5fdb954c8e71993bdbc1fbd34983d80eb90222769	1	Documented SERIAL placeholder for AHCI write consent.
+docs/NATIVE-INSTALLER.md	device-serial	f96f240fc3e009ed23aafcc45b569608d6397d8473cdc192db482400abac410b	1	Documented SERIAL placeholder for AHCI write consent.
+docs/OPERATOR-RUNBOOK.md	private-path	01251b5cec3170c8be6e516009c937d3af35cbe7630b8361cb5bbc66299b8354	1	Documented ABSD guest home directory or guest test fixture.
+docs/OPERATOR-RUNBOOK.md	private-path	1f9fbff47d2f238e081ecb9de417b74bd86253e04fa07e18bb585a98d7590478	1	Documented ABSD guest home directory or guest test fixture.
+docs/OPERATOR-RUNBOOK.md	private-path	62316858aab00b623dad6ba5e5cb3a2d0b7593ba8c78614d1cf05b811a65c5b9	1	Documented ABSD guest home directory or guest test fixture.
+docs/OPERATOR-RUNBOOK.md	private-path	bae7cb2d53aabe7f09d660296ed7c09f9992854b2a5c7cda0166db8d3055ad52	1	Documented ABSD guest home directory or guest test fixture.
+docs/OPERATOR-RUNBOOK.md	private-path	ecc2cbd864ac4a65d20a550a07ef4d717120939cc24374aaa6dbef18d57650c5	1	Documented ABSD guest home directory or guest test fixture.
+docs/R23-AGENT-WARM.md	private-path	70861178e533dff1ca8effdcc7bc174a4ffd5bc45488eb04a67a85b440935509	1	Documented ABSD guest home directory or guest test fixture.
+docs/RELEASE.md	private-path	684acb23928624605e6d84fe65dc85b975306284fc8657d9704b2800cc019260	1	Documented ABSD guest home directory or guest test fixture.
+docs/WRITABLE-ENTRY.md	private-path	141085023a7861b44755330a5166faafde47ce3c073fdcae838069244651e217	1	Documented ABSD guest home directory or guest test fixture.
+docs/agent-exec-20261012/cases.tsv	private-path	0b819dae9de8747bb9de3fae7c7cc64a8cb82d8f6b341d3ac055a2ad3be0e219	1	Documented ABSD guest home directory or guest test fixture.
+docs/agent-exec-20261012/cases.tsv	private-path	2e3fb33b267625e0823e6f468cc10928a2cee5594fe9bbff9b2fb490c37ec044	1	Documented ABSD guest home directory or guest test fixture.
+docs/agent-exec-20261012/cases.tsv	private-path	3eb3b27d5ee24a89cb117c23fc38b16c55c4d7b559075692afee41081cdb4e92	1	Documented ABSD guest home directory or guest test fixture.
+docs/agent-exec-20261012/cases.tsv	private-path	5d2f5a7300275ee3361dfae5393ed4f8c7b935bfd5524b832d66e539fa1b8dcb	1	Documented ABSD guest home directory or guest test fixture.
+docs/agent-exec-20261012/cases.tsv	private-path	906176469d8716074d766e4fe6b988c2461168d5e33a114ac0f98696e60c9a86	1	Documented ABSD guest home directory or guest test fixture.
+docs/c-ecosystem-20261010/qual/frame-retention/frame-retention.py	private-path	f0137302fe07d738fe0cf7369390eb8fc9992bf8d0229d1f1552f66cd05aca62	1	Documented ABSD guest home directory or guest test fixture.
+docs/preview/QUICKSTART.md	private-path	0ac028352abfda82b564bedc700ef8e72082820148a37fe7b22da768cf05727b	1	Documented ABSD guest home directory or guest test fixture.
+docs/preview/QUICKSTART.md	private-path	ecc2cbd864ac4a65d20a550a07ef4d717120939cc24374aaa6dbef18d57650c5	1	Documented ABSD guest home directory or guest test fixture.
+docs/preview/QUICKSTART.md	private-path	f5cbb38163a0ec1f8affea0ead8fb5b5f6c34efd8fc11bda1eb594103ae0360e	1	Documented ABSD guest home directory or guest test fixture.
+man/absd-sftp.8	private-path	47153f8586e21d9f0e387a7d87a14347a6339cb75f81709f3516161cfbd99087	1	Documented ABSD guest home directory or guest test fixture.
+man/absd-sftp.8	private-path	81dc530f203e8b3e444a9dfbe3b2e4d024c4ce41629db28e2c265e92030bc2c8	1	Documented ABSD guest home directory or guest test fixture.
+man/absd-sftp.8	private-path	b3ebeb0ad98a7cb11919d01282f867759c0a69a7356fa6f72f024db668b83c65	1	Documented ABSD guest home directory or guest test fixture.
+man/absd-sftp.8	private-path	bff626c641d7249f8127b901b5a5447e97108c1568b430a72c42693b1fec0e7b	1	Documented ABSD guest home directory or guest test fixture.
+man/absd-sftp.8	private-path	d1694393bdcb69f648297961601fee76c869c250d95f23897f536c50cdbcf5b7	1	Documented ABSD guest home directory or guest test fixture.
+man/absd-sh.1	private-path	04fbdd799a90977c55a1c966acc2b91590de940c6231a3e797b3eda0e44481df	1	Documented ABSD guest home directory or guest test fixture.
+man/absd-sh.1	private-path	277710e51340b7eb790e6b05a6c4ec507610cc24cbfbadfc15a01645b89b6b48	1	Documented ABSD guest home directory or guest test fixture.
+man/absd-sh.1	private-path	ecc2cbd864ac4a65d20a550a07ef4d717120939cc24374aaa6dbef18d57650c5	3	Documented ABSD guest home directory or guest test fixture.
+man/afterboot.8	private-path	0fac13e732ed6ca7ada2cab0126c346f4e1ff9cf95b773a10d0523132493ce23	1	Documented ABSD guest home directory or guest test fixture.
+man/afterboot.8	private-path	1f85c13ca90adbae3b4ec4aecc58d7913e9e34dcbefdf56f3ebf82bbfd50f73a	1	Documented ABSD guest home directory or guest test fixture.
+man/afterboot.8	private-path	2195cb9bc92b629f86d14fcab8f769f381ddc35b8a3c74df756bc8582949ab6f	1	Documented ABSD guest home directory or guest test fixture.
+man/afterboot.8	private-path	2c266f96fe97f1d66fd389bbb02d2bfb6955fd7d20f88a70a437a6a4f91fea49	1	Documented ABSD guest home directory or guest test fixture.
+man/afterboot.8	private-path	47153f8586e21d9f0e387a7d87a14347a6339cb75f81709f3516161cfbd99087	1	Documented ABSD guest home directory or guest test fixture.
+man/afterboot.8	private-path	4b269238f7e73f47894b71501ccaee05ae1a9ee1e9d1b7b919fe8c9586a0dec2	1	Documented ABSD guest home directory or guest test fixture.
+man/afterboot.8	private-path	6fe72eb0fa81f8a643e7abf4b203a5774a0327dacb81f306b3f8370ab17af67b	1	Documented ABSD guest home directory or guest test fixture.
+man/afterboot.8	private-path	9ce566affc8fbe002fed6d53c1d2dc1934ae54fded63b05f5f209af4be32593a	1	Documented ABSD guest home directory or guest test fixture.
+man/afterboot.8	private-path	ced3f92ecd8962842328038ebc4cd5977d40e1c563824a8310ec7f45a880f801	1	Documented ABSD guest home directory or guest test fixture.
+man/basename.1	private-path	a2e27eb0807ea84910c5c5b7d067f6996fe72eadc8e2440e510ec0c44032aa26	1	Documented ABSD guest home directory or guest test fixture.
+man/cat.1	private-path	e854d394cfee0a5b1e6bc9674917d36162e43cd8bfdfdd4e883e8dfca789a557	1	Documented ABSD guest home directory or guest test fixture.
+man/cc.1	private-path	ecc2cbd864ac4a65d20a550a07ef4d717120939cc24374aaa6dbef18d57650c5	1	Documented ABSD guest home directory or guest test fixture.
+man/cmp.1	private-path	124c3b3757a33f40ab229542289534e35305519f3c8dd08f25204ce11ae026fb	1	Documented ABSD guest home directory or guest test fixture.
+man/config.8	private-path	1ad4b941cf777522e9cbeed7d3a0c7b52d16ff798288358724df8ca101623d21	1	Documented ABSD guest home directory or guest test fixture.
+man/config.8	private-path	1bde29adcec6940c77604debb066378a92f0ff553124b1d0d30ae8f66f4d962a	1	Documented ABSD guest home directory or guest test fixture.
+man/config.8	private-path	1bf269f22238568cf4db09f8349602ef19c0dfd620be0b05223066a88fa91827	1	Documented ABSD guest home directory or guest test fixture.
+man/config.8	private-path	20a86610d940e01572d741312c8e70993d9b3af0143c21ebd1338ad973d298af	1	Documented ABSD guest home directory or guest test fixture.
+man/config.8	private-path	3ecf540f25815183a35f21ed82596920be7124617d7f3799cfb2a338b44c768b	1	Documented ABSD guest home directory or guest test fixture.
+man/config.8	private-path	3fff2eb5df62853ac885de7fe2fe64ca3f1b4278033ada7597ce944766955e38	1	Documented ABSD guest home directory or guest test fixture.
+man/config.8	private-path	45c0dd4318a0e19591e1e62225cf4ded3c61d7bcc2c73643ad081cb4c70d5471	1	Documented ABSD guest home directory or guest test fixture.
+man/config.8	private-path	61c98bf5d74080da8425f3d3efcf98f197426efdc373a3508a59c48ac1d1a5b0	1	Documented ABSD guest home directory or guest test fixture.
+man/config.8	private-path	7b8d732f2ecf7728d805033a79134a2e064fc7ae6b9d47861e30d5baaf9cb987	1	Documented ABSD guest home directory or guest test fixture.
+man/config.8	private-path	a3882d1bebdd4b7ba5bafc7128c73ccd97c49c5bca394a05f270ed48a93ad038	1	Documented ABSD guest home directory or guest test fixture.
+man/config.8	private-path	babf8990165dfadff372b6e81a7b9f8359217970f0255029274c13cba1093369	1	Documented ABSD guest home directory or guest test fixture.
+man/cp.1	private-path	b680119eb703668c14033166adaa2a3f742aa6b12b8e39345e64083c751005a0	1	Documented ABSD guest home directory or guest test fixture.
+man/cp.1	private-path	cbfc25d3eb6ae274c02079b5177d9028d024fda98920a99337db6a75915306a7	1	Documented ABSD guest home directory or guest test fixture.
+man/dirname.1	private-path	6a26a4c9aa8b28ef0e7d0c9b4d024145b8d51333f295943c359e70b0575b0497	1	Documented ABSD guest home directory or guest test fixture.
+man/du.1	private-path	6bee9e654a8380c788b69cbc089483af5b53dffada4c318a9bbed7dc84dcb972	1	Documented ABSD guest home directory or guest test fixture.
+man/ed.1	private-path	1b7462d4760f4c5c589b7bb92534503d83daca431a6b0d3ae64a36f99b4270b5	1	Documented ABSD guest home directory or guest test fixture.
+man/ed.1	private-path	47153f8586e21d9f0e387a7d87a14347a6339cb75f81709f3516161cfbd99087	1	Documented ABSD guest home directory or guest test fixture.
+man/ed.1	private-path	86273ae4e9ccc45fd1716c1a8537b8c72cba60b5f24427907f623676396d101a	1	Documented ABSD guest home directory or guest test fixture.
+man/ed.1	private-path	bf326dcfb86d4832c99faaccaf58fd21570ca78f116959f854e0bc5f8ad4cba6	1	Documented ABSD guest home directory or guest test fixture.
+man/filesystem.7	private-path	c2a1c9730422c4d5717c8072fee79146773c7feb6ea1b66383e576b4ff2fcbc2	1	Documented ABSD guest home directory or guest test fixture.
+man/find.1	private-path	20527ee3dc19e0ff280648b7b0462afe402c48afa5ab9c1a9926c0fb0e25e5eb	1	Documented ABSD guest home directory or guest test fixture.
+man/handles.7	private-path	4b269238f7e73f47894b71501ccaee05ae1a9ee1e9d1b7b919fe8c9586a0dec2	1	Documented ABSD guest home directory or guest test fixture.
+man/handles.7	private-path	79d5fdba5ec678c2178826de53550d2ce1af047911bdef247f7f59b2ec748e7b	1	Documented ABSD guest home directory or guest test fixture.
+man/hier.7	private-path	47153f8586e21d9f0e387a7d87a14347a6339cb75f81709f3516161cfbd99087	1	Documented ABSD guest home directory or guest test fixture.
+man/https-document.1	private-path	4b269238f7e73f47894b71501ccaee05ae1a9ee1e9d1b7b919fe8c9586a0dec2	1	Documented ABSD guest home directory or guest test fixture.
+man/https-document.1	private-path	97ae3eab868006df87009749744874baef475781f974b42255e7216d47f3cb13	1	Documented ABSD guest home directory or guest test fixture.
+man/intro.1	private-path	2c266f96fe97f1d66fd389bbb02d2bfb6955fd7d20f88a70a437a6a4f91fea49	1	Documented ABSD guest home directory or guest test fixture.
+man/intro.1	private-path	47153f8586e21d9f0e387a7d87a14347a6339cb75f81709f3516161cfbd99087	1	Documented ABSD guest home directory or guest test fixture.
+man/intro.1	private-path	6fe72eb0fa81f8a643e7abf4b203a5774a0327dacb81f306b3f8370ab17af67b	1	Documented ABSD guest home directory or guest test fixture.
+man/intro.1	private-path	79d5fdba5ec678c2178826de53550d2ce1af047911bdef247f7f59b2ec748e7b	1	Documented ABSD guest home directory or guest test fixture.
+man/logs.1	private-path	12f370e5b27c08b665ce3449264275ca24dcea3ee2bde7b81b6ae32f5b05e62b	1	Documented ABSD guest home directory or guest test fixture.
+man/ls.1	private-path	b0b4fa3045487cdb1b0072ef13cb39478fcb9f3a84be8601667f70abf2f6f054	1	Documented ABSD guest home directory or guest test fixture.
+man/mkdir.1	private-path	8885537a7ad55362033834fa794e3db67d9dabb17ba85320313625d7fa8605ba	1	Documented ABSD guest home directory or guest test fixture.
+man/mv.1	private-path	69803fce3c690934866a39d47bd9a62c4bffbc0d09adf42a3547fd450a11c51f	1	Documented ABSD guest home directory or guest test fixture.
+man/od.1	private-path	25a8d3e093b8951e4b8d46032a78a61bc93964d9db034ca95ef9d74932c1cdcf	1	Documented ABSD guest home directory or guest test fixture.
+man/paste.1	private-path	be1df6acc4c56181e6d33da27da8b5be2c4e665fb22ae068c77c317bd8727c2a	1	Documented ABSD guest home directory or guest test fixture.
+man/paste.1	private-path	d16b1fe9ceafc1dbcec30e9825ce4b5fe9185f3934324cb3bbb5494fdc440e22	1	Documented ABSD guest home directory or guest test fixture.
+man/porting.7	private-path	783b1d515e92ba8c65dd71c3f11a224ac0064a0e6ebc774cf52fe72e8d0de309	1	Documented ABSD guest home directory or guest test fixture.
+man/porting.7	private-path	884ef98d311453cc2301979a8d50f117e4de6764886054d675724d5c93d943fe	1	Documented ABSD guest home directory or guest test fixture.
+man/porting.7	ssh-access	352293c4ece1a5898643700380672fd739eaa55cc477168d40e3ff63f78dd624	2	Documented ABSD guest login with a generated example key.
+man/rg.1	private-path	49ff85f56a6a793f75b50d3ec52d18096699be4f63cb69c5584bf452dd615c0f	1	Documented ABSD guest home directory or guest test fixture.
+man/rm.1	private-path	ba62a45d1bd66ab84431cd377b090a446767b8f3c6ade05ff716cf0a1baa5dd8	1	Documented ABSD guest home directory or guest test fixture.
+man/rm.1	private-path	bd7c07118aea0bc366a90adcb1b85507dda7b1af2726bd195a4253f73450014f	1	Documented ABSD guest home directory or guest test fixture.
+man/rm.1	private-path	f6ffa4f526a04948e22234beca5ce85bd601e7b2a13245cf92dad10914dea031	1	Documented ABSD guest home directory or guest test fixture.
+man/rmdir.1	private-path	4c98ce97f0826aeec7b9fde48f26ff855e11683a42e4eacc08ce2864802ae852	1	Documented ABSD guest home directory or guest test fixture.
+man/rmdir.1	private-path	ff4a81de3a023539b57a957fe73745d09fe4b27523924c685caa4099ee75ac44	1	Documented ABSD guest home directory or guest test fixture.
+man/sed.1	private-path	2cc3acb39c2b5ef0dc8cb241768c8afe91be318650bdb606478d8374399f2a2e	1	Documented ABSD guest home directory or guest test fixture.
+man/sha256sum.1	private-path	0a9eecce41a0fd8d1f68dcbad66eb11ffad1fd1782df22d29526e97d4006e693	1	Documented ABSD guest home directory or guest test fixture.
+man/sha256sum.1	private-path	2a8d8b43fd5140cfcfbcbcaad3ca07f485271b6be6f29994b88ad9edb28d6d66	1	Documented ABSD guest home directory or guest test fixture.
+man/sort.1	private-path	aaffe06cf6ba9d7e4604d826d0c9a167446f3be3ccb33b43647d76b9427fb7c8	1	Documented ABSD guest home directory or guest test fixture.
+man/sort.1	private-path	b9e4ec1c3973a4a53cc4ecb5c3abc76f7f38f2e07572b41362396a15011eaf17	1	Documented ABSD guest home directory or guest test fixture.
+man/sort.1	private-path	fe14fa4bf554ffb1a0e82f95bcc4cfa73b0716aea36552e41a76a0aabb2a5df4	1	Documented ABSD guest home directory or guest test fixture.
+man/sponge.1	private-path	ecc2cbd864ac4a65d20a550a07ef4d717120939cc24374aaa6dbef18d57650c5	1	Documented ABSD guest home directory or guest test fixture.
+man/stat.1	private-path	f6435c5105fa4bdff980f81c81dd2d0fdf04b962cbe40f282b0d8af29008b27a	1	Documented ABSD guest home directory or guest test fixture.
+man/sync.1	private-path	907e9485f376c920a08d034e0dfac0dc798931141d74677d357dddd198bbe337	1	Documented ABSD guest home directory or guest test fixture.
+man/tee.1	private-path	ecc2cbd864ac4a65d20a550a07ef4d717120939cc24374aaa6dbef18d57650c5	1	Documented ABSD guest home directory or guest test fixture.
+man/test.1	private-path	dc20e1171bbdca85bc4e18a5fb7c50fe4a151fde34257268c3be74c81473b188	1	Documented ABSD guest home directory or guest test fixture.
+observe/SERVED-PULSE.md	private-path	20c68c123e98b1ca63497eb3d501f9ecc4b34524058a033ce792cd703b8a53d9	1	Documented ABSD guest home directory or guest test fixture.
+observe/SERVED-PULSE.md	private-path	e9b7984031b630f1c582fa186ea1618d3f1d9481e8b1499ab8a3943aa98e4c8f	1	Documented ABSD guest home directory or guest test fixture.
+userland/README.md	private-path	053a51de284fd960e6dcd54d0b1f0f35acde982f8ddcbcd176c6e07caadc124e	1	Documented ABSD guest home directory or guest test fixture.
+userland/README.md	private-path	1cd46653372b483a607d872d08d11f9ef3263d8ae78250c6262cfdbf74dfc8c1	1	Documented ABSD guest home directory or guest test fixture.
+userland/README.md	private-path	4294173ebbc2261bd3492d53408981a49524aea98a026127bcff54238106eb15	1	Documented ABSD guest home directory or guest test fixture.
+userland/TOOLBOX.md	private-path	1e38749431fefe59ce5efea1e391c25576f829de11fa45e777e38a18a1f82f54	1	Documented ABSD guest home directory or guest test fixture.
+userland/TOOLBOX.md	private-path	8cceab2ed2fe2f0c1d42f54183a7b922cf968b4280bf5726ad3c5f9690f5dc64	1	Documented ABSD guest home directory or guest test fixture.

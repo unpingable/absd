@@ -13,6 +13,7 @@
 //! image files between and after the boots (`scripts/ahci-image-check.py`).
 
 use absd_kernel::ahci_command::Completion;
+use absd_kernel::stop_authority::bme_readback_word;
 use absd_kernel::syscall::BLOCK_SECTOR_BYTES;
 
 use crate::ahci_block::{self, AhciError};
@@ -96,13 +97,6 @@ fn fail(what: &str, lba: u64) -> ! {
     crate::exit_qemu(1)
 }
 
-fn dma_word() -> &'static str {
-    match ahci_block::function() {
-        Some(function) if pci::bus_master(function) => "dma=on",
-        _ => "dma=off",
-    }
-}
-
 pub fn run(phase: Phase) -> ! {
     // Its LBAs, and the backend-level reads it makes, are device LBAs:
     // never run over a GPT partition (docs/hardware/GPT-PARTITION.md).
@@ -153,10 +147,12 @@ pub fn run(phase: Phase) -> ! {
             }
             let (completed, _, _) = ahci_block::completed();
             let (retired, buffers_retired) = ahci_block::retired();
-            if !retired || buffers_retired != (phase == Phase::StuckStop) {
+            if !retired || !buffers_retired {
                 fail("port not retired as the rule says", 0);
             }
-            if dma_word() != "dma=off" {
+            let function = ahci_block::function().unwrap_or_else(|| fail("port missing", 0));
+            let master = pci::bus_master(function);
+            if master {
                 fail("bus mastering still on after retirement", 0);
             }
             if block::read_sector(0, &mut sector) != Err(BlockError::Device)
@@ -167,6 +163,7 @@ pub fn run(phase: Phase) -> ! {
                 fail("retired port still served", 0);
             }
             let reprobe = ahci_block::probe(absd_kernel::ahci_command::Selection {
+                installed: false,
                 serial: b"absd",
                 writable: true,
             });
@@ -174,11 +171,11 @@ pub fn run(phase: Phase) -> ! {
                 fail("retired backend probed again", 0);
             }
             serial::write(if phase == Phase::Timeout {
-                "AHCI TIMEOUT OK retired=yes buffers=reusable "
+                "AHCI TIMEOUT OK retired=yes buffers=retained "
             } else {
-                "AHCI STUCK STOP OK retired=yes buffers=retired "
+                "AHCI STUCK STOP OK retired=yes buffers=retained "
             });
-            serial::write(dma_word());
+            serial::write(bme_readback_word(master));
             serial::write(" later=refused reprobe=refused\n");
         }
     }

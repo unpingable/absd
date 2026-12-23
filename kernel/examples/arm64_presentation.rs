@@ -68,8 +68,14 @@ fn main() {
         serial::presentation_request(2, parent, init, &handles, console, 1, 0),
         Err(RequestError::Rights)
     );
+    for mode in [2, 3] {
+        assert_eq!(
+            serial::presentation_request(1, parent, init, &handles, console, mode, 0),
+            Err(RequestError::Unsupported)
+        );
+    }
     assert_eq!(
-        serial::presentation_request(1, parent, init, &handles, console, 2, 0),
+        serial::presentation_request(1, parent, init, &handles, console, 4, 0),
         Err(RequestError::Invalid)
     );
     assert!(matches!(

@@ -522,7 +522,7 @@ class StagedExecutor:
             machine_id_sha256=machine['stripped_identity_sha256'],
             machine_id_file_sha256=machine['raw_file_sha256'],
             parent_network_namespace_inode=machine['parent_netns_inode'],
-            clock_attestor='servo CLOCK_REALTIME via KVM PTP/chrony PHC; guest bound remains guest-to-servo',
+            clock_attestor='host CLOCK_REALTIME via KVM PTP/chrony PHC, guest bound remains guest-to-host',
         )
         runtime['qemu'] = {'path': '/usr/bin/qemu-system-x86_64', 'sha256': self.remote_sha256('/usr/bin/qemu-system-x86_64')}
         runtime['network_namespace'].update(device=namespace['device'], inode=namespace['inode'])

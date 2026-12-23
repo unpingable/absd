@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include "../absd_spawn.h"
 
@@ -21,10 +22,10 @@ static int is(const char *s)
     return !strcmp(scenario, s);
 }
 
-static void touch(const char *path)
+static void write_file(const char *path, const char *contents)
 {
     FILE *f = fopen(path, "w");
-    assert(f && fclose(f) == 0);
+    assert(f && fputs(contents, f) >= 0 && fclose(f) == 0);
 }
 
 /* d1/tool is a directory, d2/tool a regular file, d3/tool a regular file,
@@ -33,10 +34,10 @@ static void tree(void)
 {
     assert(!mkdir("d1", 0755) && !mkdir("d1/tool", 0755) && !mkdir("d2", 0755) && !mkdir("d3", 0755) &&
            !mkdir("rel", 0755));
-    touch("d2/tool");
-    touch("d3/tool");
-    touch("rel/tool");
-    touch("tool");
+    write_file("d2/tool", "");
+    write_file("d3/tool", "");
+    write_file("rel/tool", "");
+    write_file("tool", "");
 }
 
 static void found(const char *name, const char *want)
@@ -58,6 +59,16 @@ static void missing(const char *name, int want)
         fprintf(stderr, "search %s: %d, want %d\n", name, e, want);
         exit(1);
     }
+}
+
+static void resolved(const char *name, const char *path, int script, int error)
+{
+    struct absd_spawn_program program = {.script = 1};
+    int got = absd_spawn_resolve(name, &program);
+    assert(got == error);
+    assert(program.script == script);
+    if (!error)
+        assert(strcmp(program.path, path) == 0);
 }
 
 static char *env_buf[40];
@@ -131,6 +142,50 @@ int main(int argc, char **argv)
         /* A too-long candidate does not hide a later match. */
         setenv("PATH", "rel/../d1/../rel:d2", 1);
         assert(absd_spawn_search("tool", out, sizeof(out)) == 0 && !strcmp(out, "d2/tool"));
+    } else if (is("resolve-dash")) {
+        assert(mkdir("-dir", 0755) == 0);
+        write_file("-dir/script", "#!/bin/sh\n");
+        resolved("-dir/script", "./-dir/script", 1, 0);
+    } else if (is("resolve-header-limit")) {
+        char header[130];
+        memcpy(header, "#!/bin/sh", 9);
+        memset(header + 9, ' ', 119);
+        header[129] = '\0';
+        header[127] = '\n';
+        header[128] = 'x';
+        write_file("./script", header);
+        resolved("./script", "./script", 1, 0);
+        header[127] = ' ';
+        header[128] = '\n';
+        write_file("./script", header);
+        resolved("./script", NULL, 0, ENOEXEC);
+        header[127] = '\0';
+        write_file("./script", header);
+        resolved("./script", "./script", 1, 0);
+    } else if (is("resolve-absd-sh")) {
+        write_file("./script", "#!/bin/absd-sh\n");
+        resolved("./script", "./script", 1, 0);
+    } else if (is("resolve-flags")) {
+        write_file("./script", "#!/bin/sh -e\n");
+        resolved("./script", NULL, 0, ENOEXEC);
+        write_file("./script", "#!/bin/absd-sh\t-e\n");
+        resolved("./script", NULL, 0, ENOEXEC);
+    } else if (is("resolve-trim")) {
+        write_file("./script", "#! \t/bin/sh\t \r\n");
+        resolved("./script", "./script", 1, 0);
+    } else if (is("resolve-nonregular")) {
+        assert(mkdir("./dir", 0755) == 0);
+        assert(mkfifo("./fifo", 0600) == 0);
+        resolved("./dir", "./dir", 0, 0);
+        resolved("./fifo", "./fifo", 0, 0);
+    } else if (is("resolve-open-failure")) {
+        write_file("./script", "#!/bin/sh\n");
+        /* Exhaust the descriptor budget without relying on uid or modes. */
+        struct rlimit limit;
+        assert(getrlimit(RLIMIT_NOFILE, &limit) == 0);
+        limit.rlim_cur = 0;
+        assert(setrlimit(RLIMIT_NOFILE, &limit) == 0);
+        resolved("./script", "./script", 0, 0);
     } else if (is("fits-argc")) {
         /* The bound counts the arguments after argv[0], which travels as
            the program name. */
@@ -217,7 +272,8 @@ int main(int argc, char **argv)
         assert(!strcmp(absd_spawn_reason(&r), strerror(EIO)));
         r = (struct absd_spawn_result){.error_number = ENOTSUP, .unaccounted = 1};
         assert(!strcmp(absd_spawn_reason(&r),
-                       "process accounting is not enabled (accounted FSD profile required)"));
+                       "process accounting is not enabled (accounted FSD profile required); "
+                       "run the command directly from the session shell"));
     } else {
         fprintf(stderr, "unknown scenario %s\n", scenario);
         return 2;

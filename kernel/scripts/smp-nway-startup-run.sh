@@ -26,7 +26,7 @@ options="$command smp-user-pressure smp-user-preempt smp-scheduler-test smp-user
 if [ "$control" = outside-gate ]; then
  options="block-probe smp-user-pressure smp-user-preempt smp-scheduler-test $option"; cpus=2
 fi
-printf '%s\n' 'set timeout=0' 'menuentry "ABSD N-way device startup" {' " multiboot2 /boot/absd-kernel $options" ' boot' '}' > "$out/iso/boot/grub/grub.cfg"
+printf '%s\n' 'set timeout=0' 'menuentry "ABSD N-way device startup" {' " multiboot2 /boot/absd-kernel $options dev-vm" ' boot' '}' > "$out/iso/boot/grub/grub.cfg"
 python3 -I "$boot_iso_tool" -o "$out/boot.iso" "$out/iso" > "$out/iso.log" 2>&1
 case "$device" in
  ata)

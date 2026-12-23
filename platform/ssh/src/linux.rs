@@ -164,7 +164,7 @@ pub fn run(config: Config) -> ! {
         Ok(())
     })
     .unwrap_or_else(|e| fatal(&format!("host key: {e}")));
-    eprintln!(
+    say!(
         "SSH HOST KEY {} {} {}",
         if host.generated { "GENERATED" } else { "LOADED" },
         host.openssh_public(),
@@ -174,7 +174,7 @@ pub fn run(config: Config) -> ! {
         keys::load_authorized(&config.authorized_keys).unwrap_or_else(|e| fatal(&format!("authorized keys: {e}")));
     let listener = TcpListener::bind(&config.listen).unwrap_or_else(|e| fatal(&format!("listen: {e}")));
     listener.set_nonblocking(true).unwrap();
-    eprintln!("SSH LISTENING {}", listener.local_addr().unwrap());
+    say!("SSH LISTENING {}", listener.local_addr().unwrap());
 
     let identity = Identity { host_key: &host.key, authorized: &authorized };
     let mut spawner = LinuxSpawner { config: &config };
@@ -188,13 +188,13 @@ pub fn run(config: Config) -> ! {
                 Ok((sock, peer)) => {
                     sock.set_nonblocking(true).unwrap();
                     let _ = sock.set_nodelay(true);
-                    eprintln!("sshd: conn {next_id}: from {peer}");
+                    say!("sshd: conn {next_id}: from {peer}");
                     slots.push(Slot { conn: Connection::new(next_id, now), sock, closing: None });
                     next_id += 1;
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) => {
-                    eprintln!("sshd: accept: {e}");
+                    say!("sshd: accept: {e}");
                     break;
                 }
             }
@@ -315,6 +315,6 @@ fn pollfd(fd: RawFd, events: libc::c_short) -> libc::pollfd {
 }
 
 fn fatal(message: &str) -> ! {
-    eprintln!("sshd: {message}");
+    say!("sshd: {message}");
     std::process::exit(1);
 }

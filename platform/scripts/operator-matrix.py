@@ -478,14 +478,34 @@ class Boot:
         return None
 
     def await_listening(self, count=1, timeout=300):
+        # A console redraw cannot attest an earlier boot. Require the
+        # previous listener to have been observed before requesting reboot.
+        if count < 1 or count > getattr(self, "_listening", 0) + 1:
+            return False
         deadline = time.monotonic() + timeout
+        row = r"(?m)^SSH LISTENING port=\d+ authorized_keys=\d+ preauth_per_source=\d+\r?\n"
         while time.monotonic() < deadline:
-            if self.worker().count("SSH LISTENING") >= count:
+            text = self.text()
+            boots = text.count("ABSD KERNEL BOOT\n")
+            if boots > count:
+                return False
+            part = text.rpartition("ABSD KERNEL BOOT\n")[2]
+            framed = re.search(row, ssh_absd.captured(part.encode()))
+            # DHCP may publish only a console notice after startup handoff.
+            if boots == count and (framed or re.search(row, part)):
                 try:
                     wait_rx_setup(self.text, lambda: self.proc.poll() is None, deadline)
                 except RxSetupFailed as error:
                     print(f"OPERATOR RECEIVE SETUP FAILED reason={error}", file=sys.stderr)
                     return False
+                if not framed:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not self.ssh_banner(min(10, remaining)):
+                        return False
+                if (self.proc.poll() is not None or time.monotonic() >= deadline
+                        or self.text().count("ABSD KERNEL BOOT\n") != count):
+                    return False
+                self._listening = count
                 return True
             if self.proc.poll() is not None:
                 return False
@@ -498,7 +518,7 @@ class Boot:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline and self.proc.poll() is None:
             if (refusal in self.worker() and re.search(r"(?m)^LOCAL READY boot=[0-9a-f]{32} enrolled=1$", self.worker())
-                    and "operator token: " in self.text().rpartition("\r\nABSD local console 1 | ")[2]):
+                    and "operator token: " in self.text().rpartition("\r\nConsole 1. Press Ctrl-] then ? for console options.")[2]):
                 return True
             time.sleep(0.5)
         return False

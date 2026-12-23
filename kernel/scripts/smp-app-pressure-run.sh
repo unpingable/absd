@@ -19,7 +19,7 @@ cp "$expected" "$out/expected.txt"
 sha256sum "$kernel" "$out/expected.txt" > "$out/inputs.sha256"
 options="external smp-user-pressure smp-user-preempt smp-scheduler-test smp-multicore-pressure smp-ap-app smp-app-cpu=$target $option"
 if [ "$cpus" != 2 ]; then options="$options smp-cpus=$cpus"; fi
-printf '%s\n' 'set timeout=0' 'menuentry "ABSD real AP application pressure" {' " multiboot2 /boot/absd-kernel $options" ' boot' '}' > "$out/iso/boot/grub/grub.cfg"
+printf '%s\n' 'set timeout=0' 'menuentry "ABSD real AP application pressure" {' " multiboot2 /boot/absd-kernel $options dev-vm" ' boot' '}' > "$out/iso/boot/grub/grub.cfg"
 python3 -I "$boot_iso_tool" -o "$out/boot.iso" "$out/iso" > "$out/iso.log" 2>&1
 qstatus=0
 SMP_BENCH_VCPUS=$cpus SMP_TOPOLOGY=separate python3 -I scripts/smp-user-qemu.py "$out" > "$out/runner.log" 2>&1 || qstatus=$?

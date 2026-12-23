@@ -57,9 +57,6 @@ fetch() {
 sunset_sha=$(sed -n 's/^expected=\([0-9a-f]\{64\}\)$/\1/p' "$root/scripts/stage-ssh.sh")
 [ -n "$sunset_sha" ] || die "scripts/stage-ssh.sh pins no sunset sha256"
 archive sunset 0.6.0 "$sunset_sha"
-smoltcp_sha=$(sed -n 's/^expected=\([0-9a-f]\{64\}\)$/\1/p' "$root/scripts/stage-smoltcp.sh")
-[ -n "$smoltcp_sha" ] || die "scripts/stage-smoltcp.sh pins no smoltcp sha256"
-archive smoltcp 0.14.0 "$smoltcp_sha"
 grep -v '^#' "$root/compat/programs.tsv" | while IFS="$(printf '\t')" read -r crate version sum _rest; do
     archive "$crate" "$version" "$sum"
 done
@@ -95,7 +92,6 @@ for dir in "$compat"/absd/* "$compat"/linux/*; do
     esac
 done
 # The HTTPS fetch client: the same stage and Cargo home its build is given.
-[ -e "$root/tls/tree/smoltcp" ] || "$root/scripts/stage-smoltcp.sh"
 python3 -I "$root/scripts/stage-native-tls-fixture.py" --stage "${ABSD_TLS_STAGE:-${root}.staged-tls}" \
     --cargo-home "${CARGO_HOME:-$HOME/.cargo}" >/dev/null || die "ring staging failed"
 # shellcheck disable=SC2086

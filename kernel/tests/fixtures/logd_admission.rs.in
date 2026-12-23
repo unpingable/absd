@@ -3,6 +3,7 @@ use std::fmt::Write;
 EMITTER
 #[path="abi.rs"]pub mod syscall;
 #[path="program.rs"]mod program;
+use program::restart_budget;
 #[path="object.rs"]mod object;
 #[path="gate.rs"]mod frame_admission;
 #[path="policy.rs"]mod logd_policy;
@@ -11,7 +12,7 @@ use syscall::SpawnHandleCopy;
 
 #[derive(Clone,Copy)]struct Console;
 impl std::fmt::Write for Console {fn write_str(&mut self,s:&str)->std::fmt::Result{DISPLAY.lock().unwrap().extend_from_slice(s.as_bytes());Ok(())}}
-impl Console {fn write_once(self,b:&[u8])->Result<usize,()>{DISPLAY.lock().unwrap().extend_from_slice(b);Ok(b.len())}}
+impl Console {fn write_diagnostic(self,b:&[u8])->Result<usize,()>{DISPLAY.lock().unwrap().extend_from_slice(b);Ok(b.len())}}
 #[derive(Clone,Copy)]struct Child(u64);
 impl Child{fn from_raw(n:u64)->Self{Self(n)}fn raw(self)->u64{self.0}}
 #[derive(Clone,Copy)]struct Error(i64);

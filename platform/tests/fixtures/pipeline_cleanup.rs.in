@@ -99,7 +99,13 @@ struct Observation{complete:bool}
 struct Traced{ran:Ran,observation:Observation}
 struct Absd{equal_empty:bool}
 impl Absd{
- fn run_pipeline(&mut self,_:Vec<Stage<File,Sink>>,_:bool)->(Vec<Ran>,Vec<Observation>){
+ fn run_pipeline(
+    &mut self,
+    _: Vec<Stage<File, Sink>>,
+    trace: bool,
+    job: Option<(String, bool, &mut Option<u32>)>,
+ ) -> (Vec<Ran>, Vec<Observation>) {
+    assert!(trace && job.is_none(), "traced execution must stay in the foreground");
   if self.equal_empty{return(Vec::new(),Vec::new());}
   (vec![Ran{exit:Err(io::Error::other("account status -116")),redirect:None}],Vec::new())
  }

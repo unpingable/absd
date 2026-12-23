@@ -42,6 +42,17 @@ class = "first-party"
 license = "Apache-2.0"
 
 [[files]]
+path = ["CENSUS-REVIEW.tsv", "CENSUS-UNDISCOVERED.tsv", "HANDBACK.md", "HANDBACK-r2.md", "HANDBACK-r3.md", "HOLES.md"]
+class = "first-party"
+license = "Apache-2.0"
+
+[[files]]
+path = "CENSUS.tsv"
+class = "generated"
+generator = "scripts/time-census.py generate"
+license = "Apache-2.0"
+
+[[files]]
 path = "Cargo.lock"
 class = "generated"
 generator = "cargo, from the first-party manifests"
@@ -73,16 +84,19 @@ in-artifacts = ["kernel-image"]
 # the BSD-3-Clause implementation and Intel's attribution; classify the
 # sibling files by actual derivation). src/i219.rs carries Intel's notice and
 # adapts register sequences from the FreeBSD e1000 shared code. The audit's
-# comparison found nothing from FreeBSD or Linux in i219_device.rs,
+# comparison found no text from FreeBSD or Linux in i219_device.rs,
 # i219_pci.rs or i219_ring.rs (they follow this kernel's own e1000 driver),
-# so they are first-party under the src/** rule and get no entry here. They
+# so they are first-party under the src/** rule and get no entry here. Since
+# 2026-12-03 i219_pci.rs carries the reference's device IDs, MAC-type
+# grouping and NVM access method, and i219_ring.rs its transmit status bits,
+# as facts; the i219.rs origin below declares them. They
 # were written in the same session with the FreeBSD files open; the
 # comparison is textual and cannot rule out logic carried over without text.
 # On merge this rule needs LICENSES/BSD-3-Clause.txt.
 [[files]]
 path = "src/i219.rs"
 class = "adapted"
-origin = "Intel e1000 shared code as carried in FreeBSD sys/dev/e1000 (e1000_ich8lan.c, e1000_phy.c, if_em.c) at revision 833d39bd2e38421a14ea489a956261a0fa993fbc"
+origin = "Intel e1000 shared code as carried in FreeBSD sys/dev/e1000 (e1000_ich8lan.c, e1000_phy.c, if_em.c) at revision 833d39bd2e38421a14ea489a956261a0fa993fbc. Changed 2026-12-03 with first-party material only: the preflight record, the refusal-condition table, the I219 DIAG lines and their tests; no further upstream text. Extended 2026-12-03 with further sequences adapted from the same files and from e1000_mac.c and e1000_manage.c at the same revision: the manageability decision (e1000_enable_mng_pass_thru, e1000_check_mng_mode_pchlan, em_init_manageability, em_get_hw_control), the reset-block wait (e1000_check_reset_block_ich8lan), the PHY workarounds (e1000_init_phy_workarounds_pchlan, e1000_phy_is_accessible_pchlan, e1000_toggle_lanphypc_pch_lpt, e1000_disable_ulp_lpt_lp, e1000_phy_hw_reset_generic, e1000_gate_hw_phy_config_ich8lan), the per-speed link settings (e1000_check_for_copper_link_ich8lan, e1000_k1_workaround_lpt_lp, e1000_platform_pm_pch_lpt), e1000_oem_bits_config_ich8lan and the em_reset values. Extended again 2026-12-03 from the same files and from e1000_nvm.c, e1000_defines.h, e1000_regs.h and em_txrx.c at the same revision: the flash read path (e1000_init_nvm_params_ich8lan, e1000_valid_nvm_bank_detect_ich8lan, e1000_read_nvm_ich8lan, e1000_read_nvm_spt, e1000_read_flash_data_ich8lan, e1000_read_flash_data32_ich8lan, e1000_flash_cycle_init_ich8lan, e1000_flash_cycle_ich8lan, e1000_validate_nvm_checksum_ich8lan without its write), the extended PHY configuration (e1000_sw_lcd_config_ich8lan, e1000_write_smbus_addr, e1000_write_phy_reg_hv_locked, e1000_access_phy_debug_regs_hv), the ring flush (em_flush_desc_rings, em_flush_tx_ring, em_flush_rx_ring), e1000_lv_jumbo_workaround_ich8lan (disable path), em_release_manageability and em_release_hw_control; the transmit status bits used by src/i219_ring.rs are facts from e1000_defines.h. Linux e1000e was not consulted. The device IDs and generation table in src/i219_pci.rs are from e1000_hw.h, e1000_api.c (e1000_set_mac_type) and the MAC-type conditions of the files above at the same revision: identifiers, their grouping and those conditions as facts, no text taken; the PCI admission there (power state, decode, BAR) is first-party"
 upstream-license = "BSD-3-Clause"
 upstream-notice = "Copyright (c) 2001-2020, Intel Corporation. All rights reserved. (the header of src/i219.rs)"
 license = "BSD-3-Clause"

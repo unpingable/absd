@@ -3,7 +3,7 @@
 
 The old target counted any boot that did not end in status 3 + ABSD BOOT OK as a kill, so a crash, a hang or an
 unrelated failure passed. Each mutant now needs its pinned rejection: QEMU status, exact serial lines that must
-appear, and lines that must not. Pins come from the observation run at 8e3e1d69 on servo (steward outbox
+appear, and lines that must not. Pins come from the observation run at 8e3e1d69 on a test host (steward outbox
 20261121T0001; evidence archived-runs/diag-231-20261116/mutant-kill/boot-observe/):
 
   no_rights_check  (src/handle.rs:167, Handle::require skips rights)   init: FAILED at readonly outcome

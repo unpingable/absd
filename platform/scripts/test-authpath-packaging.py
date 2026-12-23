@@ -115,7 +115,7 @@ class AuthpathPackagingTests(unittest.TestCase):
             old = os.environ.get('ABSD_UTILS_COMMIT')
             os.environ['ABSD_UTILS_COMMIT'] = COMMIT
             try:
-                oi.manifest(out, ROOT / 'kernel', [], 'dev', ROOT)
+                oi.manifest(out, ROOT / 'kernel', [], 'dev', ROOT, iso_sha256='0' * 64)
             finally:
                 if old is None:
                     del os.environ['ABSD_UTILS_COMMIT']

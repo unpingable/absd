@@ -39,6 +39,7 @@ while IFS="$tab" read -r name version url sha licence; do
     fi
     case $name in
         toybox) top=toybox-$version; want= ;;
+        awk) top=awk-$version; want= ;;
         sbase) top=sbase-$version; want="$top/LICENSE $top/libutil/getlines.c $top/grep.c" ;;
         *) echo "stage-userland: $name: no expected files recorded" >&2; exit 1 ;;
     esac
@@ -57,6 +58,13 @@ while IFS="$tab" read -r name version url sha licence; do
     got=$(sha256sum "$file") || { printf '%s\n' "$got" >&2; exit 1; }
     got=${got%% *}
     [ "$got" = "$sha" ] || { echo "stage-userland: $name: sha256 mismatch: $file is $got, userland/PIN says $sha" >&2; exit 1; }
+    if [ "$name" = awk ]; then
+        tar -xzOf "$file" "$top/LICENSE" | cmp -s - "$root/cports/awk/awk.LICENSE" ||
+            { echo "stage-userland: awk licence differs from the retained notice" >&2; exit 1; }
+        echo "USERLAND STAGE OK awk $version sha256=$sha licence=$licence archive=$file"
+        n=$((n + 1))
+        continue
+    fi
     if [ "$name" = toybox ]; then
         # Source-specific stagers verify archive, selected members, license,
         # adaptation patch and resulting source before accepting output.

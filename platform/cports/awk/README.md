@@ -42,3 +42,10 @@ filesystem view. General locale support depends on the existing C runtime.
 The output is a private stage with an exact source notice. An installed
 image, upstream licence treatment in distribution, and guest workflows
 are separate review and verification steps. The standing SDK hold applies.
+
+
+The stock image build runs this same recipe through
+`scripts/build-userland.sh`. Keep Berkeley Yacc 2.0 20221106 on PATH and
+use the ordinary C kit. The installer checks the gated and stripped pins
+in `userland/PORTS.tsv`. The image includes `awk(1)` and the exact licence
+at `/share/ports/awk.LICENSE`.

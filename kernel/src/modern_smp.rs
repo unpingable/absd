@@ -96,7 +96,8 @@ pub fn capture_topology(cpu: usize) {
     let t = decoded.expect("unsupported qualification CPU topology");
     assert!(cpu < crate::cpu::count());
     assert_eq!(
-        t.apic, cpu as u32,
+        t.apic,
+        u32::from(crate::cpu::apic_id(cpu as u8)),
         "qualification requires contiguous xAPIC IDs"
     );
     APIC[cpu].store(t.apic, Ordering::Relaxed);

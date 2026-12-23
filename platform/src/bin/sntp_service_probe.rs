@@ -2,7 +2,8 @@
 //! Dedicated fixture boot only; constructs one exact peer grant for sntp-query.
 use absd_net::datagram::channel::KernelPipe;
 use absd_net::datagram::{self as d, channel::Channel};
-use absd_net::{Config, NicLink, Stack};
+use absd_net::{Config, NicLink, serve::Host};
+use absd_netstack::adapter::NativeStack as Stack;
 use absd_runtime::{
     RIGHT_READ, RIGHT_WRITE,
     process::{SPAWN_NO_SPAWN, spawn_image_raw},
@@ -74,7 +75,7 @@ fn run() -> Result<(), String> {
         rx_buffer: 1024,
         tx_buffer: 1024,
     };
-    let mut stack = Stack::open(nic, config).map_err(|e| format!("stack {e:?}"))?;
+    let mut stack = Stack::open_net(nic, config).map_err(|e| format!("stack {e:?}"))?;
     let mut random = [0; 2];
     getrandom_0_2::getrandom(&mut random).map_err(|e| format!("port entropy {e}"))?;
     let local_port = 49152 + (u16::from_be_bytes(random) & 0x3fff);
@@ -201,7 +202,7 @@ fn run() -> Result<(), String> {
             }
             channel.revoke(&mut stack);
             stack.datagram_fence();
-            if stack.socket_count() != 0 {
+            if stack.socket_count() != 0 || stack.endpoint_count() != 0 || stack.engine().udp_open_count() != 0 {
                 return Err("sockets retained".into());
             }
             println!("SNTP DONE child=exited sockets=0 observation_only=1");

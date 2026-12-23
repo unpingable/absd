@@ -8,9 +8,6 @@ fn resolves_lexically() {
     assert_eq!(resolve("/", "../.."), "/");
     assert_eq!(resolve("/a/b", "./c//d/../e"), "/a/b/c/e");
     assert_eq!(resolve("/a", "/x/./y/"), "/x/y");
-    assert_eq!(program_path("/a", "ls"), "/bin/ls");
-    assert_eq!(program_path("/a", "./tool"), "/a/tool");
-    assert_eq!(program_path("/a", "/bin/cat"), "/bin/cat");
 }
 
 #[test]
@@ -100,6 +97,7 @@ fn fixture_event() -> absd_utils::authpath::Event {
 /// files the shell may read, and whether it may write.
 struct Fake {
     programs: BTreeMap<String, io::Result<Exit>>,
+    background: BTreeMap<u32, (String, i32)>,
     dirs: Vec<String>,
     files: BTreeMap<String, Vec<u8>>,
     writable: bool,
@@ -129,6 +127,8 @@ struct Fake {
     ack_cancel_pending: bool,
     /// The session ended while a pipeline ran (`/bin/ended`).
     ended: bool,
+    explicit_end: bool,
+    interrupt_disposition: InterruptDisposition,
     /// #179: successive `recovery_entropy` answers; exhausted means `None`.
     entropy: Vec<Option<[u8; 8]>>,
     /// #179: the frontend claims an input quarantine it could not enter.
@@ -139,6 +139,8 @@ struct Fake {
     crash: Option<CrashRecord>,
     candidate_queries: usize,
     empty_candidates: bool,
+    completion_editor: Option<real_tty::LineDiscipline>,
+    ps2_resyncs: Option<u64>,
 }
 
 /// A file the fake opened for writing.
@@ -164,9 +166,26 @@ impl Write for FakeSink {
     }
 }
 
+impl Fake {
+    fn command_candidates(&mut self) -> Vec<String> {
+        self.candidate_queries += 1;
+        if self.empty_candidates {
+            return Vec::new();
+        }
+        self.programs
+            .keys()
+            .filter_map(|path| path.strip_prefix("/bin/").map(str::to_string))
+            .collect()
+    }
+}
+
 impl Host for Fake {
     type Source = io::Cursor<Vec<u8>>;
     type Sink = FakeSink;
+
+    fn graphical_ps2_resyncs(&self) -> Option<u64> {
+        self.ps2_resyncs
+    }
 
     fn access_run(&mut self, args: &[String], _cwd: &str) -> io::Result<(String, Vec<String>, Authority)> {
         match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
@@ -247,6 +266,7 @@ impl Host for Fake {
             self.networks.push(stage.network);
             let stdin = match &stage.stdin {
                 Input::Inherit => "inherit".to_string(),
+                Input::Null => "null".to_string(),
                 Input::Previous => "previous".to_string(),
                 Input::Bytes(bytes) => {
                     format!("bytes:{}", String::from_utf8_lossy(bytes).escape_debug())
@@ -266,10 +286,20 @@ impl Host for Fake {
             if stage.program == "/bin/ended" {
                 self.ended = true;
             }
-            let exit = match self.programs.get(&stage.program) {
-                Some(Ok(exit)) => Ok(*exit),
-                Some(Err(e)) => Err(io::Error::new(e.kind(), e.to_string())),
-                None => Err(io::ErrorKind::NotFound.into()),
+            let exit = if let Some(error) = stage.lookup_error {
+                Err(error)
+            } else {
+                match self.programs.get(&stage.program) {
+                    Some(Ok(Exit::Interrupted))
+                        if stage.program == "/bin/hang"
+                            && self.interrupt_disposition == InterruptDisposition::Ignored =>
+                    {
+                        Ok(Exit::Code(0))
+                    }
+                    Some(Ok(exit)) => Ok(*exit),
+                    Some(Err(e)) => Err(io::Error::new(e.kind(), e.to_string())),
+                    None => Err(io::ErrorKind::NotFound.into()),
+                }
             };
             let mut outputs = Vec::new();
             for (stream, output) in [("stdout", stage.stdout), ("stderr", stage.stderr)] {
@@ -301,6 +331,72 @@ impl Host for Fake {
         }
         self.plans.push(plan);
         results
+    }
+
+    fn start_job(
+        &mut self,
+        stages: Vec<Stage<Self::Source, Self::Sink>>,
+        label: String,
+        pipefail: bool,
+    ) -> io::Result<u32> {
+        if let Some(error) = stages.iter().find_map(|stage| stage.lookup_error.as_ref()) {
+            return Err(error.kind().into());
+        }
+        let mut status = 0;
+        for result in self.run(stages) {
+            let Exit::Code(code) = result.exit? else {
+                return Err(io::Error::other("unexpected fixture exit"));
+            };
+            if !pipefail || code != 0 {
+                status = code;
+            }
+        }
+        self.background.insert(42, (label, status));
+        Ok(42)
+    }
+
+    fn jobs(&mut self) -> Vec<(u32, u32, String)> {
+        self.background
+            .iter()
+            .map(|(&id, (label, _))| (1, id, label.clone()))
+            .collect()
+    }
+
+    fn wait_job(&mut self, id: Option<u32>, _err: &mut dyn Write) -> io::Result<i32> {
+        if let Some(id) = id {
+            self.background
+                .remove(&id)
+                .map(|(_, status)| status)
+                .ok_or_else(|| io::ErrorKind::NotFound.into())
+        } else {
+            self.background.clear();
+            Ok(0)
+        }
+    }
+
+    fn kill_job(&mut self, id: JobId) -> io::Result<()> {
+        let id = match id {
+            JobId::Pid(pid) => pid,
+            JobId::Number(1) => 42,
+            JobId::Number(_) => return Err(io::ErrorKind::NotFound.into()),
+        };
+        let (_, status) = self
+            .background
+            .get_mut(&id)
+            .ok_or(io::ErrorKind::NotFound)?;
+        *status = STATUS_ABNORMAL;
+        Ok(())
+    }
+
+    fn is_executable(&mut self, path: &str) -> io::Result<bool> {
+        if self.is_dir(path)? {
+            return Ok(false);
+        }
+        Ok(self.programs.contains_key(path)
+            || self
+                .files
+                .get(path)
+                .is_some_and(|data| data.starts_with(b"#!")))
     }
 
     fn is_dir(&mut self, path: &str) -> io::Result<bool> {
@@ -336,6 +432,9 @@ impl Host for Fake {
                 rv::on_candidates(candidates);
             }
         }
+        if let Some(editor) = &mut self.completion_editor {
+            editor.set_prompt_mode(mode);
+        }
         self.prompt_mode = matches!(mode, 1 | 2);
         self.prompt_modes.push(mode);
         if mode == 0 && std::mem::take(&mut self.cancel_on_next_program_ack) {
@@ -348,16 +447,6 @@ impl Host for Fake {
         } else {
             rv::discard();
         }
-    }
-    fn command_candidates(&mut self) -> Vec<String> {
-        self.candidate_queries += 1;
-        if self.empty_candidates {
-            return Vec::new();
-        }
-        self.programs
-            .keys()
-            .filter_map(|path| path.strip_prefix("/bin/").map(str::to_string))
-            .collect()
     }
     fn refuse_interactive_input(&mut self) -> bool {
         if dv::active() {
@@ -379,6 +468,54 @@ impl Host for Fake {
         } else {
             rv::read(input, text)
         }
+    }
+    fn read_prompt(
+        &mut self,
+        input: &mut dyn io::BufRead,
+        text: &mut String,
+        cwd: &str,
+        home: &str,
+        path: &str,
+    ) -> io::Result<usize> {
+        let Some(editor) = &mut self.completion_editor else {
+            return self.read_interactive(input, text);
+        };
+        let mut keys = Vec::new();
+        input.read_until(b'\n', &mut keys)?;
+        let (mut child, mut echo) = (Vec::new(), Vec::new());
+        for keys in keys.split_inclusive(|&byte| byte == b'\t') {
+            assert_eq!(
+                editor.input(keys, &mut child, &mut echo),
+                real_tty::Events::default()
+            );
+            if let Some(query) = editor.take_completion_query() {
+                assert!(child.is_empty(), "completion reached shell stdin");
+                let frame = control::encode(control::PATH_QUERY, &query.encode()).unwrap();
+                let mut events = control::Decoder::new(control::EVENTS);
+                events.push(&frame);
+                let Some(control::Frame::PathQuery(payload)) = events.next().unwrap() else {
+                    panic!("missing editor query");
+                };
+                let mut bytes = Vec::new();
+                prompt_completion::reply(&payload, cwd, home, path, |slice| {
+                    let count = slice.len().min(3);
+                    bytes.extend_from_slice(&slice[..count]);
+                    Ok(count)
+                })?;
+                let mut requests = control::Decoder::new(control::REQUESTS);
+                requests.push(&bytes);
+                let Some(control::Frame::PathAnswer(payload)) = requests.next().unwrap() else {
+                    panic!("missing shell answer");
+                };
+                assert!(requests.next().unwrap().is_none());
+                let _ = editor.complete_reply(
+                    real_tty::completion::Answer::decode(&payload).unwrap(),
+                    &mut echo,
+                );
+            }
+        }
+        text.push_str(std::str::from_utf8(&child).unwrap());
+        Ok(child.len())
     }
     fn terminal_size(&self) -> Option<(u32, u32)> {
         self.terminal_shape
@@ -411,8 +548,15 @@ impl Host for Fake {
         self.lines += 1;
     }
 
+    fn set_interrupt_disposition(&mut self, disposition: InterruptDisposition) {
+        self.interrupt_disposition = disposition;
+    }
+
     fn ended(&self) -> bool {
         self.ended
+    }
+    fn termination_requested(&self) -> bool {
+        self.ended && self.explicit_end
     }
     fn last_crash(&mut self) -> Option<CrashRecord> {
         self.crash.clone()
@@ -462,6 +606,7 @@ fn fake() -> Fake {
     Fake {
         networks: Vec::new(),
         programs,
+        background: BTreeMap::new(),
         dirs: vec!["/".into(), "/bin".into(), "/tmp".into(), "/etc".into()],
         files,
         writable: false,
@@ -480,12 +625,16 @@ fn fake() -> Fake {
         cancel_on_next_program_ack: false,
         ack_cancel_pending: false,
         ended: false,
+        explicit_end: false,
+        interrupt_disposition: InterruptDisposition::Default,
         entropy: Vec::new(),
         quarantine: false,
         plain_reader: false,
         crash: None,
         candidate_queries: 0,
         empty_candidates: false,
+        completion_editor: None,
+        ps2_resyncs: None,
     }
 }
 
@@ -597,7 +746,7 @@ fn scripted_session() {
         "absd$ /\n\
          absd$ absd$ /bin\n\
          absd$ absd$ absd$ hi there\n\
-         absd$ absd-sh: nosuch: not found\n\
+         absd$ absd-sh: nosuch: not found (PATH=/bin)\n\
          absd$ \
          absd$ 1\n\
          absd$ absd-sh: junk: cannot run: not executable\n\
@@ -708,8 +857,8 @@ fn lists_run_in_order_as_their_joins_allow() {
     assert_eq!(status, 0);
     assert_eq!(
         text,
-        "absd$ absd-sh: nosuch: not found\n127\nabsd$ absd-sh: found unexpected token on line 1:4: ;;\n\
-         absd$ absd-sh: background jobs are not supported\nabsd$ 2\nabsd$ "
+        "absd$ absd-sh: nosuch: not found (PATH=/bin)\n127\nabsd$ absd-sh: found unexpected token on line 1:4: ;;\n\
+         absd$ 42\nabsd$ 0\nabsd$ "
     );
     // An interrupted pipeline ends the list, whichever stage ^C ended;
     // so does the session's end.
@@ -732,11 +881,74 @@ fn echo_n_and_help() {
         "echo -n a b\necho -n\necho x -n\nhelp | cat\n",
     );
     assert_eq!(text, "absd$ a babsd$ absd$ x -n\nabsd$ absd$ ");
-    let (status, text, _) = console(Mode::Command("help".into()), "");
-    assert_eq!((status, text.as_str()), (0, HELP));
-    assert!(
-        HELP.lines().all(|l| l.len() <= 80) && HELP.ends_with('\n') && HELP.contains("builtins:")
+}
+
+#[test]
+fn help_shows_everyday_commands_at_the_prompt() {
+    let (status, text, _) = console(Mode::Interactive, "help\n");
+    assert_eq!(status, 0);
+    assert_eq!(
+        text,
+        format!("{}{}absd$ ", concat!(
+            "absd$ Type a command and press Enter.\n",
+            "  passwd         Change your local sign-in password.\n",
+            "  network        Check your network connection.\n",
+            "  net-status     Show link, address and listener. Use -v for detail.\n",
+            "  man afterboot  Read the guide to this installation.\n",
+            "  man software   Find tools, build programs and install packages.\n",
+            "  Up / Ctrl-P    Recall a command. Left and Right move within the line.\n",
+            "  ls             List files in this folder.\n",
+            "  cat notes.txt  Read a file. Use your file's name in place of notes.txt.\n",
+            "  exit           Sign out.\n",
+            "  shutdown       Turn off this computer.\n",
+            "  reboot         Restart this computer.\n",
+            "  help shell     Get more help with commands and scripts.\n",
+        ), if cfg!(feature="no-ssh") { "" } else { "  help ssh       Enable SSH from the local console.\n" })
     );
+}
+
+#[test]
+fn help_pages_fit_one_screen() {
+    let (everyday_status, everyday, _) = console(Mode::Command("help".into()), "");
+    let (reference_status, reference, _) = console(Mode::Command("help shell".into()), "");
+    for (command, status, text) in [
+        ("help", everyday_status, &everyday),
+        ("help shell", reference_status, &reference),
+    ] {
+        assert_eq!(status, 0, "{command}");
+        assert!(
+            text.ends_with('\n'),
+            "{command} needs a newline before the prompt"
+        );
+        // Leave a row each for the entered command and the returning prompt.
+        let rows = text.lines().count();
+        assert!(rows <= 23, "{command} takes {rows} rows with 23 available");
+        for line in text.lines() {
+            assert!(
+                line.bytes().all(|byte| (b' '..=b'~').contains(&byte)) && line.len() < 80,
+                "{command} may wrap or alter the display: {line:?}"
+            );
+        }
+    }
+    assert_ne!(everyday, reference, "help shell must open a separate page");
+}
+
+#[test]
+fn help_shell_opens_the_reference_and_unknown_topics_offer_recovery() {
+    let (_, reference, _) = console(Mode::Command("help shell".into()), "");
+    for fact in [
+        "sh -c COMMAND [NAME [ARG...]]",
+        "streams: 2>&1 1>&2 (literal output descriptors 1 or 2); shell /dev/null",
+        "limits: source and expanded heredoc 1 MiB",
+        "man absd-sh",
+    ] {
+        assert!(reference.contains(fact), "missing from help shell: {fact}");
+    }
+    for command in ["help shells", "help shell extra"] {
+        let (status, text, _) = console(Mode::Command(command.into()), "");
+        assert_eq!(status, STATUS_USAGE, "{command}");
+        assert_eq!(text, "Unknown help topic. Type help or help shell.\n");
+    }
 }
 
 #[test]
@@ -761,8 +973,8 @@ fn pipeline_plans_connect_neighbours_and_report_the_last_status() {
     assert_eq!(
         text,
         "absd$ absd$ 0\n\
-         absd$ absd-sh: nosuch: not found\nabsd$ 0\n\
-         absd$ absd-sh: nosuch: not found\nabsd$ 127\nabsd$ "
+         absd$ absd-sh: nosuch: not found (PATH=/bin)\nabsd$ 0\n\
+         absd$ absd-sh: nosuch: not found (PATH=/bin)\nabsd$ 127\nabsd$ "
     );
 }
 
@@ -779,20 +991,14 @@ fn a_builtin_heads_a_pipeline_with_its_output() {
     );
     let (_, text, shell) = console(
         Mode::Interactive,
-        "ls | echo x\ncd / | cat\nls | exit\necho a < /etc/motd | cat\nstatus\n",
+        "ls | clock\nls | wait\nstatus\n",
     );
     assert_eq!(
         text,
-        "absd$ absd-sh: echo: a builtin can only start a pipeline\n\
-         absd$ absd-sh: cd: cannot run in a pipeline\n\
-         absd$ absd-sh: exit: cannot run in a pipeline\n\
-         absd$ absd-sh: echo: a builtin in a pipeline takes no redirection\n\
-         absd$ 2\nabsd$ "
+        "absd$ absd-sh: clock: cannot run in a pipeline\n\
+         absd$ absd-sh: wait: cannot run in a pipeline\nabsd$ 2\nabsd$ "
     );
-    assert!(
-        shell.host.runs.is_empty(),
-        "nothing starts for a refused line"
-    );
+    assert!(shell.host.runs.is_empty());
 }
 
 #[test]
@@ -966,6 +1172,17 @@ fn ro_and_nofs_narrow_what_a_command_gets() {
     );
     // The prefix is not part of the program: `ro ls` runs /bin/ls.
     assert_eq!(shell.host.runs[1].0, "/bin/ls");
+    assert!(package_launch("/bin/pkg", &["run".into(), "minigzip".into()]));
+    assert!(package_launch("/bin/pkg", &["run".into(), "minigzip".into(), "--".into()]));
+    for (program, args) in [
+        ("/bin/pkg", vec!["install".into(), "archive.tgz".into(), "digest".into()]),
+        ("/bin/pkg", vec!["run".into()]),
+        ("/bin/pkg", vec![]),
+        ("/bin/cat", vec!["run".into(), "minigzip".into()]),
+        ("/home/operator/pkg", vec!["run".into(), "minigzip".into()]),
+    ] {
+        assert!(!package_launch(program, &args), "{program} {args:?}");
+    }
     // Only programs take it, and it needs one.
     for (line, message) in [
         (
@@ -1072,7 +1289,8 @@ fn session_builtins_ask_the_server() {
             "List",
             "Machine(\"shutdown\")",
             "Machine(\"shutdown +5\")",
-            "Machine(\"reboot\")"
+            "Machine(\"reboot\")",
+            "Network"
         ]
     );
     assert_eq!(shell.host.lines, 5);
@@ -1090,7 +1308,7 @@ fn session_builtins_without_a_channel_or_in_the_wrong_place() {
         text,
         "absd$ absd-sh: ps: no session control channel (only a session's shell has one)\n\
          absd$ absd-sh: shutdown: no session control channel (only a session's shell has one)\n\
-         absd$ absd-sh: ps: not found\n\
+         absd$ absd-sh: ps: not found (PATH=/bin)\n\
          absd$ absd-sh: shutdown: cannot run in a pipeline\n\
          absd$ absd-sh: reboot: takes no redirection\n\
          absd$ absd-sh: ro: applies to programs, not the builtin ps\n\
@@ -1282,11 +1500,13 @@ fn ordinary_command_substitution_and_parameter_defaults() {
 fn interpreted_file_output_never_lends_the_active_shell_channel() {
     let mut stage: Stage<io::Cursor<Vec<u8>>, Vec<u8>> = Stage {
         program: "/bin/cat".into(),
+        lookup_error: None,
         args: vec![],
         cwd: "/".into(),
         env: vec![],
         authority: Authority::Shell,
         network: false,
+        graphical: false,
         stdin: Input::Inherit,
         stdout: Output::Shared(SharedSink(Rc::new(RefCell::new(Vec::new())))),
         stderr: Output::Inherit,
@@ -1489,6 +1709,148 @@ fn ordinary_syntax_error_then_completed_quote_and_fresh_command_recover() {
 fn continuation_read_fence_is_distinct_from_program_mode() {
     let (_, _, shell) = console(Mode::Interactive, "echo 'one\ntwo'\n");
     assert_eq!(shell.host.prompt_modes, [1, 3, 2, 3, 0, 1, 3, 0]);
+}
+
+#[test]
+fn backslash_continuation_joins_unquoted_lines() {
+    let (status, text, shell) = console(Mode::Interactive, "ec\\\nho cont-a\\\nb\nexit\n");
+    assert_eq!(text, "absd$ > > cont-ab\nabsd$ ");
+    assert_eq!(status, 0);
+    assert_eq!(shell.host.prompt_modes, [1, 3, 2, 3, 2, 3, 0, 1, 3, 0]);
+}
+
+#[test]
+fn backslash_continuation_respects_quote_comment_and_escape_context() {
+    let (status, text, _) = console(
+        Mode::Interactive,
+        concat!(
+            "echo \"double-a\\\nb\"\n",
+            "echo 'single-a\\\nb'\n",
+            "echo pair\\\\\n",
+            "echo comment # ignored\\\n",
+            "echo fresh\nexit\n",
+        ),
+    );
+    assert_eq!(
+        text,
+        "absd$ > double-ab\nabsd$ > single-a\\\nb\nabsd$ pair\\\nabsd$ comment\nabsd$ fresh\nabsd$ "
+    );
+    assert_eq!(status, 0);
+
+    // An atomic PTY paste can carry multiple physical lines. Joining the
+    // substitution opener changes the lexical context of its inner quotes.
+    let source = [
+        dv::bp(b"echo \"$\\\n\\\n(echo 'nested\\\nquote')\" > /joined"),
+        b"\r".to_vec(),
+        dv::WAIT.to_vec(),
+    ]
+    .concat();
+    let result = dv::drive(&source, &[4096], 1, 0, 4096);
+    assert_eq!(
+        result.files.get("/joined").map(Vec::as_slice),
+        Some(b"nested\\\nquote\n".as_slice())
+    );
+    assert!(result.err.is_empty(), "{}", result.err);
+    assert!(!result.wedge);
+}
+
+#[test]
+fn backslash_continuation_at_eof_cannot_execute_pending_command() {
+    let (status, text, _) = console(Mode::Interactive, "echo pending\\\n");
+    assert_eq!(
+        text,
+        "absd$ > absd-sh: unexpected EOF after backslash-newline\n"
+    );
+    assert_eq!(status, STATUS_USAGE);
+
+    let (status, text, _) = console(Mode::Interactive, "echo bare\\");
+    assert_eq!(text, "absd$ bare\nabsd$ ");
+    assert_eq!(status, 0);
+}
+
+#[test]
+fn backslash_continuation_interrupt_returns_to_primary_prompt() {
+    let mut host = fake();
+    host.cancel_on_line = Some(2);
+    host.writable = true;
+    let (_, text, shell) = console_on(
+        Shell::new(host, "/".into()),
+        Mode::Interactive,
+        "echo pending > should-not-open \\\n\necho status=$?\nexit\n",
+    );
+    assert_eq!(text, "absd$ > absd$ status=130\nabsd$ ");
+    assert!(shell.host.opened.is_empty());
+}
+
+#[test]
+fn backslash_continuation_keeps_buffered_script_semantics() {
+    let input = concat!(
+        "echo unquoted-a\\\nb\n",
+        "echo \"double-a\\\nb\"\n",
+        "echo 'single-a\\\nb'\n"
+    );
+    let expected = "unquoted-a b\ndouble-a\nb\nsingle-a\\\nb\n";
+    for mode in [Mode::Command(input.into()), Mode::Stdin(vec![])] {
+        let (status, text, _) = console(mode, input);
+        assert_eq!(text, expected);
+        assert_eq!(status, 0);
+    }
+}
+
+#[track_caller]
+fn assert_interactive_heredoc(source: &str, continuation_reads: usize, body: &str) {
+    let input = format!("{source}echo fresh=$?\nexit\n");
+    let (status, text, shell) = console(Mode::Interactive, &input);
+    assert_eq!(
+        text,
+        format!(
+            "absd$ {}absd$ fresh=0\nabsd$ ",
+            "> ".repeat(continuation_reads)
+        )
+    );
+    assert_eq!(status, 0);
+    assert_eq!(
+        shell.host.plans,
+        [vec![format!(
+            "/bin/cat in=bytes:{} out=inherit err=inherit",
+            body.escape_debug()
+        )]]
+    );
+}
+
+#[test]
+fn backslash_continuation_heredoc_unquoted_header_delimiter() {
+    assert_interactive_heredoc("/bin/cat <<EO\\\nF\npayload\nEOF\n", 3, "payload\n");
+}
+
+#[test]
+fn backslash_continuation_heredoc_double_quoted_header_delimiter() {
+    assert_interactive_heredoc("/bin/cat <<\"EO\\\nF\"\na\\\nb\nEOF\n", 4, "a\\\nb\n");
+}
+
+#[test]
+fn backslash_continuation_heredoc_split_operator() {
+    assert_interactive_heredoc("/bin/cat <\\\n<EOF\npayload\nEOF\n", 3, "payload\n");
+}
+
+#[test]
+fn backslash_continuation_heredoc_unquoted_body() {
+    assert_interactive_heredoc("/bin/cat <<EOF\na\\\nb\nEOF\n", 3, "ab\n");
+}
+
+#[test]
+fn backslash_continuation_heredoc_quoted_body() {
+    assert_interactive_heredoc("/bin/cat <<'EOF'\na\\\nb\nEOF\n", 3, "a\\\nb\n");
+}
+
+#[test]
+fn backslash_continuation_heredoc_joined_delimiter_suffix_stays_in_body() {
+    assert_interactive_heredoc("/bin/cat <<EOF\nprefix\\\nEOF\nEOF\n", 3, "prefixEOF\n");
+}
+
+#[test]
+fn backslash_continuation_heredoc_tab_stripping_preserves_joined_tab() {
+    assert_interactive_heredoc("/bin/cat <<-EOF\n\tpre\\\n\tfix\n\tEOF\n", 3, "pre\tfix\n");
 }
 
 #[test]
@@ -1854,6 +2216,12 @@ fn clock_uses_operator_channel_and_never_spawns_a_clockwriter() {
 #[path = "../../ssh/terminal/src/tty.rs"]
 #[allow(dead_code)]
 mod real_tty;
+#[path = "../../served-core/src/control.rs"]
+#[allow(dead_code)]
+mod control;
+#[path = "../../src/sh_prompt_completion.rs"]
+mod prompt_completion;
+
 mod rv {
     use super::real_tty::{LineDiscipline, MAX_LINE};
     use super::*;
@@ -3997,15 +4365,15 @@ mod dv {
     }
 
     #[test]
-    fn completion_literal_context_and_empty_candidates_keep_tab_behavior() {
+    fn completion_without_candidates_rings_without_inserting_tab() {
         let argument = drive_completion(b"ifconfig \t\r", &[], false);
-        assert_eq!(argument.shell_in, b"ifconfig \t\n");
-        assert_eq!(argument.echo, "ifconfig ^I\r\n");
+        assert_eq!(argument.shell_in, b"ifconfig \n");
+        assert_eq!(argument.echo, "ifconfig \x07\r\n");
         assert_eq!(argument.candidate_queries, 2);
 
         let empty = drive_completion(b"ifc\t\r", &[], true);
-        assert_eq!(empty.shell_in, b"ifc\t\n");
-        assert_eq!(empty.echo, "ifc^I\r\n");
+        assert_eq!(empty.shell_in, b"ifc\n");
+        assert_eq!(empty.echo, "ifc\x07\r\n");
         assert_eq!(empty.candidate_queries, 2);
         assert!(empty.plans[0][0].starts_with("/bin/ifc in="));
     }
@@ -4013,7 +4381,7 @@ mod dv {
     #[test]
     fn completion_continuation_and_staged_paste_never_query_or_complete() {
         let continued = drive_completion(b"echo 'ifc\t\r' > /f\r", &[], false);
-        assert_eq!(continued.files.get("/f").unwrap(), b"ifc\t\n\n");
+        assert_eq!(continued.files.get("/f").unwrap(), b"ifc\n\n");
         assert_eq!(continued.candidate_queries, 2);
         assert!(!continued.shell_in.windows(b"ifconfig".len()).any(|w| w == b"ifconfig"));
 
@@ -4664,6 +5032,8 @@ fn service_pids(shell: &Shell<Fake>) -> Vec<u64> {
         .collect()
 }
 
+// Inspect service results with echo $? below. A standalone interactive
+// status also asks the server a network question.
 /// The frames the shell sent, as (action, service, generation).
 fn service_frames(shell: &Shell<Fake>) -> Vec<(u8, u8, u64)> {
     shell
@@ -4699,7 +5069,7 @@ fn svc_status_and_history_are_one_question_each() {
 fn svc_stop_names_the_incarnation_and_waits_for_init_to_record_the_end() {
     let pending = format!("tick=1 {}", DISPATCHED);
     let answers = vec![(0, STATUS3), (0, DISPATCHED), (0, pending.as_str()), (0, EXITED)];
-    let (status, text, shell) = with_session(Some(answers), "svc stop logd@3\nstatus\n");
+    let (status, text, shell) = with_session(Some(answers), "svc stop logd@3\necho $?\n");
     assert_eq!(status, 0);
     assert_eq!(text, format!("absd$ {DISPATCHED}{}absd$ 0\nabsd$ ", EXITED.trim_start_matches("tick=90 ")
         .replace("service-control", "tick=90 service-control")));
@@ -4709,39 +5079,39 @@ fn svc_stop_names_the_incarnation_and_waits_for_init_to_record_the_end() {
 
 #[test]
 fn svc_requires_an_incarnation_and_reports_refusals_and_unknown_outcomes() {
-    let (_, text, shell) = with_session(Some(vec![]), "svc stop logd\nstatus\n");
+    let (_, text, shell) = with_session(Some(vec![]), "svc stop logd\necho $?\n");
     assert!(text.contains("name the incarnation as logd@GENERATION"), "{text}");
     assert!(text.contains("absd$ 2\n"), "{text}");
     assert!(shell.host.asked.is_empty());
 
     // A generation init does not report: nothing is sent, no pid is invented.
-    let (_, text, shell) = with_session(Some(vec![(0, STATUS3)]), "svc stop logd@2\nstatus\n");
+    let (_, text, shell) = with_session(Some(vec![(0, STATUS3)]), "svc stop logd@2\necho $?\n");
     assert_eq!(service_frames(&shell), [(1, 3, 0)], "only the status question went out");
     assert_eq!(text, "absd$ svc: init reports no logd@2 (see svc status logd); nothing sent (name its pid, as logd@2:PID, to send the request to init anyway)\nabsd$ 1\nabsd$ ");
     // An explicit stale incarnation reaches init's fence and is refused there.
     let refused = "service-control id=8 session=2 action=stop service=logd generation=2 pid=5 transition=refused reason=stale_incarnation\n";
-    let (_, text, shell) = with_session(Some(vec![(1, refused)]), "svc stop logd@2:5\nstatus\n");
+    let (_, text, shell) = with_session(Some(vec![(1, refused)]), "svc stop logd@2:5\necho $?\n");
     assert_eq!(service_pids(&shell), [5]);
     assert_eq!(text, format!("absd$ {refused}absd$ 1\nabsd$ "));
     // So does an essential service, which status lists without a generation:
     // the shell sends what the operator named and renders init's refusal.
     let essential = "service-control id=9 session=2 action=stop service=fsd generation=1 pid=2 transition=refused reason=essential_service\n";
-    let (_, text, shell) = with_session(Some(vec![(1, essential)]), "svc stop fsd@1:2\nstatus\n");
+    let (_, text, shell) = with_session(Some(vec![(1, essential)]), "svc stop fsd@1:2\necho $?\n");
     assert_eq!(service_frames(&shell), [(3, 2, 1)], "one frame, no status lookup");
     assert_eq!(service_pids(&shell), [2]);
     assert_eq!(text, format!("absd$ {essential}absd$ 1\nabsd$ "));
     // Status unreadable: nothing is sent.
-    let (_, text, shell) = with_session(Some(vec![(1, "refused\n")]), "svc stop logd@3\nstatus\n");
+    let (_, text, shell) = with_session(Some(vec![(1, "refused\n")]), "svc stop logd@3\necho $?\n");
     assert_eq!(shell.host.asked.len(), 1);
     assert!(text.contains("could not read init's status to name the pid; nothing sent") && text.ends_with("absd$ 1\nabsd$ "), "{text}");
 
     let unknown = "svc: init did not answer request id=9 within 2000 ticks; its outcome is unknown (see svc history)\n";
-    let (_, text, _) = with_session(Some(vec![(3, unknown)]), "svc kill logd@2:5\nstatus\n");
+    let (_, text, _) = with_session(Some(vec![(3, unknown)]), "svc kill logd@2:5\necho $?\n");
     assert_eq!(text, format!("absd$ {unknown}absd$ 3\nabsd$ "));
 
     let refused_kill = "service-control id=9 session=2 action=kill service=logd generation=2 pid=5 transition=dispatched mode=forced cause=operator\n\
 service-control id=9 session=2 action=kill service=logd generation=2 pid=5 transition=outcome-unknown reason=kill_refused code=-9\n";
-    let (_, text, shell) = with_session(Some(vec![(0, refused_kill)]), "svc kill logd@2:5\nstatus\n");
+    let (_, text, shell) = with_session(Some(vec![(0, refused_kill)]), "svc kill logd@2:5\necho $?\n");
     assert!(text.ends_with("absd$ 3\nabsd$ "), "{text}");
     assert_eq!(shell.host.asked.len(), 1, "an explicit pid needs no status; nothing to wait for");
 }
@@ -4750,7 +5120,7 @@ service-control id=9 session=2 action=kill service=logd generation=2 pid=5 trans
 fn svc_without_a_recorded_outcome_ends_unknown_after_bounded_polling() {
     let mut answers = vec![(0, STATUS3), (0, DISPATCHED)];
     answers.extend(std::iter::repeat_n((0, "tick=1 nothing yet\n"), 200));
-    let (_, text, shell) = with_session(Some(answers), "svc stop logd@3\nstatus\n");
+    let (_, text, shell) = with_session(Some(answers), "svc stop logd@3\necho $?\n");
     assert!(text.contains("no outcome recorded for request id=7 yet; it is unknown"), "{text}");
     assert!(text.ends_with("absd$ 3\nabsd$ "), "{text}");
     assert_eq!(shell.host.asked.len(), 2 + service_request::OUTCOME_POLLS as usize);
@@ -4761,7 +5131,7 @@ fn svc_restart_is_a_graceful_stop_then_a_start_of_the_same_incarnation() {
     let started_dispatch = "service-control id=8 session=2 action=start service=logd generation=3 pid=0 transition=dispatched mode=start\n";
     let started = "tick=99 service-control id=8 session=2 action=start service=logd generation=4 pid=13 transition=started replaces=3\n";
     let answers = vec![(0, STATUS3), (0, DISPATCHED), (0, EXITED), (0, started_dispatch), (0, started)];
-    let (_, text, shell) = with_session(Some(answers), "svc restart logd@3\nstatus\n");
+    let (_, text, shell) = with_session(Some(answers), "svc restart logd@3\necho $?\n");
     assert!(text.contains("transition=exited status=0") && text.contains("transition=started replaces=3"), "{text}");
     assert!(text.ends_with("absd$ 0\nabsd$ "), "{text}");
     assert_eq!(service_frames(&shell), [(1, 3, 0), (3, 3, 3), (2, 3, 0), (5, 3, 3), (2, 3, 0)]);
@@ -4791,7 +5161,7 @@ fn svc_never_reports_success_for_an_end_record_it_cannot_verify() {
         ("tick=90 service-control id=7 session=2 action=stop service=logd generation=3 pid=12 transition=exited status=0\n", "no reap marker"),
         ("tick=90 service-control id=7 session=2 action=stop service=logd generation=9 pid=12 transition=exited status=0 reaped=yes settlement=unknown\n", "another generation"),
     ] {
-        let (_, text, shell) = with_session(Some(vec![(0, STATUS3), (0, DISPATCHED), (0, bad)]), "svc stop logd@3\nstatus\n");
+        let (_, text, shell) = with_session(Some(vec![(0, STATUS3), (0, DISPATCHED), (0, bad)]), "svc stop logd@3\necho $?\n");
         assert!(text.contains("is not a reaped end of this request; outcome unknown"), "{why}: {text}");
         assert!(text.ends_with("absd$ 3\nabsd$ "), "{why}: {text}");
         assert_eq!(shell.host.asked.len(), 3, "{why}: it stops at the unverifiable record");
@@ -4801,7 +5171,700 @@ fn svc_never_reports_success_for_an_end_record_it_cannot_verify() {
 #[test]
 fn svc_never_dispatches_when_status_names_pid_zero() {
     let zero = "service=logd state=running generation=3 pid=0 crash_restarts=0 control=operator\n";
-    let (_, text, shell) = with_session(Some(vec![(0, zero)]), "svc kill logd@3\nstatus\n");
+    let (_, text, shell) = with_session(Some(vec![(0, zero)]), "svc kill logd@3\necho $?\n");
     assert_eq!(service_frames(&shell), [(1, 3, 0)], "only the status request went out");
     assert_eq!(text, "absd$ svc: init reports no logd@3 (see svc status logd); nothing sent (name its pid, as logd@3:PID, to send the request to init anyway)\nabsd$ 1\nabsd$ ");
+}
+
+#[test]
+fn graphical_why_retains_quit_failure_and_confirmed_revocation() {
+    let mut host = fake();
+    host.programs.insert("/bin/revoked".into(), Ok(Exit::DisplayRevoked));
+    host.programs.insert("/bin/unconfirmed".into(), Ok(Exit::Code(130)));
+    let (_, text, shell) = console_on(Shell::new(host, "/".into()), Mode::Interactive,
+        "why graphical\ngraphical ls\necho $?\nwhy graphical\ngraphical fail\necho $?\nwhy graphical\ngraphical revoked\necho $?\nwhy graphical\ngraphical unconfirmed\necho $?\nwhy graphical\n");
+    assert_eq!(text, concat!(
+        "absd$ no graphical termination recorded\n",
+        "absd$ absd$ 0\nabsd$ ls: the child quit (status 0)\n",
+        "absd$ absd-sh: fail: exit status 1\nabsd$ 1\nabsd$ fail: the child failed (status 1)\n",
+        "absd$ absd$ 130\nabsd$ revoked: display authority revoked (forced end) (status 130)\n",
+        "absd$ absd-sh: unconfirmed: unconfirmed graphical exit status 130\nabsd$ 2\n",
+        "absd$ unconfirmed: the child failed (status 2)\nabsd$ ",
+    ));
+    assert_eq!(shell.host.runs.len(), 4);
+}
+
+#[test]
+fn login_profile_sets_prompt_alias_and_directory_only_for_login() {
+    fn start(args: &[&str], mut input: &[u8]) -> (i32, String, String, Shell<Fake>) {
+        let mut shell = Shell::new(fake(), "/".into());
+        shell.set_environment([("HOME".into(), "/home/operator".into())]);
+        shell.host.files.insert("/home/operator/.profile".into(), br#"
+PS1='ready> '
+alias ll='echo "from profile"'
+cd /tmp
+"#.to_vec());
+        shell.host.dirs.push("/tmp".into());
+        let mode = parse_args(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let status = session(&mut shell, mode, &mut input, &mut out, &mut err);
+        (status, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap(), shell)
+    }
+    let (status, out, err, shell) = start(&["-l"], b"ll here\npwd\n");
+    assert_eq!((status, out.as_str(), err.as_str()), (0, "ready> from profile here\nready> /tmp\nready> ", ""));
+    assert_eq!(shell.host.opened, ["r /home/operator/.profile"]);
+    let (_, out, _, shell) = start(&[], b"pwd\n");
+    assert_eq!(out, "absd$ /\nabsd$ ");
+    assert!(shell.host.opened.is_empty());
+    let (_, out, _, shell) = start(&["-c", "pwd"], b"");
+    assert_eq!(out, "/\n");
+    assert!(shell.host.opened.is_empty());
+}
+
+// Hospitality F05: a fast result survives until explicit wait, and a
+// failed lookup never replaces the last successful launch ID.
+#[test]
+fn background_job_status_survives_until_wait() {
+    let mut shell = Shell::new(fake(), "/".into());
+    shell
+        .host
+        .programs
+        .insert("/bin/cat".into(), Ok(Exit::Code(19)));
+    let (status, text, shell) = console_on(
+        shell,
+        Mode::Command(
+            "cat & id=$!; jobs; absent & echo \"id=$id last=$! launch=$?\"; \
+             wait \"$id\"; echo \"wait=$?\"; wait \"$id\"; echo \"again=$?\"; wait"
+                .into(),
+        ),
+        "",
+    );
+    assert_eq!(status, 0, "{text}");
+    assert!(text.contains("42\tcat\n"), "{text}");
+    assert!(text.contains("id=42 last=42 launch=127\n"), "{text}");
+    assert!(text.contains("wait=19\n"), "{text}");
+    assert!(text.contains("again=127\n"), "{text}");
+    assert_eq!(
+        shell.host.plans,
+        [vec!["/bin/cat in=null out=inherit err=inherit"]]
+    );
+}
+
+#[test]
+fn r3_interactive_job_notice_uses_stderr_and_skips_nested_script() {
+    let mut shell = Shell::new(fake(), "/".into());
+    shell.host.writable = true;
+    shell.host.files.insert(
+        "/script".into(),
+        b"#!/bin/sh\ncat >/dev/null & echo script:$!\n".to_vec(),
+    );
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let input = b"cat &\nsh /script >/log\n";
+    let status = session(
+        &mut shell,
+        Mode::Interactive,
+        &mut &input[..],
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(status, 0);
+    assert_eq!(out, b"absd$ absd$ absd$ ");
+    assert_eq!(err, b"42\n");
+    assert_eq!(shell.host.written.borrow()["/log"], b"script:42\n");
+}
+
+#[test]
+fn r3_int_handler_continues_script_or_exits_explicitly() {
+    let (status, text, _) = console(
+        Mode::Command(r#"sh -c 'trap "echo caught:\$?" INT; hang; echo after:$?'"#.into()),
+        "",
+    );
+    assert_eq!((status, text.as_str()), (0, "caught:130\nafter:130\n"));
+    let (status, text, _) = console(
+        Mode::Command("trap 'exit 9' INT; hang; echo unreachable".into()),
+        "",
+    );
+    assert_eq!((status, text.as_str()), (9, ""));
+}
+
+#[test]
+fn r4_ignored_int_preserves_foreground_status_and_continues() {
+    let (status, text, _) = console(Mode::Command("trap '' INT; hang; echo after:$?".into()), "");
+    assert_eq!((status, text.as_str()), (0, "after:0\n"));
+}
+
+#[test]
+fn r4_explicit_end_overrides_ignored_int() {
+    for (action, expected) in [("echo term", "term\nexit\n"), ("", "exit\n")] {
+        let mut shell = Shell::new(fake(), "/".into());
+        shell.host.explicit_end = true;
+        let (status, text, _) = console_on(
+            shell,
+            Mode::Command(format!(
+                "trap '' INT; trap '{action}' TERM; trap 'echo exit' EXIT; ended; echo unreachable"
+            )),
+            "",
+        );
+        assert_eq!((status, text.as_str()), (130, expected));
+    }
+}
+
+#[test]
+fn r4_ignored_traps_inherit_across_shell_contexts() {
+    let mut shell = Shell::new(fake(), "/".into());
+    shell.host.files.insert("/script".into(), b"trap".to_vec());
+    let (status, text, _) = console_on(
+        shell,
+        Mode::Command(
+            r#"trap '' INT TERM; (trap); echo "$(trap)"; sh /script; trap 'echo caught' INT TERM; (trap); trap"#
+                .into(),
+        ),
+        "",
+    );
+    assert_eq!(
+        (status, text.as_str()),
+        (
+            0,
+            concat!(
+                "trap -- '' INT\ntrap -- '' TERM\n",
+                "trap -- '' INT\ntrap -- '' TERM\n",
+                "trap -- '' INT\ntrap -- '' TERM\n",
+                "trap -- 'echo caught' INT\ntrap -- 'echo caught' TERM\n"
+            )
+        )
+    );
+}
+
+#[test]
+fn r4_stage_replay_inherits_ignored_traps_only() {
+    for (action, expected) in [
+        ("", "trap -- '' INT\ntrap -- '' TERM\n"),
+        ("echo caught", ""),
+    ] {
+        let mut shell = Shell::new(fake(), "/".into());
+        shell
+            .host
+            .programs
+            .insert("/bin/absd-sh".into(), Ok(Exit::Code(0)));
+        let (status, text, shell) = console_on(
+            shell,
+            Mode::Command(format!(
+                "trap '{action}' INT TERM; f() {{ trap; }}; f | cat"
+            )),
+            "",
+        );
+        assert_eq!((status, text.as_str()), (0, ""));
+        let args = &shell
+            .host
+            .runs
+            .iter()
+            .find(|run| run.0 == "/bin/absd-sh")
+            .unwrap()
+            .1;
+        let mut child = Shell::new(fake(), "/".into());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(stage_session(&mut child, &args[1..], &mut out, &mut err), 0);
+        assert!(err.is_empty());
+        assert_eq!(out, expected.as_bytes());
+    }
+}
+
+#[test]
+fn r4_kill_accepts_signal_aliases_and_shell_job_numbers() {
+    for option in ["", "-9", "-KILL", "-s KILL", "-s 9"] {
+        let (status, text, _) = console(
+            Mode::Command(format!(
+                "cat & kill {option} %1; echo kill:$?; wait 42; echo wait:$?"
+            )),
+            "",
+        );
+        assert_eq!((status, text.as_str()), (0, "kill:0\nwait:128\n"));
+    }
+}
+
+#[test]
+fn r4_kill_term_forms_refuse_without_ending_the_job() {
+    for option in ["-TERM", "-SIGTERM", "-15", "-s TERM", "-s SIGTERM", "-s 15"] {
+        let (status, text, _) = console(
+            Mode::Command(format!(
+                "cat & kill {option} %1; echo kill:$?; wait 42; echo wait:$?"
+            )),
+            "",
+        );
+        assert_eq!(
+            (status, text.as_str()),
+            (
+                0,
+                "absd-sh: kill: TERM is unavailable. Use kill -9 to force end a job\nkill:1\nwait:0\n"
+            )
+        );
+    }
+}
+
+#[test]
+fn r3_background_pipeline_keeps_stdin_and_status() {
+    let (status, text, shell) = console(
+        Mode::Command(r#"set -o pipefail; fail | cat & wait "$!"; echo status:$?"#.into()),
+        "",
+    );
+    assert_eq!((status, text.as_str()), (0, "status:1\n"));
+    assert_eq!(
+        shell.host.plans,
+        [vec![
+            "/bin/fail in=null out=next err=inherit",
+            "/bin/cat in=previous out=inherit err=inherit",
+        ]]
+    );
+}
+
+#[test]
+fn r3_pipeline_stage_applies_errexit_to_function_body() {
+    let mut shell = Shell::new(fake(), "/".into());
+    shell
+        .host
+        .programs
+        .insert("/bin/absd-sh".into(), Ok(Exit::Code(1)));
+    let (_, _, shell) = console_on(
+        shell,
+        Mode::Command("set -e; f() { false; echo survived; }; f | cat".into()),
+        "",
+    );
+    let args = &shell
+        .host
+        .runs
+        .iter()
+        .find(|run| run.0 == "/bin/absd-sh")
+        .unwrap()
+        .1;
+    let mut child = Shell::new(fake(), "/".into());
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(stage_session(&mut child, &args[1..], &mut out, &mut err), 1);
+    assert!(out.is_empty());
+    assert!(err.is_empty());
+}
+
+#[test]
+fn r3_lookup_skips_data_files() {
+    let mut shell = Shell::new(fake(), "/".into());
+    shell
+        .host
+        .files
+        .insert("/early/cat".into(), b"data".to_vec());
+    let (status, text, _) = console_on(
+        shell,
+        Mode::Command("PATH=/early:/bin; command -v cat".into()),
+        "",
+    );
+    assert_eq!((status, text.as_str()), (0, "/bin/cat\n"));
+}
+
+#[test]
+fn r3_builtin_lists_options_and_traps() {
+    let (status, text, _) = console(
+        Mode::Command("set -e -o pipefail; set -o; trap 'echo caught' INT; trap".into()),
+        "",
+    );
+    assert_eq!(
+        (status, text.as_str()),
+        (0, "errexit\ton\npipefail\ton\ntrap -- 'echo caught' INT\n")
+    );
+}
+
+#[test]
+fn r3_graphical_background_launch_refuses_before_spawn() {
+    let (status, text, shell) = console(Mode::Command("graphical app &".into()), "");
+    assert_eq!(status, STATUS_USAGE);
+    assert!(
+        text.contains("graphical: cannot run in the background"),
+        "{text}"
+    );
+    assert!(shell.host.runs.is_empty());
+}
+
+#[test]
+fn r3_kill_is_scoped_and_wait_keeps_the_job_until_collected() {
+    let (status, text, shell) = console(
+        Mode::Command(
+            "cat & kill 999; echo unknown:$?; kill 42; echo kill:$?; wait 42; echo wait:$?; wait abc; echo invalid:$?".into(),
+        ),
+        "",
+    );
+    assert_eq!(status, 0, "{text}");
+    assert!(
+        text.contains("absd-sh: kill: unknown job 999\nunknown:1\nkill:0\nwait:128\nabsd-sh: wait: unknown job abc\ninvalid:127\n"),
+        "{text}"
+    );
+    assert!(shell.host.background.is_empty());
+}
+
+// Hospitality F09: cleanup sees the pending status, with function scope
+// still available, and an explicit exit in the handler runs it only once.
+#[test]
+fn exit_trap_runs_once_with_pending_status() {
+    let (status, text, _) = console(
+        Mode::Command("f() { echo cleanup:$?; }; trap 'f; exit 9' EXIT; exit 7".into()),
+        "",
+    );
+    assert_eq!((status, text.as_str()), (9, "cleanup:7\n"));
+    let (status, text, _) = console(
+        Mode::Command("trap 'echo interrupted:$?' INT; trap 'echo ended:$?' EXIT; hang".into()),
+        "",
+    );
+    assert_eq!(
+        (status, text.as_str()),
+        (130, "interrupted:130\nended:130\n")
+    );
+    let mut shell = Shell::new(fake(), "/".into());
+    shell.host.explicit_end = true;
+    let (status, text, _) = console_on(
+        shell,
+        Mode::Command("trap 'echo term' TERM; trap 'echo exit' EXIT; ended".into()),
+        "",
+    );
+    assert_eq!((status, text.as_str()), (130, "term\nexit\n"));
+}
+
+// Hospitality F08/F21: delegate isolated stages, including functions, and
+// retain the rightmost failure even when the last native consumer succeeds.
+#[test]
+fn pipeline_delegates_builtin_and_function_with_pipefail() {
+    let mut shell = Shell::new(fake(), "/".into());
+    shell
+        .host
+        .programs
+        .insert("/bin/absd-sh".into(), Ok(Exit::Code(7)));
+    let (status, text, shell) = console_on(
+        shell,
+        Mode::Command(
+            "f() { echo \"$1:$local:$?\"; cat <<EOF; local=inside; return 4; }\nexact here payload\nEOF\nlocal=before; \
+             fail; set -o pipefail; fail | false | f 'one two' | cat; echo code:$?; \
+             set +o pipefail; fail | cat; echo default:$?"
+                .into(),
+        ),
+        "",
+    );
+    assert_eq!(
+        (status, text.as_str()),
+        (0, "absd-sh: fail: exit status 1\ncode:7\ndefault:0\n")
+    );
+    let stages: Vec<_> = shell
+        .host
+        .runs
+        .iter()
+        .filter(|item| item.0 == "/bin/absd-sh")
+        .collect();
+    assert_eq!(stages.len(), 2);
+    let arguments = &stages[1].1;
+    assert_eq!(arguments[0], STAGE_OPTION);
+    assert!(
+        arguments
+            .iter()
+            .any(|arg| arg.contains("f() { echo \"$1:$local:$?\";"))
+    );
+    assert_eq!(arguments.last().unwrap(), "one two");
+
+    let mut child = Shell::new(fake(), "/".into());
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(
+        stage_session(&mut child, &arguments[1..], &mut out, &mut err),
+        4
+    );
+    assert_eq!(out, b"one two:before:0\n");
+    assert_eq!(
+        child.host.plans,
+        [vec![
+            "/bin/cat in=bytes:exact here payload\\n out=inherit err=inherit"
+        ]]
+    );
+    assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+    assert_eq!(shell.vars["local"], "before");
+}
+
+#[test]
+fn r2_login_profile_composes_prompt_alias_path_and_script() {
+    let home = std::env::temp_dir().join(format!("absd-sh-compose-{}", std::process::id()));
+    let work = home.join("$(false)");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir(home.join("bin")).unwrap();
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(home.join("bin/r2-script"), b"").unwrap();
+    std::fs::write(work.join("report final"), b"").unwrap();
+    let home_text = home.to_str().unwrap();
+    let work_text = work.to_str().unwrap();
+    let profile = home.join(".profile").display().to_string();
+    let mut shell = Shell::new(fake(), home_text.into());
+    shell.set_environment([
+        ("HOME".into(), home_text.into()),
+        ("USER".into(), "operator".into()),
+    ]);
+    shell.host.dirs.push(work_text.into());
+    shell.host.files.insert(
+        profile.clone(),
+        br#"
+export PATH="$HOME/bin:$PATH"
+alias announce='echo ALIASED'
+alias e=''
+PS1='${USER:-unknown}:$PWD:$? > '
+cd './$(false)'
+set -e
+false
+echo PROFILE-PAST-FAILURE
+"#
+        .to_vec(),
+    );
+    shell.host.files.insert(
+        home.join("bin/r2-script").display().to_string(),
+        br#"#!/bin/sh
+trap 'echo EXIT:$?' EXIT
+r2-job &
+wait "$!"
+echo WAIT:$?
+set -o pipefail
+fail | cat
+echo PIPE:$?
+"#
+        .to_vec(),
+    );
+    let job = home.join("bin/r2-job").display().to_string();
+    shell.host.programs.insert(job.clone(), Ok(Exit::Code(19)));
+    shell.host.writable = true;
+    let mut editor = real_tty::LineDiscipline::new();
+    editor.enable_path_completion();
+    shell.host.completion_editor = Some(editor);
+
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let input = b"e\nannounce >rep\t\nr2-sc\t\ncd /\n";
+    let status = session(
+        &mut shell,
+        Mode::Login,
+        &mut input.as_slice(),
+        &mut out,
+        &mut err,
+    );
+    std::fs::remove_dir_all(&home).unwrap();
+    assert_eq!(status, 0);
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(
+        out,
+        format!(
+            "operator:{work_text}:1 > operator:{work_text}:0 > operator:{work_text}:0 > WAIT:19\nPIPE:1\nEXIT:0\noperator:{work_text}:0 > operator:/:0 > "
+        )
+    );
+    let err = String::from_utf8(err).unwrap();
+    assert!(
+        err.contains(&format!("{profile}: stopped by errexit (status 1)")),
+        "{err}"
+    );
+    assert_eq!(
+        shell
+            .host
+            .written
+            .borrow()
+            .get(work.join("report final").to_str().unwrap())
+            .map(Vec::as_slice),
+        Some(b"ALIASED\n".as_slice())
+    );
+    assert!(shell.host.runs.iter().any(|run| run.0 == job));
+
+    // A fresh session with the same profile on disk still has the stock
+    // PATH and no alias when the entry mode is the SSH exec's -c.
+    let mut exec = Shell::new(fake(), "/".into());
+    exec.set_environment([("HOME".into(), home_text.into())]);
+    let profile_source = shell.host.files.remove(&profile).unwrap();
+    exec.host.files.insert(profile, profile_source);
+    let (status, text, exec) = console_on(
+        exec,
+        parse_args(&["-c".into(), "echo \"$PATH\"; command -v announce".into()]).unwrap(),
+        "",
+    );
+    assert_eq!((status, text.as_str()), (1, "/bin\n"));
+    assert!(exec.host.opened.is_empty());
+}
+
+#[test]
+fn r2_prompt_refuses_command_templates_and_control_bytes() {
+    let (_, text, shell) = console(
+        Mode::Interactive,
+        concat!(
+            "PS1='$(echo COMMAND-RAN)'\n",
+            "PS1='bad\x1b[31m'\n",
+            "PS1='ready> '\n",
+            "echo survived\n",
+        ),
+    );
+    assert!(text.contains("PS1: command substitution"), "{text:?}");
+    assert!(text.contains("PS1: control characters"), "{text:?}");
+    assert!(
+        !text.contains("COMMAND-RAN") && !text.contains('\x1b'),
+        "{text:?}"
+    );
+    assert!(text.ends_with("ready> survived\nready> "), "{text:?}");
+    assert!(shell.host.runs.is_empty());
+}
+
+#[test]
+fn graphical_why_reports_ps2_resync_count() {
+    let mut host = fake();
+    host.ps2_resyncs = Some(3);
+    let (_, text, _) = console_on(Shell::new(host, "/".into()), Mode::Interactive, "why graphical\n");
+    assert!(text.contains("\nPS/2 pointer resyncs: 3\n"), "{text}");
+}
+
+#[test]
+fn why_sound_explains_foreground_custody_without_starting_a_child() {
+    let mut shell = Shell::new(fake(), "/".into());
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    shell.run_line("why sound", &mut out, &mut err);
+    assert_eq!(shell.status, 0);
+    assert!(shell.host.runs.is_empty());
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "sound: foreground graphical lease required; device state unavailable to this shell\n",
+    );
+
+    shell.run_line("why --help", &mut Vec::new(), &mut err);
+    assert_eq!(shell.host.runs.len(), 1);
+    assert_eq!(shell.host.runs[0].0, "/bin/why");
+    assert_eq!(shell.host.runs[0].1, ["--help"]);
+}
+
+#[test]
+fn network_status_and_help_explain_how_to_change_settings() {
+    let (status, help, shell) = console(Mode::Command("network help".into()), "");
+    assert_eq!(status, 0);
+    assert!(shell.host.asked.is_empty());
+    let hint = "To change your network settings, type network help.";
+    assert_eq!(
+        help,
+        concat!(
+            "usage: network\n",
+            "Use the revision number from config show in place of REV.\n",
+            "Replace FILE with the name of your network settings file.\n",
+            "Change: config show for REV, then config apply REV network FILE (FILE: mode dhcp)\n",
+        )
+    );
+    let (_, text, shell) = with_session(Some(vec![(0, "Network sample\n")]), "network\n");
+    assert_eq!(shell.host.asked, ["Network"]);
+    assert!(
+        text.contains(&format!("Network sample\n{hint}\n")),
+        "{text}"
+    );
+}
+
+#[test]
+fn passwd_and_network_are_session_commands() {
+    let answers = vec![(0, "Password changed.\n"), (0, "Network sample\n"), (0, "Network sample\n")];
+    let (_, text, shell) = with_session(Some(answers), "passwd\nnetwork\nstatus\n");
+    let (code, numeric, _) = console(Mode::Command("false; status".into()), "");
+    assert_eq!((code, numeric.as_str()), (0, "1\n"));
+    assert_eq!(shell.host.asked, ["Passwd", "Network", "Network"]);
+    assert!(text.ends_with(&format!("absd$ Password changed.\nabsd$ Network sample\n{NETWORK_CHANGE}absd$ 0\nNetwork sample\nabsd$ ")));
+    let (_, _, shell) = with_session(None, "passwd arg\npasswd | cat\nnetwork arg\n");
+    assert!(shell.host.asked.is_empty() && shell.host.runs.is_empty());
+}
+#[cfg(not(feature="no-ssh"))]
+#[test]
+fn svc_local_start_after_failed_construction_waits_for_a_listener(){
+    let dispatched="service-control id=91 session=0 action=start service=sshd generation=4 pid=0 transition=dispatched mode=start\n";
+    let success="tick=14 service=sshd generation=5 pid=27 id=91 action=start transition=started replaces=4 listener=yes\n";
+    let (_,text,shell)=with_session(Some(vec![(0,dispatched),(0,success)]),"svc start sshd@4\necho $?\n");
+    assert_eq!(service_frames(&shell),[(5,1,4),(2,1,0)]);
+    assert!(text.contains("listener=yes") && text.ends_with("absd$ 0\nabsd$ "),"{text}");
+}
+
+#[test]
+fn clear_screen_is_an_output_builtin() {
+    let (status, out, sh) = run(Mode::Interactive, "clear\n");
+    assert_eq!(status, 0);
+    assert!(out.contains("\x1b[2J\x1b[H"));
+    assert!(sh.host.runs.is_empty());
+}
+
+#[cfg(not(feature="no-ssh"))]
+#[test]
+fn svc_start_sshd_resolves_once_and_never_retargets() {
+    let offline = "service=sshd state=offline generation=4 pid=0 remaining=3 deadline=0 enabled=false control=local\n";
+    let stale = "service-control id=8 session=0 action=start service=sshd generation=4 pid=0 transition=refused reason=stale_incarnation\n";
+    let (_, text, shell) = with_session(Some(vec![(0, offline), (1, stale)]), "svc start sshd\necho $?\n");
+    assert_eq!(service_frames(&shell), [(1, 1, 0), (5, 1, 4)]);
+    assert!(text.ends_with("absd$ 1\nabsd$ "), "{text}");
+    let unknown = "service-control id=9 session=0 action=start service=sshd generation=4 pid=0 transition=outcome-unknown\n";
+    let (_, text, shell) = with_session(Some(vec![(0, offline), (0, unknown)]), "svc start sshd\necho $?\n");
+    assert_eq!(service_frames(&shell), [(1, 1, 0), (5, 1, 4)]);
+    assert!(text.contains("SSH startup outcome unknown.") && text.ends_with("absd$ 3\nabsd$ "), "{text}");
+    for report in ["service=sshd state=held generation=4 pid=0\n",
+                   "service=sshd state=offline generation=4 pid=0 generation=5\n"] {
+        let (_, text, shell) = with_session(Some(vec![(0, report)]), "svc start sshd\necho $?\n");
+        assert_eq!(service_frames(&shell), [(1, 1, 0)]);
+        assert!(text.ends_with("absd$ 1\nabsd$ "), "{text}");
+    }
+}
+
+#[test]
+fn svc_status_presentations_only_request_status() {
+    let (_,text,shell) = with_session(Some(vec![(0, STATUS3),(0, STATUS3)]),
+        "svc status --json logd\nsvc status --verbose logd\n");
+    assert_eq!(service_frames(&shell), [(1,3,0),(1,3,0)]);
+    assert!(text.contains(r#""generation":"3""#) && text.contains(STATUS3));
+}
+
+#[test]
+fn captured_terminal_status_keeps_original_fields() {
+    let mut host = fake();
+    host.terminal_shape = Some((80, 24));
+    host.answers = Some(vec![(0, STATUS3.to_owned()), (0, STATUS3.to_owned())].into_iter().collect());
+    let mut shell = Shell::new(host, "/".into());
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    session(&mut shell, Mode::Interactive, &mut &b"svc status logd\necho \"$(svc status logd)\"\n"[..], &mut out, &mut err);
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("logd: running") && text.contains(STATUS3), "{text:?} {err:?}");
+}
+
+#[cfg(feature="no-ssh")]
+#[test]
+fn svc_start_without_transport_does_not_dispatch() {
+    let (_, text, shell) = with_session(Some(vec![]), "svc start sshd@4\necho $?\n");
+    assert!(service_frames(&shell).is_empty());
+    assert!(!text.ends_with("absd$ 0\nabsd$ "), "{text}");
+}
+
+#[cfg(not(feature="no-ssh"))]
+#[test]
+fn svc_start_during_boot_observes_only_the_original_generation() {
+    let starting = "service=sshd state=starting generation=1 pid=4\n";
+    for (reply, success) in [
+        ("service=sshd state=running generation=1 pid=4\n", true),
+        ("service=sshd state=running generation=2 pid=9\n", false),
+        ("service=sshd state=offline generation=1 pid=0\n", false),
+    ] {
+        let (_, text, shell) = with_session(Some(vec![(0,starting),(0,reply)]), "svc start sshd\necho $?\n");
+        assert_eq!(service_frames(&shell), [(1,1,0);2]);
+        assert_eq!(text.contains("SSH is running."),success);
+    }
+    let (_, text, shell) = with_session(Some(vec![(0,starting);51]), "svc start sshd\necho $?\n");
+    assert_eq!(service_frames(&shell), [(1,1,0);51]);
+    assert!(text.contains("still starting") && text.ends_with("absd$ 3\nabsd$ "), "{text}");
+}
+
+#[cfg(not(feature = "no-ssh"))]
+#[test]
+fn enrollment_help_is_local_text_only() {
+    for cmd in ["help ssh", "ssh-enroll", "ssh-enroll --help", "ssh-enroll help"] {
+        let (rc, text, shell) = with_session(None, &format!("{cmd}\n"));
+        assert_eq!(rc, 0);
+        assert!(text.contains("Compare the full SHA256") && text.contains("ssh-enroll cancel"));
+        assert!(shell.host.asked.is_empty());
+        assert!(super::enroll::HELP.lines().all(|line| line.len() < 80));
+    }
+}
+
+#[test]
+fn task_uses_operator_channel_without_starting_an_ordinary_job() {
+    let (_, text, shell) = with_session(Some(vec![(0, "Task 7 started.\n")]), "task submit sleep 12\n");
+    assert!(text.contains("Task 7 started."));
+    assert!(shell.host.runs.is_empty());
+    assert_eq!(shell.host.asked, [format!("{:?}", SessionRequest::Configuration(b"JOB1submit\x00sleep\x0012"))]);
+    let (_, text, _) = with_session(None, "task submit sleep 12\n");
+    assert!(text.contains("no session control channel"));
 }

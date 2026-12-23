@@ -384,7 +384,7 @@ kernel lifecycle and reclamation checks, CPU-supplied fault metadata,
 owner-tagged frame accounting, negative behavioral probes, and QEMU's exit
 status. Several markers may summarize the same underlying assertion chain.
 
-The default smoke path requires these milestones (along with frame addresses
+The `make smoke` qualification path uses the `test-init` image and requires these milestones (along with frame addresses
 and the individual user-process messages):
 
 ```text
@@ -515,8 +515,14 @@ command-line word selects the mode; later words are options
 ## Block storage and durable boots
 
 Backend selection (`src/block.rs`) is deterministic: an NVMe namespace if an
-NVMe controller is present and usable, otherwise the ATA primary master. A
-present but refused or failed NVMe controller prints `NVME UNAVAILABLE
+NVMe controller is present, usable and bound by the binding planner,
+otherwise the ATA primary master where the planner binds the emulated
+bus-master IDE function or `ata-legacy` names the ports. Under QEMU that is
+the old order. On a physical machine a boot with no words binds no disk:
+the NVMe controller is refused with the words to add (`dma-experimental
+dma-uncontained=nvme@BB:DD.F`), prints `NVME NOT BOUND`, and the probe ends
+without touching the ATA ports (docs/GENERIC-X86.md, "Migration status"). A
+bound but refused or failed NVMe controller prints `NVME UNAVAILABLE
 <reason>` and the ATA probe runs as if it were absent. The sector size (512),
 syscalls, counters, and error codes are the same for both.
 
@@ -841,11 +847,13 @@ layout.
 `PROCESSES` (`src/sched.rs`) is a 16-slot table. PIDs are monotonic within a
 boot and slots are reused; the one exception is `rewind_newest_pid`, which
 hands back the newest PID of a process that never ran or that the kernel's own
-boot-time self-tests spawned and killed (`sched::exhaustion_test` mints and
-rewinds PID 1 before init, so sealed logs show `SPAWN OK pid=1` twice;
+boot-time self-tests spawned and killed (in qualification,
+`sched::exhaustion_test` mints and rewinds PID 1 before init;
 `smp_startup` rewinds its startup actors). No handle to a rewound process can
 exist (architecture audit 2026-10-02, finding A4; the allocation comment now
-records the exception, and self-test behaviour is unchanged). Each live entry owns a PID, parent PID, program index,
+records the exception). `PROCESS RECORDS READY` marks the point after any
+self-tests and before ordinary process publication. Each live entry owns a
+PID, parent PID, program index,
 address-space record, a 32 KiB contiguous kernel stack, a 1024-page reserved
 user stack with its lowest mapped page, a 20-word saved frame, an FXSAVE image, a handle table, lifecycle
 state, and (while `Waiting`) either the awaited child and record address
@@ -917,12 +925,14 @@ allocation. `allocate`/`allocate_contiguous` scan from a hint; `free` requires
 the caller to name the owner it believes holds the frame and rejects free,
 untracked, or differently owned frames, so double frees and ownership
 confusion surface immediately. An optional quota (`set_quota`) refuses
-allocations above a ceiling; the boot uses it in `sched::exhaustion_test`
-to make `spawn` fail at every allocation of a load in turn (quota one
+allocations above a ceiling. A qualification kernel built with
+`spawn-exhaustion-probe` uses it in `sched::exhaustion_test` to make `spawn` fail at every allocation of a load in turn (quota one
 frame larger each time until the load succeeds) and prove that each
 failure returns `NoMemory`, gives back every frame, and leaves no process
 slot or PID behind, and that the one success reclaims when ended
-(`SPAWN EXHAUSTION frames_per_process=N`, then `SPAWN EXHAUSTION OK`). Counters expose allocated, free, and peak
+(`SPAWN EXHAUSTION frames_per_process=N`, then `SPAWN EXHAUSTION OK`).
+The `test-init` and `smp-user-test` features enable the probe. Counters expose
+allocated, free, and peak
 frames and the number of frames owned by a PID. Usable RAM above the bound,
 and the sub-2 MiB edges of usable rows above 1 GiB, are clipped; the boot
 discloses it on `FRAMES TRACKED usable=.. limit=.. clipped=..`. The instance
@@ -1169,6 +1179,13 @@ ISO SHA-256 `9773e8b64ffeb97c22c3df9cbb58d83c86645894efc264854ca77d5844575e5d`,
 kept read-only as
 `physical/absd-physical-survey-v1-9773e8b64ffe.iso`.
 Qualification label vocabulary: docs/hardware/QUALIFICATION.md.
+
+`survey bind-plan` prints the read-only binding plan in place of the survey
+summary (docs/GENERIC-X86.md; src/bind_plan.rs holds the driver table and
+the planning logic, src/bind_plan_boot.rs collects the snapshot under the
+same `survey::forbid` guard). The plan binds nothing. The survey gate boots
+that line under the same traces; a plain `survey` boot is unchanged. Host
+tested only: the gate and a physical boot have not been run.
 
 `make laptop-test` checks a laptop-shaped QEMU machine
 (`scripts/laptop-boot.py` profile `thinkpad`: `-nodefaults` q35, OVMF, the

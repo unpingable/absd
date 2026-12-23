@@ -11,7 +11,9 @@ control=$root/absd-accounted-noboot-control-p5f-01/native-c-mode0-01/native-work
 job=$root/absd-accounted-native-c-p5f-m0-01
 work=$job/native-workflow-m0-r4-reuse-02-runtime
 route=$root/container-route/absd-run
-[[ $(hostname -s) == gojira && $(id -u) != 0 && $(realpath -- "$control") == "$control" &&
+echo "private guest execution unavailable in the source snapshot" >&2
+exit 65
+[[ $(id -u) != 0 && $(realpath -- "$control") == "$control" &&
    $(stat -c '%u %a' "$control") == "$(id -u) 700" ]] || exit 65
 for path in WORKFLOW-ADMITTED.json PACKET.sha256 boot-gate.py workflow-driver; do
     [[ -f $control/$path && ! -L $control/$path && $(stat -c '%u %h' "$control/$path") == "$(id -u) 1" ]] || exit 65

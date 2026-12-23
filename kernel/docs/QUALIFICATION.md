@@ -52,7 +52,10 @@ FPU handoff. Its host models establish only their stated bounded assumptions.
 
 The closed multicore lane now provides canonical regression infrastructure
 behind its existing compile-time feature and explicit qualification boot
-selection. Production AP return guards remain enabled; default boot stays UP.
+selection. The ordinary suite stays single-CPU by default and retains its
+AP return guards. The separate
+[installed operator boot](USERSPACE.md#operator-boot-and-installed-cpu-selection)
+uses automatic CPU selection.
 Build with `SMP_BUILD_FEATURE=smp-scheduler-test sh scripts/smp-user-verify.sh OUTPUT`.
 Use the existing `smp-user-run.sh`, `smp-user-controls.sh`, `smp-nway-run.sh`,
 `smp-fpu-migration-run.sh`, native `smp-app-matrix.py` / `smp-net-matrix.py`

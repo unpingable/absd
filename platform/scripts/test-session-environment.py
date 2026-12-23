@@ -19,7 +19,7 @@ def main():
     args = parser.parse_args()
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
-    source = (ROOT / "ssh/src/absd.rs").read_text()
+    source = (ROOT / "served/src/absd.rs").read_text()
     start = source.index("        let initial_cwd = self.config.initial_cwd(command);")
     end = source.index("        Ok((Prepared {", start)
     # Exact Command construction from prepare_session, shared by SSH and local

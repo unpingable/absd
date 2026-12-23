@@ -1,0 +1,84 @@
+--- a/libutil/crypt.c
++++ b/libutil/crypt.c
+@@ -26,7 +26,7 @@
+ mdcheckline(const char *s, uint8_t *md, size_t sz)
+ {
+ 	size_t i;
+-	int b1, b2;
++	int b1, b2, match = 1;
+ 
+ 	for (i = 0; i < sz; i++) {
+ 		if (!*s || (b1 = hexdec(*s++)) < 0)
+@@ -34,16 +34,16 @@
+ 		if (!*s || (b2 = hexdec(*s++)) < 0)
+ 			return -1; /* invalid format */
+ 		if ((uint8_t)((b1 << 4) | b2) != md[i])
+-			return 0; /* value mismatch */
++			match = 0; /* value mismatch; keep checking the syntax */
+ 	}
+-	return (i == sz) ? 1 : 0;
++	return match;
+ }
+ 
+-static void
++static int
+ mdchecklist(FILE *listfp, struct crypt_ops *ops, uint8_t *md, size_t sz,
+             int *formatsucks, int *noread, int *nonmatch)
+ {
+-	int fd;
++	int fd, records = 0;
+ 	size_t bufsiz = 0;
+ 	int r;
+ 	char *line = NULL, *file, *p;
+@@ -53,7 +53,7 @@
+ 			(*formatsucks)++;
+ 			continue;
+ 		}
+-		if ((file - line) / 2 != sz) {
++		if ((size_t)(file - line) != 2 * sz) {
+ 			(*formatsucks)++; /* checksum length mismatch */
+ 			continue;
+ 		}
+@@ -71,6 +71,8 @@
+ 			continue;
+ 		}
+ 		r = mdcheckline(line, md, sz);
++		if (r >= 0)
++			records++;
+ 		if (r == 1) {
+ 			printf("%s: OK\n", file);
+ 		} else if (r == 0) {
+@@ -82,6 +84,15 @@
+ 		close(fd);
+ 	}
+ 	free(line);
++	if (ferror(listfp)) {
++		weprintf("checksum list: read error:");
++		return 1;
++	}
++	if (!records) {
++		weprintf("no properly formatted checksum lines found\n");
++		return 1;
++	}
++	return 0;
+ }
+ 
+ int
+@@ -91,7 +102,7 @@
+ 	int formatsucks = 0, noread = 0, nonmatch = 0, ret = 0;
+ 
+ 	if (argc == 0) {
+-		mdchecklist(stdin, ops, md, sz, &formatsucks, &noread, &nonmatch);
++		ret |= mdchecklist(stdin, ops, md, sz, &formatsucks, &noread, &nonmatch);
+ 	} else {
+ 		for (; *argv; argc--, argv++) {
+ 			if ((*argv)[0] == '-' && !(*argv)[1]) {
+@@ -101,7 +112,7 @@
+ 				ret = 1;
+ 				continue;
+ 			}
+-			mdchecklist(fp, ops, md, sz, &formatsucks, &noread, &nonmatch);
++			ret |= mdchecklist(fp, ops, md, sz, &formatsucks, &noread, &nonmatch);
+ 			if (fp != stdin)
+ 				fclose(fp);
+ 		}

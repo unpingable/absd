@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::vec::Vec;
 
 struct Machine {
-    table: ProcessTable,
+    table: std::boxed::Box<ProcessTable>,
     resources: BTreeSet<u64>,
     published: Vec<(u64, Outcome)>,
     /// #231: `SPAWN ABORTED` records, in order.
@@ -22,7 +22,7 @@ struct Machine {
 impl Machine {
     fn new() -> Self {
         Self {
-            table: ProcessTable::new(),
+            table: ProcessTable::boxed_for_test(),
             resources: BTreeSet::new(),
             published: Vec::new(),
             aborted: Vec::new(),

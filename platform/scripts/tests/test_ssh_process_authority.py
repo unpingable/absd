@@ -44,10 +44,10 @@ def producer(mode, directory):
     child(41)
     # Completed-script output plus the current native mode boundaries.
     os.write(1, SCRIPT + b'\r\n\x1b[?2004lslept\r\n\x1b[?2004habsd$ ')
-    if not line(b'status'):
+    if not line(b'echo $?'):
         return 9
     status = b'7' if mode == 'script-failed' else b'0'
-    os.write(1, b'status\r\n\x1b[?2004l' + status + b'\r\n\x1b[?2004habsd$ ')
+    os.write(1, b'echo $?\r\n\x1b[?2004l' + status + b'\r\n\x1b[?2004habsd$ ')
     if not line(NATIVE):
         return 10
     child(42, 1)
@@ -57,9 +57,9 @@ def producer(mode, directory):
     reason = b'not found' if mode == 'wrong-refusal' else b'permission denied'
     os.write(1, NATIVE + b'\r\n\x1b[?2004lspawn: /bin/fsd-probe: ' + reason
              + b'\r\nabsd-sh: fsd-probe: exit status 1\r\n\x1b[?2004habsd$ ')
-    if not line(b'status'):
+    if not line(b'echo $?'):
         return 11
-    os.write(1, b'status\r\n\x1b[?2004l1\r\n\x1b[?2004habsd$ ')
+    os.write(1, b'echo $?\r\n\x1b[?2004l1\r\n\x1b[?2004habsd$ ')
     return 0
 
 

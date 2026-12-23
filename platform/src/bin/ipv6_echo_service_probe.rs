@@ -2,12 +2,9 @@
 //! Sole NIC owner for DAD then one delegated outbound IPv6 Echo diagnostic.
 use absd_net::{
     FRAME_MAX, Link, LinkReading, NicLink,
-    ipv6::{
-        channel::KernelPipe,
-        dad,
-        echo::{self, Channel, Owner},
-    },
+    ipv6::channel::KernelPipe,
 };
+use absd_netstack::echo6::{self as echo, Channel, Owner};
 use std::{cell::RefCell, fmt::Write as _, rc::Rc};
 
 // Probe-only observations. The owner/Guarded/engine path retains every check;
@@ -150,7 +147,7 @@ fn budget(until: u64, last: &mut u64) -> Result<u64, String> {
 }
 fn run() -> Result<(), String> {
     let start = absd_runtime::boot_millis();
-    let until = start.checked_add(dad::TOTAL_MS).ok_or("clock overflow")?;
+    let until = start.checked_add(echo::TOTAL_MS).ok_or("clock overflow")?;
     absd_runtime::link_anchor();
     let link = NicLink::from_startup().map_err(|e| format!("NIC {e:?}"))?;
     let trace = Rc::new(RefCell::new(Trace::default()));
@@ -209,7 +206,7 @@ fn run_child(
         [result_writer.0, RIGHT_WRITE, 0],
         [child_out.0, RIGHT_WRITE, 1],
     ];
-    let original_start = until - dad::TOTAL_MS;
+    let original_start = until - echo::TOTAL_MS;
     let start_env = format!("ABSD_PING6_START_MS={original_start}");
     let stop_env = format!("ABSD_PING6_STOP_MS={}", owner.stop_ms());
     let mut record = [0; absd_broker::MAX_STARTUP];

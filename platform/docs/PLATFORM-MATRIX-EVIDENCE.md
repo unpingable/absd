@@ -91,6 +91,10 @@ restore blank continuations, which can truncate counters.
 
 ## Entropy refusal observation
 
+FSD obtains the boot identity before arming the write guard or consuming a
+resume record. If RDRAND is unavailable or fails, check the CPU or VM
+configuration before retrying. No new identity is synthesized.
+
 The no-RDRAND negative control reads `FSD FAILED boot identity: -38` as an
 exact complete record through `console_join`, including a uniquely rejoined
 fragment. Its separate captured `FSD PROTOCOL REFUSED reason=no_server`

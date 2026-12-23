@@ -574,7 +574,6 @@ struct FakeJobIo {
     outcomes: std::collections::VecDeque<Result<Option<Outcome>, i64>>,
     wait_ticks: Vec<u64>,
     closed_pipes: usize,
-    closed_children: usize,
     kills: usize,
 }
 
@@ -599,9 +598,6 @@ impl JobIo for FakeJobIo {
         self.closed_pipes += 1;
     }
 
-    fn close_child(&mut self, _child: u64) {
-        self.closed_children += 1;
-    }
 }
 
 fn job() -> Job<u64, u64> {
@@ -622,44 +618,55 @@ fn job_wait_is_bounded_and_output_eof_closes_pipe() {
     assert_eq!(poll_job(&mut job, &mut io, |_| {}), JobEvent::Finished(Outcome::Exited(0)));
     assert_eq!(io.wait_ticks, vec![1, 1]);
     assert_eq!(io.closed_pipes, 1);
-    assert_eq!(io.closed_children, 0);
     assert_eq!(outputs.len(), 5);
 }
 
 #[test]
-fn read_error_kills_and_wait_error_closes_child() {
+fn output_failure_keeps_capture_until_exact_reap() {
     let mut io = FakeJobIo::default();
     io.reads.push_back(Err(-5));
-    io.outcomes.push_back(Err(-9));
+    io.outcomes.extend([Ok(None), Ok(Some(Outcome::Killed))]);
     let mut job = job();
     assert_eq!(poll_job(&mut job, &mut io, |_| {}), JobEvent::OutputFailed(-5));
-    assert_eq!(poll_job(&mut job, &mut io, |_| {}), JobEvent::WaitFailed(-9));
-    assert_eq!(io.kills, 2);
+    assert_eq!(job.output, Some(20), "output failure discarded an unreaped job's capture");
+    assert_eq!(poll_job(&mut job, &mut io, |_| {}), JobEvent::Progress);
+    assert_eq!(poll_job(&mut job, &mut io, |_| {}), JobEvent::Finished(Outcome::Killed));
     assert_eq!(io.closed_pipes, 1);
-    assert_eq!(io.closed_children, 1);
 }
 
 #[test]
-fn wait_error_closes_output_and_child_without_fabricating_outcome() {
+fn wait_failure_leaves_job_and_capture_pending_until_exact_reap() {
     let mut io = FakeJobIo::default();
-    io.outcomes.push_back(Err(-9));
+    io.outcomes.extend([Err(-9), Ok(None), Ok(Some(Outcome::Killed))]);
     let mut job = job();
     assert_eq!(poll_job(&mut job, &mut io, |_| {}), JobEvent::WaitFailed(-9));
-    assert_eq!(io.kills, 1);
+    assert_eq!(job.outcome, None);
+    assert_eq!(job.output, Some(20), "wait failure discarded an unreaped job's capture");
+    assert_eq!(poll_job(&mut job, &mut io, |_| {}), JobEvent::Progress);
+    assert_eq!(poll_job(&mut job, &mut io, |_| {}), JobEvent::Finished(Outcome::Killed));
     assert_eq!(io.closed_pipes, 1);
-    assert_eq!(io.closed_children, 1);
+
+    let mut setup_io = FakeJobIo::default();
+    let mut setup_job = Job::new(2, 30, 40);
+    setup_job.stop_after_setup_failure(41);
+    setup_io.outcomes.extend([Ok(None), Ok(Some(Outcome::Killed))]);
+    assert_eq!(poll_job(&mut setup_job, &mut setup_io, |_| {}), JobEvent::Progress);
+    assert_eq!(setup_io.closed_pipes, 0);
+    assert_eq!(poll_job(&mut setup_job, &mut setup_io, |_| {}), JobEvent::Finished(Outcome::Killed));
+    assert_eq!(setup_io.closed_pipes, 2);
 }
 
 #[test]
-fn job_failures_are_reported_without_fabricating_an_outcome() {
+fn pending_wait_failure_keeps_terminal_busy() {
     let mut t = Terminal::new_const();
-    let first = t.job_started(program::SLEEPER).unwrap();
-    t.job_note(first, "output failed", -5);
-    assert_text(t.canvas(), b"output failed");
-    assert_eq!(t.active_jobs(), 1);
-    t.job_wait_failed(first, -9);
+    let number = t.job_started(program::SLEEPER).unwrap();
+    t.job_note(number, "output failed", -5);
+    t.job_wait_failed(number, -9);
+    assert_eq!(t.active_jobs(), 1, "terminal forgot the unreaped job");
+    assert!(t.refuse_if_busy("quit"));
+    assert!(t.refuse_if_busy("crash-window"));
+    t.job_finished(number, Outcome::Killed);
     assert_eq!(t.active_jobs(), 0);
-    assert_text(t.canvas(), b"wait failed");
 }
 
 #[test]

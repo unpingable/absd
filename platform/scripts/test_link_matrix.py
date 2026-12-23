@@ -272,5 +272,53 @@ class CaseCount(unittest.TestCase):
             self.assertEqual(link.verdict(("disabled-nic",), ["disabled-nic"], [], 5), 1)
             self.assertEqual(link.verdict(("disabled-nic", "flaps"), ["disabled-nic"], ["MARK"], 5), 1)
 
+class ShutdownOracle(unittest.TestCase):
+    S5 = "ACPI S5 POWEROFF pm1a=0x604 slp-typa=0 pm1b=0x0 slp-typb=0\n"
+    ORDERLY = "ABSD KERNEL BOOT\nSERVED SHUTDOWN FINALIZED status=0\n" + S5
+
+    def halt(self, status, serial="", before="ABSD KERNEL BOOT\n"):
+        matrix = object.__new__(link.LinkMatrix)
+        matrix.checks = 0
+        matrix.t = mock.Mock()
+        matrix.t.status.return_value = status
+        matrix.t.serial.side_effect = [before, serial]
+        matrix.ssh = mock.Mock(return_value=(0, b"", b""))
+        matrix.halt("test")
+
+    def test_debug_exit_and_orderly_acpi_poweroff_both_pass(self):
+        self.halt("3")
+        self.halt("0", self.ORDERLY)
+
+    def test_only_terminal_evidence_from_this_shutdown_passes(self):
+        for name, before, serial in (
+            ("already present", self.ORDERLY, self.ORDERLY),
+            ("previous boot only", self.ORDERLY + "ABSD KERNEL BOOT\n", self.ORDERLY + "ABSD KERNEL BOOT\n"),
+            ("malformed finalization", "ABSD KERNEL BOOT\n", "ABSD KERNEL BOOT\nnot-a-final-line SERVED SHUTDOWN FINALIZED status=0\n" + self.S5),
+            ("explicit failure", "", self.ORDERLY + "ACPI S5 POWEROFF FAILED fallback=halt\n"),
+            ("truncated", "", "ABSD KERNEL BOOT\nSERVED SHUTDOWN FINALIZED status=0\nACPI S5 POWEROFF pm1a=0x604\n"),
+            ("reversed", "", "ABSD KERNEL BOOT\n" + self.S5 + "SERVED SHUTDOWN FINALIZED status=0\n"),
+            ("trailing output", "", self.ORDERLY + "still running\n"),
+            ("missing finalization", "", "ABSD KERNEL BOOT\n" + self.S5),
+            ("missing S5", "", "ABSD KERNEL BOOT\nSERVED SHUTDOWN FINALIZED status=0\n"),
+            ("stale S5 with current finalization", "ABSD KERNEL BOOT\n" + self.S5,
+             "ABSD KERNEL BOOT\n" + self.S5 + "SERVED SHUTDOWN FINALIZED status=0\n"),
+        ):
+            with self.subTest(name), self.assertRaises(link.sm.Failed):
+                self.halt("0", serial, before)
+
+    def test_no_other_status_or_failed_ssh_passes(self):
+        for status in ("1", "7", "83", "124", None, ""):
+            with self.subTest(status=status), self.assertRaises(link.sm.Failed):
+                self.halt(status, self.ORDERLY)
+        matrix = object.__new__(link.LinkMatrix)
+        matrix.checks = 0
+        matrix.t = mock.Mock()
+        matrix.t.serial.return_value = self.ORDERLY
+        matrix.ssh = mock.Mock(return_value=(255, b"", b"closed"))
+        with self.assertRaises(link.sm.Failed):
+            matrix.halt("test")
+        matrix.t.status.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

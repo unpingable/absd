@@ -378,6 +378,9 @@ pub fn finish(
     write("PCI ENUMERATION OK functions=");
     decimal(count as u64);
     write(" (configuration reads only; BARs raw, unsized, serial RECORD lines)\n");
+    // What an ordinary boot would do about a needed BAR firmware left
+    // unassigned (docs/PCI-RESOURCES.md); reads only here.
+    pci::survey_resources();
 
     summary(
         &entries[..count.min(MAX_ENTRIES)],
@@ -528,11 +531,7 @@ fn summary(
         write(" class=");
         class_dotted(entry.class);
         write(" driver=");
-        write(if (entry.vendor, entry.device) == facts::E1000_IDS {
-            "e1000"
-        } else {
-            "none"
-        });
+        write(facts::network_driver(entry.vendor, entry.device));
         write(" NOT INITIALIZED\n");
         listed += 1;
     }

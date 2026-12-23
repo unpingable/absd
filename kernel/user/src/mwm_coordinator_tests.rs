@@ -21,6 +21,9 @@ mod api {
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct Child(pub u64);
+    impl Child {
+        pub fn raw(self) -> u64 { self.0 }
+    }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct Console(pub u64);
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -67,7 +70,22 @@ mod api {
         pub fn read_timeout(_: Pipe, _: &mut [u8], _: u64) -> Result<usize, Error> { Ok(0) }
     }
 
+    pub struct LineBuffer(String);
+    impl LineBuffer {
+        pub fn new() -> Self { Self(String::new()) }
+        pub fn as_bytes(&self) -> &[u8] { self.0.as_bytes() }
+    }
+    impl std::fmt::Write for LineBuffer {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            self.0.push_str(text);
+            Ok(())
+        }
+    }
+
     impl Console {
+        pub fn write_all(self, bytes: &[u8]) -> Result<(), Error> {
+            self.write_str(std::str::from_utf8(bytes).unwrap())
+        }
         pub fn raw(self) -> u64 { self.0 }
         pub fn write_str(self, text: &str) -> Result<(), Error> {
             EVENTS.lock().unwrap().push(text.to_owned());
@@ -110,6 +128,7 @@ mod api {
     pub fn wait_timeout(_: Option<Child>, _: u64) -> Result<Outcome, Error> { Ok(Outcome::Exited(0)) }
     pub fn resource_census() -> Result<ResourceCensus, Error> { Ok(ResourceCensus { processes: 1 }) }
     pub fn time() -> u64 { 0 }
+    pub fn sleep(_: u64) {}
     pub unsafe fn syscall3(number: u64, _: u64, _: u64, _: u64) -> i64 {
         match number {
             0x7fd0 => {

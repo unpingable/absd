@@ -121,13 +121,16 @@ mod sched{
   use super::*;
   use absd_kernel::staged_spawn::{Slot,Stage};
   struct Construction { pair:Option<absd_kernel::handle::ReservedPipePair>,saved_pair:Option<absd_kernel::handle::ReservedPipePair>,ordinary_count:usize,attached:bool,redeemed:bool,reservation:Option<absd_kernel::fsd_escrow::ConstructionReservation> }
-  struct Unpublished { identity:absd_kernel::staged_spawn::ConstructionIdentity,pid:u64,flags:u64,construction:Option<Construction>,crash:absd_kernel::syscall::CrashRequest }
+  enum Image { Native(()) }
+  struct Unpublished { image:Image,identity:absd_kernel::staged_spawn::ConstructionIdentity,pid:u64,flags:u64,construction:Option<Construction>,crash:absd_kernel::syscall::CrashRequest }
   @UNPUBLISHED_DROP@
   @PUBLISH_UNPUBLISHED@
-  unsafe fn synchronize_image(_: &Unpublished){}
+  static CACHE_SYNCS:AtomicUsize=AtomicUsize::new(0);
+  unsafe fn synchronize_image(_: &Unpublished){CACHE_SYNCS.fetch_add(1,Ordering::Relaxed);}
   static mut STAGING:[Slot<Unpublished>;MAX_PROCESSES]=[const{Slot::new()};MAX_PROCESSES];
   @STAGED_SLOT@
   @VALIDATE_STAGE@
+  @VALIDATE_KIND@
   @TAKE_STAGE@
   pub fn clear_all(){for current in 0..MAX_PROCESSES {unsafe{slot(current)}.clear();}}
   pub fn abort_owned(current:usize,arg0:u64)->Result<i64,i64>{
@@ -155,15 +158,15 @@ mod sched{
   pub fn store_unattached(current:usize,pid:u64,token:u64,reservation:absd_kernel::fsd_escrow::ConstructionReservation,count:usize){
    let child=unsafe{table()}.slot_of(pid).unwrap();
    let pair=Some(unsafe{table()}.entries[child].handles.reserve_fsd_pair().unwrap());
-   unsafe{slot(current)}.put(Stage::new(token,1,Unpublished{identity:participants(current,pid),pid,flags:0,crash:absd_kernel::syscall::CrashRequest::Off,construction:Some(Construction{pair,saved_pair:pair,ordinary_count:count,attached:false,redeemed:false,reservation:Some(reservation)})}).unwrap());
+   unsafe{slot(current)}.put(Stage::new(token,1,Unpublished{image:Image::Native(()),identity:participants(current,pid),pid,flags:0,crash:absd_kernel::syscall::CrashRequest::Off,construction:Some(Construction{pair,saved_pair:pair,ordinary_count:count,attached:false,redeemed:false,reservation:Some(reservation)})}).unwrap());
   }
   pub fn store_nofs(current:usize,pid:u64,token:u64,reservation:absd_kernel::fsd_escrow::ConstructionReservation){
-   unsafe{slot(current)}.put(Stage::new(token,1,Unpublished{identity:participants(current,pid),pid,flags:absd_kernel::syscall::SPAWN_NO_FSD,crash:absd_kernel::syscall::CrashRequest::Off,construction:Some(Construction{pair:None,saved_pair:None,ordinary_count:1,attached:true,redeemed:false,reservation:Some(reservation)})}).unwrap());
+   unsafe{slot(current)}.put(Stage::new(token,1,Unpublished{image:Image::Native(()),identity:participants(current,pid),pid,flags:absd_kernel::syscall::SPAWN_NO_FSD,crash:absd_kernel::syscall::CrashRequest::Off,construction:Some(Construction{pair:None,saved_pair:None,ordinary_count:1,attached:true,redeemed:false,reservation:Some(reservation)})}).unwrap());
    finish_load(current,token);
   }
   pub fn store_unaccounted_nofs(current:usize,pid:u64,token:u64){
    assert!(unsafe{crate::syscalls::unaccounted_created(current,pid,token)});
-   unsafe{slot(current)}.put(Stage::new(token,1,Unpublished{identity:participants(current,pid),pid,flags:absd_kernel::syscall::SPAWN_NO_FSD,crash:absd_kernel::syscall::CrashRequest::Off,construction:Some(Construction{pair:None,saved_pair:None,ordinary_count:0,attached:true,redeemed:false,reservation:None})}).unwrap());
+   unsafe{slot(current)}.put(Stage::new(token,1,Unpublished{image:Image::Native(()),identity:participants(current,pid),pid,flags:absd_kernel::syscall::SPAWN_NO_FSD,crash:absd_kernel::syscall::CrashRequest::Off,construction:Some(Construction{pair:None,saved_pair:None,ordinary_count:0,attached:true,redeemed:false,reservation:None})}).unwrap());
    finish_load(current,token);
   }
   pub fn publisher_admits(current:usize,token:u64)->bool {
@@ -175,7 +178,11 @@ mod sched{
   }
   pub fn completes(current:usize,token:u64)->bool {
    let stage=unsafe{slot(current)}.take(token).unwrap();
-   unsafe{complete(current,stage)}.is_ok()
+   let before=CACHE_SYNCS.load(Ordering::Relaxed);
+   let admitted=unsafe{complete(current,stage)}.is_ok();
+   assert_eq!(CACHE_SYNCS.load(Ordering::Relaxed)-before,usize::from(admitted),
+              "Native cache sync must run once after successful admission");
+   admitted
   }
   pub fn commit(current:usize,token:u64)->i64 {
    let stage=unsafe{slot(current)}.take(token).unwrap();
@@ -221,16 +228,16 @@ mod syscalls{
  @SYSCALL_TRANSFER@
  unsafe fn wake_pipe_waiters(_:PipeId,_:PipeStatus){}
  unsafe fn syscall_read(_:usize,_:u64,_:u64,_:u64,_:u64)->WaitOutcome{panic!("timed read outside poll fixture")}
- unsafe fn syscall_write(_:usize,_:u64,_:u64,_:u64,_:u64)->WaitOutcome{panic!("timed write outside poll fixture")}
+ unsafe fn syscall_write(_:usize,_:u64,_:u64,_:u64,_:u64,_:Option<u64>)->WaitOutcome{panic!("timed write outside poll fixture")}
  pub fn poll(current:usize,handle:u64,bytes:&mut[u8],direction:u64)->WaitOutcome{
   transfer(current,handle,bytes,direction,0)
  }
  pub fn transfer(current:usize,handle:u64,bytes:&mut[u8],direction:u64,timeout:u64)->WaitOutcome{
   let request=[bytes.as_mut_ptr()as u64,bytes.len()as u64,timeout];
-  unsafe{syscall_transfer(current,handle,request.as_ptr()as u64,direction)}
+  unsafe{syscall_transfer(current,handle,request.as_ptr()as u64,direction,None)}
  }
  pub fn poll_query(current:usize,handle:u64,record:u64)->WaitOutcome{
-  unsafe{syscall_transfer(current,handle,record,TRANSFER_POLL_QUERY)}
+  unsafe{syscall_transfer(current,handle,record,TRANSFER_POLL_QUERY,None)}
  }
  pub fn issuer_identity()->absd_kernel::fsd_escrow::IssuerIdentity{unsafe{fsd_escrow::state()}.current_issuer().unwrap()}
  pub fn issuer_closed()->bool{unsafe{fsd_escrow::state()}.current_issuer().is_err()}

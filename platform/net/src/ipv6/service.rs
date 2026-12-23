@@ -25,57 +25,6 @@ pub trait Service {
 
 // Forwarding shims, always inlined so the reference build's call graph is
 // the one it had before the seam existed.
-#[cfg(feature = "smoltcp")]
-impl<L: Link> Service for Stack<L> {
-    #[inline(always)]
-    fn configure_ipv6(&mut self, config: Config) -> Result<(), Error> {
-        Stack::configure_ipv6(self, config)
-    }
-    #[inline(always)]
-    fn ipv6_config(&self) -> Option<Config> {
-        Stack::ipv6_config(self)
-    }
-    #[inline(always)]
-    fn ipv6_bind(&mut self, grant: Grant) -> Result<Endpoint, Error> {
-        Stack::ipv6_bind(self, grant)
-    }
-    #[inline(always)]
-    fn ipv6_send(&mut self, endpoint: Endpoint, peer: Address, bytes: &[u8]) -> Result<(), Error> {
-        Stack::ipv6_send(self, endpoint, peer, bytes)
-    }
-    #[inline(always)]
-    fn ipv6_receive(&mut self, endpoint: Endpoint, bytes: &mut [u8]) -> Result<(usize, Address), Error> {
-        Stack::ipv6_receive(self, endpoint, bytes)
-    }
-    #[inline(always)]
-    fn ipv6_feedback(&mut self, endpoint: Endpoint) -> Result<Option<feedback::Observation>, Error> {
-        Stack::ipv6_feedback(self, endpoint)
-    }
-    #[inline(always)]
-    fn ipv6_close(&mut self, endpoint: Endpoint) -> Result<(), Error> {
-        Stack::ipv6_close(self, endpoint)
-    }
-    #[inline(always)]
-    fn ipv6_feedback_stamp(&mut self, endpoint: Endpoint) -> Result<feedback::Stamp, Error> {
-        Stack::ipv6_feedback_stamp(self, endpoint)
-    }
-    #[inline(always)]
-    fn ipv6_feedback_valid(&mut self, stamp: feedback::Stamp) -> bool {
-        Stack::ipv6_feedback_valid(self, stamp)
-    }
-    #[inline(always)]
-    fn ipv6_fence(&mut self) {
-        Stack::ipv6_fence(self)
-    }
-    #[inline(always)]
-    fn configure_ipv6_route(&mut self, route: routing::Route) -> Result<(), Error> {
-        Stack::configure_ipv6_route(self, route)
-    }
-    #[inline(always)]
-    fn ipv6_route(&self) -> Option<routing::Route> {
-        Stack::ipv6_route(self)
-    }
-}
 
 impl Endpoint {
     /// For a [`Service`] implementation only: its own engine instance, table

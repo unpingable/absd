@@ -1,9 +1,11 @@
 //! Host tests of the #225 sshd adapter: scope from channel holders (owner
 //! ruling 4), the release handshake, framing failures, administrative
 //! drain, DNS (random ids and ports, spoof filtering, entropy failure),
-//! contention between principals, and real minting over an `absd_net::Stack`.
+//! contention between principals, and real minting over an `absd_netstack::adapter::NativeStack`.
 use super::*;
-use absd_net::{Link, Stack};
+use absd_net::Link;
+use absd_net::serve::{Host as _, Service as _};
+use absd_net::stream::Service as _;
 use absd_net::appnet::{CLOSE, Client, HELLO, Header, OPEN, RESOLVE, STREAM, decode, encode};
 use absd_net::datagram::channel::Pipe as ClientPipe;
 use std::collections::VecDeque;
@@ -95,6 +97,7 @@ struct FakeNic {
     granted: Vec<Address>,
     live: usize,
     binds: Vec<(u16, Address)>,
+    closed: Vec<usize>,
     sent: Vec<Vec<u8>>,
     inbound: VecDeque<(Vec<u8>, Address)>,
     stream_input: Option<VecDeque<u8>>,
@@ -143,7 +146,10 @@ impl Nic for FakeNic {
         bytes[..packet.len()].copy_from_slice(&packet);
         Ok((packet.len(), from))
     }
-    fn close(&mut self, _: usize) {}
+    fn close(&mut self, endpoint: usize) {
+        self.closed.push(endpoint);
+    }
+    fn now_ms(&self) -> u64 { 0 }
     fn local(&self) -> Option<([u8; 4], u8)> {
         Some(([10, 0, 2, 0], 24))
     }
@@ -600,7 +606,7 @@ impl Link for Wire {
 
 #[test]
 fn real_stack_grants_are_minted_and_revoked() {
-    let mut stack = Stack::open(Wire, absd_net::Config::qemu_user()).unwrap();
+    let mut stack = absd_netstack::adapter::NativeStack::open_net_with(Wire, absd_net::Config::qemu_user(), absd_netstack::Secret::from_test_seed(0x156)).unwrap();
     let mut cursor = 0u16;
     let issuer: Rc<RefCell<Issuer<FakeChannel, stream::Session, datagram::Endpoint>>> =
         Rc::new(RefCell::new(Issuer::new(true, counter_entropy)));
@@ -978,7 +984,7 @@ fn trace_aged_grants_expire_even_while_external_drips_remain() {
 
 #[test]
 fn application_grants_never_take_the_management_reserve() {
-    let mut stack = Stack::open(Wire, absd_net::Config::qemu_user()).unwrap();
+    let mut stack = absd_netstack::adapter::NativeStack::open_net_with(Wire, absd_net::Config::qemu_user(), absd_netstack::Secret::from_test_seed(0x156)).unwrap();
     let mut cursor = 0u16;
     let issuer: Rc<RefCell<Issuer<FakeChannel, stream::Session, datagram::Endpoint>>> =
         Rc::new(RefCell::new(Issuer::new(true, counter_entropy)));
@@ -1221,6 +1227,10 @@ mod interactive_default {
 
     const NAME: &str = "www.example.org";
     const PUBLIC: [u8; 4] = [93, 184, 216, 34];
+    const RENEWED: Address = Address {
+        ip: [10, 0, 2, 4],
+        port: 53,
+    };
 
     struct Machine {
         store: RealStore,
@@ -1234,6 +1244,18 @@ mod interactive_default {
             let mut store = RealStore::new();
             let owner = Owner::open_interactive(&mut store, valid(), &default_text());
             Self { store, owner, issuer: Rc::new(RefCell::new(Issuer::new(true, counter_entropy))), nic: FakeNic::default(), now: 0 }
+        }
+        fn dhcp() -> Self {
+            let mut machine = Self::fresh();
+            machine.store = RealStore::new();
+            let mut setup = valid();
+            setup.0[0] = b"mode dhcp\n".to_vec();
+            setup.0[0].resize(65, b' ');
+            let default = machine_default(&setup.0[0], None);
+            machine.owner =
+                Owner::open_machine(&mut machine.store, setup, false, default.as_bytes());
+            assert!(machine.owner.error.is_none());
+            machine
         }
         /// One pass, with exactly the inputs sshd's loop gives the issuer.
         fn pass(&mut self) {
@@ -1293,6 +1315,94 @@ mod interactive_default {
             self.passes(2);
             target
         }
+    }
+
+    #[test]
+    fn guided_dhcp_stores_the_session_policy_and_uses_only_live_dns() {
+        let mut m = Machine::dhcp();
+        assert_eq!(
+            m.owner.net_access(),
+            absd_net::appnet::interactive_default_dhcp().as_bytes()
+        );
+        m.issuer.borrow_mut().set_lease_resolver(Some(RESOLVER.ip));
+        let (_lease, channel) = m.session(Context::Local);
+        channel.attach();
+        m.pass();
+        assert_eq!(m.resolve(&channel, &[PUBLIC]), (0, PUBLIC.to_vec()));
+        assert_eq!(m.open(&channel, PUBLIC, 443, NAME), 0);
+        assert_eq!(m.nic.live, 1);
+        m.issuer.borrow_mut().set_lease_resolver(None);
+        m.pass();
+        assert_eq!(m.nic.live, 0);
+        assert_ne!(m.open(&channel, PUBLIC, 80, NAME), 0);
+    }
+
+    fn check_dhcp_resolver_transition(next: Option<Address>) {
+        let mut m = Machine::dhcp();
+        m.issuer.borrow_mut().set_lease_resolver(Some(RESOLVER.ip));
+        let (_first, first) = m.session(Context::Remote);
+        let (_second, second) = m.session(Context::Local);
+        let request = encode(header(RESOLVE, 0, 0), NAME.as_bytes());
+        for channel in [&first, &second] {
+            channel.attach();
+            channel.send(&request);
+            m.passes(3);
+        }
+        assert_eq!(m.nic.sent.len(), 1, "one lookup is in flight");
+        assert_eq!(m.nic.binds[0].1, RESOLVER);
+        assert_eq!(m.issuer.borrow().waiting.len(), 1, "one lookup is queued");
+
+        m.issuer
+            .borrow_mut()
+            .set_lease_resolver(next.map(|addr| addr.ip));
+        m.now += 750; // The active lookup is due to retry with admission open.
+        m.passes(4);
+        assert_eq!(
+            m.nic.sent.len(),
+            1,
+            "the old resolver received another query"
+        );
+        assert_eq!(m.nic.binds.len(), 1, "the queued lookup opened a socket");
+        assert_eq!(m.nic.closed, [1]);
+        for channel in [&first, &second] {
+            let replies = channel.replies();
+            assert_eq!(replies.len(), 1, "each canceled lookup must complete");
+            assert_eq!(status(&replies[0]), Refusal::Unavailable as u8);
+        }
+
+        first.detach();
+        m.pass();
+        first.attach();
+        first.send(&request);
+        m.passes(3);
+        if let Some(resolver) = next {
+            assert_eq!(m.nic.sent.len(), 2, "a fresh scope can send a query");
+            assert_eq!(m.nic.binds.last().unwrap().1, resolver);
+            let query = m.nic.sent.last().unwrap();
+            m.nic
+                .inbound
+                .push_back((dns_answer(query, &[PUBLIC], 60), resolver));
+            m.passes(3);
+            let replies = first.replies();
+            assert_eq!(replies.len(), 1);
+            assert_eq!(status(&replies[0]), 0);
+            assert_eq!(decode(&replies[0]).unwrap().1, PUBLIC);
+        } else {
+            assert_eq!(m.nic.sent.len(), 1, "a fresh scope has no resolver");
+            let replies = first.replies();
+            assert_eq!(replies.len(), 1);
+            assert_eq!(status(&replies[0]), Refusal::NoResolver as u8);
+        }
+    }
+
+    #[test]
+    fn dhcp_resolver_replacement_cancels_active_and_queued_lookups() {
+        check_dhcp_resolver_transition(Some(RENEWED));
+    }
+
+    #[test]
+    fn dhcp_resolver_withdrawal_cancels_active_and_queued_lookups() {
+        check_dhcp_resolver_transition(None);
     }
 
     #[test]

@@ -18,6 +18,14 @@ fn readable_wait_adds_code_nine_without_renumbering_existing_waits() {
         (WaitKind::Sleep, 5),
         (WaitKind::RtRelease, 6),
         (WaitKind::Nic, 7),
+        (
+            WaitKind::NicObservation {
+                handle: 3,
+                address: 0x1000,
+                query: QUERY_NIC,
+            },
+            7,
+        ),
         (WaitKind::StopFence, 8),
         (WaitKind::Readable, 9),
     ] {
@@ -264,6 +272,10 @@ fn display_label_extends_the_zero_tail_without_a_version_change() {
     // A filesystem image that declares the catalog name "init" keeps its
     // kernel-observed image index; the label sits only in words 15..=19.
     process.display_label = label(b"init");
+    assert!(
+        process_record_with_label(&process, 5, 4, false) == unlabelled,
+        "hidden label must leave the entire record as it was before labeling"
+    );
     let record = process_record(&process, 5, 4);
     assert_eq!(word(&record, 0), 1, "version unchanged");
     assert_eq!(word(&record, 6), absd_abi::program::IMAGE);

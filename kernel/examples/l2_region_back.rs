@@ -251,6 +251,66 @@ fn a_search_with_no_placement_reads_no_page_table() {
     child.finish();
 }
 
+#[cfg(all(test, feature = "frame-admission-core"))]
+#[test]
+fn declared_large_range_rolls_back_and_retries_with_the_account() {
+    use absd_abi::declared_image::{Mutation, REGION_MUTATION_RANGE_VERSION};
+
+    let start = USER_STACK_BASE;
+    let pages = 1537;
+    let end = start + pages * PAGE_SIZE;
+    let mut child = Child::new(2048, start, end + PAGE_SIZE);
+    let initial = child.frames.allocated_frames();
+    let tables = unsafe { vm::mapping_frames(&child.space, start, pages) }.unwrap();
+    child.frames.admit(OWNER, initial + tables).unwrap();
+    assert_eq!(
+        child.back(start, pages + 1),
+        Err(Error::NoMemory),
+        "the region fits, but the account has no spare frame",
+    );
+    let before = child.frames.reservation(OWNER);
+    let plan = child.plan;
+    let request = Mutation {
+        version: REGION_MUTATION_RANGE_VERSION,
+        operation: absd_abi::declared_image::REGION_MUTATION_BACK,
+        region_index: 0,
+        address: start,
+        pages,
+    };
+    let request = Mutation::from_bytes(&request.to_bytes()).expect("large V2 mutation");
+    assert_eq!(
+        child.back_failing(request.address, request.pages, Some(pages - 1)),
+        Err(Error::NoMemory),
+    );
+    assert_eq!(child.plan, plan);
+    assert_eq!(child.frames.reservation(OWNER), before);
+    assert_eq!(child.frames.allocated_frames(), initial);
+    assert!(unsafe { vm::leaf_table(&child.space, start) }.is_none());
+    assert_eq!(child.back(request.address, request.pages), Ok(start));
+    assert_eq!(
+        child.frames.reservation(OWNER),
+        Some((initial + tables, initial + tables))
+    );
+    unsafe {
+        vm::protect_declared(
+            &child.frames,
+            &mut child.space,
+            OWNER,
+            &child.plan,
+            start..end,
+            absd_abi::declared_image::Permissions::NONE,
+            || {},
+        )
+        .unwrap();
+    }
+    assert_eq!(child.release(start, pages), Ok(()));
+    assert_eq!(
+        child.frames.allocated_frames(),
+        initial + tables - pages as usize
+    );
+    child.finish();
+}
+
 /// A BACK that fails part-way returns every frame, including the leaf tables
 /// the failed run created. The fixture's own modes only ever fail inside a
 /// leaf that already exists, which is the one case that never leaked.

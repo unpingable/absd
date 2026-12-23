@@ -1,27 +1,67 @@
 //! I219 queue-zero completion rules. No offloads or extended descriptors.
 //! DD transfers a TX buffer back to software, but is not proof of delivery.
 
-use crate::e1000_ring::{TX_COMMAND, TxCounters, TxOutcome, TxPort, TxSlots};
+use crate::e1000_ring::{TX_COMMAND, TX_DESCRIPTORS, TxCounters, TxOutcome, TxPort, TxSlots};
+
+/// Legacy transmit descriptor status bits (the reference's
+/// E1000_TXD_STAT_DD, _EC, _LC and _TU).
+pub const TX_DONE: u8 = 1;
+pub const TX_EXCESS_COLLISIONS: u8 = 1 << 1;
+pub const TX_LATE_COLLISION: u8 = 1 << 2;
+pub const TX_UNDERRUN: u8 = 1 << 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TxCompletion {
     Pending,
+    /// Done with no error bit. A frame that went out after fewer than
+    /// sixteen collisions completes like this: the legacy descriptor has no
+    /// collision count, so it is not told apart from a clean frame.
     Done,
+    /// Done, and the MAC gave the frame up after sixteen attempts or a late
+    /// collision on a half-duplex link: an outcome of the shared medium for
+    /// this one frame, not of the device. Carries the collision bits.
+    Collided(u8),
+    /// Done with a transmit underrun, or with a collision bit on a link
+    /// that is not half duplex (where no collision can exist): the device
+    /// is not behaving as configured. Carries all three error bits.
     Failed(u8),
 }
 
-pub fn tx_completion(status: u8) -> TxCompletion {
-    if status & 1 == 0 {
-        TxCompletion::Pending
-    } else if status & 0x0e != 0 {
-        TxCompletion::Failed(status & 0x0e)
+/// Classifies a descriptor status byte. `half_duplex` is the duplex the
+/// link was last configured for. The reference's transmit path
+/// (em_isc_txd_credits_update) looks at the done bit alone and takes excess
+/// and late collisions from the statistics registers as output errors
+/// (em_update_stats_counters, em_if_get_counter): a collided frame is
+/// counted and the interface goes on. This driver reads the same two
+/// outcomes from the descriptor, and keeps its own stricter rule for
+/// everything a half-duplex medium does not explain.
+pub fn tx_completion(status: u8, half_duplex: bool) -> TxCompletion {
+    const COLLISIONS: u8 = TX_EXCESS_COLLISIONS | TX_LATE_COLLISION;
+    let errors = status & (COLLISIONS | TX_UNDERRUN);
+    let medium = if cfg!(absd_mutant_i219_tx_fault_as_collision) {
+        errors != 0
     } else {
+        half_duplex && errors & TX_UNDERRUN == 0 && errors != 0
+    };
+    if status & TX_DONE == 0 {
+        TxCompletion::Pending
+    } else if errors == 0 {
         TxCompletion::Done
+    } else if medium {
+        TxCompletion::Collided(errors & COLLISIONS)
+    } else {
+        TxCompletion::Failed(errors)
     }
 }
 
 /// Device STATUS bits consulted by the carrier decision.
 pub const STATUS_LINK_UP: u32 = 1 << 1;
+
+/// Boot reporting and status queries must not consume ICR.LSC or arm DMA.
+/// STATUS alone reports physical carrier, not a validated data path.
+pub fn observed_link(status: u32) -> bool {
+    status != u32::MAX && status & STATUS_LINK_UP != 0
+}
 pub const STATUS_FULL_DUPLEX: u32 = 1;
 pub const STATUS_SPEED_MASK: u32 = 3 << 6;
 pub const STATUS_SPEED_1000: u32 = 2 << 6;
@@ -47,9 +87,9 @@ pub enum CarrierStep {
     Refresh,
     /// No carrier; the NIC stays idle and is not retired.
     Down,
-    /// Gigabit carrier on an inactive backend: run the one-time activation.
+    /// Carrier on an inactive backend: run the one-time activation.
     Activate,
-    /// Active with unchanged gigabit full-duplex carrier.
+    /// Active with unchanged carrier at a configured speed and duplex.
     Up,
 }
 
@@ -76,10 +116,9 @@ pub fn carrier(
     if !up {
         return CarrierStep::Down;
     }
-    if active
-        && status & (STATUS_SPEED_MASK | STATUS_FULL_DUPLEX)
-            != (STATUS_SPEED_1000 | STATUS_FULL_DUPLEX)
-    {
+    // 10 and 100 Mb/s at either duplex and 1000 Mb/s full duplex are
+    // configured links; 1000 Mb/s half duplex is never advertised.
+    if active && status & STATUS_SPEED_1000 != 0 && status & STATUS_FULL_DUPLEX == 0 {
         return CarrierStep::Fault(CarrierFault::LinkProfile);
     }
     if !active {
@@ -192,18 +231,62 @@ pub struct TxFaults {
     pub clock: bool,
 }
 
+/// The duplex each transmit descriptor was posted at (true: half), for
+/// the rest of the time it is the device's. A completion is judged by the
+/// duplex of the link its frame was handed over on, not by the link in
+/// force when its done bit is read: a descriptor held across a carrier
+/// loss may complete after the link has come back at the other duplex.
+///
+/// Posted at half duplex, collision bits are the medium's outcome whatever
+/// the link is now. Posted at full duplex and completed after the link
+/// came back at half, the duplex the MAC sent it at is ambiguous (the
+/// frame may have gone out on either link); that case is resolved as the
+/// full-duplex rule resolves it: collision bits retire the NIC. An underrun
+/// retires it at any duplex.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PostedDuplex([bool; TX_DESCRIPTORS]);
+
 /// T6's `TxPort` over the I219's queue zero.
 pub struct I219Tx<R> {
     pub ring: R,
     pub faults: TxFaults,
+    /// The link was last configured at half duplex: a descriptor posted
+    /// through this port is recorded as posted at half duplex.
+    pub half_duplex: bool,
+    /// The duplex each descriptor was posted at; what its completion is
+    /// judged by. The caller carries it from one port to the next.
+    pub posted: PostedDuplex,
+    /// Done descriptors seen with collision bits at half duplex and not
+    /// yet added to the caller's error counter.
+    pub collided: u32,
 }
 
 impl<R> I219Tx<R> {
+    /// A port for a full-duplex link.
     pub fn new(ring: R) -> Self {
+        Self::at_duplex(ring, false)
+    }
+
+    pub fn at_duplex(ring: R, half_duplex: bool) -> Self {
+        Self::resume(ring, half_duplex, PostedDuplex::default())
+    }
+
+    /// A port for the link as now configured, carrying the duplex every
+    /// outstanding descriptor was posted at from the previous port.
+    pub fn resume(ring: R, half_duplex: bool, posted: PostedDuplex) -> Self {
         Self {
             ring,
             faults: TxFaults::default(),
+            half_duplex,
+            posted,
+            collided: 0,
         }
+    }
+
+    /// Adds the collided frames seen since the last call to the error
+    /// counter. Their done bits were counted as every done bit is.
+    fn account(&mut self, counters: &mut TxCounters) {
+        counters.errors += u64::from(core::mem::take(&mut self.collided));
     }
 
     /// The disable a fault demands. A stalled clock comes first: a bound it
@@ -227,12 +310,25 @@ impl<R: TxRing> TxPort for I219Tx<R> {
 
     /// DD hands the descriptor and its buffer back; the fence orders that
     /// observation before any reuse. Error bits still mean done (counted
-    /// once by `TxSlots`) and are kept in `faults.failed` for the caller.
+    /// once by `TxSlots`): a frame lost to collisions at half duplex is
+    /// tallied in `collided` and the ring goes on; any other error bit is
+    /// kept in `faults.failed` for the caller.
     fn done(&mut self, index: usize) -> bool {
-        match tx_completion((self.ring.status_word(index) >> 32) as u8) {
+        let status = (self.ring.status_word(index) >> 32) as u8;
+        let posted_half = if cfg!(absd_mutant_i219_late_completion_current_duplex) {
+            self.half_duplex
+        } else {
+            self.posted.0[index]
+        };
+        match tx_completion(status, posted_half) {
             TxCompletion::Pending => false,
             TxCompletion::Done => {
                 self.ring.fence();
+                true
+            }
+            TxCompletion::Collided(_) => {
+                self.ring.fence();
+                self.collided += 1;
                 true
             }
             TxCompletion::Failed(bits) => {
@@ -248,6 +344,7 @@ impl<R: TxRing> TxPort for I219Tx<R> {
     /// Length and command into word 1 (clearing DD), fence, then the tail:
     /// the device may fetch the descriptor once `TDT` moves.
     fn post(&mut self, index: usize, wire: usize, tail: usize) {
+        self.posted.0[index] = self.half_duplex;
         self.ring
             .set_status_word(index, wire as u64 | (u64::from(TX_COMMAND) << 24));
         self.ring.fence();
@@ -285,7 +382,8 @@ pub enum TxFault {
     /// A whole bound ran with carrier present and expired (T6's
     /// `DeviceFailed`).
     Timeout,
-    /// A done bit carried completion-error bits; the frame was counted.
+    /// A done bit carried a transmit underrun, or collision bits on a
+    /// link that is not half duplex; the frame was counted.
     Error(u8),
     /// The clock stalled inside a bound.
     Clock,
@@ -295,7 +393,9 @@ pub enum TxFault {
 /// docs/service-lifecycle-20261008/DEGRADED-OPERATION-LIVENESS.md §10).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SendStep {
-    /// The posted descriptor's done bit was seen clean.
+    /// The posted descriptor's done bit was seen, clean or, at half
+    /// duplex, with collision bits (the frame was lost on the medium and
+    /// counted as an error; Ethernet does not report that to the sender).
     Sent,
     /// A link outcome (`ERROR_NO_CARRIER`): no carrier before posting
     /// (nothing posted, nothing counted), a held descriptor with carrier
@@ -321,6 +421,7 @@ pub fn reap_held<R: TxRing>(
 ) -> Option<TxFault> {
     port.faults = TxFaults::default();
     slots.reap(port, counters);
+    port.account(counters);
     port.fault()
 }
 
@@ -333,6 +434,19 @@ pub fn reap_held<R: TxRing>(
 /// it. `fill` copies the frame into the buffer of the descriptor it is
 /// given and reports whether it could.
 pub fn send_step<R: TxRing, E>(
+    carrier: Result<bool, E>,
+    slots: &mut TxSlots,
+    port: &mut I219Tx<R>,
+    counters: &mut TxCounters,
+    wire: usize,
+    fill: impl FnOnce(usize) -> bool,
+) -> SendStep {
+    let step = decide_send(carrier, slots, port, counters, wire, fill);
+    port.account(counters);
+    step
+}
+
+fn decide_send<R: TxRing, E>(
     carrier: Result<bool, E>,
     slots: &mut TxSlots,
     port: &mut I219Tx<R>,
@@ -383,13 +497,49 @@ mod tests {
     #[test]
     fn completion_requires_dd_and_reports_transmission_errors() {
         for errors in 0..8 {
-            assert_eq!(tx_completion(errors << 1), TxCompletion::Pending);
+            for half in [false, true] {
+                assert_eq!(tx_completion(errors << 1, half), TxCompletion::Pending);
+            }
         }
-        assert_eq!(tx_completion(1), TxCompletion::Done);
+        assert_eq!(tx_completion(1, false), TxCompletion::Done);
         for errors in 1..8 {
             assert_eq!(
-                tx_completion(1 | errors << 1),
+                tx_completion(1 | errors << 1, false),
                 TxCompletion::Failed(errors << 1)
+            );
+        }
+    }
+
+    /// At half duplex the two collision bits are the medium's outcome for
+    /// one frame; an underrun is a device fault at any duplex, alone or
+    /// beside a collision bit, and so is a collision bit at full duplex.
+    #[test]
+    fn collisions_at_half_duplex_are_not_faults_and_underruns_always_are() {
+        assert_eq!(tx_completion(TX_DONE, true), TxCompletion::Done);
+        for bits in [
+            TX_EXCESS_COLLISIONS,
+            TX_LATE_COLLISION,
+            TX_EXCESS_COLLISIONS | TX_LATE_COLLISION,
+        ] {
+            assert_eq!(
+                tx_completion(TX_DONE | bits, true),
+                TxCompletion::Collided(bits)
+            );
+            assert_eq!(
+                tx_completion(TX_DONE | bits, false),
+                TxCompletion::Failed(bits)
+            );
+            for half in [false, true] {
+                assert_eq!(
+                    tx_completion(TX_DONE | bits | TX_UNDERRUN, half),
+                    TxCompletion::Failed(bits | TX_UNDERRUN)
+                );
+            }
+        }
+        for half in [false, true] {
+            assert_eq!(
+                tx_completion(TX_DONE | TX_UNDERRUN, half),
+                TxCompletion::Failed(TX_UNDERRUN)
             );
         }
     }
@@ -446,6 +596,17 @@ mod tests {
     }
 
     #[test]
+    fn observations_leave_activation_and_latched_changes_for_io() {
+        assert!(!observed_link(u32::MAX));
+        assert!(!observed_link(0));
+        for _ in 0..2 {
+            assert!(observed_link(GIGABIT_UP));
+        }
+        assert_eq!(step(GIGABIT_UP, 0, false, false), CarrierStep::Activate);
+        assert_eq!(step(GIGABIT_UP, ICR_LSC, true, true), CarrierStep::Refresh);
+    }
+
+    #[test]
     fn carrier_present_activates_once_then_reports_up() {
         assert_eq!(step(GIGABIT_UP, 0, false, false), CarrierStep::Activate);
         assert_eq!(step(GIGABIT_UP, 0, true, true), CarrierStep::Up);
@@ -493,19 +654,26 @@ mod tests {
                 CarrierStep::Fault(CarrierFault::LinkProfile)
             );
         }
-        // Active, unchanged carrier up, not 1000/full.
-        for speed in [0, 1 << 6, 3 << 6] {
+        // Active, unchanged carrier up: 10 and 100 Mb/s at either duplex
+        // and 1000 Mb/s full duplex stay up; 1000 Mb/s half duplex retires.
+        for speed in [0, 1 << 6] {
             for duplex in [0, STATUS_FULL_DUPLEX] {
                 assert_eq!(
                     step(STATUS_LINK_UP | speed | duplex, 0, true, true),
-                    CarrierStep::Fault(CarrierFault::LinkProfile)
+                    CarrierStep::Up
                 );
             }
         }
-        assert_eq!(
-            step(STATUS_LINK_UP | STATUS_SPEED_1000, 0, true, true),
-            CarrierStep::Fault(CarrierFault::LinkProfile)
-        );
+        for speed in [STATUS_SPEED_1000, 3 << 6] {
+            assert_eq!(
+                step(STATUS_LINK_UP | speed | STATUS_FULL_DUPLEX, 0, true, true),
+                CarrierStep::Up
+            );
+            assert_eq!(
+                step(STATUS_LINK_UP | speed, 0, true, true),
+                CarrierStep::Fault(CarrierFault::LinkProfile)
+            );
+        }
         // A PHY refresh failure, an activation refusal other than LinkDown,
         // and bus mastering that does not stick.
         use crate::i219::Error;
@@ -1024,12 +1192,21 @@ mod tx_tests {
     /// A send whose bound expires after carrier drops mid-bound: descriptor
     /// 0 held, the NIC not disabled, carrier now absent.
     fn held_by_step() -> (TxSlots, Port, TxCounters) {
+        held_by_step_at(false)
+    }
+
+    /// [`held_by_step`], the frame posted on a link at `half` duplex.
+    fn held_by_step_at(half: bool) -> (TxSlots, Port, TxCounters) {
         let (mut slots, mut counters) = (TxSlots::new(), TxCounters::default());
-        let mut port = I219Tx::new(Ring {
-            completes: false,
-            drop_link_in_wait: true,
-            ..Ring::up()
-        });
+        let mut port = I219Tx::at_duplex(
+            Ring {
+                status: if half { HALF } else { UP },
+                completes: false,
+                drop_link_in_wait: true,
+                ..Ring::up()
+            },
+            half,
+        );
         assert_eq!(
             step(&mut slots, &mut port, &mut counters, Ok(true)),
             SendStep::NoCarrier
@@ -1427,5 +1604,230 @@ mod tx_tests {
         );
         assert_eq!(port.ring.delays, 1, "the fresh bound ended at once");
         assert_eq!(port.ring.posted, 1, "nothing posted over the held slot");
+    }
+
+    const HALF: u32 = STATUS_LINK_UP | (1 << 6); // 100 Mb/s half duplex
+
+    fn half_duplex(completion: u8) -> Port {
+        I219Tx::at_duplex(
+            Ring {
+                status: HALF,
+                completion,
+                ..Ring::up()
+            },
+            true,
+        )
+    }
+
+    /// H5: at half duplex a frame the MAC gave up for excess collisions or
+    /// a late collision is counted (its done bit as a frame, the loss as an
+    /// error) and the next send posts and completes: nothing is disabled.
+    #[test]
+    fn a_collided_frame_at_half_duplex_is_counted_and_sending_continues() {
+        for bits in [
+            TX_EXCESS_COLLISIONS,
+            TX_LATE_COLLISION,
+            TX_EXCESS_COLLISIONS | TX_LATE_COLLISION,
+        ] {
+            let (mut slots, mut counters) = (TxSlots::new(), TxCounters::default());
+            let mut port = half_duplex(TX_DONE | bits);
+            for sent in 1..=3u64 {
+                assert_eq!(
+                    step(&mut slots, &mut port, &mut counters, Ok(true)),
+                    SendStep::Sent
+                );
+                assert_eq!(
+                    counters,
+                    TxCounters {
+                        frames: sent,
+                        errors: sent
+                    }
+                );
+                assert_eq!((port.fault(), port.collided), (None, 0));
+            }
+            // The medium clears: the same ring carries clean frames.
+            port.ring.completion = TX_DONE;
+            assert_eq!(
+                step(&mut slots, &mut port, &mut counters, Ok(true)),
+                SendStep::Sent
+            );
+            assert_eq!(
+                counters,
+                TxCounters {
+                    frames: 4,
+                    errors: 3
+                }
+            );
+            assert_eq!(slots.held(), None);
+            ledger(&slots, &port, &counters, 0);
+        }
+    }
+
+    /// Every genuine fault still retires the backend at half duplex: an
+    /// underrun alone or beside collision bits, and at full duplex any
+    /// error bit at all, exactly as before.
+    #[test]
+    fn underruns_and_full_duplex_collision_bits_still_disable() {
+        for bits in [
+            TX_UNDERRUN,
+            TX_UNDERRUN | TX_EXCESS_COLLISIONS,
+            TX_UNDERRUN | TX_LATE_COLLISION,
+        ] {
+            let (mut slots, mut counters) = (TxSlots::new(), TxCounters::default());
+            let mut port = half_duplex(TX_DONE | bits);
+            assert_eq!(
+                step(&mut slots, &mut port, &mut counters, Ok(true)),
+                SendStep::Disable(TxFault::Error(bits))
+            );
+            assert_eq!(
+                counters,
+                TxCounters {
+                    frames: 1,
+                    errors: 0
+                }
+            );
+        }
+        for bits in [TX_EXCESS_COLLISIONS, TX_LATE_COLLISION] {
+            let (mut slots, mut counters) = (TxSlots::new(), TxCounters::default());
+            let mut port = I219Tx::new(Ring {
+                completion: TX_DONE | bits,
+                ..Ring::up()
+            });
+            assert_eq!(
+                step(&mut slots, &mut port, &mut counters, Ok(true)),
+                SendStep::Disable(TxFault::Error(bits))
+            );
+        }
+    }
+
+    /// A held descriptor that completes late with collision bits at half
+    /// duplex is reaped once, counted once as an error, and disables
+    /// nothing, from `reap_held` alone or at the start of the next send.
+    #[test]
+    fn a_late_collided_done_bit_at_half_duplex_is_reaped_without_disabling() {
+        let (mut slots, mut port, mut counters) = held_by_step_at(true);
+        port.ring.completion = TX_DONE | TX_LATE_COLLISION;
+        port.ring.complete_late(0);
+        assert_eq!(reap_held(&mut slots, &mut port, &mut counters), None);
+        assert_eq!(reap_held(&mut slots, &mut port, &mut counters), None);
+        assert_eq!(
+            (slots.held(), counters),
+            (
+                None,
+                TxCounters {
+                    frames: 1,
+                    errors: 2 // the expired bound, then the collision
+                }
+            )
+        );
+        let (mut slots, mut port, mut counters) = held_by_step_at(true);
+        port.ring.completion = TX_DONE | TX_EXCESS_COLLISIONS;
+        port.ring.complete_late(0);
+        assert_eq!(
+            step(&mut slots, &mut port, &mut counters, Ok(false)),
+            SendStep::NoCarrier
+        );
+        assert_eq!(
+            counters,
+            TxCounters {
+                frames: 1,
+                errors: 2
+            }
+        );
+    }
+
+    /// Review finding 5: a late completion is judged by the duplex its
+    /// frame was posted at, not by the link in force when the done bit is
+    /// read. Posted at half duplex and completed with a collision after the
+    /// link came back at full duplex: counted, nothing disabled, sending
+    /// goes on. Posted at full duplex and completed with a collision after
+    /// the link came back at half duplex: still a fault. An underrun is a
+    /// fault either way.
+    #[test]
+    fn a_late_completion_is_judged_by_the_duplex_it_was_posted_at() {
+        let (mut slots, mut port, mut counters) = held_by_step_at(true);
+        port.half_duplex = false; // the link came back at full duplex
+        port.ring.status = UP;
+        port.ring.completion = TX_DONE | TX_LATE_COLLISION;
+        port.ring.complete_late(0);
+        assert_eq!(reap_held(&mut slots, &mut port, &mut counters), None);
+        assert_eq!(
+            (slots.held(), counters),
+            (
+                None,
+                TxCounters {
+                    frames: 1,
+                    errors: 2
+                }
+            )
+        );
+        port.ring.completion = TX_DONE;
+        port.ring.completes = true;
+        assert_eq!(
+            step(&mut slots, &mut port, &mut counters, Ok(true)),
+            SendStep::Sent
+        );
+
+        let (mut slots, mut port, mut counters) = held_by_step_at(false);
+        port.half_duplex = true; // the link came back at half duplex
+        port.ring.status = HALF;
+        port.ring.completion = TX_DONE | TX_EXCESS_COLLISIONS;
+        port.ring.complete_late(0);
+        assert_eq!(
+            reap_held(&mut slots, &mut port, &mut counters),
+            Some(TxFault::Error(TX_EXCESS_COLLISIONS))
+        );
+
+        for half in [false, true] {
+            let (mut slots, mut port, mut counters) = held_by_step_at(half);
+            port.half_duplex = !half;
+            port.ring.completion = TX_DONE | TX_UNDERRUN | TX_LATE_COLLISION;
+            port.ring.complete_late(0);
+            assert_eq!(
+                reap_held(&mut slots, &mut port, &mut counters),
+                Some(TxFault::Error(TX_UNDERRUN | TX_LATE_COLLISION)),
+                "{half}"
+            );
+        }
+    }
+
+    /// The device builds a fresh port for every call and carries the
+    /// posted duplex from one to the next (`I219Tx::resume`): a held
+    /// descriptor posted at half duplex is judged at half duplex by a port
+    /// made after the link came back at full duplex, through the fresh
+    /// bound of the next send as well as by `reap_held`.
+    #[test]
+    fn the_posted_duplex_is_carried_to_the_next_port() {
+        let (mut slots, port, mut counters) = held_by_step_at(true);
+        let (mut ring, posted) = (port.ring, port.posted);
+        ring.status = UP;
+        ring.completion = TX_DONE | TX_LATE_COLLISION;
+        ring.completes = true;
+        let mut next = I219Tx::resume(ring, false, posted);
+        assert_eq!(
+            step(&mut slots, &mut next, &mut counters, Ok(true)),
+            SendStep::Disable(TxFault::Error(TX_LATE_COLLISION)),
+            "the new frame, posted at full duplex, is judged at full duplex"
+        );
+        assert_eq!(
+            counters,
+            TxCounters {
+                frames: 2,
+                errors: 2
+            },
+            "the held one was counted as a collided frame first"
+        );
+        // Without the carried record the held frame would have been
+        // judged at full duplex as well.
+        let (mut slots, port, mut counters) = held_by_step_at(true);
+        let mut ring = port.ring;
+        ring.status = UP;
+        ring.completion = TX_DONE | TX_LATE_COLLISION;
+        ring.complete_late(0);
+        let mut next = I219Tx::resume(ring, false, PostedDuplex::default());
+        assert_eq!(
+            reap_held(&mut slots, &mut next, &mut counters),
+            Some(TxFault::Error(TX_LATE_COLLISION))
+        );
     }
 }

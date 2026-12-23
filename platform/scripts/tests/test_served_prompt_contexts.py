@@ -38,11 +38,20 @@ class PromptContexts(unittest.TestCase):
         exec(compile(ast.Module(body=assignments, type_ignores=[]), str(path), 'exec'), scope)
         return eval(compile(ast.Expression(call.args[1]), str(path), 'eval'), scope)
 
+    def test_stop_asks_for_numeric_status_only(self):
+        _, tree, _ = source('served-matrix.py')
+        commands = [n.value.value for n in ast.walk(tree) if isinstance(n, ast.keyword)
+                    and n.arg == 'stdin' and isinstance(n.value, ast.Constant)]
+        self.assertIn(b'sshtest stop\necho $?\n', commands)
+
     def test_captured_nonpty_refusal_and_status_pass(self):
         self.assertTrue(self.stop_predicate(CAPTURED))
 
     def test_nonpty_wrong_status_refusal_or_transport_do_not_pass(self):
         for out in (CAPTURED.replace(b'\nabsd$ 0\n', b'\nabsd$ 1\n'),
+                    CAPTURED.replace(b' 0\n', b' 10\n'),
+                    CAPTURED.replace(b' 0\n', b' 1\nextra 0\n'),
+                    CAPTURED.removesuffix(b'absd$ '),
                     CAPTURED.replace(b'runtime=-9', b'runtime=-8'),
                     b'\x1b[?2004h' + CAPTURED):
             with self.subTest(out=out):

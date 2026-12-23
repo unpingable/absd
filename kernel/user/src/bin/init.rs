@@ -55,6 +55,7 @@ use absd_user::{
     wait_any_timeout, wait_timeout,
 };
 use absd_user::{MACHINE_RIGHT_STOP, machine_recover, machine_restart, machine_stop};
+use program::restart_budget::{self, ServedAge};
 
 // Supervision must retain a live deadline so a stuck worker cannot leave the
 // machine parked forever in the kernel idle loop.
@@ -125,16 +126,13 @@ const MAINTENANCE_CHANNEL: usize = FSD_CHANNELS + STANDBY_CHANNELS;
 const LOGD_CHANNEL_INDEX: usize = FSD_CHANNELS + STANDBY_CHANNELS + MAINTENANCE_CHANNELS;
 const FSD_TOTAL_CHANNELS: usize =
     FSD_CHANNELS + STANDBY_CHANNELS + MAINTENANCE_CHANNELS + if LOGD_PRESENT { 1 } else { 0 };
-// Startup vectors retain their 64-entry wire contract, including optional PCM.
+// Startup vectors retain their 64-entry wire contract.
 const _: () = assert!(7 + 2 * FSD_TOTAL_CHANNELS <= MAX_SPAWN_HANDLES);
-const _: () = assert!(
-    13 + 2 * (FSD_CHANNELS + STANDBY_CHANNELS) + cfg!(feature = "native-pcm-experiment") as usize
-        <= MAX_SPAWN_HANDLES
-);
+const _: () = assert!(20 + 2 * (FSD_CHANNELS + STANDBY_CHANNELS) <= MAX_SPAWN_HANDLES);
 // Four channel endpoints, seven inherited/liveness/diagnostic handles, six
 // temporary capture/startup ends and one child at the FSD construction peak,
 // plus the four ends of sshd's service-control channel at its spawn.
-const _: () = assert!(4 * FSD_TOTAL_CHANNELS + 18 <= absd_abi::syscall::MAX_PROCESS_HANDLES);
+const _: () = assert!(4 * FSD_TOTAL_CHANNELS + 18 + 10 <= absd_abi::syscall::MAX_PROCESS_HANDLES);
 /// How long init waits for the file server to finish after the worker
 /// ended (it sees end of file on its control channel, commits, and exits).
 const FSD_STOP_TICKS: u64 = 30_000;
@@ -158,6 +156,13 @@ const SERVED_FINALIZE_TICKS: u64 = 5_000;
 
 #[path = "../local_console.rs"]
 mod local_console;
+#[cfg(absd_transport)]
+#[path = "../transport.rs"]
+mod transport;
+#[cfg(absd_transport)]
+#[used]
+#[unsafe(link_section = ".absd_ssh_profile")]
+static SSH_TRANSPORT_PROFILE: [u8; 22] = *b"ABSD_SSH_TRANSPORT_V1\0";
 
 #[path = "../init_broker.rs"]
 mod broker;
@@ -168,9 +173,26 @@ static INIT_PROFILE: [u8; 24] = *b"ABSD_INIT_PRODUCTION_V1\0";
 
 absd_user::entry!(main);
 
-fn main(start: Start) -> i32 {
+// Set once before workers are spawned. Never persisted in the installation.
+static RESCUE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static SAFE_MODE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+fn safe_mode() -> bool {
+    SAFE_MODE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+fn main(mut start: Start) -> i32 {
+    let rescue = program::init_mode(start.arg) == program::INIT_MODE_SERVED_RESCUE;
+    RESCUE.store(rescue, core::sync::atomic::Ordering::Relaxed);
+    if rescue || program::init_mode(start.arg) == program::INIT_MODE_SERVED_SAFE {
+        if start.nic != 0 || program::init_step(start.arg) != 0 {
+            return 99;
+        }
+        SAFE_MODE.store(true, core::sync::atomic::Ordering::Relaxed);
+        // Keep the complete existing writable-entry fence and recovery path.
+        start.arg = (start.arg & !program::INIT_MODE_MASK) | program::INIT_MODE_SERVED_FSD;
+    }
     let console = start.console;
-    let _ = console.write_str("USER INIT STARTED\n");
+    let _ = console_lines::frame(console, b"USER INIT STARTED\n");
     // The kernel's machine handle: init keeps it only in the modes whose
     // policy uses it (a durable boot grants the worker a stop-only copy; a
     // served boot restarts the machine on request). Elsewhere it is closed
@@ -184,11 +206,22 @@ fn main(start: Start) -> i32 {
         init_failure::report(console, step, None, "accounted-bootstrap");
         return 99;
     }
-    let keeps_machine = mode == program::INIT_MODE_DURABLE
-        || mode == program::INIT_MODE_SERVED_FSD
-        || mode == program::INIT_MODE_SERVED_FSD_EXIT_TEST
-        || mode == program::INIT_MODE_SERVED_FSD_HANG_TEST;
-    if keeps_machine {
+    let keeps_machine = matches!(
+        mode,
+        program::INIT_MODE_EXTERNAL
+            | program::INIT_MODE_EXTERNAL_LIVE
+            | program::INIT_MODE_BLOCK_PROBE
+            | program::INIT_MODE_DURABLE
+            | program::INIT_MODE_DURABLE_FSD
+            | program::INIT_MODE_SERVED_FSD
+            | program::INIT_MODE_SERVED_FSD_EXIT_TEST
+            | program::INIT_MODE_SERVED_FSD_HANG_TEST
+    );
+    if keeps_machine || (cfg!(feature = "mwm-experiment") && mode == 0x4d57) {
+        if start.machine == 0 {
+            init_failure::report(console, "missing machine stop handle", None, "startup");
+            return 99;
+        }
         unsafe { MACHINE = start.machine };
     } else if start.machine != 0 && close(start.machine).is_err() {
         init_failure::report(console, "machine handle close", None, "startup");
@@ -230,7 +263,13 @@ fn main(start: Start) -> i32 {
         #[cfg(feature = "native-pcm-experiment")]
         0x504351 => pcm_tone::death_child(console, start.handle).map_err(InitFailure::from),
         #[cfg(feature = "mwm-experiment")]
-        0x4d57 => mwm_coordinator::run(console).map_err(InitFailure::from),
+        0x4d57 => match mwm_coordinator::run(console) {
+            Err(mwm_coordinator::UNREAPED) => {
+                const MWM_UNREAPED_STOP_CODE: u64 = 23;
+                stop_with_retained_handles(console, MWM_UNREAPED_STOP_CODE)
+            }
+            result => result.map_err(InitFailure::from),
+        },
         program::INIT_MODE_SHELL => {
             bootstrap_child(console, program::SHELL).map_err(InitFailure::from)
         }
@@ -277,6 +316,8 @@ fn main(start: Start) -> i32 {
             unsafe {
                 WORKER_NIC = start.nic;
                 SERVED = true;
+                LOCAL_FENCE = mode == program::INIT_MODE_SERVED_FSD
+                    && program::init_fence(arg) == program::INIT_FENCE_LOCAL;
             }
             let fixture = match program::init_mode(arg) {
                 program::INIT_MODE_SERVED_FSD_EXIT_TEST => FsdFixture::ExitOnNotice,
@@ -295,7 +336,7 @@ fn main(start: Start) -> i32 {
             if served() {
                 local_console::release(console);
             }
-            let _ = console.write_str("USERSPACE BOOTSTRAP OK\n");
+            let _ = console_lines::frame(console, b"USERSPACE BOOTSTRAP OK\n");
             0
         }
         Err(InitFailure { step, generation }) => {
@@ -310,7 +351,7 @@ fn main(start: Start) -> i32 {
                     request.is_some(),
                 ) {
                     program::ServedFailureRoute::FaultRecovery => {
-                        return recover_served(console, step, generation);
+                        return recover_served(console, step, generation, true);
                     }
                     program::ServedFailureRoute::OrderlyEnd => {
                         let mut line = LineBuffer::new();
@@ -382,6 +423,7 @@ fn external_worker_chunk(
     output: &mut worker_console::Output,
     stream: usize,
     bytes: &[u8],
+    deadline: u64,
 ) -> Result<(), &'static str> {
     if terminal.is_some() && !local_console::startup_capture_closed() {
         // A trusted worker marker can arrive after FSD wrote its witness but
@@ -390,7 +432,7 @@ fn external_worker_chunk(
         // finite FSD pipes; a continuing/partial stream refuses startup.
         let mut drained = false;
         for _ in 0..16 {
-            if drain_fsd_logs(console) {
+            if drain_fsd_logs(console, deadline) == Ok(true) {
                 drained = true;
                 break;
             }
@@ -459,35 +501,114 @@ fn external_output_end(
     external_line(console, &end)
 }
 
-/// Ends a child whose run init gave up on. The child is killed and waited
-/// for before its input writer closes: closing first would hand a live child
-/// end of file, and a refused stream could then read as a complete input
-/// (an enrollment worker would accept a whole record whose stream was
-/// refused). An enrollment image keeps the writer open if the child did not
-/// end; the boot is failing anyway.
-fn external_abort(child: Child, input_writer: Pipe, writer_open: bool, output_reader: Pipe) {
-    let _ = external_abort_outcome(child, input_writer, writer_open, output_reader);
+const EXTERNAL_ABORT_TSC_BOUND: u64 = 1 << 34;
+const EXTERNAL_ABORT_UNREAPED_STOP_CODE: u64 = 22;
+
+fn abort_cycles() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // The TSC is readable from user mode. Use raw elapsed cycles as a
+        // backstop, like the xHCI recovery deadline.
+        unsafe { core::arch::x86_64::_rdtsc() }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0
+    }
 }
 
+/// Keep the exact child's I/O open until its outcome has been delivered.
+/// On expiry this never returns to a caller that could close the I/O.
 fn external_abort_outcome(
+    console: Console,
     child: Child,
     input_writer: Pipe,
     writer_open: bool,
     output_reader: Pipe,
-) -> Option<Outcome> {
-    let _ = kill(child);
-    let ended = wait_timeout(Some(child), 500);
-    if let Ok(outcome) = &ended
-        && served()
-    {
-        unsafe { SERVED_WORKER_HANDLE = 0 };
-        note_served_worker(*outcome);
-    }
-    if writer_open && (ended.is_ok() || !ENROLL_STREAM) {
+    stderr: &mut CapturedPipe,
+    known: Option<Outcome>,
+) -> Outcome {
+    let outcome = match known {
+        Some(outcome) => outcome,
+        None => {
+            let mut probe_tick = time();
+            let deadline = probe_tick.saturating_add(SERVED_RECOVERY_STOP_TICKS);
+            let start_cycles = abort_cycles();
+            let mut pending = false;
+            loop {
+                let now = time();
+                let tsc_expired =
+                    abort_cycles().wrapping_sub(start_cycles) >= EXTERNAL_ABORT_TSC_BOUND;
+                if now >= deadline || tsc_expired {
+                    let mut line = LineBuffer::new();
+                    let clock = if tsc_expired { "tsc" } else { "pit" };
+                    let _ = writeln!(
+                        line,
+                        "EXTERNAL ABORT UNREAPED child={} outcome=unknown io=retained deadline={clock}",
+                        child.raw()
+                    );
+                    let _ = external_line(console, &line);
+                    escalate_external_abort(console, tsc_expired);
+                }
+                if now >= probe_tick {
+                    let _ = kill(child);
+                    // A timed wait can park on a stalled PIT. Only enter the
+                    // exact wait after observing the child's terminal state,
+                    // which cannot go back to live before PID 1 reaps it.
+                    let outcome = info(Some(child)).and_then(|identity| {
+                        if identity.state == INFO_STATE_TERMINAL {
+                            wait_timeout(Some(child), 1)
+                        } else {
+                            Err(Error::Timeout)
+                        }
+                    });
+                    match outcome {
+                        Ok(outcome) => {
+                            note_worker_outcome(outcome);
+                            break outcome;
+                        }
+                        Err(error) if !pending => {
+                            let mut line = LineBuffer::new();
+                            let _ = writeln!(
+                                line,
+                                "EXTERNAL ABORT PENDING child={} io=retained wait={error:?}",
+                                child.raw()
+                            );
+                            let _ = external_line(console, &line);
+                            pending = true;
+                        }
+                        Err(_) => {}
+                    }
+                    probe_tick = now.saturating_add(1);
+                }
+                absd_user::yield_now();
+            }
+        }
+    };
+    if writer_open {
         let _ = close(input_writer.raw());
     }
     let _ = close(output_reader.raw());
-    ended.ok()
+    stderr.close();
+    outcome
+}
+
+fn escalate_external_abort(console: Console, tsc_expired: bool) -> ! {
+    // Ordinary recovery performs PIT-timed waits and can enter maintenance
+    // before readiness. Neither can settle this abort with a stalled clock
+    // or an unready generation.
+    if served() && unsafe { SERVED_READY } && !tsc_expired {
+        let _ = recover_served(console, "external abort unreaped", Some(1), false);
+    }
+    stop_with_retained_handles(console, EXTERNAL_ABORT_UNREAPED_STOP_CODE)
+}
+
+fn stop_with_retained_handles(console: Console, code: u64) -> ! {
+    // PID 1 keeps the boot-supplied stop authority for these modes. This
+    // syscall is non-returning with that handle and a valid stop code.
+    let refusal = machine_stop(unsafe { MACHINE }, code);
+    let _ = external_line(console, &line_of("INIT MACHINE STOP REFUSED"));
+    panic!("machine stop refused: {refusal:?}");
 }
 
 fn live_input_refused(console: Console, reason: &str) {
@@ -502,10 +623,8 @@ fn console_read_exact(
     deadline: u64,
 ) -> Result<(), &'static str> {
     while !bytes.is_empty() {
-        if time() >= deadline {
-            return Err("external live input timeout");
-        }
-        match console.read_timeout(bytes, 2) {
+        let ticks = remaining_wait(deadline, 2).map_err(|_| "external live input timeout")?;
+        match console.read_timeout(bytes, ticks) {
             Ok(0) => return Err("external live input eof"),
             Ok(count) => bytes = &mut bytes[count..],
             Err(Error::Timeout) => {}
@@ -528,10 +647,8 @@ impl From<&'static str> for LiveInputError {
 
 fn write_pipe_exact(writer: Pipe, mut bytes: &[u8], deadline: u64) -> Result<(), LiveInputError> {
     while !bytes.is_empty() {
-        if time() >= deadline {
-            return Err("external live pipe timeout".into());
-        }
-        match writer.write_timeout(bytes, 2) {
+        let ticks = remaining_wait(deadline, 2).map_err(|_| "external live pipe timeout")?;
+        match writer.write_timeout(bytes, ticks) {
             Ok(0) => return Err("external live zero pipe write".into()),
             Ok(count) => bytes = &bytes[count..],
             Err(Error::Timeout) => {}
@@ -654,10 +771,17 @@ fn run_durable(console: Console, block: u64, selected: u64, step: u64) -> Result
     // its progress from the device's evidence. Any other outcome
     // ends the boot. Every generation gets fresh pipes and a fresh cell;
     // nothing volatile passes from one worker to the next.
+    let deadline = time().saturating_add(external_wait_ticks(
+        Party::Worker(1),
+        !ENROLL_STREAM && EXTERNAL_INPUT == BATCH_INPUT_SELECTOR,
+    ));
     let mut step = step;
     let mut generation = 1u64;
     loop {
         let failure = |step| InitFailure::during_generation(step, generation);
+        if time() >= deadline {
+            return Err(failure("external workload deadline"));
+        }
         let step_cell = Cell::create(step).map_err(|_| failure("durable step cell"))?;
         let extra = [
             SpawnHandleCopy::new(block, RIGHT_READ | RIGHT_WRITE),
@@ -670,11 +794,13 @@ fn run_durable(console: Console, block: u64, selected: u64, step: u64) -> Result
             &extra,
             EXTERNAL_INPUT,
             Party::Worker(generation),
+            Some(deadline),
         );
+        close(step_cell.raw()).map_err(|_| failure("durable step cell close"))?;
         if broker::enabled() {
-            // However the worker's run ended, nothing it asked for outlives
-            // it; the success path has already done this.
-            broker::close_worker(console);
+            // Retire the worker's broker tree once, on exit or refusal.
+            // A new generation needs every exact reap confirmed.
+            broker::close_worker(console).map_err(failure)?;
             let stats = broker::stats();
             let mut line = LineBuffer::new();
             let _ = writeln!(
@@ -693,7 +819,6 @@ fn run_durable(console: Console, block: u64, selected: u64, step: u64) -> Result
                 return Err(failure("broker left a child or channel behind"));
             }
         }
-        close(step_cell.raw()).map_err(|_| failure("durable step cell close"))?;
         let result = match outcome.map_err(failure)? {
             Outcome::Exited(0) => Ok(()),
             Outcome::Exited(status) if status == program::DURABLE_WORKER_ABORT_STATUS => {
@@ -708,7 +833,7 @@ fn run_durable(console: Console, block: u64, selected: u64, step: u64) -> Result
                 if generation >= program::DURABLE_MAX_GENERATIONS {
                     return Err(failure("durable worker generations exhausted"));
                 }
-                no_live_descendant().map_err(failure)?;
+                no_live_descendant(deadline).map_err(failure)?;
                 step = program::durable_replacement_step(step);
                 generation += 1;
                 continue;
@@ -718,7 +843,7 @@ fn run_durable(console: Console, block: u64, selected: u64, step: u64) -> Result
         // The reader reads what the worker left durable, whatever the worker's
         // outcome: a refused or failed write still leaves committed state.
         if EXTERNAL_READER_PRESENT {
-            no_live_descendant().map_err(failure)?;
+            no_live_descendant(deadline).map_err(failure)?;
             let reader = run_reader(console, block, step);
             return result.and(reader).map_err(failure);
         }
@@ -873,6 +998,24 @@ fn run_durable_fsd(
     if broker::enabled() || EXTERNAL_READER_PRESENT {
         return Err("fsd boot takes no broker policy or reader".into());
     }
+    // The rescue branch starts neither the session owner nor normal FSD.
+    // One read-only inspection, then at most one scoped repair child.
+    if RESCUE.load(core::sync::atomic::Ordering::Relaxed) {
+        if !unsafe { LOCAL_FENCE } || !local_console::enabled() {
+            return Err("rescue needs local console and retired disk".into());
+        }
+        let diagnostic = absd_user::kernel_log::mint_diagnostics(console.raw())
+            .map_err(|_| "rescue diagnostics")?;
+        unsafe {
+            SERVICE_DIAGNOSTICS = diagnostic;
+        }
+        let result = rescue_profile(console, block);
+        let _ = close(diagnostic);
+        unsafe {
+            SERVICE_DIAGNOSTICS = 0;
+        }
+        return result.map_err(InitFailure::from);
+    }
     // server[i] = (request reader, reply writer); client[i] the opposite.
     let mut server = [(0u64, 0u64); FSD_TOTAL_CHANNELS];
     let mut client = [(0u64, 0u64); FSD_TOTAL_CHANNELS];
@@ -907,7 +1050,27 @@ fn run_durable_fsd(
     unsafe {
         SERVICE_DIAGNOSTICS = diagnostic;
     }
-    let (server_child, server_pid) = spawn_file_server(console, block, &server, fixture)?;
+    let resume_local =
+        if unsafe { LOCAL_FENCE } && local_console::enabled() {
+            match run_private_fsd(console, block, false, true) {
+                Ok(0) => false,
+                Ok(42) => match local_console::confirm_recovery(console) {
+                    Ok(local_console::Recovery::Resume) => true,
+                    // No writer was started. End init through normal kernel
+                    // accounting and device retirement without finalizing FSD.
+                    Ok(local_console::Recovery::Shutdown) => return Ok(()),
+                    Err(reason) => local_console::hold(console, reason, None),
+                },
+                _ => return Err(
+                    "local filesystem check failed. No writes. Preserve the disk for inspection"
+                        .into(),
+                ),
+            }
+        } else {
+            false
+        };
+    let (server_child, server_pid) =
+        spawn_file_server(console, block, &server, fixture, resume_local)?;
     for (request, reply) in server {
         close(request).map_err(|_| "fsd server end close")?;
         close(reply).map_err(|_| "fsd server end close")?;
@@ -961,11 +1124,17 @@ fn run_durable_fsd(
         &extra,
         EXTERNAL_INPUT,
         Party::Worker(1),
+        None,
     );
-    close(step_cell.raw()).map_err(|_| failure("durable step cell close"))?;
-    if LOGD_PRESENT {
-        logd_finish(console).map_err(failure)?;
-    }
+    // Attempt every cleanup before propagating the first custody error.
+    #[cfg(absd_transport)]
+    let transport_end = transport::finish(console);
+    let step_end = close(step_cell.raw());
+    let logger_end = LOGD_PRESENT.then(|| logd_finish(console)).transpose();
+    #[cfg(absd_transport)]
+    transport_end.map_err(failure)?;
+    step_end.map_err(|_| failure("durable step cell close"))?;
+    logger_end.map_err(failure)?;
     if served() {
         // An exit 0 or 98 is the operator's request: `end_served` decides
         // its outcome. Anything else is a fault during service; the step
@@ -984,42 +1153,24 @@ fn run_durable_fsd(
     // The worker's client ends (and init's copies, closed at its spawn)
     // are gone: the server reads end of file on its control channel and
     // stops. A server that already ended was reaped above.
-    let server_status = match unsafe { FSD_SERVER_OUTCOME } {
-        Some(status) => status,
-        None => {
-            let deadline = time().saturating_add(FSD_STOP_TICKS);
-            loop {
-                drain_fsd_logs(console);
-                match wait_any_timeout(1) {
-                    Ok(result) if result.pid == server_pid => {
-                        unsafe { FSD_SERVER_HANDLE = 0 };
-                        break outcome_status(result.outcome);
-                    }
-                    Ok(result) => {
-                        let mut line = LineBuffer::new();
-                        let _ = writeln!(line, "INIT ORPHAN REAPED pid={}", result.pid);
-                        external_line(console, &line).map_err(failure)?;
-                    }
-                    Err(Error::Timeout) if time() < deadline => {}
-                    Err(_) => return Err(failure("file server did not stop")),
-                }
-            }
-        }
-    };
+    let stop_deadline = fsd_stop_deadline();
+    let server_status = wait_file_server(console, server_pid, stop_deadline)
+        .map_err(|_| failure("file server did not stop"))?;
     let mut line = LineBuffer::new();
     let _ = writeln!(
         line,
         "FILE SERVER OUTCOME pid={server_pid} status={server_status}"
     );
     external_line(console, &line).map_err(failure)?;
-    finish_fsd_logs(console);
+    let logs = finish_fsd_logs(console);
     service_outcome(console, server_pid, 2, server_status);
+    logs.map_err(failure)?;
     let outcome = outcome.map_err(failure)?;
     let result = match outcome {
         Outcome::Exited(0) => Ok(()),
         _ => Err("durable worker outcome"),
     };
-    no_live_descendant().map_err(failure)?;
+    no_live_descendant(stop_deadline).map_err(failure)?;
     if server_status != 0 {
         return Err(failure("file server outcome"));
     }
@@ -1027,7 +1178,55 @@ fn run_durable_fsd(
     // The bounded boot's worker succeeded, its output ended, the file
     // server was reaped successfully and no descendant remains. Regrant
     // this same boot's block authority only for its checked finalizer.
-    finalize_file_server(console, block, true).map_err(failure)
+    finalize_file_server(console, block, true).map_err(|_| failure("file server finalization"))
+}
+
+/// Relative waits wake one tick past their requested interval. Leave that
+/// tick in the caller's budget, and never submit zero (an indefinite wait).
+fn remaining_wait(deadline: u64, cap: u64) -> Result<u64, Error> {
+    let ticks = deadline.saturating_sub(time()).saturating_sub(1).min(cap);
+    if ticks == 0 {
+        Err(Error::Timeout)
+    } else {
+        Ok(ticks)
+    }
+}
+
+fn wait_file_server(
+    console: Console,
+    server_pid: u64,
+    deadline: u64,
+) -> Result<i64, ServedEndFailure> {
+    if let Some(status) = unsafe { FSD_SERVER_OUTCOME } {
+        return Ok(status);
+    }
+    loop {
+        drain_fsd_logs(console, deadline).map_err(|_| ServedEndFailure::FileServerTimeout)?;
+        let ticks = remaining_wait(deadline, 1).map_err(|_| ServedEndFailure::FileServerTimeout)?;
+        match wait_any_timeout(ticks) {
+            Ok(result) if result.pid == server_pid => {
+                let status = outcome_status(result.outcome);
+                unsafe {
+                    FSD_SERVER_HANDLE = 0;
+                    FSD_SERVER_OUTCOME = Some(status);
+                }
+                return if time() <= deadline {
+                    Ok(status)
+                } else {
+                    Err(ServedEndFailure::FileServerTimeout)
+                };
+            }
+            Ok(result) => {
+                let mut line = LineBuffer::new();
+                let _ = writeln!(line, "INIT ORPHAN REAPED pid={}", result.pid);
+                if external_line(console, &line).is_err() && !served() {
+                    return Err(ServedEndFailure::WorkerStream);
+                }
+            }
+            Err(Error::Timeout) => {}
+            Err(_) => return Err(ServedEndFailure::FileServerWait),
+        }
+    }
 }
 
 /// The end of a served boot. The worker (sshd) has ended its sessions and
@@ -1053,30 +1252,12 @@ fn end_served(
     close_served_liveness();
     let restart = worker == Outcome::Exited(program::SERVED_WORKER_RESTART_STATUS);
     // A file server that did not end reports status -1.
-    let (server_status, server_failure) = match unsafe { FSD_SERVER_OUTCOME } {
-        Some(status) => (status, None),
-        None => {
-            let deadline = time().saturating_add(FSD_STOP_TICKS);
-            loop {
-                drain_fsd_logs(console);
-                match wait_any_timeout(1) {
-                    Ok(result) if result.pid == server_pid => {
-                        unsafe { FSD_SERVER_HANDLE = 0 };
-                        break (outcome_status(result.outcome), None);
-                    }
-                    Ok(result) => {
-                        let mut line = LineBuffer::new();
-                        let _ = writeln!(line, "INIT ORPHAN REAPED pid={}", result.pid);
-                        let _ = external_line(console, &line);
-                    }
-                    Err(Error::Timeout) if time() < deadline => {}
-                    Err(Error::Timeout) => break (-1, Some(ServedEndFailure::FileServerTimeout)),
-                    Err(_) => break (-1, Some(ServedEndFailure::FileServerWait)),
-                }
-            }
-        }
-    };
-    finish_fsd_logs(console);
+    let (server_status, server_failure) =
+        match wait_file_server(console, server_pid, fsd_stop_deadline()) {
+            Ok(status) => (status, None),
+            Err(failure) => (-1, Some(failure)),
+        };
+    let logs = finish_fsd_logs(console);
     service_outcome(console, server_pid, 2, server_status);
     if server_failure.is_none() {
         let mut line = LineBuffer::new();
@@ -1088,6 +1269,7 @@ fn end_served(
     }
     let server_failure = match server_failure {
         None if server_status != 0 => Some(ServedEndFailure::FileServerStatus),
+        None if logs.is_err() => Some(ServedEndFailure::FileServerLogDeadline),
         failure => failure,
     };
     if let Some(failure) = server_failure {
@@ -1097,16 +1279,19 @@ fn end_served(
     let deadline = time().saturating_add(SERVED_DRAIN_TICKS);
     let mut reaped = 0u64;
     let drained = loop {
-        match wait_any_timeout(1) {
-            Err(Error::NoChild) => break Ok(()),
+        let Ok(ticks) = remaining_wait(deadline, 1) else {
+            break Err(ServedEndFailure::Unreaped);
+        };
+        match wait_any_timeout(ticks) {
+            Err(Error::NoChild) if time() <= deadline => break Ok(()),
+            Err(Error::NoChild) => break Err(ServedEndFailure::Unreaped),
             Ok(result) => {
                 reaped += 1;
                 let mut line = LineBuffer::new();
                 let _ = writeln!(line, "INIT ORPHAN REAPED pid={}", result.pid);
                 let _ = external_line(console, &line);
             }
-            Err(Error::Timeout) if time() < deadline => {}
-            Err(Error::Timeout) => break Err(ServedEndFailure::Unreaped),
+            Err(Error::Timeout) => {}
             Err(_) => break Err(ServedEndFailure::DrainWait),
         }
     };
@@ -1130,19 +1315,22 @@ fn end_served(
     // init's verdict recorded, by the file server run once more in its
     // finalize mode with the block handle init kept: the next
     // generation's recovery ledger clears its streak on that fact, not on
-    // sshd's request or the server's own stop. A finalize that fails or
-    // overruns leaves the streak uncleared and changes nothing else.
-    finalize_served(console);
+    // sshd's request or the server's own stop. A finalization failure can
+    // leave the streak uncleared. An unsettled writer also fails the end.
+    if let Err(FinalizerFailure::Unreaped) =
+        finalize_file_server(console, unsafe { SERVED_BLOCK }, false)
+    {
+        return escalate_served(console, restart, ServedEndFailure::FinalizerUnreaped);
+    }
     if restart {
         machine_restart(unsafe { MACHINE }).map_err(|_| "served restart refused")?;
     }
     Ok(())
 }
 
-/// Runs the file server in finalize mode and reports its outcome; the
-/// requested end proceeds whatever that outcome is.
-fn finalize_served(console: Console) {
-    let _ = finalize_file_server(console, unsafe { SERVED_BLOCK }, false);
+enum FinalizerFailure {
+    Failed,
+    Unreaped,
 }
 
 /// Init's one private inspection of the maintenance target: the platform's
@@ -1229,27 +1417,119 @@ fn inspect_maintenance_target(console: Console, target: u64, channel: Option<(u6
     let _ = close(target);
 }
 
-fn finalize_file_server(console: Console, block: u64, bounded: bool) -> Result<(), &'static str> {
-    use absd_user::broker::{ROLE_BLOCK, ROLE_STDIN, ROLE_STEP, startup_record};
+fn finalize_file_server(
+    console: Console,
+    block: u64,
+    bounded: bool,
+) -> Result<(), FinalizerFailure> {
+    run_private_fsd(console, block, bounded, false).map(|_| ())
+}
+
+fn rescue_profile(console: Console, block: u64) -> Result<(), &'static str> {
+    let show = |text: &str| console.write_str(text).map_err(|_| "rescue display");
+    show("\r\nABSD local rescue. Checking the installation read-only.\r\n")?;
+    let unsettled = || {
+        unsafe { SERVED_END_DECIDED = true };
+        escalate_served(console, false, ServedEndFailure::FinalizerUnreaped)
+    };
+    let inspection = private_child(console, block, false, true, Some(&[]));
+    if matches!(inspection, Err(FinalizerFailure::Unreaped)) {
+        return unsettled();
+    }
+    if !matches!(inspection, Ok(0)) {
+        show("No repair started. Check disk state, release, recovery enrollment and profile.\r\n")?;
+        return Ok(());
+    }
+    show(
+        "Operator login profile found. No changes made.\r\nTo move .profile to .profile.rescue, type repair. Enter cancels.\r\nrescue> ",
+    )?;
+    let mut answer = [0u8; 128];
+    if local_console::rescue_line(console, &mut answer, false)? != b"repair" {
+        show("Cancelled. No changes made.\r\n")?;
+        return Ok(());
+    }
+    show("Recovery password (hidden): ")?;
+    let mut secret = local_console::RecoveryInput([0; 128]);
+    let bytes = local_console::rescue_line(console, &mut secret.0, true)?;
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let outcome = private_child(console, block, false, false, Some(bytes));
+    drop(secret);
+    match outcome {
+        Ok(0) => show("Saved .profile.rescue. Boot normally to sign in.\r\n"),
+        Err(FinalizerFailure::Unreaped) => unsettled(),
+        Ok(43) => show("Recovery authentication failed. No changes made.\r\n"),
+        _ => show("Repair unconfirmed. Check disk state before retrying.\r\n"),
+    }
+}
+
+fn run_private_fsd(
+    console: Console,
+    block: u64,
+    bounded: bool,
+    checking: bool,
+) -> Result<i64, FinalizerFailure> {
+    private_child(console, block, bounded, checking, None)
+}
+
+fn private_child(
+    console: Console,
+    block: u64,
+    bounded: bool,
+    checking: bool,
+    repair: Option<&[u8]>,
+) -> Result<i64, FinalizerFailure> {
+    use absd_user::broker::{
+        ROLE_BLOCK, ROLE_STDERR, ROLE_STDIN, ROLE_STDOUT, ROLE_STEP, startup_record,
+    };
+    let prefix = if checking {
+        "LOCAL CHECK"
+    } else if bounded {
+        "FSD SHUTDOWN"
+    } else {
+        "SERVED SHUTDOWN"
+    };
+    let mut unreaped = false;
+    let mut publication_failed = false;
     let mut line = LineBuffer::new();
-    // The runtime takes a startup record only on a vector of at least
-    // five handles with every middle one named: the durable shape
-    // (stdin, block, step, console) behind a record carrying `--finalize`.
+    // Name both output descriptors in the startup record. Init drains their
+    // shared stream while the child runs and forwards it as diagnostics.
     let outcome: Result<Outcome, &'static str> = (|| {
         if block == 0 {
             return Err("no block handle");
         }
         let (startup_reader, startup_writer) = split_pipe(console)?;
-        let startup_writer = Pipe::from_raw(startup_writer);
+        let mut startup_reader = CapturedPipe(startup_reader);
+        let mut startup_writer = CapturedPipe(startup_writer);
         let (stdin_reader, stdin_writer) = split_pipe(console)?;
-        close(stdin_writer).map_err(|_| "finalize stdin writer close")?;
+        let mut stdin_reader = CapturedPipe(stdin_reader);
+        let mut input = CapturedPipe(stdin_writer);
+        if let Some(password) = repair.filter(|v| !v.is_empty()) {
+            Pipe::from_raw(input.0)
+                .write_all(password)
+                .map_err(|_| "rescue input")?;
+        }
+        input.close();
+        let (output_reader, output_writer) = split_pipe(console)?;
+        let output_reader = CapturedPipe(output_reader);
+        let mut output_writer = CapturedPipe(output_writer);
         let step = Cell::create(0).map_err(|_| "finalize step cell")?;
         let copies = [
-            SpawnHandleCopy::new(startup_reader, RIGHT_READ),
-            SpawnHandleCopy::new(stdin_reader, RIGHT_READ),
-            SpawnHandleCopy::new(block, RIGHT_READ | RIGHT_WRITE),
+            SpawnHandleCopy::new(startup_reader.0, RIGHT_READ),
+            SpawnHandleCopy::new(stdin_reader.0, RIGHT_READ),
+            SpawnHandleCopy::new(
+                block,
+                if checking {
+                    RIGHT_READ
+                } else {
+                    RIGHT_READ | RIGHT_WRITE
+                },
+            ),
             SpawnHandleCopy::new(step.raw(), RIGHT_READ),
             SpawnHandleCopy::new(unsafe { SERVICE_DIAGNOSTICS }, RIGHT_READ),
+            SpawnHandleCopy::new(output_writer.0, RIGHT_WRITE),
+            SpawnHandleCopy::new(output_writer.0, RIGHT_WRITE),
             SpawnHandleCopy::console(console.raw(), RIGHT_WRITE),
         ];
         let roles = [
@@ -1257,16 +1537,27 @@ fn finalize_file_server(console: Console, block: u64, bounded: bool) -> Result<(
             (ROLE_BLOCK, 2u8),
             (ROLE_STEP, 3u8),
             (absd_user::broker::ROLE_DIAGNOSTICS, 4u8),
+            (ROLE_STDOUT, 5u8),
+            (ROLE_STDERR, 6u8),
         ];
         let spawned = spawn_many_copy(
             program::FILE_SERVER | absd_abi::syscall::SPAWN_NO_SPAWN,
             &copies,
         );
-        let _ = close(startup_reader);
-        let _ = close(stdin_reader);
+        startup_reader.close();
+        stdin_reader.close();
+        output_writer.close();
         let _ = close(step.raw());
         let child = spawned.map_err(|_| "finalize spawn")?;
-        let flag: &[u8] = if bounded {
+        let flag: &[u8] = if repair.is_some() {
+            if checking {
+                b"--inspect-profile"
+            } else {
+                b"--repair-profile"
+            }
+        } else if checking {
+            b"--check-local"
+        } else if bounded {
             b"--finalize-bounded"
         } else {
             b"--finalize"
@@ -1276,29 +1567,71 @@ fn finalize_file_server(console: Console, block: u64, bounded: bool) -> Result<(
         encoded[2..4].copy_from_slice(&(flag.len() as u16).to_le_bytes());
         encoded[4..4 + flag.len()].copy_from_slice(flag);
         let mut record = [0u8; 128];
-        let length = startup_record(&mut record, &roles, &encoded[..4 + flag.len()])
-            .ok_or("finalize startup record")?;
-        startup_writer
-            .write_all(&record[..length])
-            .map_err(|_| "finalize startup write")?;
-        close(startup_writer.raw()).map_err(|_| "finalize startup close")?;
-        match wait_timeout(Some(child), SERVED_FINALIZE_TICKS) {
-            Ok(outcome) => Ok(outcome),
-            Err(Error::Timeout) => {
-                let _ = kill(child);
-                let _ = wait_timeout(Some(child), SERVED_RECOVERY_STOP_TICKS);
-                Err("finalize timeout")
+        let outcome = (|| {
+            let length = startup_record(&mut record, &roles, &encoded[..4 + flag.len()])
+                .ok_or("finalize startup record")?;
+            Pipe::from_raw(startup_writer.0)
+                .write_all(&record[..length])
+                .map_err(|_| "finalize startup write")?;
+            startup_writer.close();
+            let until = time().saturating_add(if repair.is_some() {
+                60_000
+            } else {
+                SERVED_FINALIZE_TICKS
+            });
+            let mut bytes = [0; absd_user::MAX_WRITE];
+            loop {
+                let remaining = until.saturating_sub(time());
+                if remaining == 0 {
+                    return Err("finalize timeout");
+                }
+                let n = Pipe::from_raw(output_reader.0)
+                    .read_timeout(&mut bytes, remaining)
+                    .map_err(|_| "finalize output read")?;
+                if n == 0 {
+                    break;
+                }
+                // Keep draining after a publication error so diagnostic
+                // delivery cannot determine the child's storage outcome.
+                if !publication_failed && console.write_diagnostic(&bytes[..n]) != Ok(n) {
+                    publication_failed = true;
+                }
             }
-            Err(_) => Err("finalize wait"),
+            let remaining = until.saturating_sub(time());
+            if remaining == 0 {
+                return Err("finalize timeout");
+            }
+            wait_timeout(Some(child), remaining).map_err(|error| match error {
+                Error::Timeout => "finalize timeout",
+                _ => "finalize wait",
+            })
+        })();
+        if outcome.is_err() {
+            let _ = kill(child);
+            match wait_timeout(Some(child), SERVED_RECOVERY_STOP_TICKS) {
+                Ok(_) => {}
+                Err(error) => {
+                    unreaped = true;
+                    let _ = writeln!(
+                        line,
+                        "{prefix} FINALIZER UNREAPED child={} block_writer=retained wait={error:?}",
+                        child.raw()
+                    );
+                    let _ = external_line(console, &line);
+                    line = LineBuffer::new();
+                }
+            }
         }
+        outcome
     })();
-    let prefix = if bounded {
-        "FSD SHUTDOWN"
-    } else {
-        "SERVED SHUTDOWN"
-    };
+    if publication_failed {
+        let _ = console_lines::frame(console, b"\nPRIVATE FSD DIAGNOSTICS INCOMPLETE\n");
+    }
     let successful = match outcome {
         Ok(outcome) => {
+            if checking || repair.is_some() {
+                return Ok(outcome_status(outcome));
+            }
             let _ = writeln!(
                 line,
                 "{prefix} FINALIZED status={}",
@@ -1313,9 +1646,11 @@ fn finalize_file_server(console: Console, block: u64, bounded: bool) -> Result<(
     };
     let _ = external_line(console, &line);
     if successful {
-        Ok(())
+        Ok(0)
+    } else if unreaped {
+        Err(FinalizerFailure::Unreaped)
     } else {
-        Err("file server finalization")
+        Err(FinalizerFailure::Failed)
     }
 }
 
@@ -1382,22 +1717,35 @@ fn escalate_served(
 }
 
 /// A failed served generation is recovered by a whole-machine reset, at
-/// most `SERVED_RECOVERY_BUDGET` times in a row: the recovery streak sshd
-/// advertised before readiness (charged durably by the file server, see
-/// docs/service-lifecycle-20261008/RECOVERY-BUDGET.md) decides whether
-/// this failure resets the machine or stops it with a named code. This
+/// most `SERVED_RECOVERY_BUDGET` times before the carried charges age out.
+/// The durable count advertised before readiness and the FSD's age receipt
+/// decide whether this failure resets the machine or stops with a named code. This
 /// first attempts bounded process stop/wait, but adopted live descendants
 /// have no kill handle in init and are reported as residue. The reset is not
 /// a process reclamation fence or a filesystem sync. A second boot mounts
 /// committed metadata or refuses it under the filesystem's rules; data
 /// without a completed sync may reflect a subset of prior writes.
-fn recover_served(console: Console, reason: &'static str, generation: Option<u64>) -> i32 {
-    if LOGD_PRESENT && logd_finish(console).is_err() {
-        let _ = console.write_str("SERVED RECOVERY REFUSED logd_reap_unconfirmed\n");
+fn recover_served(
+    console: Console,
+    reason: &'static str,
+    generation: Option<u64>,
+    allow_local_hold: bool,
+) -> i32 {
+    // Before the logger stops: its last pass can still persist this record.
+    let mut cause = LineBuffer::new();
+    let _ = write!(cause, "recovery reason={reason}");
+    service_record(console, getpid(), 1, 3, cause.as_bytes());
+    if LOGD_PRESENT && let Err(step) = logd_finish(console) {
+        let line = if step == "logd shutdown deadline" {
+            "SERVED RECOVERY REFUSED logd_shutdown_deadline\n"
+        } else {
+            "SERVED RECOVERY REFUSED logd_reap_unconfirmed\n"
+        };
+        let _ = console.write_str(line);
         return 99;
     }
     if !unsafe { SERVED_READY } && !local_console::enabled() {
-        let _ = console.write_str("SERVED RECOVERY REFUSED generation_not_ready\n");
+        let _ = console_lines::frame(console, b"SERVED RECOVERY REFUSED generation_not_ready\n");
         init_failure::report(console, reason, generation, "served-recovery");
         return 99;
     }
@@ -1419,12 +1767,15 @@ fn recover_served(console: Console, reason: &'static str, generation: Option<u64
     let _ = external_line(console, &line);
     let worker = unsafe { SERVED_WORKER_HANDLE };
     let server = unsafe { FSD_SERVER_HANDLE };
-    stop_served_process(console, "sshd", worker);
+    stop_served_process(console, program::WORKER_NAME, worker);
     let fsd_status = stop_served_process(console, "fsd", server).or(unsafe { FSD_SERVER_OUTCOME });
 
     let deadline = time().saturating_add(SERVED_RECOVERY_DRAIN_TICKS);
     let mut reaped = 0u64;
     let drained = loop {
+        if time() >= deadline {
+            break false;
+        }
         match wait_any_timeout(1) {
             Ok(result) => {
                 reaped += 1;
@@ -1438,16 +1789,41 @@ fn recover_served(console: Console, reason: &'static str, generation: Option<u64
                 let _ = external_line(console, &line);
             }
             Err(Error::NoChild) => break true,
-            Err(Error::Timeout) if time() < deadline => {}
+            Err(Error::Timeout) => {}
             Err(_) => break false,
         }
     };
-    if local_console::enabled() && !unsafe { SERVED_READY } {
-        local_console::hold(console, pre_ready_hold_reason(reason, fsd_status));
+    if allow_local_hold && local_console::enabled() && !unsafe { SERVED_READY } {
+        let hold_reason = pre_ready_hold_reason(reason, fsd_status);
+        if drained && fsd_status == Some(i64::from(program::FSD_ENTRY_UNFENCED_STATUS)) {
+            // SAFETY: init retained this generation's grant until shutdown.
+            let result = inspect_unfenced(console, unsafe { SERVED_BLOCK });
+            return finish_inspection(console, hold_reason, result);
+        }
+        // Keep storage advice visible even if no inspector can start.
+        let notice = match fsd_status {
+            Some(s)
+                if s == i64::from(program::FSD_ENTRY_UNFENCED_STATUS)
+                    || s == i64::from(program::FSD_ENTRY_STATE_REFUSED_STATUS) =>
+            {
+                Some("Read-only login is unavailable.\n")
+            }
+            _ => None,
+        };
+        local_console::hold(console, hold_reason, notice);
     }
+    // FSD can commit and report age after the last supervision drain.
+    let logs = finish_fsd_logs(console);
     // Init is the only writer of the probe; read it through a raw pointer
     // like `observe_served_ready` does.
-    let streak = unsafe { (*core::ptr::addr_of!(SERVED_READY_PROBE)).streak() };
+    let streak = if logs.is_err() {
+        None
+    } else {
+        unsafe {
+            (*core::ptr::addr_of!(FSD_BUDGET_AGE))
+                .carried((*core::ptr::addr_of!(SERVED_READY_PROBE)).streak(), time())
+        }
+    };
     let refusal = match (program::recovery_decision(streak), streak) {
         (program::RecoveryDecision::Reset, Some(streak)) => {
             let mut line = LineBuffer::new();
@@ -1458,6 +1834,17 @@ fn recover_served(console: Console, reason: &'static str, generation: Option<u64
             );
             let _ = external_line(console, &line);
             local_console::release(console);
+            // The lines above are diagnostics: a quiet screen never draws
+            // them, and one earlier failed write has retired them all. With
+            // the presentation released an ordinary write is drawn and never
+            // waits for the serial port. Say it before the delay, so it can
+            // be read, and again after it, when a full serial queue may have
+            // drained: the kernel's own last lines follow at once.
+            let mut cause = LineBuffer::new();
+            let _ = writeln!(cause, "Restarting after a service failure: {reason}");
+            let _ = console.write_once(cause.as_bytes());
+            absd_user::sleep(restart_budget::backoff(streak as u32 + 1));
+            let _ = console.write_once(cause.as_bytes());
             machine_recover(unsafe { MACHINE })
         }
         // A reset is decided only on an advertised streak; without one
@@ -1488,8 +1875,8 @@ fn recover_served(console: Console, reason: &'static str, generation: Option<u64
                 program::SERVED_RECOVERY_BUDGET
             );
             let _ = external_line(console, &line);
-            if local_console::enabled() {
-                local_console::hold(console, why);
+            if allow_local_hold && local_console::enabled() {
+                local_console::hold(console, why, None);
             }
             local_console::release(console);
             machine_stop(unsafe { MACHINE }, code)
@@ -1498,10 +1885,149 @@ fn recover_served(console: Console, reason: &'static str, generation: Option<u64
     let mut line = LineBuffer::new();
     let _ = writeln!(line, "SERVED RECOVERY REFUSED error={refusal:?}");
     let _ = external_line(console, &line);
-    if local_console::enabled() {
-        local_console::hold(console, "machine recovery refused");
+    if allow_local_hold && local_console::enabled() {
+        local_console::hold(console, "machine recovery refused", None);
     }
     99
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum InspectionEnd {
+    Exit,
+    Shutdown,
+}
+
+const INSPECTION_EXIT: &str = concat!(
+    "ABSD INSPECTION EXIT: Read-only inspection ended. The computer is still on but can do nothing more.\n",
+    "To return to read-only inspection, hold the power button until the computer switches off, then press the power button again.\n",
+);
+const INSPECTION_REFUSED: &str =
+    "ABSD INSPECTION REFUSED: Read-only inspection stopped without a confirmed result.\n";
+
+fn inspection_end(
+    relayed: Result<(), &'static str>,
+    joined: Result<Outcome, Error>,
+) -> Result<InspectionEnd, &'static str> {
+    relayed?;
+    match joined {
+        Ok(Outcome::Exited(0)) => Ok(InspectionEnd::Exit),
+        Ok(Outcome::Exited(program::FSD_INSPECTION_SHUTDOWN_STATUS)) => Ok(InspectionEnd::Shutdown),
+        Ok(_) => Err("inspection child ended without a request"),
+        Err(_) => Err("inspection child could not be reaped"),
+    }
+}
+
+fn finish_inspection(
+    console: Console,
+    hold_reason: &str,
+    result: Result<InspectionEnd, &'static str>,
+) -> i32 {
+    let notice = match result {
+        Ok(InspectionEnd::Shutdown) => {
+            // Return through the usual kernel accounting and device
+            // stop. This read-only boot cannot finalize the ledger.
+            local_console::release(console);
+            if console
+                .write_str("ABSD INSPECTION SHUTDOWN: Starting orderly power-off.\n")
+                .is_ok()
+            {
+                return program::INIT_INSPECTION_SHUTDOWN_STATUS;
+            }
+            INSPECTION_REFUSED
+        }
+        Ok(InspectionEnd::Exit) => local_console::hold_after_exit(console, INSPECTION_EXIT),
+        Err(error) => {
+            let mut terminal = console;
+            let _ = write!(terminal, "ABSD INSPECTION END unconfirmed: {error}\r\n");
+            INSPECTION_REFUSED
+        }
+    };
+    local_console::hold(console, hold_reason, Some(notice));
+}
+
+/// After a refused entry and confirmed service drain, grant only a private
+/// terminal pair and read access to the same block handle. No worker or
+/// session issuer. The reader repeats the guard assessment before login.
+fn inspect_unfenced(console: Console, block: u64) -> Result<InspectionEnd, &'static str> {
+    use absd_user::broker::{ROLE_BLOCK, ROLE_STDIN, ROLE_STDOUT, startup_record};
+    if block == 0 {
+        return Err("no block");
+    }
+    local_console::claim(console)?;
+    console_lines::boundary(console)?;
+    local_console::write_lines(
+        console,
+        b"\nABSD LOCAL MAINTENANCE: ABSD cannot tell if earlier writes have finished.\nRead-only login. Sign in to view files. Do not reinstall.\n",
+    )
+    .map_err(|_| "console")?;
+    let flag = b"--local-read-only";
+    let mut args = [0; 4 + b"--local-read-only".len()];
+    args[..2].copy_from_slice(&1u16.to_le_bytes());
+    args[2..4].copy_from_slice(&(flag.len() as u16).to_le_bytes());
+    args[4..].copy_from_slice(flag);
+    let roles = [(ROLE_STDIN, 1), (ROLE_BLOCK, 2), (ROLE_STDOUT, 3)];
+    let mut msg = [0; 128];
+    let n = startup_record(&mut msg, &roles, &args).ok_or("inspection record")?;
+    let (start, send) = split_pipe(console)?;
+    let (input, keys) = split_pipe(console)?;
+    let (display, output) = split_pipe(console)?;
+    let handles = [
+        SpawnHandleCopy::new(start, RIGHT_READ),
+        SpawnHandleCopy::new(input, RIGHT_READ),
+        SpawnHandleCopy::new(block, RIGHT_READ),
+        SpawnHandleCopy::new(output, RIGHT_WRITE),
+        SpawnHandleCopy::console(console.raw(), RIGHT_WRITE),
+    ];
+    let child = spawn_many_copy(
+        program::FILE_SERVER | absd_abi::syscall::SPAWN_NO_SPAWN,
+        &handles,
+    );
+    let copies_closed = [start, input, output].map(close);
+    // The runtime consumes the startup record through EOF. Close this
+    // writer before waiting for any reply, including on a short write.
+    let sent = child.and_then(|_| Pipe::from_raw(send).write_all(&msg[..n]));
+    let closed = close(send);
+    let result = (|| {
+        sent.and(closed).map_err(|_| "inspection start")?;
+        if copies_closed.iter().any(Result::is_err) {
+            return Err("inspection pipe copies");
+        }
+        let mut buf = [0u8; 128];
+        loop {
+            match Pipe::from_raw(display).read_timeout(&mut buf, 1) {
+                Ok(0) => break,
+                Ok(n) => local_console::write_lines(console, &buf[..n])
+                    .map_err(|_| "inspection display")?,
+                Err(Error::Timeout) => {}
+                Err(_) => return Err("inspection pipe"),
+            }
+            match console.read_timeout(&mut buf, 1) {
+                Ok(n) if n > 0 => {
+                    let sent = Pipe::from_raw(keys).write_timeout(&buf[..n], 10);
+                    buf.fill(0);
+                    if sent != Ok(n) {
+                        return Err("inspection input");
+                    }
+                }
+                Err(Error::Timeout) | Ok(_) => {}
+                Err(_) => return Err("inspection keyboard"),
+            }
+        }
+        Ok(())
+    })();
+    let relay_closed = close(keys).and(close(display));
+    let joined = child.and_then(|child| {
+        let joined = wait_timeout(Some(child), SERVED_RECOVERY_STOP_TICKS);
+        if joined.is_err() {
+            let _ = kill(child);
+            let _ = wait_timeout(Some(child), SERVED_RECOVERY_STOP_TICKS);
+        }
+        joined
+    });
+    inspection_end(
+        result.and(relay_closed.map_err(|_| "inspection relay close")),
+        joined,
+    )
 }
 
 /// The maintenance banner's reason before readiness. A file server that
@@ -1511,10 +2037,10 @@ fn recover_served(console: Console, reason: &'static str, generation: Option<u64
 fn pre_ready_hold_reason(reason: &'static str, fsd_status: Option<i64>) -> &'static str {
     match fsd_status {
         Some(s) if s == program::FSD_ENTRY_UNFENCED_STATUS as i64 => {
-            "storage fence refused writable entry"
+            "ABSD cannot tell if earlier writes have finished.\nKeep the disk offline and get help copying your files. Do not reinstall."
         }
         Some(s) if s == program::FSD_ENTRY_STATE_REFUSED_STATUS as i64 => {
-            "recovery state refused writable entry"
+            "ABSD could not verify the filesystem or its recovery records.\nKeep the disk offline and get help copying your files. Do not reinstall."
         }
         _ => reason,
     }
@@ -1571,6 +2097,7 @@ static mut MACHINE: u64 = 0;
 /// A served boot (`fsd served`): no worker deadline, and the worker's exit
 /// asks for a halt or a restart.
 static mut SERVED: bool = false;
+static mut LOCAL_FENCE: bool = false;
 /// Set once `end_served` runs: from then on it has decided the outcome and
 /// `recover_served` never runs.
 static mut SERVED_END_DECIDED: bool = false;
@@ -1578,20 +2105,31 @@ static mut SERVED_END_DECIDED: bool = false;
 /// init reaps it, before anything else can fail.
 static mut SERVED_REQUEST: Option<Outcome> = None;
 
-/// Records the operator's request when the served worker is reaped.
-fn note_served_worker(outcome: Outcome) {
+static mut FSD_STOP_DEADLINE: Option<u64> = None;
+
+fn fsd_stop_deadline() -> u64 {
+    unsafe { FSD_STOP_DEADLINE }.unwrap_or_else(|| time().saturating_add(FSD_STOP_TICKS))
+}
+
+/// Retain the worker's lifecycle evidence before doing further I/O.
+fn note_worker_outcome(outcome: Outcome) {
+    if fsd_boot() && unsafe { FSD_STOP_DEADLINE }.is_none() {
+        unsafe { FSD_STOP_DEADLINE = Some(time().saturating_add(FSD_STOP_TICKS)) };
+    }
+    if !served() {
+        return;
+    }
+    unsafe { SERVED_WORKER_HANDLE = 0 };
     if LOGD_PRESENT {
         logd_stop_request();
     }
     // sshd, the channel's only other holder, has ended: release init's
     // ends so no pipe outlives the boot's accounting.
     service_channel_close();
-    if served()
-        && matches!(
-            outcome,
-            Outcome::Exited(0) | Outcome::Exited(program::SERVED_WORKER_RESTART_STATUS)
-        )
-    {
+    if matches!(
+        outcome,
+        Outcome::Exited(0) | Outcome::Exited(program::SERVED_WORKER_RESTART_STATUS)
+    ) {
         unsafe { SERVED_REQUEST = Some(outcome) };
     }
 }
@@ -1659,9 +2197,22 @@ fn split_pipe(console: Console) -> Result<(u64, u64), &'static str> {
 }
 fn split_pipe_class(console: Console, class: u64) -> Result<(u64, u64), &'static str> {
     let both = service_pipe(console, class).map_err(|_| "fsd channel pipe")?;
-    let reader = duplicate(both.raw(), RIGHT_READ).map_err(|_| "fsd channel reader")?;
-    let writer = duplicate(both.raw(), RIGHT_WRITE).map_err(|_| "fsd channel writer")?;
-    close(both.raw()).map_err(|_| "fsd channel split")?;
+    // Partial construction can recur on a replacement attempt. Leave no
+    // extra reader, writer or pipe behind on a handle limit refusal.
+    let reader = duplicate(both.raw(), RIGHT_READ).map_err(|_| {
+        let _ = close(both.raw());
+        "fsd channel reader"
+    })?;
+    let writer = duplicate(both.raw(), RIGHT_WRITE).map_err(|_| {
+        let _ = close(reader);
+        let _ = close(both.raw());
+        "fsd channel writer"
+    })?;
+    close(both.raw()).map_err(|_| {
+        let _ = close(reader);
+        let _ = close(writer);
+        "fsd channel split"
+    })?;
     Ok((reader, writer))
 }
 
@@ -1693,9 +2244,9 @@ fn service_record(console: Console, pid: u64, service: u64, stream: u64, text: &
     }
 }
 static mut SERVICE_APPEND_REFUSALS: service_append::Refusals = service_append::Refusals::new();
-// A new capture read end must not survive any early supervision return.
-struct CapturedStderr(u64);
-impl CapturedStderr {
+// Close a settled capture even if a later publication step fails.
+struct CapturedPipe(u64);
+impl CapturedPipe {
     fn close(&mut self) {
         if self.0 != 0 {
             let _ = close(self.0);
@@ -1703,7 +2254,7 @@ impl CapturedStderr {
         }
     }
 }
-impl Drop for CapturedStderr {
+impl Drop for CapturedPipe {
     fn drop(&mut self) {
         self.close();
     }
@@ -1802,7 +2353,7 @@ fn logd_spawn(console: Console, initial: bool) -> Result<(), &'static str> {
     })?;
     unsafe { LOGD_GENERATION = LOGD_GENERATION.saturating_add(1) };
     unsafe {
-        (*core::ptr::addr_of_mut!(LOGD_POLICY)).spawned();
+        (*core::ptr::addr_of_mut!(LOGD_POLICY)).spawned(time());
     }
     let pid = match info(Some(child)) {
         Ok(info) => info.pid,
@@ -2024,7 +2575,13 @@ fn logd_ended(console: Console, pid: u64, status: i64) {
     logd_retry_notice(console);
 }
 fn logd_step(console: Console) {
-    logd_output(console);
+    #[cfg(absd_transport)]
+    let quiet = transport::skip_empty(unsafe { LOGD_OUTPUT });
+    #[cfg(not(absd_transport))]
+    let quiet = false;
+    if !quiet {
+        logd_output(console);
+    }
     if unsafe { LOGD_CHILD } != 0 {
         // Unknown/quarantined identity is owned by the bounded exact reaper;
         // no watchdog or fault path may act on that raw handle here.
@@ -2151,17 +2708,25 @@ fn logd_finish(console: Console) -> Result<(), &'static str> {
         return Err("logd child quarantined");
     }
     let handle = unsafe { LOGD_CHILD };
+    let mut result = Ok(());
     if handle != 0 {
         let deadline = time().saturating_add(2000);
         loop {
-            logd_output(console);
-            drain_fsd_logs(console);
-            match wait_timeout(Some(Child::from_raw(handle)), 1) {
+            let reaped = remaining_wait(deadline, 1).and_then(|_| {
+                logd_output(console);
+                drain_fsd_logs(console, deadline)?;
+                let ticks = remaining_wait(deadline, 1)?;
+                wait_timeout(Some(Child::from_raw(handle)), ticks)
+            });
+            match reaped {
                 Ok(outcome) => {
+                    if time() > deadline {
+                        result = Err("logd shutdown deadline");
+                    }
                     service_outcome(console, unsafe { LOGD_PID }, 3, outcome_status(outcome));
                     break;
                 }
-                Err(Error::Timeout) if time() < deadline => {}
+                Err(Error::Timeout) if remaining_wait(deadline, 1).is_ok() => {}
                 Err(error) if error != Error::Timeout && unsafe { LOGD_PID } == 0 => {
                     unsafe {
                         (*core::ptr::addr_of_mut!(LOGD_UNKNOWN_REAP)).poll(|| Err(error.code()));
@@ -2175,7 +2740,7 @@ fn logd_finish(console: Console) -> Result<(), &'static str> {
                     );
                     return Err("logd exact wait refused");
                 }
-                _ => {
+                Err(error) => {
                     let _ = kill(Child::from_raw(handle));
                     if let Err(error) = wait_timeout(Some(Child::from_raw(handle)), 1000) {
                         if unsafe { LOGD_PID } == 0 {
@@ -2197,13 +2762,19 @@ fn logd_finish(console: Console) -> Result<(), &'static str> {
                         );
                         return Err("logd reap unconfirmed");
                     }
-                    service_record(
-                        console,
-                        unsafe { LOGD_PID },
-                        3,
-                        3,
-                        b"shutdown drain timed out; collector killed",
-                    );
+                    let (step, notice): (&str, &[u8]) = if error == Error::Timeout {
+                        (
+                            "logd shutdown deadline",
+                            b"shutdown drain timed out; collector killed",
+                        )
+                    } else {
+                        (
+                            "logd exact wait refused",
+                            b"shutdown wait refused; collector killed",
+                        )
+                    };
+                    service_record(console, unsafe { LOGD_PID }, 3, 3, notice);
+                    result = Err(step);
                     break;
                 }
             }
@@ -2221,12 +2792,13 @@ fn logd_finish(console: Console) -> Result<(), &'static str> {
         LOGD_CHANNEL = (0, 0);
         LOGD_CELL = 0;
     }
-    Ok(())
+    result
 }
 
 static mut FSD_LOG_READERS: [u64; 2] = [0; 2];
 static mut FSD_SERIAL_FAILED: bool = false;
-fn drain_fsd_logs(console: Console) -> bool {
+static mut FSD_BUDGET_AGE: ServedAge = ServedAge::new();
+fn drain_fsd_logs(console: Console, deadline: u64) -> Result<bool, Error> {
     // One transfer per stream per supervision pass prevents a flood from
     // monopolizing init. Service output never waits for filesystem writes.
     let mut idle = true;
@@ -2234,8 +2806,9 @@ fn drain_fsd_logs(console: Console) -> bool {
         if handle == 0 {
             continue;
         }
+        let ticks = remaining_wait(deadline, 1)?;
         let mut bytes = [0u8; 256];
-        match Pipe::from_raw(handle).read_timeout(&mut bytes, 1) {
+        match Pipe::from_raw(handle).read_timeout(&mut bytes, ticks) {
             Ok(0) => {
                 let _ = close(handle);
                 if console_lines::finish(console, console_lines::FSD_STDOUT + stream).is_err() {
@@ -2245,6 +2818,9 @@ fn drain_fsd_logs(console: Console) -> bool {
             }
             Ok(count) => {
                 idle = false;
+                if stream == 0 {
+                    unsafe { (*core::ptr::addr_of_mut!(FSD_BUDGET_AGE)).push(&bytes[..count]) };
+                }
                 service_record(
                     console,
                     unsafe { FSD_SERVER_PID },
@@ -2276,14 +2852,22 @@ fn drain_fsd_logs(console: Console) -> bool {
             }
         }
     }
-    idle && unsafe { !FSD_SERIAL_FAILED }
+    Ok(idle
+        && unsafe { !FSD_SERIAL_FAILED }
         && console_lines::source_boundary(console_lines::FSD_STDOUT)
-        && console_lines::source_boundary(console_lines::FSD_STDERR)
+        && console_lines::source_boundary(console_lines::FSD_STDERR))
 }
-fn finish_fsd_logs(console: Console) {
+fn finish_fsd_logs(console: Console) -> Result<(), &'static str> {
     // Pipe capacity is finite; sixteen transfers exceed both pipe buffers.
-    for _ in 0..16 {
-        drain_fsd_logs(console);
+    // Two streams per pass, one requested tick and one scheduler tick each.
+    const PASSES: u64 = 16;
+    let deadline = time().saturating_add(PASSES * 2 * 2);
+    let mut result = Ok(());
+    for _ in 0..PASSES {
+        if drain_fsd_logs(console, deadline).is_err() {
+            result = Err("file server log drain deadline");
+            break;
+        }
     }
     for (i, handle) in unsafe { FSD_LOG_READERS }.into_iter().enumerate() {
         if handle != 0 {
@@ -2294,6 +2878,10 @@ fn finish_fsd_logs(console: Console) {
         }
         unsafe { FSD_LOG_READERS[i] = 0 };
     }
+    if time() > deadline {
+        return Err("file server log drain deadline");
+    }
+    result
 }
 
 fn outcome_status(outcome: Outcome) -> i64 {
@@ -2314,6 +2902,7 @@ fn spawn_file_server(
     block: u64,
     server: &[(u64, u64); FSD_TOTAL_CHANNELS],
     fixture: FsdFixture,
+    resume_local: bool,
 ) -> Result<(Child, u64), &'static str> {
     use absd_user::broker::{
         ROLE_BLOCK, ROLE_FS_REPLY, ROLE_FS_REQUEST, ROLE_LIVENESS, ROLE_STDERR, ROLE_STDOUT,
@@ -2418,14 +3007,18 @@ fn spawn_file_server(
         FsdFixture::ExitOnNotice => EXIT_FLAG,
         FsdFixture::HangOnNotice => HANG_FLAG,
     };
-    // No current backend establishes an end-to-end fence. This argument
-    // reports none; every fsd boot applies the durable guard regardless.
-    let fence: &[u8] = if served() {
+    // Only a kernel-checked local fence, successful read-only child and
+    // local operator confirmation reach this private serving invocation.
+    let fence: &[u8] = if resume_local {
+        b"--resume-local"
+    } else if unsafe { LOCAL_FENCE } {
+        b"--checked-local"
+    } else if served() {
         b"--storage-fence=none"
     } else {
         b""
     };
-    let mut encoded = [0u8; 192];
+    let mut encoded = [0u8; 256];
     let mut length = 2;
     let mut argc = 0u16;
     let mut logger = LineBuffer::new();
@@ -2447,6 +3040,14 @@ fn spawn_file_server(
     }
     let mut issuer_arg = LineBuffer::new();
     let _ = write!(issuer_arg, "--escrow-issuer={issuer}");
+    let mut budget_period = LineBuffer::new();
+    if served() {
+        let _ = write!(
+            budget_period,
+            "--recovery-budget-period={}",
+            restart_budget::SERVED.period
+        );
+    }
     let leases: &[u8] = if FSD_ACCOUNTED {
         b"--fsd-leases=v1"
     } else {
@@ -2460,6 +3061,7 @@ fn spawn_file_server(
         standby.as_bytes(),
         issuer_arg.as_bytes(),
         leases,
+        budget_period.as_bytes(),
     ] {
         if arg.is_empty() {
             continue;
@@ -2564,9 +3166,10 @@ fn check_served_liveness(console: Console) -> Result<(), &'static str> {
             let mut line = LineBuffer::new();
             let _ = writeln!(
                 line,
-                "SERVED LIVENESS STALE component={} idle_ticks={idle_ticks} bound={} sshd_idle_ticks={sshd_idle_ticks} fsd_idle_ticks={fsd_idle_ticks}",
+                "SERVED LIVENESS STALE component={} idle_ticks={idle_ticks} bound={} {}={sshd_idle_ticks} fsd_idle_ticks={fsd_idle_ticks}",
                 component.name(),
-                program::SERVED_LIVENESS_TICKS
+                program::SERVED_LIVENESS_TICKS,
+                program::WORKER_IDLE_FIELD
             );
             let _ = external_line(console, &line);
             Err(component.unresponsive_reason())
@@ -2595,10 +3198,12 @@ fn fsd_boot() -> bool {
 /// it: a descendant could still hold the read-write block handle. Orphans
 /// come to init, so init reaps any that have ended and refuses to go on while
 /// one is alive.
-fn no_live_descendant() -> Result<(), &'static str> {
+fn no_live_descendant(deadline: u64) -> Result<(), &'static str> {
     loop {
-        match wait_timeout(None, 1) {
-            Err(Error::NoChild) => return Ok(()),
+        let ticks = remaining_wait(deadline, 1).map_err(|_| "external workload deadline")?;
+        match wait_timeout(None, ticks) {
+            Err(Error::NoChild) if time() <= deadline => return Ok(()),
+            Err(Error::NoChild) => return Err("external workload deadline"),
             Ok(_) => {}
             Err(Error::Timeout) => return Err("durable worker left a live descendant"),
             Err(_) => return Err("durable descendant check"),
@@ -2624,6 +3229,7 @@ fn run_reader(console: Console, block: u64, step: u64) -> Result<(), &'static st
         &extra,
         EXTERNAL_READER_INPUT,
         Party::Reader,
+        None,
     );
     close(step_cell.raw()).map_err(|_| "reader step cell close")?;
     close(reader_block).map_err(|_| "reader block handle close")?;
@@ -2641,6 +3247,7 @@ fn run_external(console: Console, live: bool) -> Result<(), &'static str> {
         &[],
         EXTERNAL_INPUT,
         Party::Plain,
+        None,
     )? {
         Outcome::Exited(0) => Ok(()),
         _ => Err("external workload outcome"),
@@ -2699,6 +3306,21 @@ fn external_outcome_line(
 
 /// Runs one workload child to completion, feeding it `input`, and returns
 /// its outcome.
+fn external_wait_ticks(party: Party, batch: bool) -> u64 {
+    if batch {
+        return BATCH_WAIT_TICKS;
+    }
+    let worker = matches!(party, Party::Worker(_));
+    let nic_ticks = (worker && !served() && worker_nic() != 0).then(net_wait_ticks);
+    format_deadline::select(
+        EXTERNAL_WAIT_TICKS,
+        FORMAT_IMPORT,
+        worker,
+        served(),
+        nic_ticks,
+    )
+}
+
 fn run_external_with(
     console: Console,
     live: bool,
@@ -2706,6 +3328,7 @@ fn run_external_with(
     extra: &[SpawnHandleCopy],
     input_bytes: &[u8],
     party: Party,
+    workload_deadline: Option<u64>,
 ) -> Result<Outcome, &'static str> {
     if served()
         && local_console::enabled()
@@ -2750,13 +3373,21 @@ fn run_external_with(
     } else {
         None
     };
+    if let Some(terminal) = terminal.as_mut()
+        && !safe_mode()
+    {
+        terminal.enable_graphics(|| split_pipe(console))?;
+    }
     let local_writer = terminal.as_ref().map_or(0, |terminal| terminal.writer());
+    let graphics = terminal
+        .as_ref()
+        .map_or([0; 3], local_console::Terminal::graphics_grants);
     let (stderr_reader, stderr_writer) = if recorded && fsd_boot() {
         split_pipe(console)?
     } else {
         (0, output_writer)
     };
-    let mut stderr_guard = CapturedStderr(stderr_reader);
+    let mut stderr_guard = CapturedPipe(stderr_reader);
     let execute_memory = selected == program::EXTERNAL_WORKLOAD && input_bytes == b"exec-memory\n";
     #[cfg(feature = "runtime-memory-smp")]
     let runtime_copies =
@@ -2777,6 +3408,7 @@ fn run_external_with(
             output_writer,
             stderr_writer,
             local_writer,
+            graphics,
             execute_memory,
         )?
     } else if let Some(copies) = runtime_copies {
@@ -2793,20 +3425,44 @@ fn run_external_with(
         }
         spawn_many_copy(selected, &copies[..count]).map_err(|_| "external workload spawn")?
     };
+    let mut reaped_worker = None;
+    let mut writer_open = true;
+    macro_rules! abort_worker {
+        () => {
+            external_abort_outcome(
+                console,
+                child,
+                input_writer,
+                writer_open,
+                output_reader,
+                &mut stderr_guard,
+                reaped_worker,
+            )
+        };
+    }
     if let Some(terminal) = terminal.as_mut() {
         terminal.spawned();
     }
     if served() && matches!(party, Party::Worker(_)) {
         unsafe { SERVED_WORKER_HANDLE = child.raw() };
     }
-    close(input_reader).map_err(|_| "external parent input reader")?;
-    close(output_writer).map_err(|_| "external parent output writer")?;
-    if stderr_writer != 0 && stderr_writer != output_writer {
-        close(stderr_writer).map_err(|_| "external stderr writer close")?;
-    }
-    let child_pid = info(Some(child))
-        .map_err(|_| "external child identity")?
-        .pid;
+    let setup = (|| {
+        close(input_reader).map_err(|_| "external parent input reader")?;
+        close(output_writer).map_err(|_| "external parent output writer")?;
+        if stderr_writer != 0 && stderr_writer != output_writer {
+            close(stderr_writer).map_err(|_| "external stderr writer close")?;
+        }
+        info(Some(child))
+            .map(|info| info.pid)
+            .map_err(|_| "external child identity")
+    })();
+    let child_pid = match setup {
+        Ok(pid) => pid,
+        Err(error) => {
+            abort_worker!();
+            return Err(error);
+        }
+    };
     if fsd_boot() {
         service_record(console, child_pid, 1, 3, b"started");
     }
@@ -2818,47 +3474,34 @@ fn run_external_with(
     if matches!(party, Party::Plain | Party::Worker(1))
         && console_lines::frame(console, b"EXTERNAL OUTPUT BEGIN encoding=hex\n").is_err()
     {
-        external_abort(child, input_writer, true, output_reader);
+        abort_worker!();
         return Err("external output begin");
     }
-    match party {
-        Party::Plain => {}
+    let publication = match party {
+        Party::Plain => Ok(()),
         Party::Worker(generation) => {
             let mut line = LineBuffer::new();
             let _ = writeln!(
                 line,
                 "DURABLE WORKER GENERATION generation={generation} pid={child_pid}"
             );
-            external_line(console, &line)?;
+            external_line(console, &line)
         }
         Party::Reader => {
             let mut line = LineBuffer::new();
             let _ = writeln!(line, "DURABLE READER START pid={child_pid} rights=read");
-            external_line(console, &line)?;
+            external_line(console, &line)
         }
+    };
+    if let Err(error) = publication {
+        abort_worker!();
+        return Err(error);
     }
 
-    // A served boot's worker runs until it ends itself: no deadline.
-    let worker = matches!(party, Party::Worker(_));
-    let served_worker = worker && served();
-    let nic_ticks = if worker && !served_worker && worker_nic() != 0 {
-        Some(net_wait_ticks())
-    } else {
-        None
-    };
+    let served_worker = matches!(party, Party::Worker(_)) && served();
     let batch = !live && input_bytes == BATCH_INPUT_SELECTOR;
-    let wait_ticks = if batch {
-        BATCH_WAIT_TICKS
-    } else {
-        format_deadline::select(
-            EXTERNAL_WAIT_TICKS,
-            FORMAT_IMPORT,
-            worker,
-            served_worker,
-            nic_ticks,
-        )
-    };
-    let deadline = time().saturating_add(wait_ticks);
+    let deadline = workload_deadline
+        .unwrap_or_else(|| time().saturating_add(external_wait_ticks(party, batch)));
     // A server worker (NIC, no broker) starts programs itself, and their
     // descendants outlive them (no process-tree kill): init adopts those
     // and must reap them while the worker runs, or each one keeps a
@@ -2866,8 +3509,9 @@ fn run_external_with(
     let reaps_orphans = matches!(party, Party::Worker(_))
         && (worker_nic() != 0 || fsd_boot())
         && !broker::enabled();
+    #[cfg(absd_transport)]
+    let mut ssh_watch = transport::Watch::new();
     let mut next_orphan_reap = 0u64;
-    let mut reaped_worker: Option<Outcome> = None;
     let mut worker_end_tick: Option<u64> = None;
     let mut batch_bytes = [0u8; 1024];
     let (mut batch_start, mut batch_end) = (0, 0);
@@ -2876,7 +3520,6 @@ fn run_external_with(
         worker_console::Output::new(console, unsafe { EXTERNAL_OUTPUT_OFFSET }, unsafe {
             EXTERNAL_OUTPUT_DIGEST
         });
-    let mut writer_open = true;
     let mut output_eof = false;
     let mut input_error = None;
     let mut input_closed_tick: Option<u64> = None;
@@ -2888,7 +3531,7 @@ fn run_external_with(
             }
             Err(LiveInputError::ReaderClosed) => {
                 if close(input_writer.raw()).is_err() {
-                    external_abort(child, input_writer, false, output_reader);
+                    abort_worker!();
                     return Err("external live input close");
                 }
                 writer_open = false;
@@ -2896,7 +3539,7 @@ fn run_external_with(
                 input_closed_tick = Some(time());
             }
             Err(LiveInputError::Failed(error)) => {
-                external_abort(child, input_writer, true, output_reader);
+                abort_worker!();
                 return Err(error);
             }
         }
@@ -2905,7 +3548,26 @@ fn run_external_with(
     while !output_eof || stderr_open {
         // Readiness observed in the preceding pass must be followed by an
         // actual drain of FSD's already-published startup records.
-        let fsd_idle = drain_fsd_logs(console);
+        let mut turn_deadline = deadline;
+        if served_worker {
+            for end in worker_end_tick.into_iter().chain(input_closed_tick) {
+                turn_deadline =
+                    turn_deadline.min(end.saturating_add(SERVED_POST_WORKER_OUTPUT_TICKS));
+            }
+        }
+        // Only omit empty reads during normal service. Startup must
+        // establish its own stream boundaries and final drains must wait.
+        #[cfg(absd_transport)]
+        let quiet = served_worker
+            && !batch
+            && reaped_worker.is_none()
+            && (terminal.is_none() || local_console::startup_capture_closed())
+            && unsafe { FSD_LOG_READERS }
+                .into_iter()
+                .all(transport::skip_empty);
+        #[cfg(not(absd_transport))]
+        let quiet = false;
+        let fsd_idle = !quiet && drain_fsd_logs(console, turn_deadline) == Ok(true);
         if let Some(terminal) = terminal.as_mut()
             && external_worker_startup(
                 console,
@@ -2916,24 +3578,37 @@ fn run_external_with(
             )
             .is_err()
         {
-            external_abort(child, input_writer, writer_open, output_reader);
+            abort_worker!();
             return Err("external startup publication");
         }
         if LOGD_PRESENT && fsd_boot() {
             logd_step(console);
         }
         if served_worker && reaped_worker.is_none() {
-            service_control_step(console);
+            service_control_step(
+                console,
+                #[cfg(absd_transport)]
+                ssh_watch.as_mut(),
+            );
         }
-        if stderr_open {
+        if served_worker {
+            publish_init_status(&InitServices(console, None));
+        }
+        #[cfg(absd_transport)]
+        let read_stderr =
+            stderr_open && (batch || output_eof || !transport::skip_empty(stderr_reader));
+        #[cfg(not(absd_transport))]
+        let read_stderr = stderr_open;
+        if read_stderr {
             let mut bytes = [0u8; 256];
-            match Pipe::from_raw(stderr_reader).read_timeout(&mut bytes, 1) {
+            match remaining_wait(turn_deadline, 1)
+                .and_then(|ticks| Pipe::from_raw(stderr_reader).read_timeout(&mut bytes, ticks))
+            {
                 Ok(0) => {
                     if worker_output.finish_stream(1).is_err() {
-                        external_abort(child, input_writer, writer_open, output_reader);
+                        abort_worker!();
                         return Err("external stderr frame");
                     }
-                    stderr_guard.close();
                     stderr_open = false;
                 }
                 Ok(n) => {
@@ -2948,10 +3623,11 @@ fn run_external_with(
                         &mut worker_output,
                         1,
                         &bytes[..n],
+                        turn_deadline,
                     )
                     .is_err()
                     {
-                        external_abort(child, input_writer, writer_open, output_reader);
+                        abort_worker!();
                         return Err("external stderr frame");
                     }
                     if served() {
@@ -2961,10 +3637,9 @@ fn run_external_with(
                 Err(Error::Timeout) => {}
                 Err(_) => {
                     if worker_output.read_error_stream(1).is_err() {
-                        external_abort(child, input_writer, writer_open, output_reader);
+                        abort_worker!();
                         return Err("external stderr frame");
                     }
-                    stderr_guard.close();
                     stderr_open = false;
                 }
             }
@@ -2977,10 +3652,8 @@ fn run_external_with(
                 time() >= closed.saturating_add(SERVED_POST_WORKER_OUTPUT_TICKS)
             })
         {
-            let ended = external_abort_outcome(child, input_writer, writer_open, output_reader);
-            if let Some(outcome) = reaped_worker.or(ended) {
-                external_outcome_line(console, party, child_pid, outcome)?;
-            }
+            let outcome = abort_worker!();
+            external_outcome_line(console, party, child_pid, outcome)?;
             return Err("served worker output held after input closure");
         }
         if served()
@@ -2988,34 +3661,37 @@ fn run_external_with(
                 time() >= ended.saturating_add(SERVED_POST_WORKER_OUTPUT_TICKS)
             })
         {
-            external_abort(child, input_writer, writer_open, output_reader);
+            abort_worker!();
             return Err("served worker output held after exit");
         }
-        if brokered {
-            broker::service(console);
+        if brokered && let Err(error) = broker::service(console, turn_deadline) {
+            abort_worker!();
+            return Err(error);
         }
         if time() >= deadline {
-            let ended = external_abort_outcome(child, input_writer, writer_open, output_reader);
-            if input_error.is_some()
-                && let Some(outcome) = reaped_worker.or(ended)
-            {
+            let outcome = abort_worker!();
+            if input_error.is_some() {
                 external_outcome_line(console, party, child_pid, outcome)?;
             }
             return Err("external workload deadline");
         }
         if reaps_orphans && reaped_worker.is_none() && time() >= next_orphan_reap {
             next_orphan_reap = time().saturating_add(ORPHAN_REAP_TICKS);
-            match reap_adopted_orphans(console, child_pid) {
+            match reap_adopted_orphans(console, child_pid, turn_deadline.min(next_orphan_reap)) {
                 Ok(worker) => {
                     if let Some(outcome) = worker {
-                        worker_end_tick = Some(time());
-                        unsafe { SERVED_WORKER_HANDLE = 0 };
-                        note_served_worker(outcome);
+                        let ended = time();
+                        worker_end_tick = Some(ended);
+                        if served_worker {
+                            turn_deadline = turn_deadline
+                                .min(ended.saturating_add(SERVED_POST_WORKER_OUTPUT_TICKS));
+                        }
+                        note_worker_outcome(outcome);
                     }
                     reaped_worker = worker;
                 }
                 Err(error) => {
-                    external_abort(child, input_writer, writer_open, output_reader);
+                    abort_worker!();
                     return Err(error);
                 }
             }
@@ -3026,15 +3702,33 @@ fn run_external_with(
                 && reaped_worker.is_none()
                 && let Err(error) = check_served_liveness(console)
             {
-                external_abort(child, input_writer, writer_open, output_reader);
+                abort_worker!();
                 return Err(error);
             }
         }
+        #[cfg(absd_transport)]
+        if reaped_worker.is_none()
+            && let Some(watch) = ssh_watch.as_mut()
+        {
+            if let Err(reason) = watch.poll(console) {
+                abort_worker!();
+                return Err(reason);
+            }
+            #[cfg(feature = "fault-qualification")]
+            if terminal
+                .as_mut()
+                .is_some_and(local_console::Terminal::take_transport_fault)
+            {
+                watch.inject_transport_fault(console);
+            }
+        }
         if batch && writer_open && batch_start == batch_end {
-            match console.read_timeout(&mut batch_bytes, 2) {
+            match remaining_wait(turn_deadline, 2)
+                .and_then(|ticks| console.read_timeout(&mut batch_bytes, ticks))
+            {
                 Ok(0) => {
                     if close(input_writer.raw()).is_err() {
-                        external_abort(child, input_writer, false, output_reader);
+                        abort_worker!();
                         return Err("batch input close");
                     }
                     writer_open = false;
@@ -3044,46 +3738,55 @@ fn run_external_with(
                     batch_end = count;
                 }
                 Err(_) => {
-                    external_abort(child, input_writer, true, output_reader);
+                    abort_worker!();
                     return Err("batch input read");
                 }
             }
         }
         if batch && writer_open {
-            match input_writer.write_timeout(&batch_bytes[batch_start..batch_end], 2) {
+            match remaining_wait(turn_deadline, 2).and_then(|ticks| {
+                input_writer.write_timeout(&batch_bytes[batch_start..batch_end], ticks)
+            }) {
                 Ok(written) if written != 0 => batch_start += written,
                 Err(Error::Timeout) => {}
                 _ => {
-                    external_abort(child, input_writer, true, output_reader);
+                    abort_worker!();
                     return Err("batch input write");
                 }
             }
         } else if !live && writer_open && input_offset < input_bytes.len() {
             let end = (input_offset + 256).min(input_bytes.len());
-            match input_writer.write_timeout(&input_bytes[input_offset..end], 2) {
+            match remaining_wait(turn_deadline, 2).and_then(|ticks| {
+                input_writer.write_timeout(&input_bytes[input_offset..end], ticks)
+            }) {
                 Ok(0) => {
-                    external_abort(child, input_writer, writer_open, output_reader);
+                    abort_worker!();
                     return Err("external zero input write");
                 }
                 Ok(written) => input_offset += written,
                 Err(Error::Timeout) => {}
                 Err(Error::BrokenPipe) => {
                     if close(input_writer.raw()).is_err() {
-                        external_abort(child, input_writer, false, output_reader);
+                        abort_worker!();
                         return Err("external input eof");
                     }
                     writer_open = false;
                     input_error = Some("external input write");
-                    input_closed_tick = Some(time());
+                    let closed = time();
+                    input_closed_tick = Some(closed);
+                    if served_worker {
+                        turn_deadline = turn_deadline
+                            .min(closed.saturating_add(SERVED_POST_WORKER_OUTPUT_TICKS));
+                    }
                 }
                 Err(_) => {
-                    external_abort(child, input_writer, writer_open, output_reader);
+                    abort_worker!();
                     return Err("external input write");
                 }
             }
         } else if !live && writer_open && terminal.is_none() {
             if close(input_writer.raw()).is_err() {
-                external_abort(child, input_writer, false, output_reader);
+                abort_worker!();
                 return Err("external input eof");
             }
             writer_open = false;
@@ -3098,11 +3801,29 @@ fn run_external_with(
         {
             continue;
         }
+        // Share the existing bounded stdout wait with the relay. No
+        // bytes consumed on wake. Always service stdout first if ready.
+        #[cfg(absd_transport)]
+        if served_worker
+            && !batch
+            && reaped_worker.is_none()
+            && !output_eof
+            && let Some([commands, events]) = transport::idle_inputs()
+            && let Ok(ticks) = remaining_wait(turn_deadline, 2)
+        {
+            match absd_user::wait_readable(&[output_reader.raw(), commands, events], ticks) {
+                Ok(mask) if mask & 1 == 0 => continue,
+                Err(Error::Timeout) => continue,
+                _ => {} // Ready stdout or an unsupported wait: use the original read.
+            }
+        }
         let mut output = [0u8; 96];
-        match output_reader.read_timeout(&mut output, 2) {
+        match remaining_wait(turn_deadline, 2)
+            .and_then(|ticks| output_reader.read_timeout(&mut output, ticks))
+        {
             Ok(0) => {
                 if worker_output.finish_stream(0).is_err() {
-                    external_abort(child, input_writer, writer_open, output_reader);
+                    abort_worker!();
                     return Err("external output frame");
                 }
                 output_eof = true;
@@ -3117,10 +3838,11 @@ fn run_external_with(
                     &mut worker_output,
                     0,
                     &output[..count],
+                    turn_deadline,
                 )
                 .is_err()
                 {
-                    external_abort(child, input_writer, writer_open, output_reader);
+                    abort_worker!();
                     return Err("external output frame");
                 }
                 if served() && input_error.is_none() {
@@ -3129,7 +3851,7 @@ fn run_external_with(
             }
             Err(Error::Timeout) => {}
             Err(_) => {
-                external_abort(child, input_writer, writer_open, output_reader);
+                abort_worker!();
                 return Err("external output read");
             }
         }
@@ -3143,44 +3865,46 @@ fn run_external_with(
         // worker before closing this writer: otherwise EOF could make a
         // refused enrollment stream look complete to a live reader.
         let _ = kill(child);
-        match wait_timeout(Some(child), 500) {
+        match remaining_wait(deadline, 500).and_then(|ticks| wait_timeout(Some(child), ticks)) {
             Ok(outcome) => {
-                if served() {
-                    unsafe { SERVED_WORKER_HANDLE = 0 };
-                    note_served_worker(outcome);
-                }
+                note_worker_outcome(outcome);
                 reaped_worker = Some(outcome);
             }
             Err(_) => {
-                external_abort(child, input_writer, true, output_reader);
+                abort_worker!();
                 return Err("external workload outcome");
             }
         }
     }
-    if writer_open && close(input_writer.raw()).is_err() {
-        external_abort(child, input_writer, false, output_reader);
-        return Err("external input eof");
+    if writer_open {
+        if close(input_writer.raw()).is_err() {
+            abort_worker!();
+            return Err("external input eof");
+        }
+        writer_open = false;
     }
     let outcome = match reaped_worker {
         Some(outcome) => outcome,
-        None => match wait_timeout(Some(child), 500) {
-            Ok(outcome) => {
-                if served() {
-                    unsafe { SERVED_WORKER_HANDLE = 0 };
-                    note_served_worker(outcome);
+        None => {
+            match remaining_wait(deadline, 500).and_then(|ticks| wait_timeout(Some(child), ticks)) {
+                Ok(outcome) => {
+                    note_worker_outcome(outcome);
+                    outcome
                 }
-                outcome
+                Err(_) => {
+                    abort_worker!();
+                    return Err("external workload outcome");
+                }
             }
-            Err(_) => {
-                external_abort(child, input_writer, false, output_reader);
-                return Err("external workload outcome");
-            }
-        },
+        }
     };
+    if served_worker {
+        publish_init_status(&InitServices(console, None));
+    }
     if brokered {
-        // Nothing the worker asked for outlives it.
-        broker::service(console);
-        broker::close_worker(console);
+        // Send any pending exit replies before run_durable retires the tree.
+        // The worker's exact outcome has already been collected here.
+        broker::service(console, deadline)?;
     }
     close(output_reader.raw()).map_err(|_| "external output close")?;
     worker_output.finish()?;
@@ -3193,6 +3917,26 @@ fn run_external_with(
         let mut lifecycle = LineBuffer::new();
         let _ = write!(lifecycle, "ended status={}", outcome_status(outcome));
         service_record(console, child_pid, 1, 3, lifecycle.as_bytes());
+        // The final NIC stop runs after the journal closes. Leave the
+        // operator a boot-scoped notice without predicting the stop result.
+        if served_worker
+            && matches!(
+                outcome,
+                Outcome::Exited(0 | program::SERVED_WORKER_RESTART_STATUS)
+            )
+            && worker_nic() != 0
+            && let Ok(info) = absd_user::Nic::from_raw(worker_nic()).info()
+            && info.backend == absd_abi::nic::NIC_BACKEND_E1000
+            && info.flags & absd_abi::nic::NIC_FLAG_DISABLED == 0
+        {
+            service_record(
+                console,
+                child_pid,
+                1,
+                3,
+                b"E1000 stop pending, DMA drain unconfirmed",
+            );
+        }
     }
     external_outcome_line(console, party, child_pid, outcome)?;
     // Preserve continuation: a nonzero worker can be replaced, or followed
@@ -3229,12 +3973,16 @@ static mut WORKER_NIC: u64 = 0;
 fn reap_adopted_orphans(
     console: Console,
     worker_pid: u64,
+    deadline: u64,
 ) -> Result<Option<Outcome>, &'static str> {
     if LOGD_PRESENT && unsafe { LOGD_CHILD } != 0 && unsafe { LOGD_PID } == 0 {
+        let Ok(ticks) = remaining_wait(deadline, 1) else {
+            return Ok(None);
+        };
         let already_quarantined = unsafe { (*core::ptr::addr_of!(LOGD_UNKNOWN_REAP)).quarantined };
         let disposition = unsafe {
             (*core::ptr::addr_of_mut!(LOGD_UNKNOWN_REAP)).poll(|| {
-                wait_timeout(Some(Child::from_raw(LOGD_CHILD)), 1)
+                wait_timeout(Some(Child::from_raw(LOGD_CHILD)), ticks)
                     .map(|_| ())
                     .map_err(Error::code)
             })
@@ -3264,7 +4012,8 @@ fn reap_adopted_orphans(
     }
     let mut server_ended = false;
     loop {
-        match wait_any_timeout(1) {
+        let result = remaining_wait(deadline, 1).and_then(wait_any_timeout);
+        match result {
             Ok(result) if LOGD_PRESENT && result.pid == unsafe { LOGD_PID } => {
                 logd_release_streams(console);
                 // Successful wait_any closed this exact known Child identity.
@@ -3275,17 +4024,42 @@ fn reap_adopted_orphans(
                 logd_ended(console, result.pid, outcome_status(result.outcome));
                 service_control_ended(console, result.pid, result.outcome);
             }
-            Ok(result) if result.pid == worker_pid => return Ok(Some(result.outcome)),
+            #[cfg(absd_transport)]
+            Ok(result)
+                if let Some(role) = absd_user::broker::served_wait(
+                    result.pid,
+                    worker_pid,
+                    transport::pid(),
+                    result.outcome,
+                ) =>
+            {
+                match role {
+                    absd_user::broker::ServedWait::Worker(outcome) => return Ok(Some(outcome)),
+                    absd_user::broker::ServedWait::Transport => {
+                        transport::reaped(
+                            console,
+                            result.pid,
+                            #[cfg(feature = "fault-qualification")]
+                            result.outcome,
+                        );
+                    }
+                }
+            }
+            #[cfg(not(absd_transport))]
+            Ok(result) if result.pid != 0 && result.pid == worker_pid => {
+                return Ok(Some(result.outcome));
+            }
             Ok(result) if fsd_boot() && result.pid == unsafe { FSD_SERVER_PID } => {
                 // The ended server's last bytes are still in its pipes, and
                 // the recovery this arm leads to never drains them. Collect
                 // them here, before the outcome record, as the logger arm
                 // does. Bounded: sixteen one-tick transfers per stream, then
                 // both readers are closed whatever a writer still holds.
-                finish_fsd_logs(console);
+                let logs = finish_fsd_logs(console);
                 unsafe { FSD_SERVER_OUTCOME = Some(outcome_status(result.outcome)) };
                 service_outcome(console, result.pid, 2, outcome_status(result.outcome));
                 unsafe { FSD_SERVER_HANDLE = 0 };
+                logs?;
                 server_ended = true;
             }
             Ok(result) => {
@@ -3340,6 +4114,7 @@ fn spawn_worker_brokered(
     output_writer: u64,
     stderr_writer: u64,
     local_writer: u64,
+    graphics: [u64; 3],
     execute_memory: bool,
 ) -> Result<Child, &'static str> {
     use absd_user::broker::{
@@ -3367,14 +4142,8 @@ fn spawn_worker_brokered(
         Pipe::from_raw(duplicate(startup.raw(), RIGHT_WRITE).map_err(|_| "broker startup writer")?);
     close(startup.raw()).map_err(|_| "broker startup split")?;
     const CAPACITY: usize = broker::CHANNEL_HANDLES + 2 * (FSD_CHANNELS + STANDBY_CHANNELS);
-    // One more slot only in the opt-in PCM build (its playback grant).
-    const PCM_SLOT: usize = if cfg!(feature = "native-pcm-experiment") {
-        1
-    } else {
-        0
-    };
-    let mut copies = [SpawnHandleCopy::new(0, 0); 16 + PCM_SLOT + CAPACITY];
-    let mut roles = [(0u8, 0u8); 13 + PCM_SLOT + CAPACITY];
+    let mut copies = [SpawnHandleCopy::new(0, 0); 21 + CAPACITY];
+    let mut roles = [(0u8, 0u8); 19 + CAPACITY];
     copies[0] = SpawnHandleCopy::new(startup_reader, RIGHT_READ);
     copies[1] = SpawnHandleCopy::new(input_reader, RIGHT_READ);
     roles[0] = (ROLE_STDIN, 1);
@@ -3439,6 +4208,20 @@ fn spawn_worker_brokered(
             role_count += 2;
         }
     }
+    #[cfg(absd_transport)]
+    let transport = transport::start(console)?;
+    #[cfg(absd_transport)]
+    if let Some(pair) = transport.as_ref() {
+        for (handle, role, rights) in [
+            (pair.0, absd_user::broker::ROLE_SSH_COMMANDS, RIGHT_WRITE),
+            (pair.1, absd_user::broker::ROLE_SSH_EVENTS, RIGHT_READ),
+        ] {
+            copies[count] = SpawnHandleCopy::new(handle, rights);
+            roles[role_count] = (role, count as u8);
+            count += 1;
+            role_count += 1;
+        }
+    }
     // The served worker's liveness cell (docs/service-lifecycle-20261008/
     // LIVENESS.md): read and write rights, like the file server's.
     let worker_cell = unsafe { SERVED_LIVENESS_CELLS.0 };
@@ -3453,6 +4236,26 @@ fn spawn_worker_brokered(
         roles[role_count] = (absd_user::broker::ROLE_LOCAL_TERMINAL, count as u8);
         count += 1;
         role_count += 1;
+    }
+    if graphics[0] != 0 {
+        for (handle, role, rights) in [
+            (graphics[0], absd_user::broker::ROLE_DISPLAY, RIGHT_WRITE),
+            (
+                graphics[1],
+                absd_user::broker::ROLE_PHYSICAL_REQUESTS,
+                RIGHT_WRITE,
+            ),
+            (
+                graphics[2],
+                absd_user::broker::ROLE_PHYSICAL_EVENTS,
+                RIGHT_READ,
+            ),
+        ] {
+            copies[count] = SpawnHandleCopy::new(handle, rights);
+            roles[role_count] = (role, count as u8);
+            count += 1;
+            role_count += 1;
+        }
     }
     // Operator service control (absd-coord #134): the served sshd alone gets
     // the write end of init's request pipe and the read end of its reply
@@ -3470,26 +4273,6 @@ fn spawn_worker_brokered(
         roles[role_count + 1] = (absd_user::broker::ROLE_SERVICE_REPLIES, count as u8 + 1);
         count += 2;
         role_count += 2;
-    }
-    // Private #96: headless worker, or separately opted-in experimental sshd.
-    // The ssh-demo image must pin the one-session delegation build of sshd.
-    let pcm_selected = cfg!(feature = "native-pcm-experiment")
-        && match option_env!("ABSD_PCM_PLAYBACK") {
-            Some("1") => !served(),
-            Some("ssh-demo") => served(),
-            _ => false,
-        };
-    let playback = if pcm_selected && selected == program::EXTERNAL_WORKLOAD {
-        let raw = unsafe { absd_user::syscall3(0x7fe0, 0, 0, 0) };
-        if raw >= 0 { raw as u64 } else { 0 }
-    } else {
-        0
-    };
-    if playback != 0 {
-        copies[count] = SpawnHandleCopy::new(playback, RIGHT_READ | RIGHT_WRITE);
-        roles[role_count] = (0xf0, count as u8);
-        count += 1;
-        role_count += 1;
     }
     // Read-only observations are ordinary operator functionality. Mint only
     // for the served worker, then discard init's temporary handle after the
@@ -3560,7 +4343,7 @@ fn spawn_worker_brokered(
     let spawned = if fsd && served() {
         spawn_served_reserved(
             console,
-            "sshd",
+            program::WORKER_NAME,
             SERVED_SSHD_FRAMES,
             selected | flags,
             &copies[..count],
@@ -3568,6 +4351,8 @@ fn spawn_worker_brokered(
     } else {
         spawn_many_copy(selected | flags, &copies[..count])
     };
+    #[cfg(absd_transport)]
+    drop(transport);
     if fsd
         && served()
         && let Ok(child) = spawned.as_ref()
@@ -3587,9 +4372,6 @@ fn spawn_worker_brokered(
     }
     if diagnostics != 0 {
         close(diagnostics).map_err(|_| "served diagnostics parent close")?;
-    }
-    if playback != 0 {
-        close(playback).map_err(|_| "experimental PCM parent close")?;
     }
     close(startup_reader).map_err(|_| "broker startup reader close")?;
     channel.close();
@@ -3631,7 +4413,13 @@ fn spawn_worker_brokered(
         broker::set_owner(channel.requester, child);
     }
     let mut record = [0u8; 512];
-    let args: &[u8] = if fsd && FSD_ACCOUNTED {
+    let args: &[u8] = if fsd && served() && safe_mode() {
+        if FSD_ACCOUNTED {
+            b"\x02\x00\x0f\x00--fsd-client=v1\x0b\x00--safe-mode"
+        } else {
+            b"\x01\x00\x0b\x00--safe-mode"
+        }
+    } else if fsd && FSD_ACCOUNTED {
         ACCOUNTED_CLIENT_ARGS
     } else {
         &[0, 0]
@@ -3671,12 +4459,13 @@ fn settle_refused_enrollment(console: Console, enrolled: i64) -> Result<(), &'st
             match wait_timeout(Some(Child::from_raw(server)), ENROLLMENT_SERVER_END_TICKS) {
                 Ok(outcome) => {
                     let status = outcome_status(outcome);
-                    finish_fsd_logs(console);
+                    let logs = finish_fsd_logs(console);
                     unsafe {
                         FSD_SERVER_OUTCOME = Some(status);
                         FSD_SERVER_HANDLE = 0;
                     }
                     service_outcome(console, unsafe { FSD_SERVER_PID }, 2, status);
+                    logs?;
                     status
                 }
                 Err(_) => return Err(REFUSED),
@@ -3794,9 +4583,31 @@ fn service_channel_close() {
     }
 }
 
-struct InitServices(Console);
+struct InitServices<'a>(
+    Console,
+    #[cfg_attr(not(absd_transport), allow(dead_code))] Option<&'a mut SshWatch>,
+);
+#[cfg(absd_transport)]
+type SshWatch = transport::Watch;
+#[cfg(not(absd_transport))]
+type SshWatch = ();
 
-impl service_control::Host for InitServices {
+impl service_control::Host for InitServices<'_> {
+    #[cfg(absd_transport)]
+    fn ssh_status(&self, history: bool, out: &mut dyn Write) {
+        if let Some(watch) = self.1.as_ref() {
+            watch.describe(history, out);
+        } else if !history {
+            let _ = writeln!(out, "service=sshd state=absent control=local");
+        }
+    }
+    #[cfg(absd_transport)]
+    fn ssh_change(&mut self, r: &service_control::Request) -> Result<(), service_control::Reason> {
+        self.1
+            .as_mut()
+            .ok_or(service_control::Reason::NotPresent)?
+            .change(r)
+    }
     fn now(&self) -> u64 {
         time()
     }
@@ -3813,6 +4624,7 @@ impl service_control::Host for InitServices {
     }
     fn essential_pid(&self, service: u8) -> Option<u64> {
         let (handle, pid) = match service {
+            #[cfg(feature = "no-ssh")]
             service_control::SERVICE_SSHD => unsafe { (SERVED_WORKER_HANDLE, SERVED_WORKER_PID) },
             service_control::SERVICE_FSD => unsafe { (FSD_SERVER_HANDLE, FSD_SERVER_PID) },
             _ => return None,
@@ -3855,7 +4667,15 @@ impl service_control::Host for InitServices {
         &self,
         out: &mut [service_control::Adopted; service_control::MAX_PROCESSES],
     ) -> Result<usize, i64> {
-        let held = unsafe { [FSD_SERVER_PID, LOGD_PID, SERVED_WORKER_PID] };
+        let held = unsafe {
+            [
+                FSD_SERVER_PID,
+                LOGD_PID,
+                SERVED_WORKER_PID,
+                #[cfg(absd_transport)]
+                transport::pid(),
+            ]
+        };
         let diagnostics = unsafe { SERVICE_DIAGNOSTICS };
         // Any observation error ends the scan as unknown, never as a
         // shorter list (service_control::scan_adopted).
@@ -3872,8 +4692,10 @@ impl service_control::Host for InitServices {
 
 /// One supervision pass: at most one request answered, then the
 /// controller's deadlines and custody scan.
-fn service_control_step(console: Console) {
-    let mut host = InitServices(console);
+fn service_control_step(console: Console, #[cfg(absd_transport)] watch: Option<&mut SshWatch>) {
+    #[cfg(not(absd_transport))]
+    let watch = None;
+    let mut host = InitServices(console, watch);
     let control = unsafe { &mut *core::ptr::addr_of_mut!(SERVICE_CONTROL) };
     let requests = unsafe { SERVICE_REQUESTS };
     if requests != 0
@@ -3896,6 +4718,73 @@ fn service_control_step(console: Console) {
         }
     }
     control.tick(&mut host);
+}
+
+fn publish_init_status(host: &InitServices) {
+    use absd_abi::status::{self, Service};
+    use service_control::{Host, Logd};
+
+    let essential = |service| match host.essential_pid(service) {
+        Some(pid) => Service {
+            state: status::RUNNING,
+            pid,
+            generation: 0,
+        },
+        None => Service {
+            state: status::STOPPED,
+            ..Service::UNKNOWN
+        },
+    };
+    let logd = match host.logd() {
+        Logd::Live { generation, pid } => Service {
+            state: status::RUNNING,
+            pid,
+            generation,
+        },
+        Logd::Stopping { generation, pid } => Service {
+            state: status::STOPPING,
+            pid,
+            generation,
+        },
+        other => Service {
+            state: match other {
+                Logd::NotPresent => status::NOT_PRESENT,
+                Logd::Pending => status::PENDING,
+                Logd::Held => status::STOPPED,
+                Logd::Exhausted => status::EXHAUSTED,
+                Logd::Retired => status::RETIRED,
+                _ => status::UNKNOWN,
+            },
+            ..Service::UNKNOWN
+        },
+    };
+    let report = [
+        essential(service_control::SERVICE_SSHD),
+        essential(service_control::SERVICE_FSD),
+        logd,
+    ];
+    static mut LAST: Option<(u64, status::InitReport)> = None;
+    let now = host.now();
+    if unsafe { LAST }.is_some_and(|(tick, last)| {
+        last == report && now.saturating_sub(tick) < status::INIT_REFRESH_TICKS
+    }) {
+        return;
+    }
+    let wire = status::encode_init_report(&report);
+    // A refusal leaves the previous view subject to the kernel's age bound.
+    if unsafe {
+        syscall3(
+            status::SYS_PUBLISH_INIT_STATUS,
+            wire.as_ptr() as u64,
+            wire.len() as u64,
+            0,
+        )
+    } == 0
+    {
+        unsafe {
+            LAST = Some((now, report));
+        }
+    }
 }
 
 fn service_request(
@@ -3950,7 +4839,7 @@ fn service_control_ended(console: Console, pid: u64, outcome: Outcome) {
     };
     let control = unsafe { &mut *core::ptr::addr_of_mut!(SERVICE_CONTROL) };
     control.ended(
-        &mut InitServices(console),
+        &mut InitServices(console, None),
         unsafe { LOGD_GENERATION },
         pid,
         end,

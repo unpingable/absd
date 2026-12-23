@@ -116,7 +116,7 @@ static NEXT_GAP: [AtomicU64; crate::cpu::MAX_CPUS] =
 static mut SEQUENCE: u64 = 0;
 static mut CASES: u64 = 0;
 static mut STOPS: [u64; crate::cpu::MAX_CPUS] = [0; crate::cpu::MAX_CPUS];
-static DEVICE_WINDOWS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static DEVICE_WINDOWS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 static DEVICE_FIRST_POLLS: AtomicU64 = AtomicU64::new(0);
 static NVME_SKIP_FIRST_POLL: AtomicBool = AtomicBool::new(false);
 static TIMER_FAULTS: AtomicU64 = AtomicU64::new(0);
@@ -149,7 +149,10 @@ pub fn device_first_poll(site: crate::kernel_lock::WaitSite) {
     }
     let before = crate::kernel_lock::wait_evidence(site);
     let calls = ap_calls();
-    crate::kernel_lock::wait_for_irq(site);
+    assert!(
+        crate::kernel_lock::poll_for_tick(site),
+        "device fixture clock stalled"
+    );
     let after = crate::kernel_lock::wait_evidence(site);
     assert!(ap_calls() > calls);
     assert_eq!(after.entered - before.entered, 1);
@@ -618,6 +621,17 @@ pub fn notify_process(process: &Process) {
     }
 }
 pub fn idle_wait() {
+    idle_wait_inner(true);
+}
+
+/// The BSP checks a TSC deadline around this window during startup. Leave
+/// interrupts enabled for progress, but return even if they are all lost.
+pub fn startup_pause() {
+    assert_eq!(crate::cpu::id(), crate::kernel_lock::BSP);
+    idle_wait_inner(false);
+}
+
+fn idle_wait_inner(halt: bool) {
     crate::smp_timer::stop();
     let cpu = crate::cpu::id() as usize;
     assert_eq!(crate::cpu::current(), crate::cpu::NO_TASK);
@@ -638,7 +652,11 @@ pub fn idle_wait() {
     IDLE[cpu].store(true, Ordering::Release);
     crate::kernel_lock::release(cpu as u8);
     unsafe {
-        asm!("sti", "hlt", "cli", options(nomem, nostack));
+        if halt {
+            asm!("sti", "hlt", "cli", options(nomem, nostack));
+        } else {
+            asm!("sti", "pause", "cli", options(nomem, nostack));
+        }
     }
     crate::kernel_lock::acquire(cpu as u8);
     crate::smp_measure::tag(crate::smp_measure::IDLE);
@@ -953,16 +971,16 @@ fn gap() {
         (p.pid, p.cpu_owner.unwrap())
     };
     shared(20).store(pid, Ordering::Release);
+    let deadline = crate::kernel_lock::cycles().wrapping_add(1 << 34);
     crate::kernel_lock::release(cpu);
-    let start = unsafe { core::arch::x86_64::_rdtsc() };
     while !REQUEST[cpu as usize].load(Ordering::Acquire) {
         assert!(
-            unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start) < 1 << 34,
+            crate::kernel_lock::before_deadline(deadline),
             "fixture gap deadline"
         );
         core::hint::spin_loop();
     }
-    crate::kernel_lock::acquire(cpu);
+    crate::kernel_lock::acquire_until(cpu, deadline);
     let p = &mut unsafe { crate::sched::table() }.entries[slot];
     assert_eq!(p.pid, pid);
     assert_eq!(p.cpu_owner, Some(claim));
@@ -1413,6 +1431,7 @@ pub unsafe fn install_ap_idt(idt: *mut u8) {
 }
 global_asm!(include_str!("cpu_identity.S"), include_str!("smp_epoch.S"), include_str!("ap_user.S"),
     cpu_local_bytes = const crate::cpu::LOCAL_BYTES,
+    ap_slots = const (crate::cpu::MAX_CPUS - 1),
     cpu_gdt = const crate::cpu::GDT_OFFSET,
     cpu_identity_id = const crate::cpu::ID_OFFSET,
     cpu_identity_ready = const crate::cpu::ID_READY_OFFSET,

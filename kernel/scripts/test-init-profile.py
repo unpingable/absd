@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Exercise artifact selection with real linked ELF inputs, including contamination."""
 import importlib.util
+import os
 from pathlib import Path
 import subprocess
 import tempfile
+import tomllib
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('init_profile', ROOT / 'scripts/check-init-profile.py')
@@ -20,7 +23,7 @@ KEPT = profile.PRODUCTION_CATALOG
 
 class Selection(unittest.TestCase):
     # Every other family's tags a complete test kernel carries.
-    COMMON = ['ABSD_FPU_FIXTURE_V1', 'ABSD_RT_FIXTURE_V1', 'ABSD_HOSTILE_FIXTURE_V1', 'ABSD_FUZZ_FIXTURE_V1'] + [
+    COMMON = ['ABSD_TEST_SCENARIOS_V7', 'ABSD_FPU_FIXTURE_V1', 'ABSD_RT_FIXTURE_V1', 'ABSD_HOSTILE_FIXTURE_V1', 'ABSD_FUZZ_FIXTURE_V1'] + [
         tag.decode() for tag in (profile.FPU_VERDICT + profile.RT_FIXTURE + profile.HOSTILE_VERDICT +
         profile.SMP_SCENARIO + profile.MACHINE_SCENARIO + profile.SUITE_SCENARIO +
         profile.KERNEL_SUITE_VERDICT + profile.C1_TRIGGERS + profile.U1_FAULTS + profile.FUZZ_SCENARIO +
@@ -33,11 +36,17 @@ class Selection(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
-    def elf(self, name, tags, catalog=True, asm=''):
+    def elf(self, name, tags, catalog=True, asm='', scenario_identity=True):
         # A complete test-init kernel carries the suite catalog (#188 slice
         # 4): every catalog row with its image. catalog=False omits the table;
         # a dict is passed to catalog_asm to build a variant (reserved rows,
         # bare images). Init ELFs (a single tag) never carry one.
+        if len(tags) > 1 and 'ABSD_INIT_SCENARIO_TEST_V7' in tags and 'ABSD_TEST_SCENARIOS_V7' not in tags:
+            tags = [*tags, 'ABSD_TEST_SCENARIOS_V7']
+        if 'ABSD_TEST_SCENARIOS_V7' in tags:
+            tags = [tag for tag in tags if tag != 'ABSD_TEST_SCENARIOS_V7']
+            if scenario_identity:
+                asm = '.section .absd_test_scenarios,"a"\n.asciz "ABSD_TEST_SCENARIOS_V7"\n' + asm
         extra = ''
         if catalog is not False and len(tags) > 1 and 'ABSD_INIT_SCENARIO_TEST_V7' in tags:
             extra = catalog_fixture.catalog_asm(profile, **(catalog if isinstance(catalog, dict) else {}))
@@ -51,6 +60,94 @@ class Selection(unittest.TestCase):
         target = self.root / name
         subprocess.run(['cc', '-nostdlib', '-no-pie', str(source), '-o', str(target)], check=True)
         return target
+
+    def test_ssh_fault_source_requires_opt_in_all_the_way_to_kill(self):
+        # Exact cfg and call sites are intentional. A changed route must be
+        # reviewed before it can count as isolated in the ordinary image.
+        fault = '#[cfg(feature = "fault-qualification")]'
+        selected = '#[cfg(all(absd_transport, feature = "fault-qualification"))]'
+        for file, gate, item in [
+            ('console_router.rs', selected, "b'X' if !graphical => Action::TransportFault,"),
+            ('local_console.rs', selected,
+             'Action::TransportFault => self.transport_fault = self.startup.active(),'),
+            ('bin/init.rs', fault,
+             'if terminal\n                .as_mut()\n                .is_some_and(local_console::Terminal::take_transport_fault)'),
+            ('transport.rs', fault, 'pub fn inject_transport_fault(&self, console: Console)'),
+        ]:
+            with self.subTest(file=file):
+                source = (ROOT / 'user/src' / file).read_text()
+                self.assertEqual(source.count(item), 1)
+                self.assertIn(''.join((gate + item).split()), ''.join(source.split()))
+
+        init = (ROOT / 'user/src/bin/init.rs').read_text()
+        self.assertIn('#[cfg(absd_transport)]\n#[path = "../transport.rs"]\nmod transport;', init)
+        self.assertIn('#[cfg(absd_transport)]\n#[used]\n#[unsafe(link_section = ".absd_ssh_profile")]\n'
+                      'static SSH_TRANSPORT_PROFILE: [u8; 22] = *b"ABSD_SSH_TRANSPORT_V1\\0";', init)
+        self.assertEqual(init.count('watch.inject_transport_fault(console);'), 1)
+        for package in ('Cargo.toml', 'user/Cargo.toml'):
+            features = tomllib.loads((ROOT / package).read_text())['features']
+            self.assertEqual(features['fault-qualification'], [])
+            self.assertFalse(any(
+                name.rsplit('/', 1)[-1] == 'fault-qualification'
+                for dependencies in features.values() for name in dependencies
+            ), f'{package}: fault-qualification must require explicit selection')
+        build = ''.join((ROOT / 'build.rs').read_text().split())
+        self.assertIn(
+            'letfault_qualification=ifenv::var_os("CARGO_FEATURE_FAULT_QUALIFICATION").is_some(){"1"}else{"0"};',
+            build,
+        )
+        self.assertEqual(build.count('.env("ABSD_USER_FAULT_QUAL",fault_qualification)'), 2)
+        self.assertIn(
+            'case ${ABSD_USER_FAULT_QUAL:-0} in\n    0) ;;\n    1) set -- "$@" --features fault-qualification ;;',
+            (ROOT / 'scripts/build-user.sh').read_text(),
+        )
+
+    def test_ssh_fault_hook_requires_a_transport_and_qualification(self):
+        marker = 'SSH TRANSPORT INJECTION REQUESTED generation='
+        contaminated = self.elf('ordinary-kernel-with-ssh-fault', ['ABSD_INIT_PRODUCTION_V1', marker])
+        with self.assertRaisesRegex(ValueError, 'ordinary kernel contains SSH transport fault hook'):
+            profile.check_kernel('production', contaminated)
+
+        ssh = ['SSH TRANSPORT STOP timeout', 'settlement_held',
+               'SSH is available again.', 'ssh_reap_unconfirmed']
+        asm = ('.section .absd_ssh_profile,"a"\n.asciz "ABSD_SSH_TRANSPORT_V1"\n'
+               '.section .rodata,"a"\n' + ''.join(f'.asciz "{tag}"\n' for tag in ssh))
+        clean = self.elf('ordinary-ssh-init', ['ABSD_INIT_PRODUCTION_V1'], asm=asm)
+        armed = self.elf('qualification-ssh-init', ['ABSD_INIT_PRODUCTION_V1'],
+                         asm=asm + f'.asciz "{marker}"\n')
+        with patch.dict(os.environ, ABSD_TRANSPORT_PRESENT='1', ABSD_USER_FAULT_QUAL='0'):
+            profile.check('production', clean, None)
+            with self.assertRaisesRegex(ValueError, 'SSH transport fault hook'):
+                profile.check('production', armed, None)
+        with patch.dict(os.environ, ABSD_TRANSPORT_PRESENT='1', ABSD_USER_FAULT_QUAL='1'):
+            profile.check('production', armed, None)
+            with self.assertRaisesRegex(ValueError, 'SSH transport fault hook'):
+                profile.check('production', clean, None)
+
+    def test_ssh_documentation_does_not_select_supervision(self):
+        text = 'state=held with reason=settlement_held; local files remain available.'
+        init = self.elf('ssh-documentation', ['ABSD_INIT_PRODUCTION_V1'],
+                        asm=f'.section .rodata,"a"\n.asciz "{text}"\n')
+        with patch.dict(os.environ, ABSD_TRANSPORT_PRESENT='', ABSD_USER_FAULT_QUAL='0'):
+            profile.check('production', init, None)
+
+    def test_ssh_selection_requires_linked_identity(self):
+        init = self.elf('ssh-literals-only', ['ABSD_INIT_PRODUCTION_V1'],
+                        asm='.section .rodata,"a"\n.asciz "settlement_held"\n')
+        with patch.dict(os.environ, ABSD_TRANSPORT_PRESENT='1', ABSD_USER_FAULT_QUAL='0'):
+            with self.assertRaisesRegex(ValueError, 'init is missing SSH supervision'):
+                profile.check('production', init, None)
+            for payload in ('ABSD_SSH_TRANSPORT_V0', 'ABSD_SSH_TRANSPORT_V1\\0ABSD_SSH_TRANSPORT_V1'):
+                with self.subTest(malformed=payload):
+                    changed = self.elf('malformed-ssh-identity', ['ABSD_INIT_PRODUCTION_V1'],
+                                       asm=f'.section .absd_ssh_profile,"a"\n.asciz "{payload}"\n')
+                    with self.assertRaisesRegex(ValueError, 'init is missing SSH supervision'):
+                        profile.check('production', changed, None)
+        with patch.dict(os.environ, ABSD_TRANSPORT_PRESENT='', ABSD_USER_FAULT_QUAL='0'):
+            with self.assertRaisesRegex(ValueError, 'SSH-absent init contains SSH supervision'):
+                profile.check('production', self.elf(
+                    'unexpected-ssh-identity', ['ABSD_INIT_PRODUCTION_V1'],
+                    asm='.section .absd_ssh_profile,"a"\n.asciz "ABSD_SSH_TRANSPORT_V1"\n'), None)
 
     def test_wrong_profile_refuses_then_clean_selection_recovers(self):
         production = self.elf('init', ['ABSD_INIT_PRODUCTION_V1'])
@@ -133,20 +230,35 @@ class Selection(unittest.TestCase):
                     profile.check_kernel('production', contaminated)
         profile.check_kernel('production', clean)
 
-    def test_kernel_test_profile_requires_real_fpu_verdict(self):
-        identities = ['ABSD_INIT_SCENARIO_TEST_V7', 'ABSD_FPU_FIXTURE_V1',
-                      'ABSD_RT_FIXTURE_V1', 'ABSD_HOSTILE_FIXTURE_V1', 'ABSD_FUZZ_FIXTURE_V1', 'SPAWN HANDLE FUZZ OK', 'RIGHTS CHAIN FUZZ OK', 'FUZZ status=', 'FUZZ FAILED', 'stopped-wake fixture spawn failed', 'fixture user stack not mapped', 'Created spawner not CPU-owned', 'Created spawner stop was not committed', 'AP stop was not observed exactly once', 'AP departure was not acknowledged exactly once', 'SMP STOP phase=request pid=', 'unexpected lifecycle child publication', 'AP claim callback missing', 'AP BSP-stop callback missing', 'SMP-LIFECYCLE', 'SMP-CREATED-STOP']
-        identities += ['pending RT fixture slot reused', 'stale pending fixture PID', 'RT fixture clock exhausted', 'HOSTILE status=', 'HOSTILE FAILED', 'HOSTILE OK']
-        identities += ['SMP LIFECYCLE PHASE ', 'Created stop returned to spawner', 'MACHINE RECOVER TEST handing recover-only handle', 'machine recover through a recover-only handle returned', 'init: spawning demonstration programs', 'machine handle took a right outside its kind', 'USER PROCESS SUITE FAILED', 'SUITE PREDICATES', 'BSP REFUSAL FIXTURE', 'HANDOFF NEGATIVE FIXTURE', 'SMP AP USER RETURN WAS NOT REFUSED', 'XHCI FAULT INJECTED short-read', 'XHCI FAULT INJECTED command-timeout', 'XHCI FAULT INJECTED early-reclaim', 'XHCI FIRMWARE MODEL behaviour=', 'source=device next=substituted']
-        missing = self.elf('kernel-missing-verdict', identities)
-        with self.assertRaises(ValueError):
-            profile.check_kernel('test', missing)
-        good = self.elf('kernel-test', identities +
-                        ['FPU status=', 'FPU FAILED', 'peer_preempts=',
-                         'SMP LIFECYCLE PHASE ', 'Created stop returned to spawner',
-                         'MACHINE RECOVER TEST handing recover-only handle',
-                         'machine recover through a recover-only handle returned', 'init: spawning demonstration programs', 'machine handle took a right outside its kind', 'USER PROCESS SUITE FAILED', 'SUITE PREDICATES', 'BSP REFUSAL FIXTURE', 'HANDOFF NEGATIVE FIXTURE', 'SMP AP USER RETURN WAS NOT REFUSED', 'XHCI FAULT INJECTED short-read', 'XHCI FAULT INJECTED command-timeout', 'XHCI FAULT INJECTED early-reclaim', 'XHCI FIRMWARE MODEL behaviour=', 'source=device next=substituted'])
-        profile.check_kernel('test', good)
+    def test_kernel_scenario_profile_is_linked(self):
+        with self.subTest(selection='test'):
+            missing = self.elf('kernel-missing-scenario-profile',
+                               ['ABSD_INIT_SCENARIO_TEST_V7',
+                                *(tag for tag in self.COMMON if tag != 'ABSD_TEST_SCENARIOS_V7')],
+                               scenario_identity=False)
+            with self.assertRaisesRegex(ValueError, 'test scenario profile'):
+                profile.check_kernel('test', missing)
+        for label, payload in [('wrong', 'ABSD_TEST_SCENARIOS_V6'),
+                               ('duplicated', 'ABSD_TEST_SCENARIOS_V7\\0ABSD_TEST_SCENARIOS_V7')]:
+            with self.subTest(selection='test', malformed=label):
+                changed = self.elf(
+                    f'kernel-{label}-scenario-profile',
+                    ['ABSD_INIT_SCENARIO_TEST_V7',
+                     *(tag for tag in self.COMMON if tag != 'ABSD_TEST_SCENARIOS_V7')],
+                    asm=f'.section .absd_test_scenarios,"a"\n.asciz "{payload}"\n',
+                    scenario_identity=False)
+                with self.assertRaisesRegex(ValueError, 'test scenario profile'):
+                    profile.check_kernel('test', changed)
+        with self.subTest(selection='production'):
+            contaminated = self.elf('kernel-scenario-profile-contamination',
+                                    ['ABSD_INIT_PRODUCTION_V1', 'ABSD_TEST_SCENARIOS_V7'])
+            with self.assertRaisesRegex(ValueError, 'test scenario profile'):
+                profile.check_kernel('production', contaminated)
+        with self.subTest(selection='source'):
+            source = (ROOT / 'src/main.rs').read_text()
+            self.assertIn('#[cfg(feature = "test-init")]\n#[used]\n'
+                          '#[unsafe(link_section = ".absd_test_scenarios")]\n'
+                          'static TEST_SCENARIO_PROFILE: [u8; 23] = *b"ABSD_TEST_SCENARIOS_V7\\0";', source)
 
     def test_debug_only_verdict_is_not_loaded_code(self):
         clean = self.elf('debug-clean', ['ABSD_INIT_PRODUCTION_V1'])
@@ -185,21 +297,6 @@ class Selection(unittest.TestCase):
                                 str(clean), str(debug)], check=True, capture_output=True)
                 profile.check_kernel('production', debug)
 
-    def test_test_kernel_requires_each_smp_scenario(self):
-        base = ['ABSD_INIT_SCENARIO_TEST_V7', 'ABSD_FPU_FIXTURE_V1',
-                'ABSD_RT_FIXTURE_V1', 'ABSD_HOSTILE_FIXTURE_V1',
-                'FPU status=', 'FPU FAILED', 'peer_preempts=',
-                'MACHINE RECOVER TEST handing recover-only handle',
-                'machine recover through a recover-only handle returned', 'init: spawning demonstration programs', 'machine handle took a right outside its kind', 'USER PROCESS SUITE FAILED', 'SUITE PREDICATES', 'BSP REFUSAL FIXTURE', 'HANDOFF NEGATIVE FIXTURE', 'SMP AP USER RETURN WAS NOT REFUSED', 'XHCI FAULT INJECTED short-read', 'XHCI FAULT INJECTED command-timeout', 'XHCI FAULT INJECTED early-reclaim', 'XHCI FIRMWARE MODEL behaviour=', 'source=device next=substituted', 'ABSD_FUZZ_FIXTURE_V1', 'SPAWN HANDLE FUZZ OK', 'RIGHTS CHAIN FUZZ OK', 'FUZZ status=', 'FUZZ FAILED', 'stopped-wake fixture spawn failed', 'fixture user stack not mapped', 'Created spawner not CPU-owned', 'Created spawner stop was not committed', 'AP stop was not observed exactly once', 'AP departure was not acknowledged exactly once', 'SMP STOP phase=request pid=', 'unexpected lifecycle child publication', 'AP claim callback missing', 'AP BSP-stop callback missing', 'SMP-LIFECYCLE', 'SMP-CREATED-STOP']
-        base += ['pending RT fixture slot reused', 'stale pending fixture PID', 'RT fixture clock exhausted', 'HOSTILE status=', 'HOSTILE FAILED', 'HOSTILE OK']
-        tags = ['SMP LIFECYCLE PHASE ', 'Created stop returned to spawner']
-        for missing in tags:
-            with self.subTest(missing=missing):
-                with self.assertRaises(ValueError):
-                    profile.check_kernel('test', self.elf('missing-smp', base +
-                                         [tag for tag in tags if tag != missing]))
-        profile.check_kernel('test', self.elf('complete-smp', base + tags))
-
     def test_v4_is_stale_in_init_and_mixed_current_kernels(self):
         old = self.elf('stale-v4', ['ABSD_INIT_SCENARIO_TEST_V4'])
         children = [self.elf(name, [tag]) for name, tag in [
@@ -232,21 +329,6 @@ class Selection(unittest.TestCase):
                 subprocess.run(['objcopy', '--add-section', f'.debug_machine={data}',
                                 str(clean), str(debug)], check=True, capture_output=True)
                 profile.check_kernel('production', debug)
-
-    def test_test_profile_requires_each_machine_scenario_signature(self):
-        base = ['ABSD_INIT_SCENARIO_TEST_V7', 'ABSD_FPU_FIXTURE_V1',
-                'ABSD_RT_FIXTURE_V1', 'ABSD_HOSTILE_FIXTURE_V1',
-                'FPU status=', 'FPU FAILED', 'peer_preempts=',
-                'SMP LIFECYCLE PHASE ', 'Created stop returned to spawner', 'ABSD_FUZZ_FIXTURE_V1', 'SPAWN HANDLE FUZZ OK', 'RIGHTS CHAIN FUZZ OK', 'FUZZ status=', 'FUZZ FAILED', 'stopped-wake fixture spawn failed', 'fixture user stack not mapped', 'Created spawner not CPU-owned', 'Created spawner stop was not committed', 'AP stop was not observed exactly once', 'AP departure was not acknowledged exactly once', 'SMP STOP phase=request pid=', 'unexpected lifecycle child publication', 'AP claim callback missing', 'AP BSP-stop callback missing', 'SMP-LIFECYCLE', 'SMP-CREATED-STOP']
-        base += ['pending RT fixture slot reused', 'stale pending fixture PID', 'RT fixture clock exhausted', 'HOSTILE status=', 'HOSTILE FAILED', 'HOSTILE OK']
-        tags = ['MACHINE RECOVER TEST handing recover-only handle',
-                'machine recover through a recover-only handle returned', 'init: spawning demonstration programs', 'machine handle took a right outside its kind', 'USER PROCESS SUITE FAILED', 'SUITE PREDICATES', 'BSP REFUSAL FIXTURE', 'HANDOFF NEGATIVE FIXTURE', 'SMP AP USER RETURN WAS NOT REFUSED', 'XHCI FAULT INJECTED short-read', 'XHCI FAULT INJECTED command-timeout', 'XHCI FAULT INJECTED early-reclaim', 'XHCI FIRMWARE MODEL behaviour=', 'source=device next=substituted']
-        for missing in tags:
-            with self.subTest(missing=missing):
-                with self.assertRaises(ValueError):
-                    profile.check_kernel('test', self.elf('machine-missing', base +
-                                         [tag for tag in tags if tag != missing]))
-        profile.check_kernel('test', self.elf('machine-complete', base + tags))
 
     def test_production_kernel_with_suite_scenario_refuses(self):
         # #185: the mode-0 suite is test-init only.
@@ -286,12 +368,8 @@ class Selection(unittest.TestCase):
                     asm=f'.section .debug_prototype,""\n.asciz "{marker}"\n')
                 with self.assertRaisesRegex(ValueError, 'core negative trigger'):
                     profile.check_kernel('production', debug)
-                # A prototype marker cannot relax test mode's completeness.
                 common = ['ABSD_INIT_SCENARIO_TEST_V7', marker] + self.COMMON
                 profile.check_kernel('test', self.elf(f'c1-test-{index}', common))
-                with self.assertRaisesRegex(ValueError, 'missing core negative trigger'):
-                    profile.check_kernel('test', self.elf(f'c1-test-missing-{index}',
-                        [entry for entry in common if entry != tag.decode()]))
         profile.check_kernel('production', self.elf('c1-clean', ['ABSD_INIT_PRODUCTION_V1', gate]))
 
     def test_production_kernel_with_xhci_fault_injection_refuses(self):
@@ -317,8 +395,61 @@ class Selection(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'missing a fault hook'):
                     profile.check_kernel('fault-qualification', partial)
         profile.check_kernel('fault-qualification', self.elf('s3-full', ['ABSD_INIT_PRODUCTION_V1', gate] + hooks + usb))
+        source = (ROOT / 'src/main.rs').read_text()
+        self.assertEqual(source.count('serial_write(core::hint::black_box("NIC RING FAULT INJECTED rdh="));'), 1)
         with self.assertRaises(ValueError):
             profile.check_kernel('fault-qualification', self.elf('s3-test', ['ABSD_INIT_SCENARIO_TEST_V7'] + hooks + usb))
+
+    def test_production_optional_transport_does_not_replace_a_required_image(self):
+        for include in [False, True]:
+            reserved = [name for name in profile.abi_names() if name not in KEPT
+                        and not (include and name == 'ssh-transport')]
+            for missing in [False, True]:
+                slots = reserved + (['file-server'] if missing else [])
+                kernel = self.elf(f'ssh-{include}-{missing}', ['ABSD_INIT_PRODUCTION_V1'], catalog=False,
+                                  asm=catalog_fixture.catalog_asm(profile, reserved=slots, markers=False))
+                if missing:
+                    with self.assertRaisesRegex(ValueError, 'lacks a required program'):
+                        profile.check_kernel('production', kernel)
+                else:
+                    profile.check_kernel('production', kernel)
+
+    def test_transport_catalog_selection_is_explicit(self):
+        everything = [name for name in profile.abi_names() if name not in KEPT]
+        absent = self.elf('transport-catalog-absent', ['ABSD_INIT_PRODUCTION_V1'], catalog=False,
+                          asm=catalog_fixture.catalog_asm(profile, reserved=everything, markers=False))
+        with patch.dict(os.environ, ABSD_TRANSPORT_PRESENT='1'):
+            with self.assertRaisesRegex(ValueError, 'lacks a required program'):
+                profile.check_kernel('production', absent)
+        with patch.dict(os.environ, ABSD_TRANSPORT_PRESENT=''):
+            profile.check_kernel('production', absent)
+        populated = self.elf('transport-catalog-populated', ['ABSD_INIT_PRODUCTION_V1'], catalog=False,
+                             asm=catalog_fixture.catalog_asm(
+                                 profile, reserved=[name for name in everything if name != 'ssh-transport'],
+                                 markers=False))
+        with patch.dict(os.environ, ABSD_TRANSPORT_PRESENT='1'):
+            profile.check_kernel('production', populated)
+        with patch.dict(os.environ, ABSD_TRANSPORT_PRESENT=''):
+            with self.assertRaisesRegex(ValueError, 'production kernel contains suite catalog program'):
+                profile.check_kernel('production', populated)
+
+    def test_test_kernel_transport_catalog_selection_is_explicit(self):
+        base = ['ABSD_INIT_SCENARIO_TEST_V7'] + self.COMMON
+        absent = self.elf('test-transport-catalog-absent', base,
+                          catalog=dict(reserved=['ssh-transport']))
+        populated = self.elf('test-transport-catalog-populated', base)
+        with patch.dict(os.environ, ABSD_TRANSPORT_PRESENT='1'):
+            with self.assertRaisesRegex(ValueError, 'test kernel catalog lacks selected SSH transport'):
+                profile.check_kernel('test', absent)
+            profile.check_kernel('test', populated)
+        with patch.dict(os.environ, ABSD_TRANSPORT_PRESENT=''):
+            profile.check_kernel('test', absent)
+            with self.assertRaisesRegex(ValueError, 'test kernel contains unselected SSH transport'):
+                profile.check_kernel('test', populated)
+        with patch.dict(os.environ) as environment:
+            environment.pop('ABSD_TRANSPORT_PRESENT', None)
+            profile.check_kernel('test', absent)
+            profile.check_kernel('test', populated)
 
     def test_production_kernel_refuses_each_removed_suite_program(self):
         # #188 slice 4: the ordinary catalog embeds only the four
@@ -440,20 +571,6 @@ class Selection(unittest.TestCase):
                     profile.check_kernel('production', mixed)
 
 
-    def test_kernel_test_profile_requires_both_sibling_families(self):
-        identities = ['ABSD_INIT_SCENARIO_TEST_V7', 'ABSD_FPU_FIXTURE_V1',
-                      'ABSD_RT_FIXTURE_V1', 'ABSD_HOSTILE_FIXTURE_V1', 'ABSD_FUZZ_FIXTURE_V1', 'SPAWN HANDLE FUZZ OK', 'RIGHTS CHAIN FUZZ OK', 'FUZZ status=', 'FUZZ FAILED', 'stopped-wake fixture spawn failed', 'fixture user stack not mapped', 'Created spawner not CPU-owned', 'Created spawner stop was not committed', 'AP stop was not observed exactly once', 'AP departure was not acknowledged exactly once', 'SMP STOP phase=request pid=', 'unexpected lifecycle child publication', 'AP claim callback missing', 'AP BSP-stop callback missing', 'SMP-LIFECYCLE', 'SMP-CREATED-STOP']
-        identities += ['SMP LIFECYCLE PHASE ', 'Created stop returned to spawner', 'MACHINE RECOVER TEST handing recover-only handle', 'machine recover through a recover-only handle returned', 'init: spawning demonstration programs', 'machine handle took a right outside its kind', 'USER PROCESS SUITE FAILED', 'SUITE PREDICATES', 'BSP REFUSAL FIXTURE', 'HANDOFF NEGATIVE FIXTURE', 'SMP AP USER RETURN WAS NOT REFUSED', 'XHCI FAULT INJECTED short-read', 'XHCI FAULT INJECTED command-timeout', 'XHCI FAULT INJECTED early-reclaim', 'XHCI FIRMWARE MODEL behaviour=', 'source=device next=substituted']
-        fpu = ['FPU status=', 'FPU FAILED', 'peer_preempts=']
-        rt = ['pending RT fixture slot reused', 'stale pending fixture PID', 'RT fixture clock exhausted']
-        hostile = ['HOSTILE status=', 'HOSTILE FAILED', 'HOSTILE OK']
-        profile.check_kernel('test', self.elf('all-families', identities + fpu + rt + hostile))
-        for name, tags in [('missing-rt', identities + fpu + hostile),
-                           ('missing-hostile', identities + fpu + rt)]:
-            with self.subTest(name=name):
-                with self.assertRaises(ValueError):
-                    profile.check_kernel('test', self.elf(name, tags))
-
     def test_current_v7_init_and_kernel_are_current(self):
         init = self.elf('v6-current', ['ABSD_INIT_SCENARIO_TEST_V7'])
         children = [self.elf(name, [tag]) for name, tag in [
@@ -517,17 +634,10 @@ class Selection(unittest.TestCase):
             profile.check('production', production, None, None, None, children[3])
         profile.check('production', production, None)
 
-    def test_each_fuzz_signature_required_and_loaded_contamination_refuses(self):
-        tags = ['ABSD_INIT_SCENARIO_TEST_V7', 'ABSD_FPU_FIXTURE_V1',
-                'ABSD_RT_FIXTURE_V1', 'ABSD_HOSTILE_FIXTURE_V1', 'ABSD_FUZZ_FIXTURE_V1',
-                *[x.decode() for x in profile.FPU_VERDICT + profile.RT_FIXTURE +
-                  profile.HOSTILE_VERDICT + profile.SMP_SCENARIO + profile.MACHINE_SCENARIO + profile.SUITE_SCENARIO + profile.KERNEL_SUITE_VERDICT + profile.C1_TRIGGERS + profile.U1_FAULTS], 'FUZZ status=', 'FUZZ FAILED', 'stopped-wake fixture spawn failed', 'fixture user stack not mapped', 'Created spawner not CPU-owned', 'Created spawner stop was not committed', 'AP stop was not observed exactly once', 'AP departure was not acknowledged exactly once', 'SMP STOP phase=request pid=', 'unexpected lifecycle child publication', 'AP claim callback missing', 'AP BSP-stop callback missing', 'SMP-LIFECYCLE', 'SMP-CREATED-STOP']
+    def test_fuzz_signature_loaded_contamination_refuses(self):
         fuzz = ['SPAWN HANDLE FUZZ OK', 'RIGHTS CHAIN FUZZ OK']
-        profile.check_kernel('test', self.elf('fuzz-complete', tags + fuzz))
         for tag in fuzz:
             with self.subTest(tag=tag):
-                with self.assertRaisesRegex(ValueError, 'missing Fuzz scenario'):
-                    profile.check_kernel('test', self.elf('fuzz-missing', tags + [x for x in fuzz if x != tag]))
                 with self.assertRaisesRegex(ValueError, 'Fuzz test scenario'):
                     profile.check_kernel('production', self.elf('fuzz-contaminated', ['ABSD_INIT_PRODUCTION_V1', tag]))
                 clean = self.elf('fuzz-clean', ['ABSD_INIT_PRODUCTION_V1'])
@@ -552,21 +662,6 @@ class Selection(unittest.TestCase):
                                 str(clean), str(debug)], check=True, capture_output=True)
                 profile.check_kernel('production', debug)
 
-    def test_test_kernel_requires_each_fuzz_verdict_with_other_families_complete(self):
-        common = ['ABSD_INIT_SCENARIO_TEST_V7', 'ABSD_FPU_FIXTURE_V1',
-                  'ABSD_RT_FIXTURE_V1', 'ABSD_HOSTILE_FIXTURE_V1', 'ABSD_FUZZ_FIXTURE_V1', 'stopped-wake fixture spawn failed', 'fixture user stack not mapped', 'Created spawner not CPU-owned', 'Created spawner stop was not committed', 'AP stop was not observed exactly once', 'AP departure was not acknowledged exactly once', 'SMP STOP phase=request pid=', 'unexpected lifecycle child publication', 'AP claim callback missing', 'AP BSP-stop callback missing', 'SMP-LIFECYCLE', 'SMP-CREATED-STOP']
-        common += [tag.decode() for tag in (profile.FPU_VERDICT + profile.RT_FIXTURE +
-                    profile.HOSTILE_VERDICT + profile.SMP_SCENARIO +
-                    profile.MACHINE_SCENARIO + profile.SUITE_SCENARIO + profile.KERNEL_SUITE_VERDICT + profile.C1_TRIGGERS + profile.U1_FAULTS + profile.FUZZ_SCENARIO)]
-        verdict = ['FUZZ status=', 'FUZZ FAILED']
-        profile.check_kernel('test', self.elf('kernel-fuzz-complete', common + verdict))
-        for missing in verdict:
-            with self.subTest(missing=missing):
-                with self.assertRaisesRegex(ValueError, 'missing Fuzz verdict'):
-                    profile.check_kernel('test', self.elf('kernel-fuzz-missing',
-                        common + [tag for tag in verdict if tag != missing]))
-
-
     def test_stopped_wake_fixture_contamination_refuses_and_debug_is_ignored(self):
         for tag in ['stopped-wake fixture spawn failed', 'fixture user stack not mapped']:
             with self.subTest(tag=tag):
@@ -580,20 +675,6 @@ class Selection(unittest.TestCase):
                 subprocess.run(['objcopy', '--add-section', f'.debug_stopped_wake={data}',
                                 str(clean), str(debug)], check=True, capture_output=True)
                 profile.check_kernel('production', debug)
-
-    def test_test_kernel_requires_each_stopped_wake_fixture_tag(self):
-        common = ['ABSD_INIT_SCENARIO_TEST_V7', 'ABSD_FPU_FIXTURE_V1',
-                  'ABSD_RT_FIXTURE_V1', 'ABSD_HOSTILE_FIXTURE_V1', 'ABSD_FUZZ_FIXTURE_V1', 'Created spawner not CPU-owned', 'Created spawner stop was not committed', 'AP stop was not observed exactly once', 'AP departure was not acknowledged exactly once', 'SMP STOP phase=request pid=', 'unexpected lifecycle child publication', 'AP claim callback missing', 'AP BSP-stop callback missing', 'SMP-LIFECYCLE', 'SMP-CREATED-STOP']
-        common += [tag.decode() for tag in (profile.FPU_VERDICT + profile.RT_FIXTURE +
-                    profile.HOSTILE_VERDICT + profile.SMP_SCENARIO + profile.MACHINE_SCENARIO + profile.SUITE_SCENARIO + profile.KERNEL_SUITE_VERDICT + profile.C1_TRIGGERS + profile.U1_FAULTS +
-                    profile.FUZZ_SCENARIO + profile.FUZZ_VERDICT)]
-        tags = ['stopped-wake fixture spawn failed', 'fixture user stack not mapped']
-        profile.check_kernel('test', self.elf('stopped-wake-complete', common + tags))
-        for missing in tags:
-            with self.subTest(missing=missing):
-                with self.assertRaisesRegex(ValueError, 'missing stopped-wake fixture'):
-                    profile.check_kernel('test', self.elf('stopped-wake-missing',
-                        common + [tag for tag in tags if tag != missing]))
 
     def test_created_stop_fixture_contamination_refuses_and_debug_is_ignored(self):
         for tag in ['Created spawner not CPU-owned', 'Created spawner stop was not committed']:
@@ -609,20 +690,6 @@ class Selection(unittest.TestCase):
                                 str(clean), str(debug)], check=True, capture_output=True)
                 profile.check_kernel('production', debug)
 
-    def test_test_kernel_requires_each_created_stop_fixture_tag(self):
-        common = ['ABSD_INIT_SCENARIO_TEST_V7', 'ABSD_FPU_FIXTURE_V1',
-                  'ABSD_RT_FIXTURE_V1', 'ABSD_HOSTILE_FIXTURE_V1', 'ABSD_FUZZ_FIXTURE_V1', 'AP stop was not observed exactly once', 'AP departure was not acknowledged exactly once', 'SMP STOP phase=request pid=', 'unexpected lifecycle child publication', 'AP claim callback missing', 'AP BSP-stop callback missing', 'SMP-LIFECYCLE', 'SMP-CREATED-STOP']
-        common += [tag.decode() for tag in (profile.FPU_VERDICT + profile.RT_FIXTURE +
-                    profile.HOSTILE_VERDICT + profile.SMP_SCENARIO + profile.MACHINE_SCENARIO + profile.SUITE_SCENARIO + profile.KERNEL_SUITE_VERDICT + profile.C1_TRIGGERS + profile.U1_FAULTS +
-                    profile.FUZZ_SCENARIO + profile.FUZZ_VERDICT + profile.SMP_STOPPED_WAKE_FIXTURE)]
-        tags = ['Created spawner not CPU-owned', 'Created spawner stop was not committed']
-        profile.check_kernel('test', self.elf('created-stop-complete', common + tags))
-        for missing in tags:
-            with self.subTest(missing=missing):
-                with self.assertRaisesRegex(ValueError, 'missing Created-stop fixture'):
-                    profile.check_kernel('test', self.elf('created-stop-missing',
-                        common + [tag for tag in tags if tag != missing]))
-
     def test_lifecycle_drain_fixture_contamination_refuses_and_debug_is_ignored(self):
         for tag in ['AP stop was not observed exactly once', 'AP departure was not acknowledged exactly once']:
             with self.subTest(tag=tag):
@@ -637,20 +704,6 @@ class Selection(unittest.TestCase):
                                 str(clean), str(debug)], check=True, capture_output=True)
                 profile.check_kernel('production', debug)
 
-    def test_test_kernel_requires_each_lifecycle_drain_fixture_tag(self):
-        common = ['ABSD_INIT_SCENARIO_TEST_V7', 'ABSD_FPU_FIXTURE_V1',
-                  'ABSD_RT_FIXTURE_V1', 'ABSD_HOSTILE_FIXTURE_V1', 'ABSD_FUZZ_FIXTURE_V1', 'SMP STOP phase=request pid=', 'unexpected lifecycle child publication', 'AP claim callback missing', 'AP BSP-stop callback missing', 'SMP-LIFECYCLE', 'SMP-CREATED-STOP']
-        common += [tag.decode() for tag in (profile.FPU_VERDICT + profile.RT_FIXTURE +
-                    profile.HOSTILE_VERDICT + profile.SMP_SCENARIO + profile.MACHINE_SCENARIO + profile.SUITE_SCENARIO + profile.KERNEL_SUITE_VERDICT + profile.C1_TRIGGERS + profile.U1_FAULTS +
-                    profile.FUZZ_SCENARIO + profile.FUZZ_VERDICT + profile.SMP_STOPPED_WAKE_FIXTURE + profile.SMP_CREATED_STOP_FIXTURE)]
-        tags = ['AP stop was not observed exactly once', 'AP departure was not acknowledged exactly once']
-        profile.check_kernel('test', self.elf('lifecycle-drain-complete', common + tags))
-        for missing in tags:
-            with self.subTest(missing=missing):
-                with self.assertRaisesRegex(ValueError, 'missing lifecycle-drain fixture'):
-                    profile.check_kernel('test', self.elf('lifecycle-drain-missing',
-                        common + [tag for tag in tags if tag != missing]))
-
     def test_lifecycle_assembly_fixture_contamination_refuses_and_debug_is_ignored(self):
         for tag in ['SMP STOP phase=request pid=', 'unexpected lifecycle child publication']:
             with self.subTest(tag=tag):
@@ -664,20 +717,6 @@ class Selection(unittest.TestCase):
                 subprocess.run(['objcopy', '--add-section', f'.debug_lifecycle_assembly={data}',
                                 str(clean), str(debug)], check=True, capture_output=True)
                 profile.check_kernel('production', debug)
-
-    def test_test_kernel_requires_each_lifecycle_assembly_fixture_tag(self):
-        common = ['ABSD_INIT_SCENARIO_TEST_V7', 'ABSD_FPU_FIXTURE_V1',
-                  'ABSD_RT_FIXTURE_V1', 'ABSD_HOSTILE_FIXTURE_V1', 'ABSD_FUZZ_FIXTURE_V1', 'AP claim callback missing', 'AP BSP-stop callback missing', 'SMP-LIFECYCLE', 'SMP-CREATED-STOP']
-        common += [tag.decode() for tag in (profile.FPU_VERDICT + profile.RT_FIXTURE +
-                    profile.HOSTILE_VERDICT + profile.SMP_SCENARIO + profile.MACHINE_SCENARIO + profile.SUITE_SCENARIO + profile.KERNEL_SUITE_VERDICT + profile.C1_TRIGGERS + profile.U1_FAULTS +
-                    profile.FUZZ_SCENARIO + profile.FUZZ_VERDICT + profile.SMP_STOPPED_WAKE_FIXTURE + profile.SMP_CREATED_STOP_FIXTURE + profile.SMP_LIFECYCLE_DRAIN_FIXTURE)]
-        tags = ['SMP STOP phase=request pid=', 'unexpected lifecycle child publication']
-        profile.check_kernel('test', self.elf('lifecycle assembly-complete', common + tags))
-        for missing in tags:
-            with self.subTest(missing=missing):
-                with self.assertRaisesRegex(ValueError, 'missing lifecycle assembly fixture'):
-                    profile.check_kernel('test', self.elf('lifecycle assembly-missing',
-                        common + [tag for tag in tags if tag != missing]))
 
 
     def test_ap_backend_fixture_contamination_refuses_and_debug_is_ignored(self):
@@ -694,22 +733,6 @@ class Selection(unittest.TestCase):
                                 str(clean), str(debug)], check=True, capture_output=True)
                 profile.check_kernel('production', debug)
 
-    def test_test_kernel_requires_each_ap_backend_fixture_tag(self):
-        common = ['ABSD_INIT_SCENARIO_TEST_V7', 'ABSD_FPU_FIXTURE_V1',
-                  'ABSD_RT_FIXTURE_V1', 'ABSD_HOSTILE_FIXTURE_V1', 'ABSD_FUZZ_FIXTURE_V1', 'SMP-LIFECYCLE', 'SMP-CREATED-STOP']
-        common += [tag.decode() for tag in (profile.FPU_VERDICT + profile.RT_FIXTURE +
-                    profile.HOSTILE_VERDICT + profile.SMP_SCENARIO + profile.MACHINE_SCENARIO + profile.SUITE_SCENARIO + profile.KERNEL_SUITE_VERDICT + profile.C1_TRIGGERS + profile.U1_FAULTS +
-                    profile.FUZZ_SCENARIO + profile.FUZZ_VERDICT + profile.SMP_STOPPED_WAKE_FIXTURE +
-                    profile.SMP_CREATED_STOP_FIXTURE + profile.SMP_LIFECYCLE_DRAIN_FIXTURE +
-                    profile.SMP_LIFECYCLE_ASSEMBLY_FIXTURE)]
-        tags = ['AP claim callback missing', 'AP BSP-stop callback missing']
-        profile.check_kernel('test', self.elf('ap-backend-complete', common + tags))
-        for missing in tags:
-            with self.subTest(missing=missing):
-                with self.assertRaisesRegex(ValueError, 'missing AP backend fixture'):
-                    profile.check_kernel('test', self.elf('ap-backend-missing',
-                        common + [tag for tag in tags if tag != missing]))
-
 
     def test_private_smp_verdict_contamination_refuses_and_debug_is_ignored(self):
         for tag in ['SMP-LIFECYCLE', 'SMP-CREATED-STOP']:
@@ -724,22 +747,6 @@ class Selection(unittest.TestCase):
                 subprocess.run(['objcopy', '--add-section', f'.debug_smp_verdict={data}',
                                 str(clean), str(debug)], check=True, capture_output=True)
                 profile.check_kernel('production', debug)
-
-    def test_test_kernel_requires_each_private_smp_verdict(self):
-        common = ['ABSD_INIT_SCENARIO_TEST_V7', 'ABSD_FPU_FIXTURE_V1',
-                  'ABSD_RT_FIXTURE_V1', 'ABSD_HOSTILE_FIXTURE_V1', 'ABSD_FUZZ_FIXTURE_V1']
-        common += [tag.decode() for tag in (profile.FPU_VERDICT + profile.RT_FIXTURE +
-                    profile.HOSTILE_VERDICT + profile.SMP_SCENARIO + profile.MACHINE_SCENARIO + profile.SUITE_SCENARIO + profile.KERNEL_SUITE_VERDICT + profile.C1_TRIGGERS + profile.U1_FAULTS +
-                    profile.FUZZ_SCENARIO + profile.FUZZ_VERDICT + profile.SMP_STOPPED_WAKE_FIXTURE +
-                    profile.SMP_CREATED_STOP_FIXTURE + profile.SMP_LIFECYCLE_DRAIN_FIXTURE +
-                    profile.SMP_LIFECYCLE_ASSEMBLY_FIXTURE + profile.SMP_AP_BACKEND_FIXTURE)]
-        tags = ['SMP-LIFECYCLE', 'SMP-CREATED-STOP']
-        profile.check_kernel('test', self.elf('smp-verdict-complete', common + tags))
-        for missing in tags:
-            with self.subTest(missing=missing):
-                with self.assertRaisesRegex(ValueError, 'missing private SMP verdict'):
-                    profile.check_kernel('test', self.elf('smp-verdict-missing',
-                        common + [tag for tag in tags if tag != missing]))
 
 
 if __name__ == '__main__':

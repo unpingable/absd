@@ -30,7 +30,7 @@
 mod shell;
 #[path = "../sh_host.rs"]
 mod sh_host;
-#[path = "../../ssh/src/control.rs"]
+#[path = "../../served-core/src/control.rs"]
 #[allow(dead_code)]
 mod session_control;
 

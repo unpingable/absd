@@ -37,9 +37,8 @@ CHECKER = "scripts/check-storage-fence-frozen.py"
 # Native recovery01 terminated before this update; all original cases passed.
 # Only current live blobs advance; historical fixture identities stay unchanged.
 REVIEWED = {
-    # Isolated-interpreter successor (oracle-classes 61dccd2e): independent review
-    # ACCEPT, steward Claude git-0a, 2026-11-10; merge34-206/frozen-review/VERDICT.md SHA256 7b73f30adcb08b15941f3f6a2187c1d6126193c135af8186cae52cac43999f43.
-    "scripts/run-storage-fence-matrix.sh": "7fbe9b8a9658435fb09a5b22c3a51cdad1a55c3c",
+    # C10 #14 controls-y ACCEPT-PIN-ADVANCE, native worker with isolated engine receipt.
+    "scripts/run-storage-fence-matrix.sh": "dfa66fcd0e39939603c1ba30dd551472b3cf4689",
     "scripts/storage-fence-ghost.py": "068e9d3e34a6bcb252c4f741596ce8ecdf1b9575",
     # Served-only prompt-context repair: steward Claude git-0a, 2026-11-06 01:53Z.
     # outbox/20261106T0153Z-steward-oracle02-accept-01a1aa59.md
@@ -50,7 +49,9 @@ REVIEWED = {
     # Re-pin 2026-11-12 (served-ram-probe): the 128M ram_below_minimum probe image uses the
     # release feature set (sshd_iso(release=True)); 128M, marker and checks unchanged.
     # Independent review: archived-runs/served-ram-probe-20261112/REPIN-REVIEW.md
-    "scripts/served-matrix.py": "446c2a8bbb5afc4d91eb643e8b38d908e6ccd766",
+    # C9 deck2 re-pin (harness oracle/transport fixes 4ffeca879, 23eb56d5a, bc883f95a): independent review
+    # Archived C9 review of 2026-12-16 (ACCEPT).
+    "scripts/served-matrix.py": "fd681a42d4119cf8d815f51f991597c886262004",
     # Exact eight-mount oracle accepted by steward Claude git-0a, 2026-11-06 03:06Z.
     # outbox/20261106T0306Z-steward-mount-oracle-accept-01a1aa64.md
     # Acceptance record SHA256 eb847dee6010c10f19c874753ee701e5d7a2877ebe87150c860107478d5497ba.
@@ -112,14 +113,32 @@ REVIEWED = {
     # added to the blob above; nothing else changes. Review with the W4 composition.
     # #250 boot recovery projection, paired with check-storage-fence-frozen.py.
     # W4 rebase 2026-12-05: access-261 plus the fsd-recovery OWNER_SAMPLES entry.
-    "scripts/ssh_absd.py": "d8ada4b0a5f18efa964b645b57b9bd031148f5ea",
+    # C9 trial composition: shell2 R4 (3cffe428, #332 argument completion) and
+    # SSH optionality (5f74ef73) plus deck2 completion checks (60055bbb3).
+    # NEEDS-REVIEW: composed pin, not reviewed as a blob.
+    # C9 deck2 re-pin (harness oracle/transport fixes 4ffeca879, 23eb56d5a, bc883f95a): independent review
+    # Archived C9 review of 2026-12-16 (ACCEPT).
+    # C16 service staging: expect the three read-only program mounts; native services-8.
+    "scripts/ssh_absd.py": "0a7824f527cd1ccecb71f9c841a803e068640c3f",
+    # C12-C17 composition: exact operator sizing, shutdown and regression sources.
+    "scripts/served_ram.py": "1e94dd474bb2043f4a996922fd0b8407e9a77394",
+    "scripts/link-matrix.py": "24470f61586ff5d72c5110a06f34de50d81edc85",
+    "scripts/test_link_matrix.py": "9b18d55a07abba1ceedd7ad8623e6351528fda0e",
 }
-RUN, GHOST, SERVED, SSH = REVIEWED
+RUN, GHOST, SERVED, SSH = (
+    "scripts/run-storage-fence-matrix.sh",
+    "scripts/storage-fence-ghost.py",
+    "scripts/served-matrix.py",
+    "scripts/ssh_absd.py",
+)
 BASE_FIXTURES = {
     RUN: "06d40ee48a3f72d91f0fac9bef46dad2d57b6bfe",
     GHOST: "7c8ee0bba0172e585d724bece5e526d6f45eed73",
     SERVED: "3c694f36280bdac0ebfc102c1ff2048cbf26ea31",
     SSH: "8d970eb1283b6c6e2c642a88b9b1d5d24e5c0c37",
+    "scripts/served_ram.py": "4cf2eaf44e54612517aef52ccb9acabbe8be5000",
+    "scripts/link-matrix.py": "adaee7a6f5de2d8800713fa423b83af08520226c",
+    "scripts/test_link_matrix.py": "d8a33d1ce0bf043162c3d00c0a574f194cea3ae9",
 }
 
 
@@ -136,7 +155,9 @@ class FrozenSources(unittest.TestCase):
         cls.reviewed, cls.base_sources = {}, {}
         for path, blob in REVIEWED.items():
             body = (ROOT / path).read_bytes()
-            old = (ROOT / "scripts/fixtures/storage-fence-frozen" / Path(path).name).read_bytes()
+            fixture = ROOT / "scripts/fixtures/storage-fence-frozen" / Path(path).name
+            old = (fixture.read_bytes() if fixture.is_file() else
+                   subprocess.check_output(["git", "-C", str(ROOT), "show", f"0414342f:{path}"]))
             for data, pinned in ((body, blob), (old, BASE_FIXTURES[path])):
                 actual = subprocess.check_output(["git", "-C", str(cls.tree), "hash-object", "--stdin"],
                                                  input=data).decode().strip()

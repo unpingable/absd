@@ -22,21 +22,21 @@ enum State {
 }
 
 #[derive(Debug)]
-struct Entry<K> {
+struct Entry<K, F> {
     ip: K,
     state: State,
     used_ms: u64,
     /// Resolved for this host's own traffic (protected from inbound churn).
     own: bool,
     /// Whole frames whose destination MAC is filled in on resolution.
-    queued: Vec<Vec<u8>>,
+    queued: Vec<F>,
 }
 
 /// Keyed by IPv4 address for ARP and by IPv6 address for Neighbor
 /// Discovery (RFC 4861 7.3): the same bounded life, retries and queue.
 #[derive(Debug)]
-pub struct Cache<K = [u8; 4]> {
-    entries: Vec<Entry<K>>,
+pub struct Cache<K = [u8; 4], F = Vec<u8>> {
+    entries: Vec<Entry<K, F>>,
     limits: Limits,
     queued: usize,
 }
@@ -50,7 +50,7 @@ pub struct Tick<K = [u8; 4]> {
     pub abandoned: usize,
 }
 
-impl<K: Copy + Eq> Cache<K> {
+impl<K: Copy + Eq, F: AsMut<[u8]>> Cache<K, F> {
     pub fn new(limits: Limits) -> Self {
         Self {
             entries: Vec::with_capacity(limits.arp_entries),
@@ -126,7 +126,7 @@ impl<K: Copy + Eq> Cache<K> {
         mac: [u8; 6],
         now_ms: u64,
         create: bool,
-    ) -> Result<Vec<Vec<u8>>, Drop> {
+    ) -> Result<Vec<F>, Drop> {
         let expires_ms = now_ms.saturating_add(self.limits.arp_lifetime_ms);
         if let Some(index) = self.position(ip) {
             let entry = &mut self.entries[index];
@@ -135,7 +135,7 @@ impl<K: Copy + Eq> Cache<K> {
             let mut frames = core::mem::take(&mut entry.queued);
             self.queued -= frames.len();
             for frame in &mut frames {
-                frame[..6].copy_from_slice(&mac);
+                frame.as_mut()[..6].copy_from_slice(&mac);
             }
             return Ok(frames);
         }
@@ -152,9 +152,24 @@ impl<K: Copy + Eq> Cache<K> {
         Ok(Vec::new())
     }
 
+    /// Reserve one startup resolution without a payload or automatic retries.
+    /// Never evict another entry or join an outstanding request.
+    pub(crate) fn probe_once(&mut self, ip: K, now_ms: u64, until: u64) -> bool {
+        if until <= now_ms || !self.entries.is_empty() || self.limits.arp_entries == 0 {
+            return false;
+        }
+        self.entries.push(Entry {
+            ip, own: true,
+            state: State::Incomplete { attempts: self.limits.arp_attempts, retry_ms: until },
+            used_ms: now_ms,
+            queued: Vec::new(),
+        });
+        true
+    }
+
     /// Holds `frame` until `ip` resolves. `Ok(true)` means a new entry was
     /// made and the caller sends the first request now.
-    pub fn hold(&mut self, ip: K, frame: Vec<u8>, now_ms: u64) -> Result<bool, Drop> {
+    pub fn hold(&mut self, ip: K, frame: F, now_ms: u64) -> Result<bool, Drop> {
         if self.queued >= self.limits.arp_queue_total {
             return Err(Drop::ArpQueueFull);
         }
@@ -180,6 +195,16 @@ impl<K: Copy + Eq> Cache<K> {
         });
         self.queued += 1;
         Ok(true)
+    }
+
+    /// Discard selected datagrams without resetting a shared neighbor's
+    /// retry budget or dropping frames from other senders.
+    pub(crate) fn retain_frames(&mut self, keep: impl Fn(&F) -> bool) {
+        for entry in &mut self.entries {
+            let old = entry.queued.len();
+            entry.queued.retain(&keep);
+            self.queued -= old - entry.queued.len();
+        }
     }
 
     /// Retries due requests and abandons resolutions out of attempts.

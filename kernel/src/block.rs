@@ -42,7 +42,8 @@
 //! completed write stable (ATA `FLUSH CACHE`, NVMe `FLUSH`, AHCI `FLUSH
 //! CACHE EXT`; QEMU: host `fdatasync`). Host power loss is not modelled here.
 
-use core::fmt::Write;
+use absd_kernel::disk_select::Disk;
+use core::fmt::{self, Write};
 
 use absd_kernel::amdvi::scope::Driver;
 use absd_kernel::syscall::{
@@ -55,12 +56,15 @@ use absd_kernel::maintenance_target::{
 };
 use absd_kernel::storage_fence::{self, Declaration, Fence};
 
+use crate::boot_gpt as gpt;
 use crate::kernel_lock::{self, WaitSite};
 use crate::serial::{self, Serial};
 use crate::{ahci_block, ata, nvme, virtio_blk_pci};
 use absd_kernel::ahci_command;
-use absd_kernel::gpt;
+use absd_kernel::bind_admit::{Choice, Why};
+use absd_kernel::dma_policy;
 use absd_kernel::handle::Object;
+use absd_kernel::native_installer::storage;
 use absd_kernel::ram_block;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -69,14 +73,20 @@ pub enum BlockError {
     Absent,
     /// The requested sector is outside the device.
     OutOfRange,
+    /// An in-range read exceeds the backend's single-command limit.
+    ReadTooLong,
     /// The device reported an error for this request.
     Device,
     /// The device did not reach the expected state within the poll bound.
     Timeout,
+    /// A submitted write or protected flush has an unconfirmed media outcome.
+    WriteUncertain,
     /// The device was not selected as writable at boot.
     ReadOnly,
     /// The target generation carried by the handle has been retired.
     Retired,
+    /// The protected installer lost the prepared DMA domain.
+    ContainmentLost,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -88,6 +98,103 @@ pub enum Backend {
     Ram,
     /// A virtio-blk device named by `virtio-blk=` or `virtio-blk-write=`.
     Virtio,
+}
+
+pub enum DriverRefusal {
+    AhciController(&'static str),
+    Ahci(ahci_block::Refusal),
+    Nvme(nvme::Refusal),
+    Virtio(virtio_blk_pci::Refusal),
+}
+
+impl fmt::Display for DriverRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AhciController(reason) => f.write_str(reason),
+            Self::Ahci(reason) => write!(f, "{reason:?}"),
+            Self::Nvme(reason) => write!(f, "{reason:?}"),
+            Self::Virtio(reason) => write!(f, "{reason:?}"),
+        }
+    }
+}
+
+/// A stack-local report from this probe. Maintenance and driver reprobes
+/// have their own reports and cannot replace the installer boot's cause.
+#[derive(Default)]
+pub struct Refusals(pub storage::Refusals<DriverRefusal>);
+
+impl Refusals {
+    pub fn into_refusal(self) -> Option<storage::Refusal<DriverRefusal>> {
+        self.0.into_refusal()
+    }
+
+    pub fn retain_first(&mut self, other: Self) {
+        self.0.retain_first(other.0);
+    }
+
+    pub fn record(
+        &mut self,
+        driver: &'static str,
+        at: crate::pci::Function,
+        cause: storage::Cause<DriverRefusal>,
+    ) {
+        self.0.record(driver, at, cause);
+    }
+
+    pub fn binding(&mut self, driver: &'static str, at: crate::pci::Function, why: Why) {
+        self.record(
+            driver,
+            at,
+            storage::Cause::Binding {
+                why,
+                experimental: crate::bind::experimental(),
+            },
+        );
+    }
+
+    pub fn dma(
+        &mut self,
+        driver: &'static str,
+        at: crate::pci::Function,
+        why: dma_policy::Refusal,
+    ) {
+        match why {
+            dma_policy::Refusal::Plan(why) => self.binding(driver, at, why),
+            _ => self.record(driver, at, storage::Cause::Dma(why)),
+        }
+    }
+
+    pub fn choose(&mut self, owner: &'static str) -> Choice {
+        let driver = absd_kernel::bind_admit::driver_name(absd_kernel::bind_plan::TABLE, owner);
+        let mut rejected = Self::default();
+        let choice =
+            crate::bind::choose_observing(owner, |at, why| rejected.binding(driver, at, why));
+        if choice == Choice::Refused {
+            self.retain_first(rejected);
+        }
+        choice
+    }
+
+    fn outside_containment(&mut self, owner: &'static str) {
+        let Some(row) = absd_kernel::bind_plan::row_for_owner(absd_kernel::bind_plan::TABLE, owner)
+        else {
+            return;
+        };
+        if let Some(facts) = crate::bind::facts()
+            && let Some(function) = facts
+                .functions
+                .iter()
+                .find(|function| absd_kernel::bind_plan::matches(row, function))
+        {
+            self.binding(row.driver, function.at, Why::NotContainTarget);
+        }
+    }
+}
+
+pub struct Probe {
+    pub cycles_per_ms: Option<u64>,
+    pub disk: Disk,
+    pub refusals: Refusals,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -198,7 +305,10 @@ pub struct BlockStats {
     pub writes: u64,
     pub flushes: u64,
     pub errors: u64,
-    /// Times the driver slept for an interrupt while a request was pending.
+    /// In-range reads refused before dispatch at the backend's length limit.
+    pub long_read_refusals: u64,
+    pub first_error: Option<BlockError>,
+    /// Wait windows entered while a request was pending.
     pub waits: u64,
 }
 
@@ -207,6 +317,8 @@ static mut STATS: BlockStats = BlockStats {
     writes: 0,
     flushes: 0,
     errors: 0,
+    long_read_refusals: 0,
+    first_error: None,
     waits: 0,
 };
 
@@ -228,30 +340,41 @@ fn count(update: impl FnOnce(&mut BlockStats)) {
 
 fn counted<T>(result: Result<T, BlockError>, update: fn(&mut BlockStats)) -> Result<T, BlockError> {
     crate::contain::poll();
+    crate::hda::service();
     match result {
         Ok(value) => {
             count(update);
             Ok(value)
         }
         Err(error) => {
-            count(|stats| stats.errors += 1);
+            count(|stats| match error {
+                BlockError::ReadTooLong => stats.long_read_refusals += 1,
+                _ => {
+                    stats.errors += 1;
+                    stats.first_error.get_or_insert(error);
+                }
+            });
             Err(error)
         }
     }
 }
 
-/// Sleeps until the next interrupt (a device completion, or the timer).
-/// Legacy ATA uses this IRQ wait. NVMe uses `poll_for_tick`, whose cycle
-/// bound still permits refusal when PIT delivery stops.
-pub fn wait_for_interrupt(site: WaitSite) {
+/// Let an ATA interrupt or the PIT drive the next poll. Return false if
+/// neither source makes progress within the cycle bound.
+pub fn wait_for_interrupt(site: WaitSite) -> bool {
     count(|stats| stats.waits += 1);
-    kernel_lock::wait_for_irq(site);
+    kernel_lock::wait_for_irq(site)
 }
 
 /// Count a bounded, non-halting tick wait for polled NVMe commands.
 pub fn poll_for_tick(site: WaitSite) -> bool {
     count(|stats| stats.waits += 1);
-    kernel_lock::poll_for_tick(site)
+    let progress = kernel_lock::poll_for_tick(site);
+    // This continuation may span dozens of PIT ticks without visiting the
+    // scheduler. Sample HDA with ownership revalidated, and defer any stop
+    // that could reenter the block driver until counted() takes the result.
+    crate::hda::service_block_wait();
+    progress
 }
 
 fn device() -> Option<Device> {
@@ -389,10 +512,11 @@ fn nvme_error(error: nvme::NvmeError) -> BlockError {
         nvme::NvmeError::Absent => BlockError::Absent,
         nvme::NvmeError::OutOfRange => BlockError::OutOfRange,
         nvme::NvmeError::ReadOnly => BlockError::ReadOnly,
-        nvme::NvmeError::Timeout(_) => BlockError::Timeout,
-        nvme::NvmeError::Refused(_) | nvme::NvmeError::Fatal | nvme::NvmeError::Command { .. } => {
-            BlockError::Device
-        }
+        nvme::NvmeError::Timeout(_) | nvme::NvmeError::OutcomeUnknown(_) => BlockError::Timeout,
+        nvme::NvmeError::Refused(_)
+        | nvme::NvmeError::Fatal
+        | nvme::NvmeError::NotSubmitted
+        | nvme::NvmeError::Command { .. } => BlockError::Device,
     }
 }
 
@@ -401,6 +525,8 @@ fn ahci_error(error: ahci_block::AhciError) -> BlockError {
         ahci_block::AhciError::Absent => BlockError::Absent,
         ahci_block::AhciError::OutOfRange => BlockError::OutOfRange,
         ahci_block::AhciError::ReadOnly => BlockError::ReadOnly,
+        ahci_block::AhciError::ContainmentLost => BlockError::ContainmentLost,
+        ahci_block::AhciError::WriteUncertain => BlockError::WriteUncertain,
         ahci_block::AhciError::Command(ahci_command::Completion::Timeout) => BlockError::Timeout,
         ahci_block::AhciError::Refused(_)
         | ahci_block::AhciError::Command(_)
@@ -463,6 +589,13 @@ pub struct VirtioOptions<'a> {
 /// the caller on the Multiboot2 information): when present it is the
 /// device, no controller is probed, and any disk selection beside it is
 /// refused rather than ignored.
+///
+/// With no storage word the binding planner decides (docs/GENERIC-X86.md):
+/// NVMe is probed only on the function the planner binds, and a refused
+/// NVMe function ends the probe. The legacy ATA ports are probed only when
+/// the planner binds the emulated bus-master IDE function (the QEMU
+/// development profile) or the `ata-legacy` word names the no-DMA legacy
+/// path (`bind::legacy_ata`).
 pub fn probe(
     nvme_write: Option<&[u8]>,
     ahci: AhciOptions,
@@ -470,18 +603,36 @@ pub fn probe(
     declaration: Declaration,
     partition: Option<&[u8]>,
     module: Option<ram_block::Module>,
+    probe: &mut Probe,
 ) -> Result<u64, BlockError> {
+    let Probe {
+        disk,
+        refusals,
+        cycles_per_ms,
+    } = probe;
+    let disk = *disk;
     // A `dma-contain` boot has no storage fallback: only the named target.
     // The experimental RAM module is exempt on purpose: the gate keeps a
     // contained boot from starting a storage controller it did not name,
     // and a module is RAM the CPU writes, not a controller. AHCI stays
     // unadmitted (dma_contain::check_options refuses the words together;
     // the device-layer check below is the same rule).
+    //
+    // An NVMe target (lane nvme-contain-20261203) is the disk only when no
+    // other disk is selected. `disk` is the line's one resolved selection
+    // (`disk_select`), the value `dma_contain::check_options` and the plan
+    // consume too.
     if module.is_none()
         && crate::contain::active()
-        && (crate::contain::named(Driver::Ahci).is_none()
-            || (ahci.disk.is_none() && ahci.write.is_none()))
+        && !(crate::contain::named(Driver::Ahci).is_some() && disk == Disk::Ahci)
+        && !(crate::contain::named(Driver::Nvme).is_some() && disk.nvme())
     {
+        match disk {
+            Disk::Ahci => refusals.outside_containment(dma_policy::AHCI_BLOCK.owner),
+            Disk::Virtio => refusals.outside_containment(dma_policy::VIRTIO_BLK.owner),
+            Disk::Default => refusals.outside_containment(dma_policy::NVME.owner),
+            Disk::Module => {}
+        }
         return Err(BlockError::Absent);
     }
     kernel_lock::assert_bsp_device_access();
@@ -495,37 +646,67 @@ pub fn probe(
             return Err(BlockError::Absent);
         }
     };
-    let virtio_named = virtio.disk.is_some() || virtio.write.is_some();
-    if let Some(module) = module {
-        if ahci.disk.is_some() || ahci.write.is_some() || nvme_write.is_some() || virtio_named {
-            serial::write("BLOCK MODULE REFUSED another-device-selected\n");
-            return Err(BlockError::Absent);
+    // The selection is decided; what follows checks only that the other
+    // disk words do not contradict it.
+    let other_ahci = ahci.disk.is_some() || ahci.write.is_some();
+    let other_virtio = virtio.disk.is_some() || virtio.write.is_some();
+    match disk {
+        Disk::Module => {
+            let Some(module) = module else {
+                return Err(BlockError::Absent);
+            };
+            if other_ahci || nvme_write.is_some() || other_virtio {
+                serial::write("BLOCK MODULE REFUSED another-device-selected\n");
+                return Err(BlockError::Absent);
+            }
+            return probe_ram(module, declaration, partition);
         }
-        return probe_ram(module, declaration, partition);
-    }
-    if virtio_named {
-        if ahci.disk.is_some() || ahci.write.is_some() {
-            serial::write("VIRTIO BLK REFUSED another-device-selected\n");
-            return Err(BlockError::Absent);
+        Disk::Virtio => {
+            if other_ahci {
+                serial::write("VIRTIO BLK REFUSED another-device-selected\n");
+                return Err(BlockError::Absent);
+            }
+            if nvme_write.is_some() {
+                serial::write("NVME WRITE OPTION IGNORED: a virtio disk is selected\n");
+            }
+            return probe_virtio(virtio, declaration, partition, refusals);
         }
-        if nvme_write.is_some() {
-            serial::write("NVME WRITE OPTION IGNORED: a virtio disk is selected\n");
+        Disk::Ahci => {
+            if nvme_write.is_some() {
+                serial::write("NVME WRITE OPTION IGNORED: an AHCI disk is selected\n");
+            }
+            return probe_ahci_as(ahci, declaration, partition, Publication::Ram, refusals);
         }
-        return probe_virtio(virtio, declaration, partition);
-    }
-    if ahci.disk.is_some() || ahci.write.is_some() {
-        if nvme_write.is_some() {
-            serial::write("NVME WRITE OPTION IGNORED: an AHCI disk is selected\n");
-        }
-        return probe_ahci(ahci, declaration, partition);
+        Disk::Default => {}
     }
     if !WRITES_BUILT && nvme_write.is_some() {
         serial::write("NVME WRITE OPTION IGNORED: read-only build\n");
     }
     let nvme_write = if WRITES_BUILT { nvme_write } else { None };
-    match nvme::probe(nvme_write) {
+    let legacy_ata = crate::bind::legacy_ata();
+    let installed = partition.is_some_and(|id| id != gpt::Guid::ZERO)
+        && declaration == Declaration::None
+        && nvme_write.is_some();
+    let selection = nvme::Selection {
+        write_serial: nvme_write,
+        recovery_clock: installed.then_some(cycles_per_ms.unwrap_or(0)),
+    };
+    match nvme::probe(selection, refusals) {
         Ok(identity) => {
             let function = identity.pci;
+            // Lane nvme-contain-20261203: the backend only while a live domain
+            // holds the function; nothing is printed outside a contain boot.
+            // Worked out before the record so the record stays plain writes
+            // over local values: the platform's check-hinv-contract.py runs
+            // these exact statements through hinv's parser.
+            let nvme_containment = crate::contain::active().then(|| {
+                let containment = nvme::containment(function);
+                let domain = match containment {
+                    absd_kernel::nvme_contain::Containment::Contained(domain) => Some(domain),
+                    _ => None,
+                };
+                (containment.word(crate::contain::backend_word()), domain)
+            });
             serial::write("NVME CONTROLLER pci=");
             serial::hex_digits(u64::from(function.bus), 2);
             serial::write(":");
@@ -540,6 +721,17 @@ pub fn probe(
             serial::hex_digits(u64::from(identity.version), 8);
             serial::write(" vwc=");
             serial::decimal(u64::from(identity.volatile_write_cache));
+            // Kernel-supplied fields come before the device's own text: the
+            // serial and model are device bytes, so nothing after them can be
+            // told apart from model text (Codex r2 finding 2).
+            if let Some((word, domain)) = nvme_containment {
+                serial::write(" containment=");
+                serial::write(word);
+                if let Some(domain) = domain {
+                    serial::write(" domain=");
+                    serial::decimal(u64::from(domain));
+                }
+            }
             serial::write(" serial=");
             print_field(identity.serial());
             serial::write(" model=");
@@ -578,27 +770,72 @@ pub fn probe(
                     partitioned: false,
                     sectors: identity.sectors,
                     writable: identity.writable,
-                    // A probe that returned the identity completed the
-                    // disable handshake (nvme::disable_before_probe) before
-                    // rebuilding its queues or enabling DMA.
-                    fence: storage_fence::classify(
-                        storage_fence::Backend::Nvme,
-                        identity.writable,
-                        declaration,
-                        true,
-                    ),
+                    fence: if installed && identity.writable && identity.reset_checked {
+                        Fence::LocalNvme
+                    } else {
+                        storage_fence::classify(
+                            storage_fence::Backend::Nvme,
+                            identity.writable,
+                            declaration,
+                            true,
+                        )
+                    },
                 },
                 partition,
             );
         }
         Err(nvme::NvmeError::Absent) => {}
+        Err(nvme::NvmeError::Refused(nvme::Refusal::Binding)) => {
+            // `bind::choose` printed each refusal with its reason and, where
+            // one exists, the boot words that grant it (`bind_admit::
+            // refusal_line`). This line points the operator at them: a
+            // refusal explains itself and names its grant. No fallback: an
+            // NVMe controller the planner does not bind is not replaced by
+            // whatever answers on the legacy ports.
+            serial::write(
+                "NVME NOT BOUND: bind plan refused it; DMA BIND REFUSED says why, DMA BIND HINT gives the boot words that grant it\n",
+            );
+            if !legacy_ata {
+                return Err(BlockError::Absent);
+            }
+        }
         Err(error) => {
             serial::write("NVME UNAVAILABLE ");
             let _ = write!(Serial, "{error:?}");
             serial::write("\n");
         }
     }
+    // Never substitute legacy ATA for an installed NVMe selection.
+    if installed || crate::contain::active() {
+        return Err(BlockError::Absent);
+    }
+    if !legacy_ata
+        && !matches!(
+            refusals.choose(dma_policy::ATA_BMIDE.owner),
+            absd_kernel::bind_admit::Choice::Today | absd_kernel::bind_admit::Choice::Bind(_)
+        )
+    {
+        serial::write("ATA LEGACY PROBE SKIPPED: no IDE DMA bound; append ata-legacy for PIO\n");
+        return Err(BlockError::Absent);
+    }
+    // Review R2-S6: the legacy ports are the `ata-pio` row's, and the
+    // planner binds it only on a machine with an IDE-class function; the
+    // word alone no longer pokes 0x1f0 on a machine that has none.
+    if legacy_ata {
+        let mut rejected = Refusals::default();
+        let choice = crate::bind::choose_row_observing("ata-pio", |at, why| {
+            rejected.binding("ata-pio", at, why);
+        });
+        if !matches!(choice, Choice::Today | Choice::Bind(_)) {
+            refusals.retain_first(rejected);
+            serial::write("ATA LEGACY PROBE SKIPPED: no IDE-class function bound for ata-pio\n");
+            return Err(BlockError::Absent);
+        }
+    }
     let sectors = ata::probe()?;
+    // A fallback disk answered. Any later publication failure belongs to
+    // that disk's validation, and the earlier NVMe refusal is incidental.
+    *refusals = Refusals::default();
     publish(
         Device {
             backend: Backend::Ata,
@@ -677,6 +914,7 @@ fn probe_virtio(
     options: VirtioOptions,
     declaration: Declaration,
     partition: Option<gpt::Guid>,
+    refusals: &mut Refusals,
 ) -> Result<u64, BlockError> {
     if !WRITES_BUILT && options.write.is_some() {
         serial::write("VIRTIO BLK WRITE OPTION IGNORED: read-only build\n");
@@ -689,7 +927,7 @@ fn probe_virtio(
             return Err(BlockError::Absent);
         }
     };
-    let identity = match virtio_blk_pci::probe(selection) {
+    let identity = match virtio_blk_pci::probe(selection, refusals) {
         Ok(identity) => identity,
         Err(error) => {
             let _ = writeln!(Serial, "VIRTIO BLK UNAVAILABLE {error:?}");
@@ -751,24 +989,17 @@ fn probe_virtio(
     )
 }
 
-fn probe_ahci(
-    options: AhciOptions,
-    declaration: Declaration,
-    partition: Option<gpt::Guid>,
-) -> Result<u64, BlockError> {
-    probe_ahci_as(options, declaration, partition, Publication::Ram)
-}
-
 fn probe_ahci_as(
     options: AhciOptions,
     declaration: Declaration,
     partition: Option<gpt::Guid>,
     publication: Publication,
+    refusals: &mut Refusals,
 ) -> Result<u64, BlockError> {
     if !WRITES_BUILT && options.write.is_some() {
         serial::write("AHCI WRITE OPTION IGNORED: read-only build\n");
     }
-    let selection = match ahci_command::select(options.disk, options.write, WRITES_BUILT) {
+    let mut selection = match ahci_command::select(options.disk, options.write, WRITES_BUILT) {
         Ok(Some(selection)) => selection,
         Ok(None) => return Err(BlockError::Absent),
         Err(error) => {
@@ -788,9 +1019,13 @@ fn probe_ahci_as(
     if options.pretend_decode_off {
         ahci_block::pretend_decode_off();
     }
+    selection.installed = publication == Publication::Ram
+        && partition.is_some()
+        && selection.writable
+        && declaration == Declaration::None;
     let found = match crate::contain::named(Driver::Ahci) {
-        Some(function) => ahci_block::probe_contained(function, selection),
-        None => ahci_block::probe(selection),
+        Some(function) => ahci_block::probe_contained(function, selection, refusals),
+        None => ahci_block::probe_observing(selection, refusals),
     };
     let identity = match found {
         Ok(identity) => identity,
@@ -828,6 +1063,22 @@ fn probe_ahci_as(
     } else {
         " access=read-only\n"
     });
+    let fence = if selection.installed {
+        storage_fence::installed_fence(identity.reset_checked, || {
+            let checked = ahci_block::confirm_local(&identity);
+            if !checked {
+                serial::write("AHCI RECOVERY REFUSED local confirmation failed\n");
+            }
+            checked
+        })
+    } else {
+        storage_fence::classify(
+            storage_fence::Backend::Ahci,
+            identity.writable,
+            declaration,
+            false,
+        )
+    };
     let mut sector = [0u8; BLOCK_SECTOR_BYTES];
     match ahci_block::read_sector(0, &mut sector) {
         Ok(()) => {
@@ -864,16 +1115,11 @@ fn probe_ahci_as(
             partitioned: false,
             sectors: identity.sectors,
             writable: identity.writable,
-            // Port stop and start only: no COMRESET, no HBA reset.
-            fence: storage_fence::classify(
-                storage_fence::Backend::Ahci,
-                identity.writable,
-                declaration,
-                false,
-            ),
+            fence,
         },
         partition,
         publication,
+        None,
     )
 }
 
@@ -905,6 +1151,7 @@ pub fn probe_maintenance(serial: &[u8], partition: &[u8]) -> Result<u64, BlockEr
         Declaration::None,
         Some(partition),
         Publication::Maintenance,
+        &mut Refusals::default(),
     )
 }
 
@@ -924,13 +1171,14 @@ fn read_whole_device(backend: Backend, lba: u64, buffer: &mut [u8]) -> Result<()
 /// maintenance publication always names a validated GPT partition and is
 /// read-only even if another boot option could select a writer.
 fn publish(whole: Device, partition: Option<gpt::Guid>) -> Result<u64, BlockError> {
-    publish_as(whole, partition, Publication::Ram)
+    publish_as(whole, partition, Publication::Ram, None)
 }
 
 fn publish_as(
-    whole: Device,
+    mut whole: Device,
     partition: Option<gpt::Guid>,
     publication: Publication,
+    installed: Option<(&crate::storage_scan::Choice, bool)>,
 ) -> Result<u64, BlockError> {
     let Some(target) = partition else {
         if publication == Publication::Maintenance {
@@ -943,15 +1191,43 @@ fn publish_as(
             .map_err(|_| BlockError::Device)?;
         return Ok(whole.sectors);
     };
-    let found = match gpt::locate(whole.sectors, &target, |lba, buffer: &mut [u8]| {
-        read_whole_device(whole.backend, lba, buffer)
-    }) {
+    let mut scratch = gpt::Lease::take().ok_or(BlockError::Device)?;
+    let found = match gpt::locate(
+        scratch.get(),
+        whole.sectors,
+        &target,
+        |lba, buffer: &mut [u8]| read_whole_device(whole.backend, lba, buffer),
+    ) {
         Ok(found) => found,
         Err(refusal) => {
             let _ = writeln!(Serial, "BLOCK PARTITION REFUSED {refusal}");
             return Err(BlockError::Absent);
         }
     };
+    if let Some((choice, rescue_media)) = installed {
+        let inspected = choice.inspected.ok_or(BlockError::Absent)?;
+        let device = crate::native_install::device(&choice.identity, true);
+        let live = choice.path.live()
+            && match whole.backend {
+                Backend::Ahci => ahci_block::link_session_intact(),
+                Backend::Nvme => nvme::session_intact(),
+                _ => false,
+            };
+        let Some((fence, reason)) = inspected
+            .publication_for_boot(&device, found, whole.fence, rescue_media)
+            .filter(|_| live)
+        else {
+            serial::write("BLOCK PARTITION REFUSED installed partition or session changed\n");
+            return Err(BlockError::Device);
+        };
+        whole.fence = fence;
+        if let Some(reason) = reason {
+            let _ = writeln!(Serial, "local-recovery-unavailable reason={reason}");
+            serial::quiet_notice_fmt(format_args!(
+                "Local recovery unavailable ({reason}). A dirty disk needs another recovery path.\n"
+            ));
+        }
+    }
     serial::write("BLOCK PARTITION guid=");
     for byte in found.guid.text() {
         serial::byte_out(byte);
@@ -970,6 +1246,8 @@ fn publish_as(
     let writable = publication == Publication::Ram && whole.writable;
     serial::write(if !writable {
         "BLOCK PARTITION access=read-only\n"
+    } else if crate::storage_scan::requested() {
+        "BLOCK PARTITION access=read-write (selected by partition GUID)\n"
     } else {
         match whole.backend {
             Backend::Ahci => {
@@ -1047,8 +1325,18 @@ fn resolve_error(error: ResolveError) -> BlockError {
 
 /// Resolves one handle identity and bounds its span before any backend call.
 fn check_span_for(id: BlockId, lba: u64, sectors: usize) -> Result<(Device, u64), BlockError> {
+    check_span_for_guarded(id, lba, sectors, None)
+}
+
+fn check_span_for_guarded(
+    id: BlockId,
+    lba: u64,
+    sectors: usize,
+    guard: Option<&mut ahci_block::InstallerGuard<'_>>,
+) -> Result<(Device, u64), BlockError> {
     crate::contain::poll();
     kernel_lock::assert_bsp_device_access();
+    check_installer_dispatch(Backend::Ahci, guard)?;
     let resolved = unsafe { &*core::ptr::addr_of!(REGISTRY) }
         .resolve_span(id, lba, sectors as u64)
         .map_err(resolve_error)?;
@@ -1142,26 +1430,56 @@ pub fn write_sector(lba: u64, buffer: &[u8; BLOCK_SECTOR_BYTES]) -> Result<(), B
     write_sector_for(ram_id(), lba, buffer)
 }
 
+fn check_installer_dispatch(
+    backend: Backend,
+    guard: Option<&mut ahci_block::InstallerGuard<'_>>,
+) -> Result<(), BlockError> {
+    if let Some(guard) = guard {
+        let controller = (backend == Backend::Ahci)
+            .then(ahci_block::function)
+            .flatten();
+        guard.check(controller).map_err(ahci_error)?;
+    }
+    Ok(())
+}
+
 pub fn read_sectors_for(id: BlockId, lba: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
+    read_sectors_for_guarded(id, lba, buffer, None)
+}
+
+fn read_sectors_for_guarded(
+    id: BlockId,
+    lba: u64,
+    buffer: &mut [u8],
+    mut guard: Option<&mut ahci_block::InstallerGuard<'_>>,
+) -> Result<(), BlockError> {
     // The span is resolved before the length is held to the backend's
     // limit, and both before any backend call: a read longer than this
     // device's backend takes is refused with no transfer command issued
     // (resolution itself services containment, as for every request).
     let result = read_transfer_sectors(buffer.len(), MAX_READ_SECTORS)
-        .and_then(|sectors| check_span_for(id, lba, sectors).map(|found| (found, sectors)))
+        .and_then(|sectors| {
+            check_span_for_guarded(id, lba, sectors, guard.as_deref_mut())
+                .map(|found| (found, sectors))
+        })
         .and_then(|((found, lba), sectors)| {
             if sectors > read_limit(found.backend) {
                 long_read_refused(found.backend);
-                return Err(BlockError::OutOfRange);
+                return Err(BlockError::ReadTooLong);
             }
             Ok((found, lba))
         })
-        .and_then(|(found, lba)| match found.backend {
-            Backend::Ata => ata::read_sectors(lba, buffer),
-            Backend::Nvme => nvme::read_sectors(lba, buffer).map_err(nvme_error),
-            Backend::Ahci => ahci_block::read_sectors(lba, buffer).map_err(ahci_error),
-            Backend::Ram => ram_block::read(ram_image(), lba, buffer).map_err(ram_error),
-            Backend::Virtio => virtio_blk_pci::read_sectors(lba, buffer).map_err(virtio_error),
+        .and_then(|(found, lba)| {
+            check_installer_dispatch(found.backend, guard.as_deref_mut())?;
+            match found.backend {
+                Backend::Ata => ata::read_sectors(lba, buffer),
+                Backend::Nvme => nvme::read_sectors(lba, buffer).map_err(nvme_error),
+                Backend::Ahci => {
+                    ahci_block::read_sectors_guarded(lba, buffer, guard).map_err(ahci_error)
+                }
+                Backend::Ram => ram_block::read(ram_image(), lba, buffer).map_err(ram_error),
+                Backend::Virtio => virtio_blk_pci::read_sectors(lba, buffer).map_err(virtio_error),
+            }
         });
     counted(result, |stats| stats.reads += 1)
 }
@@ -1171,17 +1489,37 @@ pub fn read_sectors(lba: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
     read_sectors_for(ram_id(), lba, buffer)
 }
 
+pub(crate) fn read_sectors_guarded(
+    lba: u64,
+    buffer: &mut [u8],
+    guard: &mut ahci_block::InstallerGuard<'_>,
+) -> Result<(), BlockError> {
+    read_sectors_for_guarded(ram_id(), lba, buffer, Some(guard))
+}
+
 pub fn write_sectors_for(id: BlockId, lba: u64, buffer: &[u8]) -> Result<(), BlockError> {
+    write_sectors_for_guarded(id, lba, buffer, None)
+}
+
+fn write_sectors_for_guarded(
+    id: BlockId,
+    lba: u64,
+    buffer: &[u8],
+    mut guard: Option<&mut ahci_block::InstallerGuard<'_>>,
+) -> Result<(), BlockError> {
     let result = transfer_sectors(buffer.len())
-        .and_then(|sectors| check_span_for(id, lba, sectors))
+        .and_then(|sectors| check_span_for_guarded(id, lba, sectors, guard.as_deref_mut()))
         .and_then(|(found, lba)| {
+            check_installer_dispatch(found.backend, guard.as_deref_mut())?;
             if !WRITES_BUILT || !found.writable {
                 return Err(BlockError::ReadOnly);
             }
             match found.backend {
                 Backend::Ata => ata::write_sectors(lba, buffer),
                 Backend::Nvme => nvme::write_sectors(lba, buffer).map_err(nvme_error),
-                Backend::Ahci => ahci_block::write_sectors(lba, buffer).map_err(ahci_error),
+                Backend::Ahci => {
+                    ahci_block::write_sectors_guarded(lba, buffer, guard).map_err(ahci_error)
+                }
                 Backend::Ram => ram_block::write(ram_image(), lba, buffer).map_err(ram_error),
                 Backend::Virtio => virtio_blk_pci::write_sectors(lba, buffer).map_err(virtio_error),
             }
@@ -1199,21 +1537,38 @@ pub fn write_sectors(lba: u64, buffer: &[u8]) -> Result<(), BlockError> {
     write_sectors_for(ram_id(), lba, buffer)
 }
 
+pub(crate) fn write_sectors_guarded(
+    lba: u64,
+    buffer: &[u8],
+    guard: &mut ahci_block::InstallerGuard<'_>,
+) -> Result<(), BlockError> {
+    write_sectors_for_guarded(ram_id(), lba, buffer, Some(guard))
+}
+
 pub fn flush_for(id: BlockId) -> Result<(), BlockError> {
+    flush_for_guarded(id, None)
+}
+
+fn flush_for_guarded(
+    id: BlockId,
+    mut guard: Option<&mut ahci_block::InstallerGuard<'_>>,
+) -> Result<(), BlockError> {
     crate::contain::poll();
     kernel_lock::assert_bsp_device_access();
+    check_installer_dispatch(Backend::Ahci, guard.as_deref_mut())?;
     let result = unsafe { &*core::ptr::addr_of!(REGISTRY) }
         .resolve(id)
         .copied()
         .map_err(resolve_error)
         .and_then(|found| {
+            check_installer_dispatch(found.backend, guard.as_deref_mut())?;
             if !WRITES_BUILT || !found.writable {
                 return Err(BlockError::ReadOnly);
             }
             match found.backend {
                 Backend::Ata => ata::flush(),
                 Backend::Nvme => nvme::flush().map_err(nvme_error),
-                Backend::Ahci => ahci_block::flush().map_err(ahci_error),
+                Backend::Ahci => ahci_block::flush_guarded(guard).map_err(ahci_error),
                 // Every completed write is already in the image; there is
                 // no cache between the CPU and it, and nothing more durable
                 // to reach.
@@ -1234,4 +1589,67 @@ pub fn flush_for(id: BlockId) -> Result<(), BlockError> {
 /// Asks the ordinary RAM device to make every completed write durable.
 pub fn flush() -> Result<(), BlockError> {
     flush_for(ram_id())
+}
+
+pub(crate) fn flush_guarded(guard: &mut ahci_block::InstallerGuard<'_>) -> Result<(), BlockError> {
+    flush_for_guarded(ram_id(), Some(guard))
+}
+
+/// The installed profile publishes only a partition, after scanning readable disks, a unique GUID match, re-identification and a second GPT check.
+pub fn discover_root(
+    request: absd_kernel::root_binding::Request,
+    nvme_write: Option<&[u8]>,
+    declaration: Declaration,
+    rescue_media: bool,
+) -> Result<u64, BlockError> {
+    let guid = request.root.guid;
+    let inventory = crate::storage_scan::Inventory::scan(Some(request), [None; 2]);
+    crate::report_boot_stack();
+    if inventory.count() != 1 {
+        serial::write("BLOCK PARTITION REFUSED missing, ambiguous or incomplete root inventory\n");
+        return Err(BlockError::Absent);
+    }
+    let choice = inventory.choose(0).ok_or(BlockError::Absent)?;
+    if let Some(encoded) = nvme_write
+        && (!choice.path.nvme
+            || !absd_kernel::native_installer::matches_nvme(choice.identity.serial(), encoded))
+    {
+        serial::write("BLOCK PARTITION REFUSED NVMe declaration mismatch\n");
+        return Err(BlockError::Absent);
+    }
+    if declaration != Declaration::None || choice.inspected.is_none() {
+        return Err(BlockError::Absent);
+    }
+    let provisional = choice.activate().ok_or(BlockError::Device)?;
+    let backend = if choice.path.nvme {
+        Backend::Nvme
+    } else {
+        Backend::Ahci
+    };
+    let result = publish_as(
+        Device {
+            backend,
+            base: 0,
+            partitioned: false,
+            sectors: choice.identity.sectors,
+            writable: choice.identity.writable,
+            fence: provisional,
+        },
+        Some(guid),
+        Publication::Ram,
+        Some((&choice, rescue_media)),
+    );
+    if result.is_err() {
+        if choice.path.nvme {
+            nvme::withdraw_failed_probe();
+        } else {
+            ahci_block::withdraw_failed_probe();
+        }
+    } else if !choice.path.nvme {
+        // SAFETY: serialized boot, after both GPT checks and before init.
+        unsafe {
+            *core::ptr::addr_of_mut!(AHCI_IDENTITY) = Some(choice.identity);
+        }
+    }
+    result
 }

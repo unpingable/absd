@@ -36,6 +36,7 @@ class InterruptedConstruction(unittest.TestCase):
 
                 with patch.object(operator, "IMAGE_BYTES", 4096), \
                      patch.object(operator, "check_platform_release"), \
+                     patch.object(operator, "check_selection", return_value=(out / "w", out / "f", out / "l")), \
                      patch.object(operator, "system_files", return_value=[]), \
                      patch.object(operator, "etc_files", return_value=[]), \
                      patch.object(operator, "authorized", return_value=""), \

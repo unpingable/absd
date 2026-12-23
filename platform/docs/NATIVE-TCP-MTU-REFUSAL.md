@@ -1,5 +1,10 @@
 # Experimental native TCP fragmentation-needed refusal
 
+> Historical smoltcp experiment. Use platform revision
+> `b485456eecf54e082aac228af7ef05def2fc95ca` for the complete probe sources,
+> fixtures and commands below. Current [native TCP](NATIVE-NETSTACK-DIFFERENCES.md)
+> resends smaller segments on the same connection.
+
 Existing issue #34 tracks this follow-up. Live consumers are the native
 `stream::Client`/owner, `dns::tcp::DatagramTcp` fallback and TLS
 `NativeTransport`. This source candidate adds explicit opt-in refusal, not

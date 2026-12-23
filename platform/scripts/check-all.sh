@@ -14,6 +14,7 @@ python3 -B -I "$root/scripts/test-cp-replacement.py"
 python3 -B -I "$root/scripts/test-utility-flags.py"
 python3 -B -I "$root/scripts/test-staged-spawn.py" --work "$root/target/staged-spawn-host"
 python3 -B -I "$root/scripts/test-process-wait.py"
+python3 -B -I "$root/scripts/test_native_xhci_witness.py"
 python3 -B -I "$root/scripts/test-session-tree-probe.py"
 python3 -B -I "$root/scripts/test-native-tls-check-inventory.py"
 python3 -B -I "$root/scripts/test-native-tls-check-inventory.py" --mutants
@@ -29,6 +30,16 @@ python3 -I "$root/scripts/test_runner_status.py"
 python3 -B -I "$root/scripts/tests/test_script_reachability.py"
 python3 -B -I "$root/scripts/tests/test_composition_source_closure.py"
 
+# DOS emulation host checks use the pinned source archives.
+# Full requires them. Core reports missing archives as skipped coverage (NOT_RUN).
+python3 -B -I "$root/scripts/tests/test_dos_gate_inputs.py"
+python3 -B -I "$root/scripts/test_dos0_fixture.py"
+python3 -B -I "$root/scripts/test_dosbox_sdl.py"
+python3 -B -I "$root/scripts/test_dosbox_host.py"
+python3 -B -I "$root/scripts/test_fdos_media.py"
+python3 -B -I "$root/scripts/test_dos1_memory.py"
+python3 -B -I "$root/scripts/test_dos1_host.py"
+
 # Shell slice host composition and terminal controls (no guest).
 python3 -I "$root/scripts/test_shell_packaging.py"
 python3 -B -I "$root/scripts/test-foreground-runtime.py" --work "$root/target/foreground-runtime-host"
@@ -40,6 +51,7 @@ python3 -I "$root/scripts/test-civil-clock.py"
 python3 -B -I "$root/scripts/test_sqlite_clock.py"
 # #63 slice 1: the maintenance target's QEMU runner (words, shapes, judging).
 python3 -B -I "$root/scripts/test_maintenance_native.py"
+python3 -B -I "$root/scripts/test_ordinary_input.py"
 python3 -B -I "$root/scripts/test_exec_memory_consumer.py"
 python3 -B -I "$root/scripts/test_exec_memory_matrix.py"
 python3 -B -I "$root/scripts/test-authpath.py" --host
@@ -61,6 +73,7 @@ python3 -I "$root/scripts/test-time-owner.py" --work "$root/target/time-owner-ho
 python3 -I "$root/scripts/tests/test_terminal_size.py"
 python3 -I "$root/scripts/tests/test_prompt_mode_ack.py"
 python3 -I "$root/scripts/tests/test_shell_control_poll.py"
+python3 -B -I "$root/scripts/test-shell-foreground.py" --work "$root/target/shell-foreground-host"
 python3 -B -I "$root/scripts/tests/test_shell_stdin_feed.py"
 python3 -I "$root/scripts/tests/test_ssh_prompt_steps.py"
 python3 -B -I "$root/scripts/tests/test_ssh_entropy_join.py"
@@ -93,6 +106,16 @@ python3 -I "$root/scripts/tests/test_served_release_preflight.py"
 python3 -I "$root/scripts/test_operator_provenance_units.py"
 python3 -B -I "$root/scripts/tests/test_cargo_test_inventory.py"
 canonical_kernel=$(absd_source KERNEL)
+
+python3 -B -I "$root/scripts/test-linux-personality.py"
+
+# Use the exported source path so standalone gate execution sees the same kernel.
+python3 -B -I "$root/scripts/test-entropy-routes.py" --work "$root/target/q15-host" --kernel "$ABSD_KERNEL_SOURCE"
+# Stage 1: the mixed-family control uses the full profile's archives.
+if [ "$ABSD_PROFILE" = full ]; then
+    python3 -B -I "$root/scripts/test-getrandom-routes.py" --primary-only --work "$root/target/getrandom-host"
+    python3 -B -I "$root/scripts/test-getrandom-routes.py" --mutant --work "$root/target/getrandom-mutant"
+fi
 
 # Repaired inherited host controls (#245).
 # Recovery replacement uses small real images and requires a local filesystem.
@@ -236,6 +259,9 @@ python3 -B -I "$root/scripts/test-sshd-endings.py" --work "$root/target/sshd-end
 python3 -B -I "$root/scripts/test-document-endings.py" --work "$root/target/document-endings-host" --mutants
 python3 -B -I "$root/scripts/test-fsd-serving-turn.py" --work "$root/target/fsd-serving-turn-host" --target-dir "$root/target/fsd-serving-turn-target" --mutants
 python3 -I "$root/scripts/test-std-random.py" --work "$root/target/std-random-host" --archive "${CARGO_HOME:-$HOME/.cargo}/registry/cache/index.crates.io-1949cf8c6b5b557f/getrandom-0.4.3.crate"
+if [ "$ABSD_PROFILE" = full ]; then
+    python3 -B -I "$root/scripts/test-sqlite-entropy.py" --registry "${CARGO_HOME:-$HOME/.cargo}/registry/src/index.crates.io-1949cf8c6b5b557f" --work "$root/target/sqlite-entropy-host"
+fi
 
 # Actual diagnostic startup and network command paths, with host kernel shims.
 python3 -I "$root/scripts/test-logs-startup.py" \
@@ -249,6 +275,7 @@ python3 -I "$root/scripts/native-dhcp-lifecycle-tests.py"
 # Third-party material, licences and the dependency inventory against the
 # recorded baseline (docs/PROVENANCE.md). Fast; builds nothing.
 python3 -I "$root/scripts/provenance.py" check
+python3 -I "$root/scripts/check-public-docs.py" --check-all
 python3 -B -I "$root/scripts/test_cargo_locks.py"
 # Extended source contexts (including opt-in fixtures) need the full inputs.
 # A core run cannot establish this all-context claim.
@@ -258,6 +285,8 @@ else
     printf '%s\n' 'ABSD CARGO LOCKS NOT_RUN profile=core requires=full-inputs'
 fi
 python3 -I "$root/scripts/test_provenance.py"
+python3 -I "$root/scripts/test_optional_packages.py"
+python3 -I "$root/scripts/test_base_link.py"
 python3 -I "$root/scripts/test_picolibc_provenance.py"
 python3 -B -I "$root/scripts/check-picolibc-receipt-maps.py" --self-test
 python3 -I "$root/scripts/test_document_notices.py"
@@ -272,6 +301,7 @@ python3 -B -I "$root/scripts/test_media_profile_gate.py"
 python3 -B -I "$root/scripts/test_post_kit.py"
 python3 -B -I "$root/scripts/test_harness_cohort.py"
 python3 -I "$root/scripts/test_served_kernel.py"
+python3 -I "$root/scripts/test_check_sshd_fault.py"
 python3 -I "$root/scripts/test_release_kernel_features.py"
 python3 -I "$root/scripts/test_served_ram.py"
 # Command inventories (host only): the served recipe carries the declared smoke set,
@@ -328,6 +358,11 @@ python3 -B -I "$root/scripts/tests/test_config_replacement.py"
 python3 -B -I "$root/scripts/test_p2_boot_binding.py"
 python3 -B -I "$root/scripts/test_boot_artifacts.py"
 python3 -B -I "$root/scripts/test_operator_boot_binding.py"
+python3 -B -I "$root/scripts/check-operator-boot-line.py" --self-test
+# Validated-artifact rule: no boot ISO digest from a fresh path hash in the
+# shipped-media producers; every remaining file hash is allowlisted by site.
+python3 -B -I "$root/scripts/check-validated-digests.py" --self-test
+python3 -B -I "$root/scripts/check-validated-digests.py"
 python3 -B -I "$root/scripts/test_logger_boot_binding.py"
 python3 -B -I "$root/scripts/test_ssh_priority_cleanup.py"
 python3 -B -I "$root/scripts/test_operator_cpus.py"
@@ -356,6 +391,8 @@ python3 -B -I "$root/scripts/test_local_console_acceptance.py"
 # #179 served-image paste-discard cell against its host ssh stub, with mutants.
 python3 -B -I "$root/scripts/test-paste-discard-native.py"
 python3 -B -I "$root/scripts/tests/test_boot_operator_console.py"
+python3 -B -I "$root/scripts/tests/test_image_flavor.py"
+python3 -B -I "$root/scripts/check-ssh-worker.py" --self-test
 python3 -B -I "$root/scripts/tests/test_boot_operator_supervisor.py"
 python3 -B -I "$root/scripts/test_operator_packaging.py"
 python3 -B -I "$root/scripts/test-private-https-fetch-operator.py"
@@ -381,6 +418,7 @@ python3 -B -I "$root/scripts/test_media_copy.py"
 # refusals with the target unchanged, exact-disk confirmation (docs/INSTALL-DISK.md).
 python3 -B -I "$root/scripts/test_install_disk.py"
 python3 -B -I "$root/scripts/test_native_installer.py"
+python3 -B -I "$root/scripts/test_negcap.py"
 # A kernel checkout must hold the exact revision. A kernel snapshot (a plain
 # directory, as in a source release) has no revision to test: it must be the
 # tree the release's manifest names, unless ABSD_ALLOW_MODIFIED=1 says a
@@ -409,6 +447,7 @@ extended() {
         not_run="$not_run $absd_step"
     fi
 }
+extended sh "$root/scripts/test_dos1_build.sh"
 # Reproducibility artifact declaration
 # Both build rounds and their named receipt use these paths. No positional labels.
 artifact_paths() {
@@ -416,7 +455,7 @@ artifact_paths() {
     core) printf '%s\n' \
         probe.elf exit-std.elf text-stats.elf panic-std.elf \
         fixture-import.elf broker-requester.elf broker-echo.elf netd-probe.elf \
-        exec-probe.elf sh-launch.elf absd-logd.elf sshd.elf absd-sftp.elf absd-fsd.elf \
+        exec-probe.elf sh-launch.elf absd-logd.elf absd-served.elf absd-served-no-ssh.elf absd-fsd-no-ssh.elf sshd.elf absd-sftp.elf absd-fsd.elf \
         absd-fsd-regenerate.elf absd-enroll.elf fsd-probe.elf sshtest.elf maintenance-inspector.elf \
         commands/absd-sftp commands/absd-sh commands/cat commands/echo commands/ls \
         commands/printenv commands/pwd commands/uname commands/sh-probe \
@@ -424,7 +463,7 @@ artifact_paths() {
         commands/head commands/tail commands/wc commands/sha256sum \
         commands/stat commands/df commands/access commands/du commands/realpath commands/sync commands/man commands/more \
         commands/date commands/uptime commands/release commands/sysinfo \
-        commands/health commands/net-status commands/fetch commands/terminal-size commands/sh commands/ps commands/top commands/interfaces commands/ifconfig commands/netstat commands/dmesg commands/effects commands/logs commands/owe commands/hinv commands/alibi commands/why ;;
+        commands/health commands/net-status commands/fetch commands/host commands/file commands/fuser commands/versions commands/ping commands/terminal-size commands/sh commands/ps commands/top commands/absd-top commands/interfaces commands/ifconfig commands/netstat commands/dmesg commands/effects commands/logs commands/owe commands/who commands/hinv commands/alibi commands/pkg commands/mwm commands/why ;;
     full) printf '%s\n' \
         probe.elf exit-std.elf text-stats.elf pulse-std.elf \
         panic-std.elf ag-authority.elf pulse-journal-std.elf ag-sqlite.elf \
@@ -432,7 +471,7 @@ artifact_paths() {
         broker-echo.elf pulse-support-resolver.elf pulse-support-resolver-test.elf nq.elf \
         nq-unknown.elf nightshift-pipeline-writer.elf nightshift-ag-resolver.elf ag-loopctl-init.elf \
         ag-loopctl-record-proposal.elf nightshift-ag-resolver-short-ttl.elf netd-probe.elf exec-probe.elf \
-        sh-launch.elf absd-logd.elf sshd.elf absd-sftp.elf absd-fsd.elf absd-fsd-regenerate.elf \
+        sh-launch.elf absd-logd.elf absd-served.elf absd-served-no-ssh.elf absd-fsd-no-ssh.elf sshd.elf absd-sftp.elf absd-fsd.elf absd-fsd-regenerate.elf \
         absd-enroll.elf fsd-probe.elf sshtest.elf maintenance-inspector.elf commands/absd-sftp commands/absd-sh \
         commands/cat commands/echo commands/ls commands/printenv \
         commands/pwd commands/uname commands/sh-probe commands/mkdir \
@@ -440,7 +479,7 @@ artifact_paths() {
         commands/tail commands/wc commands/sha256sum commands/stat \
         commands/df commands/access commands/du commands/realpath commands/sync commands/man commands/more commands/date \
         commands/uptime commands/release commands/sysinfo commands/health \
-        commands/net-status commands/fetch commands/terminal-size commands/sh commands/ps commands/top commands/interfaces commands/ifconfig commands/netstat commands/dmesg commands/effects commands/logs commands/owe commands/hinv commands/alibi commands/why pulse-frame-pressure-cycle.elf pulse-frame-pressure-resolver.elf pulse-frame-pressure-resolver-test.elf ;;
+        commands/net-status commands/fetch commands/host commands/file commands/fuser commands/versions commands/ping commands/terminal-size commands/sh commands/ps commands/top commands/absd-top commands/interfaces commands/ifconfig commands/netstat commands/dmesg commands/effects commands/logs commands/owe commands/who commands/hinv commands/alibi commands/pkg commands/mwm commands/why pulse-frame-pressure-cycle.elf pulse-frame-pressure-resolver.elf pulse-frame-pressure-resolver-test.elf ;;
     *) echo 'unsupported reproducibility profile' >&2; return 1 ;;
     esac
 }
@@ -492,6 +531,13 @@ fi
 extended "$root/scripts/check-pulse-oracle.sh"
 
 "$root/scripts/prepare-and-build.sh"
+python3 -B -I "$root/scripts/test_manual_references.py"
+# The host pkg needs the workspace path dependencies staged by the build above.
+python3 -B -I "$root/scripts/pkg-native.py" --help
+python3 -B -I "$root/scripts/test-package-artifact.py"
+python3 -B -I "$root/scripts/test-doom-media.py"
+python3 -B -I "$root/scripts/test-pkg.py"
+python3 -B -I "$root/scripts/test-pkg-mutants.py"
 # Composition checks run after the first native build and prepare their own manual fixtures.
 python3 -B -I "$root/scripts/test_alibi_packaging.py"
 # Separate from host entry: validate the existing hash-vector constants as
@@ -513,6 +559,8 @@ printf '%s\n' 'ABSD RELEASE HOST TESTS OK'
 printf '%s\n' 'ABSD BROKER HOST TESTS OK'
 # Operator service control (#134): svc words, sshd's relay frames, mutants.
 python3 -B -I "$root/scripts/test-service-request.py" --work "$root/target/service-request-host" --mutants
+# SSH-only host gates below this point exercise the frontend and its
+# compatibility matrices; they do not claim no-SSH image coverage.
 # The SSH sftp worker's protocol and filesystem mapping (its own package;
 # no SSH server code, no sunset).
 (cd "$root/sftp" && env -u RUSTFLAGS cargo +1.95.0 test --offline --locked --release \
@@ -531,7 +579,27 @@ python3 -I "$root/scripts/test_mtime_listing.py"
 # The file server's protocol, mount lists, and dispatcher.
 (cd "$root/fsd" && env -u RUSTFLAGS cargo +1.95.0 test --offline --release \
     --target x86_64-unknown-linux-gnu --target-dir "$root/.host-target" -p absd-fsd)
+versions_sha2=$(cd "$root/fsd" && env -u RUSTFLAGS cargo +1.95.0 test --offline --release \
+    --target x86_64-unknown-linux-gnu --target-dir "$root/.host-target" -p absd-fsd --no-run --message-format=json | \
+    python3 -c 'import json,sys; names=[name for line in sys.stdin for msg in [json.loads(line)] if msg.get("reason")=="compiler-artifact" and msg["target"]["name"]=="sha2" for name in msg["filenames"] if name.endswith(".rlib")]; assert len(names)==1, names; print(names[0])')
+rustc +1.95.0 --edition 2024 --test "$root/src/versions_show.rs" \
+    --extern "sha2=$versions_sha2" -L dependency="$root/.host-target/x86_64-unknown-linux-gnu/release/deps" \
+    -o "$root/.host-target/versions_show_tests"
+"$root/.host-target/versions_show_tests"
 printf '%s\n' 'ABSD FSD HOST TESTS OK'
+python3 -B -I "$root/scripts/test-notebook.py"
+python3 -B -I "$root/scripts/test-offer-ssh-key.py"
+python3 -B -I "$root/scripts/installed_copy.py" --help
+python3 -B -I "$root/scripts/installed_upgrade.py" --help
+python3 -B -I "$root/scripts/profile_rescue.py" --help
+python3 -B -I "$root/scripts/rehearse_update.py" --help
+python3 -B -I "$root/scripts/mwm-console-run.py" --help
+python3 -B -I "$root/scripts/test_installed_copy.py"
+python3 -B -I "$root/scripts/test_installed_upgrade.py"
+python3 -B -I "$root/scripts/test_profile_rescue.py"
+python3 -B -I "$root/scripts/test_rehearse_update.py"
+python3 -B -I "$root/scripts/test_mwm_console_run.py"
+sh "$root/scripts/test-tls-network-defaults.sh"
 # The file server's NOTICE relay never prints a trusted serial line or a
 # piece of one: each relaxation of fsd/src/console_text.rs fails its tests.
 python3 -B -I "$root/scripts/tests/test_ssh_entropy_oracle.py" --relay-mutants "$root"
@@ -553,15 +621,14 @@ python3 -B -I "$root/scripts/test-split-commit.py" --work "$root/target/split-co
 printf '%s\n' 'ABSD SH HOST TESTS OK'
 # Actual local shell/console composition uses the matching rlibs just built.
 python3 -B -I "$root/scripts/test-plain-input-session-composition.py" --deps "$root/.host-target/x86_64-unknown-linux-gnu/release/deps"
-# The network stack wrapper: two stacks over an in-memory wire.
-(cd "$root/net" && env -u RUSTFLAGS cargo +1.95.0 test --offline --release \
+# Exercise the production networking contracts.
+"$root/scripts/test-worker-defaults.sh"
+(cd "$root/net" && env -u RUSTFLAGS cargo +1.95.0 test --offline --locked --release \
     --target x86_64-unknown-linux-gnu --target-dir "$root/.host-target" -p absd-net)
+"$root/scripts/check-served-host.sh"
 printf '%s\n' 'ABSD NET HOST TESTS OK'
-# smoltcp's seed (every TCP ISN) from the link's entropy, no fallback: mutants.
-python3 -B -I "$root/scripts/test-net-seed-mutants.py" --work "$root/target/net-seed-mutants" --mutants
-# The ABSD-written IPv4/UDP/TCP engine (#156): parsers, state machine, the
-# native datagram and stream contracts on both engines, the DNS client over
-# it, TCP against smoltcp (scripted, differential, impaired host loop).
+# Production engine host tests. For the historical comparison run
+# scripts/check-netstack-reference.py separately from this build.
 "$root/scripts/check-netstack.sh"
 # The #156 wire loops' host twins: frame builders, Linux fixtures and
 # clients on loopback, verdict checkers and lab frames (no root, no guest);
@@ -582,6 +649,7 @@ printf '%s\n' 'ABSD SSH TERMINAL HOST TESTS OK'
 # Linux).
 (cd "$root/ssh" && env -u RUSTFLAGS cargo +1.95.0 test --offline --locked --release \
     --target x86_64-unknown-linux-gnu --target-dir "$root/.host-target-ssh")
+python3 -B -I "$root/scripts/test-fsd-readonly.py"
 printf '%s\n' 'ABSD SSHD HOST TESTS OK'
 # The plain Linux sshd itself. The tests above compile it with cfg(test),
 # which also links the dev-dependencies, so code that builds there can
@@ -589,6 +657,11 @@ printf '%s\n' 'ABSD SSHD HOST TESTS OK'
 (cd "$root/ssh" && env -u RUSTFLAGS cargo +1.95.0 build --offline --locked --release \
     --target x86_64-unknown-linux-gnu --target-dir "$root/.host-target-ssh" --bin sshd)
 printf '%s\n' 'ABSD SSHD LINUX BUILD OK'
+# Optional platform source sets (#311): the producer and the consumer
+# example with symlink, destination and final-marker boundary controls.
+python3 -B -I "$root/scripts/test_source_set.py"
+printf '%s\n' 'ABSD SOURCE SET HOST TESTS OK'
+# served-core exercises the application-grant issuer under the SSH selection.
 # The interactive default grant and the net-access component: which policy
 # a session gets, who the default serves, revocation through the fence, the
 # five-component wire against four-component peers. Its --mutants sweep (46
@@ -663,6 +736,9 @@ python3 -I "$run/scripts/check-frame-admission.py" --platform "$root" \
     --platform-contract "$root/scripts/frame-admission-v0.toml"
 python3 -I "$run/scripts/check-frame-admission.py" --self-test
 python3 -I "$root/scripts/check-abi-elf.py" --kernel "$run" --root "$root"
+# Drift lint: the operator boot line matches this kernel's ordinary Makefile.
+# Built ISOs are checked on their own bytes where they are produced.
+python3 -B -I "$root/scripts/check-operator-boot-line.py" --kernel "$run"
 ABSD_KERNEL_RUN=$run python3 -I "$root/scripts/tests/test_check_abi_elf.py"
 ABSD_KERNEL_RUN=$run python3 -I "$root/scripts/tests/test_check_abi_compiler_facts.py"
 

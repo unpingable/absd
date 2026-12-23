@@ -24,10 +24,8 @@ class CKitReleaseIdentity(unittest.TestCase):
             base = Path(directory)
             root = base / 'platform'
             (root / 'scripts').mkdir(parents=True)
-            for name in ('build-c-kit.sh', 'c_kit_source.py', 'stage-utils.sh', 'stage-smoltcp.sh', 'inputs.sh'):
+            for name in ('build-c-kit.sh', 'c_kit_source.py', 'stage-utils.sh', 'inputs.sh'):
                 shutil.copy2(ROOT / 'scripts' / name, root / 'scripts' / name)
-            (root / 'patches').mkdir()
-            shutil.copy2(ROOT / 'patches/smoltcp-0.14-absd-isn.patch', root / 'patches')
             (root / 'c/absd-c').mkdir(parents=True)
             (root / '.staged-sysroot/lib/rustlib/src/rust/library').mkdir(parents=True)
             tools = base / 'tools'

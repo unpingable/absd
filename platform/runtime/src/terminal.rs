@@ -38,6 +38,14 @@ pub fn size() -> Option<Size> {
     if unsafe { syscall3(11, handle, record.as_mut_ptr() as u64, 0) } < 0 { return None; }
     Size::decode(record[1])
 }
+/// Framebuffer cell dimensions observed by the local Console writer.
+pub fn console_size() -> Option<(u32, u32)> {
+    let record = unsafe { syscall3(0x7fd7, 1, 0, 0) };
+    if record <= 0 || record > i64::from(u32::MAX) { return None; }
+    let record = record as u32;
+    let (columns, rows) = (record & 0xffff, record >> 16);
+    (columns != 0 && rows != 0).then_some((columns, rows))
+}
 /// Session-owned writer, closed with the session child. No private input stored.
 pub struct Publisher { handle: u64, version: u64 }
 impl Publisher {

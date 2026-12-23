@@ -45,7 +45,7 @@ impl Arbiter {
         if bytes.is_empty()
             || bytes.len() > WRITE_BYTES
             || bytes.last() != Some(&b'\n')
-            || console.write_once(bytes) != Ok(bytes.len())
+            || console.write_diagnostic(bytes) != Ok(bytes.len())
         {
             // A short/error write may already be visible. Never replay it or
             // publish a successful worker END after that uncertain prefix.

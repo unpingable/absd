@@ -1,0 +1,9 @@
+Public-domain status of the five traditional absd-games fortunes
+
+The three short maxims are traditional expressions. The two Benjamin
+Franklin entries are eighteenth-century texts from Poor Richard for 1737
+and Rules for Reducing a Great Empire to a Small One. The corpus preserves
+the attribution of each selected entry in FreeBSD's historical fortunes2.
+
+This record covers the five entries in cports/absd-games/data/fortunes.
+See cports/absd-games/SOURCES.md for the exact upstream revision and sources.

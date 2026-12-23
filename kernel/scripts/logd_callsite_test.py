@@ -11,10 +11,17 @@ def check(init, work, root, mutants=False):
         assert function.count(call) == 1
         deleted = function.replace(call, '', 1)
         # Actual source mutation: move the call into the first read's EOF arm.
-        needle = 'match Pipe::from_raw(stderr_reader).read_timeout(&mut bytes, 1) {\n                Ok(0) => {'
+        needle = (
+            'match remaining_wait(turn_deadline, 1)\n'
+            '                .and_then(|ticks| Pipe::from_raw(stderr_reader).read_timeout(&mut bytes, ticks))\n'
+            '            {\n'
+            '                Ok(0) => {'
+        )
         assert deleted.count(needle) == 1
         late = deleted.replace(needle, needle+'\n                    logd_bootstrap(console);', 1)
-        early = deleted.replace('    let input = Pipe::create()', '    logd_bootstrap(console);\n    let input = Pipe::create()', 1)
+        spawn = '    let child = if recorded {'
+        assert deleted.count(spawn) == 1
+        early = deleted.replace(spawn, '    logd_bootstrap(console);\n' + spawn, 1)
         cases += [('M1-deleted', deleted), ('M1-after-read', late), ('M1-before-spawn', early)]
     rows = []
     for name, source in cases:
@@ -23,7 +30,10 @@ def check(init, work, root, mutants=False):
         (directory/'run_external_with.rs').write_text(source)
         # Keep the actual function prefix unchanged; replace only the output
         # loop and remainder with an instrumented output-reader I/O endpoint.
-        prefix = source[:source.index('    while !output_eof || stderr_open {')]
+        budget_policy = init[init.index('fn external_wait_ticks('):init.index('fn run_external_with(')]
+        # Exercise the ordinary boot state with the production atomic and reader.
+        boot_policy = init[init.index('static SAFE_MODE:'):init.index('fn main(mut start: Start)')]
+        prefix = boot_policy + budget_policy + source[:source.index('    while !output_eof || stderr_open {')]
         prefix += '    output_reader.read_timeout(&mut [0u8;1],1).unwrap();\n    unreachable!()\n}\n'
         fixture = (root/'tests/fixtures/logd_callsite.rs.in').read_text().replace('@ROOT@',str(root)).replace('EXTRACTED_PREFIX',prefix)
         (directory/'proof.rs').write_text(fixture)

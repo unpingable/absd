@@ -24,6 +24,10 @@ not a statement that any qualification suite passed: what was not run is
 listed under QUALIFICATION, written into the manifest and never counted as
 a pass.
 
+PROVENANCE-REPORTS.json beside ASSEMBLY.md keeps the component reporters'
+stdout, stderr and exit statuses as development evidence. ASSEMBLY.md
+records its SHA-256.
+
 OUT carries NOT-FOR-PUBLICATION.md from the first moment of a build until
 the end of one that found the tree publishable. `commit` records only the
 tree the last build produced, and a tree that is not publishable only with
@@ -70,6 +74,11 @@ HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True  # importing a component's tool must not add files to the tree
 MARKER = "NOT-FOR-PUBLICATION.md"
 STAMP = "ABSD_ASSEMBLY"  # in OUT/.git: the tree the last build produced, and its verdict
+SOURCE_REPORT_TIMEOUT = 600  # seconds per component
+# Readiness footer from scripts/provenance.py in both components. The
+# renderer ends with a newline and the report command prints another.
+SOURCE_REPORT_END = ('\n"NO_KNOWN_BLOCKER" means no recorded obligation or mechanical finding blocks that kind of\n'
+                     'release. It does not mean the release is authorized or that its licensing has been cleared.\n\n')
 GENERATED = ["SOURCE-MANIFEST.toml", "THIRD-PARTY.md", "tools/assemble.py", "tools/check_inputs.py", "tools/assembly.toml", MARKER]
 
 # What must not reach a public tree. The assembling machine is a development
@@ -114,7 +123,7 @@ ABSOLUTE_PATH = re.compile(
 BINARY_ABSOLUTE_PATH = re.compile(ABSOLUTE_PATH.pattern, re.ASCII)
 HOST_PATH = re.compile(
     r"^((?:/gojira|/mnt/absd|/tank/nfs|/(?:var/)?tmp/claude-\d+|/run/user/\d+/cc-socks"
-    r"|/home/jbeck)(?=/|$)|/data/absd-)")
+    r")(?=/|$)|/data/absd-)")
 HOST_SCRATCH_PREFIXES = tuple(
     f"{directory}/{prefix}"
     for directory in ("/tmp", "/var/tmp")
@@ -189,6 +198,12 @@ SHARED_ANCESTORS = frozenset((
 
 
 def hard_path_root(path, development_checked):
+    # Host accounts can differ across release builds. Only documented
+    # guest homes are public roots. Check literal and normalized paths.
+    if path.startswith("/home/"):
+        account = path.split("/", 3)[2]
+        if account not in ("", ".", "..") and "/home/" + account not in PUBLIC_PATHS:
+            return "/home/" + account
     if hard := HOST_PATH.match(path):
         return hard[1]
     if not development_checked and (dev := DEVELOPMENT_PATH.search(path + "/")):
@@ -381,9 +396,23 @@ def source_edits(config, component, dest):
         original = path.read_bytes()
         if hashlib.sha256(original).hexdigest() != edit["input_sha256"]:
             raise Problem(f"source edit input differs: {component}:{rel}")
-        lines = original.splitlines(keepends=True)
+        # Conformance vectors contain binary DWARF. Keep both complete
+        # blob checks, file mode and original location for both consumers.
+        if "fixture_hex" in edit:
+            if ("change" in edit or rel.as_posix() != "tests/boot-artifacts-v1/kernel.debug"
+                    or not original.startswith(b"\x7fELF")):
+                raise Problem(f"invalid debug fixture edit: {component}:{rel}")
+            try:
+                replacement = bytes.fromhex(edit["fixture_hex"])
+            except (TypeError, ValueError) as error:
+                raise Problem(f"invalid debug fixture encoding: {component}:{rel}") from error
+            if not replacement.startswith(b"\x7fELF"):
+                raise Problem(f"invalid debug fixture bytes: {component}:{rel}")
+            lines, changes = [replacement], ()
+        else:
+            lines, changes = original.splitlines(keepends=True), edit["change"]
         used = set()
-        for change in edit["change"]:
+        for change in changes:
             number = change["line"]
             if number in used or not 1 <= number <= len(lines):
                 raise Problem(f"invalid or duplicate source line: {component}:{rel}:{number}")
@@ -575,7 +604,8 @@ def source_verdicts(config, out=None, source_tree=None, exam_complete=None, exam
     """Each component's own readiness report, run in a clean checkout of its
     pin. An open obligation the configuration lists under `discharged` is
     one the development repository cannot close and the assembled tree
-    answers; every other open one keeps SOURCE from clearing.
+    answers. SOURCE clears only with a complete report and an answer to
+    every open source obligation.
 
     A component's `staged` table names inputs its own build stages from
     another pinned component (`path = "component"`). The report reads them
@@ -597,41 +627,98 @@ def source_verdicts(config, out=None, source_tree=None, exam_complete=None, exam
             clone = Path(scratch) / "c"
             git("clone", "-q", "--shared", "--no-checkout", component["repo"], str(clone))
             git("checkout", "-q", "--detach", component["commit"], cwd=clone)
+            # Preserve the build's distinction between sibling repositories
+            # and first-party paths when classifying linked components.
+            siblings = set(component.get("staged_siblings", []))
+            if siblings - component.get("staged", {}).keys():
+                raise Problem("staged sibling must name a pinned component staging path")
             for path, name in component.get("staged", {}).items():
                 rel = Path(path)
-                if rel.is_absolute() or ".." in rel.parts or name not in by_name or os.path.lexists(clone / rel):
+                if rel.is_absolute() or ".." in rel.parts or ".git" in rel.parts or name not in by_name or os.path.lexists(clone / rel):
                     raise Problem(f"{component['name']}: invalid staged input {path} = {name}")
                 # No tracked symlink among the parents may move the staged tree.
                 if (clone / rel).resolve() != clone.resolve() / rel:
                     raise Problem(f"{component['name']}: staged input {path} is reached through a link")
-                (clone / rel).mkdir(parents=True)
+                target = clone / rel
+                if path in siblings:
+                    target = Path(tempfile.mkdtemp(dir=scratch, prefix="sibling-"))
+                else:
+                    target.mkdir(parents=True)
                 commit, repo = by_name[name]["commit"], by_name[name]["repo"]
                 data = git("archive", "--format=tar", commit, cwd=repo, text=False)
                 with tarfile.open(fileobj=io.BytesIO(data)) as tar:
-                    tar.extractall(clone / rel, filter="data")
+                    tar.extractall(target, filter="data")
                 # An archive attribute (export-ignore, export-subst) can change
                 # what was written. The build's own staging re-hashes; so does this.
-                staged, pinned = tree_id(clone / rel), git("rev-parse", f"{commit}^{{tree}}", cwd=repo)
+                staged, pinned = tree_id(target), git("rev-parse", f"{commit}^{{tree}}", cwd=repo)
                 if staged != pinned:
                     raise Problem(f"{component['name']}: staged input {path} is tree {staged}, "
                                   f"{name} {commit} is {pinned}")
+                if path in siblings:
+                    link = clone / rel
+                    link.parent.mkdir(parents=True, exist_ok=True)
+                    link.symlink_to(os.path.relpath(target, link.parent))
+                    if link.resolve() != target:
+                        raise Problem(f"staged sibling link differs: {path}")
                 if git("status", "--porcelain", cwd=clone):
                     raise Problem(f"{component['name']}: staged input {path} is not ignored by the component")
-            run = subprocess.run([sys.executable, "scripts/provenance.py", "report", "--require", "source"],
-                                 cwd=clone, capture_output=True, text=True)
-        verdicts = dict(re.findall(r"^## ([A-Z_]+): ([A-Z_]+)", run.stdout, re.M))
-        if "SOURCE_PUBLICATION" not in verdicts:
-            raise Problem(f"{component['name']}: provenance.py report gave no verdict:\n{run.stderr[-800:]}")
-        section = re.search(r"^## SOURCE_PUBLICATION.*?\n(.*?)(?=^## |\Z)", run.stdout, re.M | re.S).group(1)
-        blocking = section.split("### For counsel")[0].split("### Notes")[0]
+            # A component may also stage local Cargo workspace links. Only
+            # ignored destinations and tracked manifests in this pin qualify.
+            for path, source in component.get("staged_links", {}).items():
+                dest, src = Path(path), Path(source)
+                if any(not p.parts or p.is_absolute() or ".." in p.parts or ".git" in p.parts
+                       for p in (dest, src)):
+                    raise Problem(f"invalid staged link {path} = {source}")
+                link, target = clone / dest, clone / src
+                manifest = target / "Cargo.toml"
+                if (os.path.lexists(link) or link.parent.resolve() != link.parent
+                        or not manifest.is_file() or manifest.resolve() != manifest
+                        or not git("--literal-pathspecs", "ls-files", "--", str(manifest.relative_to(clone)), cwd=clone)):
+                    raise Problem(f"untracked, redirected or occupied staged link {path} = {source}")
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(os.path.relpath(target, link.parent))
+                if link.resolve() != target or git("status", "--porcelain", cwd=clone):
+                    raise Problem(f"staged link {path} is unresolved or not ignored by the component")
+            try:
+                run = subprocess.run([sys.executable, "scripts/provenance.py", "report", "--require", "source"],
+                                     cwd=clone, capture_output=True, timeout=SOURCE_REPORT_TIMEOUT)
+                status, stdout, stderr = run.returncode, run.stdout, run.stderr
+            except subprocess.TimeoutExpired as error:
+                status, stdout, stderr = None, error.stdout or b"", error.stderr or b""
+        # Keep the capture reversible, including bytes outside UTF-8.
+        receipt = dict(component=component["name"], exit_code=status,
+                       stdout=stdout.decode("utf-8", "surrogateescape"),
+                       stderr=stderr.decode("utf-8", "surrogateescape"))
+        output = stdout.decode("utf-8", "backslashreplace")
+        verdicts = dict(re.findall(r"^## ([A-Z_]+): ([A-Z_]+)[ \t]*$", output, re.M))
+        headings = list(re.finditer(r"^## SOURCE_PUBLICATION\b[^\n]*", output, re.M))
+        heading = re.fullmatch(r"## SOURCE_PUBLICATION: (NO_KNOWN_BLOCKER|NOT_READY)[ \t]*",
+                               headings[0].group()) if len(headings) == 1 else None
         open_items, answered = [], []
-        for bullet in re.findall(r"^- (.*)$", blocking, re.M):
-            if re.match(r"File-level licensing .*: pass;", bullet):
-                continue
-            found = re.match(r"([A-Z][A-Z0-9-]+): ", bullet)
-            reason, pending = discharged.get((component["name"], found.group(1)), (None, None)) if found else (None, None)
-            (answered if reason else open_items).append((bullet, reason or pending))
-        rows.append((component["name"], verdicts, open_items, answered))
+        # The report branch in each component's scripts/provenance.py prints
+        # the finished report, then returns 0 for NO_KNOWN_BLOCKER or prints
+        # a terminal stderr line and returns 1 for NOT_READY. Problem is 2.
+        not_ready = stderr.splitlines(keepends=True)[-1:] == [b"PROVENANCE REPORT source: NOT_READY\n"]
+        if status is None:
+            open_items.append(("provenance.py report timed out", None))
+        elif heading is None:
+            open_items.append(("provenance.py report requires one valid SOURCE_PUBLICATION verdict", None))
+        elif (status, heading[1], not_ready) not in ((0, "NO_KNOWN_BLOCKER", False), (1, "NOT_READY", True)):
+            open_items.append((f"provenance.py report exited {status} without completing the declared verdict", None))
+        elif not output.endswith(SOURCE_REPORT_END):
+            open_items.append(("provenance.py report is incomplete", None))
+        else:
+            section = output[headings[0].end():].split("\n## ", 1)[0]
+            blocking = re.split(r"^### (?:For counsel|Notes, not blocking)[ \t]*$", section, maxsplit=1, flags=re.M)[0]
+            for bullet in re.findall(r"^- (.*)$", blocking, re.M):
+                if re.match(r"File-level licensing .*: pass;", bullet):
+                    continue
+                found = re.match(r"([A-Z][A-Z0-9-]+): ", bullet)
+                reason, pending = discharged.get((component["name"], found[1]), (None, None)) if found else (None, None)
+                (answered if reason else open_items).append((bullet, reason or pending))
+            if heading[1] == "NOT_READY" and not (open_items or answered):
+                open_items.append(("provenance.py report says NOT_READY without an open item", None))
+        rows.append((component["name"], verdicts, open_items, answered, receipt))
     return rows
 
 
@@ -840,7 +927,7 @@ def build(args):
     ok = {
         "PINS": all(row[0] == "ok" for row in pins),
         "PRIVATE": not hits and not over,
-        "SOURCE": all(not open_items for _, _, open_items, _ in sources),
+        "SOURCE": all(not open_items for _, _, open_items, _, _ in sources),
         "NOTICES": notices["ok"],
         "REPRODUCIBLE": first == second,
     }
@@ -875,7 +962,7 @@ def build(args):
         for reason, where in reasons.items():
             text += [f"- {reason}: " + "; ".join(where)]
     text += ["", f"## SOURCE: {'NO_KNOWN_BLOCKER' if ok['SOURCE'] else 'NOT_READY'}", ""]
-    for name, verdicts, open_items, answered in sources:
+    for name, verdicts, open_items, answered, _ in sources:
         text += [f"- {name}: its own report says " + ", ".join(f"{k} {v}" for k, v in verdicts.items())]
         text += [f"  - open: {bullet}" + (f" ({pending})" if pending else "") for bullet, pending in open_items]
         text += [f"  - answered by this assembly ({reason}): {bullet}" for bullet, reason in answered]
@@ -894,6 +981,9 @@ def build(args):
     text += [f"- {name} is not clear" for name, good in ok.items() if not good]
     report = Path(args.report or f"{out}-report")
     report.mkdir(parents=True, exist_ok=True)
+    provenance_data = (json.dumps([receipt for _, _, _, _, receipt in sources], indent=2) + "\n").encode("utf-8")
+    (report / "PROVENANCE-REPORTS.json").write_bytes(provenance_data)
+    text += ["", f"PROVENANCE-REPORTS.json SHA-256 {hashlib.sha256(provenance_data).hexdigest()}"]
     report_data = ("\n".join(text) + "\n").encode("utf-8")
     (report / "ASSEMBLY.md").write_bytes(report_data)
     (report / "NOTICES-CHECK.json").write_text(json.dumps(notices, indent=2, sort_keys=True) + "\n")

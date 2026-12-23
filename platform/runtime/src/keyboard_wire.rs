@@ -29,7 +29,33 @@ pub enum Kind {
     Provenance = 13,
     Prepared = 14,
     Declared = 15,
+    AcquireGraphics = 16,
+    PrepareGraphics = 17,
+    RawKey = 18,
+    AcquireTerminal = 19,
+    PrepareTerminal = 20,
+    TerminalMode = 21,
+    TerminalModeSet = 22,
 }
+/// Additive v1 terminal lease modes. Existing key and graphics clients keep
+/// their original frame shapes and behavior.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TerminalMode(u8);
+
+impl TerminalMode {
+    pub fn decode(flags: u8) -> Result<Self, WireError> {
+        if flags & !15 != 0 { return Err(WireError::Payload); }
+        Ok(Self(flags))
+    }
+    // The session producer includes this module and only decodes modes.
+    #[allow(dead_code)]
+    pub fn encode(self) -> u8 { self.0 }
+    pub fn echo(self) -> bool { self.0 & 1 != 0 }
+    pub fn interrupt(self) -> bool { self.0 & 2 != 0 }
+    pub fn onlcr(self) -> bool { self.0 & 8 != 0 }
+    pub fn carriage_return(self) -> bool { self.0 & 4 != 0 }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum DataIntent {
@@ -147,9 +173,9 @@ impl Frame {
         use Kind::*;
         let lease_required = matches!(
             self.kind,
-            Release | Ready | Restored | Key | Prepare | Commit | Retire | Prepared
+            Release | Ready | Restored | Key | RawKey | Prepare | PrepareGraphics | PrepareTerminal | TerminalMode | TerminalModeSet | Commit | Retire | Prepared
         );
-        let lease_zero = matches!(self.kind, Hello | Declare | Acquire | Provenance | Declared);
+        let lease_zero = matches!(self.kind, Hello | Declare | Acquire | AcquireGraphics | AcquireTerminal | Provenance | Declared);
         if (lease_required && self.lease == 0) || (lease_zero && self.lease != 0) {
             return Err(WireError::Identity);
         }
@@ -161,10 +187,15 @@ impl Frame {
             return Err(WireError::Correlation);
         }
         let valid = match self.kind {
-            Hello | Prepare => crate_provenance(self.payload()),
+            Hello | Prepare | PrepareGraphics => crate_provenance(self.payload()),
+            PrepareTerminal => self.length == 4 && crate_provenance(&self.payload()[..3])
+                && terminal_mode_valid(self.bytes[3]),
+            AcquireTerminal | TerminalMode => self.length == 1
+                && terminal_mode_valid(self.bytes[0]),
             Provenance => self.length == 0 || crate_provenance(self.payload()),
             Declare | Acquire => self.length == 1 && DataIntent::decode(self.bytes[0]).is_ok(),
             Refused => self.length == 1 && Refusal::decode(self.bytes[0]).is_ok(),
+            RawKey => self.length == 4 && self.bytes[0] <= 1,
             Key => self.length > 0 && self.length <= MAX_KEY_BYTES,
             _ => self.length == 0,
         };
@@ -176,19 +207,19 @@ impl Frame {
     pub fn validate_direction(&self, direction: Direction) -> Result<(), WireError> {
         use Kind::*;
         let valid = match direction {
-            Direction::ChildToOwner => matches!(self.kind, Declare | Acquire | Release),
+            Direction::ChildToOwner => matches!(self.kind, Declare | Acquire | AcquireGraphics | AcquireTerminal | TerminalMode | Release),
             Direction::OwnerToChild => matches!(
                 self.kind,
-                Hello | Ready | Restored | Refused | Key | Ended | Declared
+                Hello | Ready | Restored | Refused | Key | RawKey | Ended | Declared | TerminalModeSet
             ),
             Direction::OwnerToProducer => {
-                matches!(self.kind, Prepare | Commit | Retire)
+                matches!(self.kind, Prepare | PrepareGraphics | PrepareTerminal | TerminalMode | Commit | Retire)
                     || (self.kind == Provenance && self.length == 0)
             }
             Direction::ProducerToOwner => {
                 matches!(
                     self.kind,
-                    Prepared | Ready | Restored | Refused | Key | Ended
+                    Prepared | Ready | Restored | Refused | Key | RawKey | Ended | TerminalModeSet
                 ) || (self.kind == Provenance && self.length == 3)
             }
         };
@@ -209,6 +240,8 @@ impl Frame {
         }
     }
 }
+
+fn terminal_mode_valid(flags: u8) -> bool { TerminalMode::decode(flags).is_ok() }
 
 fn crate_provenance(bytes: &[u8]) -> bool {
     Provenance::decode(bytes).is_ok()
@@ -283,6 +316,13 @@ impl Kind {
             13 => Ok(Self::Provenance),
             14 => Ok(Self::Prepared),
             15 => Ok(Self::Declared),
+            16 => Ok(Self::AcquireGraphics),
+            17 => Ok(Self::PrepareGraphics),
+            18 => Ok(Self::RawKey),
+            19 => Ok(Self::AcquireTerminal),
+            20 => Ok(Self::PrepareTerminal),
+            21 => Ok(Self::TerminalMode),
+            22 => Ok(Self::TerminalModeSet),
             _ => Err(WireError::Kind),
         }
     }

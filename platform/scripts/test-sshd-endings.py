@@ -5,6 +5,7 @@ from pathlib import Path
 resource.setrlimit(resource.RLIMIT_CORE,(0,0))
 ROOT=Path(__file__).resolve().parents[1]
 p=argparse.ArgumentParser(description=__doc__);p.add_argument('--work',type=Path,required=True);p.add_argument('--mutants',action='store_true');a=p.parse_args();a.work.mkdir(parents=True,exist_ok=True)
+# 51ef7ac3e packages the sshd binary for SSH, including its sealed permits.
 path=ROOT/'ssh/src/absd.rs';source=path.read_text();start=source.index('enum EndingChild');end=source.index('/// How often an idle control channel',start);production=source[start:end];fixture=ROOT/'tests/fixtures/sshd_endings.rs.in'
 (a.work/'SOURCE.json').write_text(json.dumps({'scope':__doc__,'compiler':subprocess.check_output(['rustc','+1.95.0','-Vv'],text=True),'source_sha256':{str(f):hashlib.sha256(f.read_bytes()).hexdigest()for f in[path,fixture,Path(__file__)]},'extracted_sha256':hashlib.sha256(production.encode()).hexdigest()},indent=2)+'\n')
 variants=[None]

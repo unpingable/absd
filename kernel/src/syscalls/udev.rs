@@ -97,7 +97,7 @@
 //!
 //! What each step proves. The reset: in a KVM guest the kernel observes
 //! the virtual function's configuration reset; what the host does to the
-//! physical device is the environment's (on larry VFIO runs the host's
+//! physical device is the environment's (on a test host VFIO runs the host's
 //! bus reset, which leaves the MAC running). The helper: the register
 //! values of `udev_policy::Rtl8125Readback`, read from the device itself
 //! through the 256-port window: transmit, receive and reset off, the
@@ -296,6 +296,7 @@ enum Phase {
 struct State {
     configured: Option<pci::Function>,
     phase: Phase,
+    consumer: Option<(u32, absd_kernel::accounting::Consumer)>,
     /// The live generation: the owner's while owned, the next one's after.
     generation: u32,
     /// The function is claimed in `pci` (once per boot).
@@ -342,6 +343,7 @@ struct State {
 static mut STATE: State = State {
     configured: None,
     phase: Phase::Free,
+    consumer: None,
     generation: policy::FIRST_GENERATION,
     claimed: false,
     record: None,
@@ -493,14 +495,10 @@ impl absd_kernel::pci_interrupt::ConfigSpace for Config {
 
 /// ABSD's VM-environment check (as RTL8125's): detected, not verified.
 fn envelope() -> Option<absd_kernel::dma_policy::VmEnvelopeObserved> {
-    rtl8125_pci::containment(&rtl8125_pci::Envelope::probe(pci::read32(
-        pci::Function {
-            bus: 0,
-            device: 0,
-            function: 0,
-        },
-        0,
-    )))
+    rtl8125_pci::containment(&rtl8125_pci::Envelope::probe(
+        pci::host_bridge_id(),
+        crate::bind::dev_vm_word(),
+    ))
     .ok()
 }
 
@@ -559,13 +557,15 @@ fn stop(why: &str, revoke: bool) {
         return;
     };
     // 1. No DMA after this point.
+    // Through the one stop authority (a user driver's device is never a
+    // contain target: with no enforcement the bit is the fence).
     if st.knob != policy::TestKnob::BusMasterStuck {
-        pci::disable_dma(function);
+        crate::contain::fence(absd_kernel::stop_authority::Path::UdevStop, function, false);
     }
     let bme = pci::bus_master(function);
     if bme {
         // Unproven for any successor (latched below), but never left on.
-        pci::disable_dma(function);
+        crate::contain::fence(absd_kernel::stop_authority::Path::UdevStop, function, false);
     }
     // 2. No message after this point; the vector has no owner.
     msi_disable(function);
@@ -721,7 +721,23 @@ fn parent_bridge(function: pci::Function) -> Result<pci::Function, policy::Succe
             pci::read32(candidate, 0x18),
         );
     });
-    let (bus, device, function) = search.finish()?;
+    let (bridge, peer) = search.conflict();
+    let (bus, device, function) = search.finish().inspect_err(|_| {
+        crate::serial::hardware_notice(format_args!(
+            "Device {:02x}:{:02x}.{} has no verified private reset. Restart withheld.\n",
+            function.bus, function.device, function.function
+        ));
+        if let Some((b, d, f)) = bridge {
+            crate::serial::hardware_notice(format_args!(
+                "Bridge {b:02x}:{d:02x}.{f} may reset other devices. Left unchanged.\n"
+            ));
+        }
+        if let Some((b, d, f)) = peer {
+            crate::serial::hardware_notice(format_args!(
+                "Device {b:02x}:{d:02x}.{f} shares this bus.\n"
+            ));
+        }
+    })?;
     Ok(pci::Function {
         bus,
         device,
@@ -1087,6 +1103,7 @@ fn quiesce_finish(function: pci::Function, now: u64) -> Phase {
                 "UDEV quiesce ok step6 device=stopped orphaned-since-teardown=0 old-mappings=gone region-zeroed bytes={DMA_BYTES:#x} read-back=zero bus-master=off next-generation={} grantable",
                 st.generation
             );
+            st.consumer = None;
             Phase::Free
         }
         Err(refusal) => Phase::Refused(refusal),
@@ -1110,6 +1127,20 @@ fn quiesce_progress() {
     if let Phase::Refused(refusal) = st.phase {
         report_refusal(refusal);
     }
+}
+
+pub(super) fn accounting_consumer() -> Option<(u64, absd_kernel::accounting::Consumer, u64)> {
+    use absd_abi::status::{DEVICE_REFUSED, QUIESCE_DEVICE, REMOVE_MAPPINGS};
+    let st = state();
+    let (issue, consumer) = st.consumer?;
+    let blocker = match st.phase {
+        Phase::Free => return None,
+        Phase::Owned => 0,
+        Phase::Refused(_) => DEVICE_REFUSED,
+        _ if st.old_space.is_some() => REMOVE_MAPPINGS,
+        _ => QUIESCE_DEVICE,
+    };
+    Some((u64::from(issue), consumer, blocker))
 }
 
 static mut HANDLES: u32 = 0;
@@ -1263,6 +1294,7 @@ unsafe fn open(current: usize, a: u64, b: u64, c: u64, function: pci::Function) 
     }
     let process = &unsafe { table() }.entries[current];
     let (pid, program) = (process.pid as u32, process.program as u64);
+    let consumer = absd_kernel::accounting::Consumer::capture(process, current);
     if let Err(refusal) = policy::admit_open(
         program,
         pci::read32(function, 0),
@@ -1383,6 +1415,7 @@ unsafe fn open(current: usize, a: u64, b: u64, c: u64, function: pci::Function) 
         handle,
         st.generation
     );
+    st.consumer = Some((st.generation, consumer));
     handle as i64
 }
 

@@ -1,0 +1,125 @@
+# What the SSH image's programs printed and read at the base of the
+# transport split (platform 0a9fb2c77), and so what every consumer of an SSH
+# image may still depend on: matrices, release tools, operators' scripts and
+# stored state. One line per fragment: the program that must still contain
+# it, a tab, the exact bytes (a format string is split at its placeholders).
+# scripts/check-ssh-worker.py requires every fragment in the SSH build of
+# that program; scripts/image_flavor.py refuses the same names in a no-SSH
+# image. Derived from the base sources and kept only where the base build's
+# program contains the bytes. A line is removed only together with every
+# consumer of it, in the change that says so.
+worker	 but sshd decided 
+worker	# existing sshd defaults
+worker	); stating sshd's decision 
+worker,absd-fsd.elf	/etc/sshd.conf
+worker,absd-fsd.elf	/ssh/authorized_keys
+worker,absd-fsd.elf	/ssh/host_ed25519_seed
+absd-fsd.elf	/ssh/host_ed25519_seed.new
+worker	/ssh/local-login
+absd-fsd.elf	/ssh: 
+absd-fsd.elf,absd-logd.elf	/var/log/sshd
+absd-fsd.elf	/var/log/sshd.0
+worker	; fix the file (network.conf(5), sshd.conf(5), time.conf(5), afterboot(8))
+worker	; new sessions stay refused until sshd restarts
+worker	; sshd is not running
+worker	CONFIGURATION initiating SSH reply did not drain before transport retirement
+worker	LOCAL READY boot=
+worker	SERVED SERVICE FAULT component=sshd reason=fsd-release slot=
+worker	SERVED SERVICE FAULT component=sshd reason=nic_disabled
+worker	SERVED SERVICE FAULT component=sshd reason=qualification
+worker	SERVED SERVICE FAULT component=sshd reason=qualification_at_end
+worker	SERVED SERVICE HANG component=sshd kind=block reason=qualification
+worker	SERVED SERVICE HANG component=sshd kind=spin reason=qualification
+worker	SSH ENTROPY OK source=rdrand
+worker	SSH FILTER ingress-admitted=
+worker	SSH FILTER profile=
+worker	SSH FILTER profile=off default=pass
+worker	SSH FS RELEASE slot=
+worker	SSH GLOBAL REFUSED source=
+worker	SSH GLOBAL REPLY FAILED source=
+worker	SSH HOST KEY 
+worker	SSH LISTENING port=
+worker	SSH LOCAL START DUE CANCELLED queued=
+worker	SSH LOCAL START DUE LAPSED
+worker	SSH LOCAL START DUE queued=
+worker	SSH LOCAL START TAKEN queued=
+worker	SSH MANAGEMENT KEYS REFUSED path=
+worker	SSH MANAGEMENT KEYS count=
+worker	SSH NET 
+worker	SSH NET BURST backend=
+worker	SSH NET TX 
+worker	SSH POWER BUTTON request=halt accepted=
+worker	SSH PREAUTH EVICTED conn=
+worker	SSH PREAUTH REFUSED source=
+worker	SSH PREAUTH REFUSED source=unknown reason=no-peer
+worker	SSH PREAUTH REPLY FAILED source=
+worker	SSH QUALIFICATION SHELL END QUEUED WITHOUT END pid=
+worker	SSH QUALIFICATION SHELL KILLED WITHOUT END pid=
+worker	SSH QUALIFICATION SSHD EXITS with sessions running
+worker	SSH RECOVERY END FACT FAILED 
+worker	SSH RECOVERY streak=
+worker	SSH RELEASE OK release=
+worker	SSH SESSION CHILD pid=
+worker	SSH SESSION END failed_start=true outcome=
+worker	SSH SESSION END indeterminate pid=
+worker	SSH SESSION END pid=
+worker	SSH SESSION RECLAIMED children_started=
+worker	SSH SESSION START CANCEL id=
+worker	SSH SESSION START DEQUEUED id=
+worker	SSH SESSION START PENDING id=
+worker	SSH SESSION START PROMOTED id=
+worker	SSH SESSION START QUEUED id=
+worker	SSH SESSION START REFUSED id=
+worker	SSH SESSION START RETIRED id=
+worker	SSH SESSION START SETTLED id=
+worker	SSH SESSION STARTS mode=
+worker	SSH SHUTDOWN COMPLETE action=
+worker	SSH SHUTDOWN GRACE OVER sessions_still_running=
+worker	SSH SHUTDOWN REQUESTED action=
+worker	SSH START AUTO REBIND code=
+worker	SSH START CUSTODY RELEASED token=
+worker	SSH START ORPHANS open=
+worker	SSH START REBIND contradiction: 
+worker	SSH START REBIND generation=
+worker	SSH START STANDBY RECYCLED generation=
+worker	SSH STORAGE VIA FILE SERVER OK block=none control=
+worker	SSH UNAVAILABLE 
+worker	Too many SSH connections (limit 
+commands/absd-sh	absd-sh: https-document: requires direct SSH exec
+worker	accepted SSH timeout opt-out
+worker	configuration administration requires the canonical /ssh/authorized_keys consumer
+worker	fsd-rebind: refused: an earlier rebind contradicted sshd's record; sshd must restart
+worker	owner validated sshd
+worker	qemu-private-v1 requires 10.0.2.15/24 via 10.0.2.2 and SSH port 22
+worker	qemu-private-v1 requires the default QEMU address, gateway and SSH port
+worker	refused SSH socket abort
+worker	refused SSH socket close
+worker	sshd needs file server channels and no block handle (an `fsd` boot)
+worker	sshd restarts
+absd-fsd.elf	sshd.0
+worker,absd-fsd.elf	sshd.conf
+worker,absd-fsd.elf	sshd: 
+worker	sshd: conn 
+worker	sshd: host key 
+worker	sshd: host key 256 
+worker	sshd: local console 
+worker	sshd: network 
+worker	sshd: network diagnostics unavailable: 
+worker	sshd: not a machine request
+worker	sshd: ordinary session capacity is full (
+worker	sshd: port 
+worker	sshd: service control channel failed: 
+worker	sshd: service diagnostics: logs -u sshd (stdout/stderr captured by init)
+worker	sshd: session 
+worker	sshd: session child pid=
+worker	sshd: session control events pipe: 
+worker	sshd: session start cancelled
+worker	sshd: session start cancelled; its retirement is in progress
+worker	sshd: session start cancelled; outcome uncertain: the file server has not answered
+worker	sshd: sftp: 
+worker	sshd: shell: 
+worker	sshd: the management session slot is in use; reclaim or end it first
+worker	svc: init gave this sshd no service-control channel
+worker	the file server replaced a channel generation sshd does not know
+worker	usage: shutdown [-h|-p|-r now] | reboot (this sshd takes no other form)
+worker	validated sshd settings

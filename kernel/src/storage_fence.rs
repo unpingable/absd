@@ -16,10 +16,73 @@
 //! not establish the backing service's command retirement. In particular,
 //! an NVMe presentation may be backed by NBD with a retained write. PCI
 //! identity and the `controller` word cannot distinguish that case.
-//! No driver (ATA, NVMe, AHCI) currently supplies a checked end-to-end fence, and
+//! Only the installed AHCI and NVMe paths check local retirement. Generic
 //! `external` has no checked completion record. All these cases therefore
-//! remain not established. A future positive path needs its own mechanism,
-//! correspondence and qualification; adding another boot word is not one.
+//! remain not established.
+
+/// One occupied port is required to attempt retirement. An ordinary
+/// selected disk still goes through the generic IDENTIFY and GPT checks.
+pub fn attempt_reset(local: bool, occupied: impl FnOnce() -> u32) -> bool {
+    local && occupied() == 1
+}
+
+/// A failed retirement is a missing recovery capability. It does not
+/// change the result of any ordinary I/O, link or identity check.
+pub fn installed_fence(reset: bool, confirm: impl FnOnce() -> bool) -> Fence {
+    if reset && confirm() {
+        Fence::LocalAhci
+    } else {
+        classify(Backend::Ahci, true, Declaration::None, false)
+    }
+}
+
+/// AHCI 10.4.2 orders error acknowledgement before waiting for the
+/// signature FIS. At first takeover IDENTIFY is still unavailable.
+pub fn reset_ready(
+    link_up: impl FnOnce() -> bool,
+    clear_errors: impl FnOnce() -> bool,
+    ready: impl FnOnce(u64) -> bool,
+    rotation: Option<u16>,
+) -> bool {
+    link_up() && clear_errors() && ready(if rotation == Some(1) { 10_000 } else { 32_000 })
+}
+
+/// AHCI 1.3.1 §10.4.2. Read back the control write before timing
+/// the pulse. Link and task status are checked after release.
+pub fn reset_asserted(sctl: u32) -> bool {
+    sctl & 15 == 1
+}
+
+/// Post-COMRESET observation, before allowing command issue.
+#[derive(Clone, Copy, Debug)]
+pub struct ResetSample {
+    pub sctl: u32,
+    pub cmd: u32,
+    pub ssts: u32,
+    pub sig: u32,
+    pub tfd: u32,
+    pub ci: u32,
+    pub sact: u32,
+    pub fbs: u32,
+}
+impl ResetSample {
+    // SATA Rev 3.4 DHR2, Figure 307 (ordinary ATA). The error byte
+    // distinguishes successful diagnostics from DHR3 (Figure 310).
+    // Status bits 6:4 are device specific here, never on I/O completion.
+    pub fn retired(self) -> bool {
+        self.port_idle() && self.tfd & !0x70 == 0x100
+    }
+
+    fn port_idle(self) -> bool {
+        self.sctl & 15 == 0
+            && self.cmd & 0xc011 == 0x4010
+            && self.ssts & 0xf0f == 0x103
+            && self.sig == 0x101
+            && self.ci == 0
+            && self.sact == 0
+            && self.fbs & 1 == 0
+    }
+}
 
 /// The operator's `storage-fence=` value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,7 +109,7 @@ impl Declaration {
 pub enum Backend {
     Ata,
     Nvme,
-    /// AHCI port stop and restart only: no COMRESET, no HBA reset.
+    /// Generic AHCI outside the checked local transition.
     Ahci,
     /// A boot module in RAM (`block-module`, src/ram_block.rs): fresh from
     /// the boot medium every boot, so no earlier generation's command can
@@ -64,6 +127,8 @@ pub enum Backend {
 /// print.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Fence {
+    LocalAhci,
+    LocalNvme,
     /// No fence: a successor of an unclean end must not write.
     NotEstablished(Reason),
 }
@@ -101,6 +166,8 @@ impl Reason {
 impl Fence {
     pub const fn name(self) -> &'static str {
         match self {
+            Self::LocalAhci => "local-ahci",
+            Self::LocalNvme => "local-nvme",
             Self::NotEstablished(_) => "none",
         }
     }
@@ -108,6 +175,7 @@ impl Fence {
     /// The two-bit word init receives (`program::init_with_fence`).
     pub const fn word(self) -> u64 {
         match self {
+            Self::LocalAhci | Self::LocalNvme => crate::program::INIT_FENCE_LOCAL,
             Self::NotEstablished(_) => crate::program::INIT_FENCE_NONE,
         }
     }
@@ -259,6 +327,179 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod local_tests {
+    use super::*;
+    #[test]
+    fn only_a_confirmed_single_port_grants_local_recovery() {
+        for occupied in 0..=2 {
+            for reset in [false, true] {
+                for confirm in [false, true] {
+                    let checked = attempt_reset(true, || occupied) && reset;
+                    let fence = installed_fence(checked, || confirm);
+                    if occupied == 1 && reset && confirm {
+                        assert_eq!(fence, Fence::LocalAhci);
+                    } else {
+                        assert_eq!(fence.word(), crate::program::INIT_FENCE_NONE);
+                    }
+                }
+            }
+        }
+        assert!(!attempt_reset(false, || panic!("ordinary selection")));
+    }
+
+    #[test]
+    fn clear_link_errors_before_waiting_for_spin_up() {
+        let phase = core::cell::Cell::new(0);
+        for rotation in [None, Some(0), Some(7200), Some(65535), Some(1)] {
+            phase.set(0);
+            assert!(reset_ready(
+                || {
+                    phase.set(1);
+                    true
+                },
+                || {
+                    assert_eq!(phase.replace(2), 1);
+                    true
+                },
+                |ticks| {
+                    assert_eq!(phase.get(), 2);
+                    if rotation == Some(1) {
+                        ticks == 10_000
+                    } else {
+                        ticks >= 31_000
+                    }
+                },
+                rotation
+            ));
+        }
+        assert!(!reset_ready(|| false, || panic!(), |_| panic!(), None));
+        assert!(!reset_ready(|| true, || false, |_| panic!(), None));
+    }
+
+    #[test]
+    fn recovery_across_comreset_without_visible_link_loss() {
+        // QEMU-like trace. SControl accepts the pulse while SStatus stays
+        // online and TFD only supplies the reset signature on release.
+        let released = ResetSample {
+            sctl: 0x300,
+            cmd: 0x4010,
+            ssts: 0x123,
+            sig: 0x101,
+            tfd: 0x130,
+            ci: 0,
+            sact: 0,
+            fbs: 0,
+        };
+        let asserted = ResetSample {
+            sctl: 0x301,
+            tfd: 0x50,
+            ..released
+        };
+        // The former joint observation would reject every assertion sample.
+        assert!(!(asserted.ssts & 15 == 0 && asserted.tfd & 255 == 0x7f));
+        let first = (&b"serial"[..], &b"disk"[..], 4096);
+        let recover = |sample: ResetSample, second| {
+            let pulse = reset_asserted(asserted.sctl);
+            let ready = reset_ready(
+                || sample.ssts & 15 == 3,
+                || true,
+                |_| sample.retired(),
+                None,
+            );
+            installed_fence(pulse && ready, || {
+                crate::ahci_command::same_disk(first, second)
+            })
+        };
+        assert_eq!(recover(released, first), Fence::LocalAhci);
+        for stuck in [
+            ResetSample {
+                ssts: 0x121,
+                ..released
+            },
+            ResetSample {
+                tfd: 0x1b0,
+                ..released
+            },
+            ResetSample {
+                tfd: 0x138,
+                ..released
+            },
+            ResetSample {
+                sig: 0xeb140101,
+                ..released
+            },
+            ResetSample { ci: 1, ..released },
+            ResetSample {
+                sact: 1,
+                ..released
+            },
+        ] {
+            assert_eq!(
+                recover(stuck, first).word(),
+                crate::program::INIT_FENCE_NONE
+            );
+        }
+        for changed in [
+            (&b"swap"[..], first.1, first.2),
+            (first.0, &b"other"[..], first.2),
+            (first.0, first.1, first.2 + 1),
+        ] {
+            assert_eq!(
+                recover(released, changed).word(),
+                crate::program::INIT_FENCE_NONE
+            );
+        }
+    }
+
+    #[test]
+    fn retirement_requires_the_whole_port_transition() {
+        assert!(reset_asserted(1));
+        assert!(!reset_asserted(0));
+        assert!(!reset_asserted(3));
+        let ok = ResetSample {
+            sctl: 0,
+            cmd: 0x4010,
+            ssts: 0x123,
+            sig: 0x101,
+            tfd: 0x150,
+            ci: 0,
+            sact: 0,
+            fbs: 0,
+        };
+        assert!(ok.retired());
+        for status in 0..=255 {
+            for error in [0, 1, 2, 0x7f, 0x80, 0xff] {
+                let tfd = error << 8 | status;
+                assert_eq!(
+                    ResetSample { tfd, ..ok }.retired(),
+                    error == 1 && status & !0x70 == 0,
+                    "reset {tfd:#x}"
+                );
+            }
+        }
+        for failed in [
+            ResetSample { ci: 2, ..ok },
+            ResetSample {
+                sact: 1 << 31,
+                ..ok
+            },
+            ResetSample { cmd: 0x4011, ..ok },
+            ResetSample { cmd: 0, ..ok },
+            ResetSample { cmd: 0xc010, ..ok },
+            ResetSample { tfd: 0, ..ok },
+            ResetSample { tfd: 0x80, ..ok },
+            ResetSample { tfd: 8, ..ok },
+            ResetSample { sig: 0, ..ok },
+            ResetSample { ssts: 0x121, ..ok },
+            ResetSample { sctl: 1, ..ok },
+            ResetSample { fbs: 1, ..ok },
+        ] {
+            assert!(!failed.retired());
         }
     }
 }

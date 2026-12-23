@@ -24,7 +24,7 @@ source = '''use std::fmt::Write;
 const MAX_WRITE: usize = 256;
 #[derive(Clone, Copy)] struct Console;
 impl Console {
- fn write_once(self, bytes: &[u8]) -> Result<usize, ()> {
+ fn write_diagnostic(self, bytes: &[u8]) -> Result<usize, ()> {
   assert!(bytes.len() <= MAX_WRITE);
   std::io::Write::write_all(&mut std::io::stdout(), bytes).unwrap();
   Ok(bytes.len())

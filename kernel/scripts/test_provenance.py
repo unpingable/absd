@@ -724,6 +724,30 @@ class Case(unittest.TestCase):
         self.assertTrue((out_dir / "licenses/Bootloader-host/x.NOTICE").exists())
         self.assertFalse(any("Bootloader" in m for m in missing))
 
+    def test_component_notice_root_preserves_selected_files_only(self):
+        for directory in ("clang", "llvm", "other"):
+            self.repo.write(f"notices/{directory}/LICENSE", directory)
+        rec = self.repo.rec()
+        component = rec.config["artifact"][0]["component"][0]
+        component["notice_files"] = ["notices/clang/LICENSE", "notices/llvm/LICENSE"]
+        component["notice_root"] = "notices"
+        external = Path(self.tmp.name) / "COPYRIGHT-library.html"
+        external.write_text("external copyright")
+        component["notice_files"].append(str(external))
+        output = Path(self.tmp.name) / "selected"
+        pv.notices(rec, "image", output, quiet=True)
+        dest = output / "licenses/Bootloader-host"
+        for directory in ("clang", "llvm"):
+            name = f"{directory}/LICENSE"
+            self.assertEqual((dest / name).read_text(), directory)
+            self.assertIn(name, (output / "NOTICES.md").read_text())
+        self.assertFalse((dest / "other").exists())
+        self.assertEqual((dest / external.name).read_bytes(), external.read_bytes())
+        self.assertNotIn(str(external), (output / "NOTICES.md").read_text())
+        component["notice_files"].append("notices/../LICENSE")
+        with self.assertRaisesRegex(pv.Problem, "outside notice_root"):
+            pv.notices(rec, "image", output, quiet=True)
+
     def test_notice_destination_collision_refuses_before_overwrite(self):
         for second in ("first notice\n", "second notice\n"):
             with self.subTest(second=second):
@@ -858,6 +882,15 @@ class Case(unittest.TestCase):
         self.assertEqual(out.verdict(), "COMPLIANCE_ACTION_REQUIRED")
 
     # ---- obligations stay tracked
+
+    def test_external_cargo_paths_depend_on_manifest_depth(self):
+        rule = {"detect": {"kind": "cargo-external-paths", "max": 0}}
+        manifest = "tools/worker/Cargo.toml"
+        for path, external in [("../../fs", False), ("../../../fs", True),
+                               ("../x/../../../peer", True), ("/other", True)]:
+            self.repo.write(manifest, f"[dependencies]\nfs = {{ path = '{path}' }}\n")
+            holds, _, grew = pv.detect(self.repo.rec(), rule, [manifest])
+            self.assertEqual((holds, grew), (external, external), path)
 
     def test_known_obligations_do_not_fail_the_check_but_block_release(self):
         rec = self.repo.rec()
@@ -1999,14 +2032,24 @@ class LicenceGateCase(unittest.TestCase):
         self.repo.write("src/doc.rs", f"//! {TAG}: Artistic-2.0\n")
         self.repo.write("src/lib.c", f"/* {TAG}: MIT */\n")
         self.repo.write("src/quote.py", f'TEXT = "// {TAG}: Artistic-2.0\\n"\n')       # a mention, not a tag
+        self.repo.write("src/inline.c", f"int x; // {TAG}: Artistic-2.0\n")
+        self.repo.write("src/charlit.c", f"char c = '/'; // {TAG}: Artistic-2.0\n")
+        self.repo.write("src/quote2.c", f"char *s = '// {TAG}: Artistic-2.0';\n")       # a mention, not a tag
+        self.repo.write("src/doc.texi", f"@c {TAG}: Artistic-2.0\n")
         self.repo.write("src/dual.rs", f"// {TAG}: MIT OR GPL-3.0-only\n")
         self.repo.write("LICENSES/MIT.txt", f"MIT text\n{TAG}: GPL-2.0-only\n")          # a licence text is no hiding place
         self.repo.append("c/PIN", f"# {TAG}: GPL-2.0-only\n")                            # nor a pin table
         where = [f[2] for f in self.gate().fails()]
-        for path in ("src/server.rs:1", "src/doc.rs:1", "src/dual.rs:1", "LICENSES/MIT.txt:2", "c/PIN:3"):
+        for path in ("src/server.rs:1", "src/doc.rs:1", "src/dual.rs:1", "src/inline.c:1", "src/doc.texi:1",
+                     "LICENSES/MIT.txt:2", "c/PIN:3", "src/charlit.c:1"):
             self.assertIn(path, where)
+        self.assertNotIn("src/quote2.c:1", where)
         self.assertNotIn("src/lib.c:1", where)
         self.assertNotIn("src/quote.py:1", where)
+
+    def test_an_apostrophe_pair_around_a_comment_leader_hides_no_tag(self):
+        self.repo.write("src/apostrophe.c", f"// it's // {TAG}: Artistic-2.0 // it's\n")
+        self.assertIn("src/apostrophe.c:1", [f[2] for f in self.gate().fails()])
 
     def test_reuse_annotations_are_judged_from_the_parsed_file(self):
         self.repo.append("REUSE.toml", '\n[[annotations]]\npath = "src/quoted.rs"\n"SPDX-License-Identifier" = "GPL-2.0-only"\n')

@@ -54,6 +54,15 @@ A job leaves output on its own line rather than gluing it to a premature prompt;
 the next prompt follows the actual output and outcome. `jobs` lists live jobs.
 `wait` reports unfinished jobs without blocking the UI. `kill N` requests
 termination and the later actual outcome is shown. `quit` and `crash-window` refuse while jobs are active.
+
+When a terminal client has to shut down with jobs still present, it has one
+1,000-tick stop budget for the job table. It reports each unresolved child
+as `outcome=unknown io=retained` and exits with status 92, leaving its open
+handles to kernel process teardown. Init treats status 92 as a failed session.
+If init itself cannot reap a retiring display peer after a further 1,000
+ticks of retries, it reports the retained generation and stops with machine
+code 23 while it still holds that generation.
+
 `crash-window` executes UD2 in the terminal process to exercise compositor
 failure isolation; it is a deliberate diagnostic, not a normal close action.
 
@@ -93,7 +102,7 @@ serial log.
 
 ### Native-08 acceptance and evidence boundary
 
-Native-08 passed on servo under TCG with all six fresh screendumps, presented
+Native-08 passed on a build host under TCG with all six fresh screendumps, presented
 RGB332 hashes and independent glyph checks:
 
 1. The terminal and operator appeared after real xHCI keyboard enrollment.
@@ -140,7 +149,11 @@ regression route, not a KVM run of the full six-checkpoint graphical session.
 - Whole-display masks and synchronous strips can be visible between calls;
   atomic multi-client scanout is not claimed.
 - The #129 performance, latency, backpressure and interference matrix is not
-  established by this functional session.
+  established by this functional session. Backpressure in the supported
+  session's client and compositor affects P5 readiness, frame publication
+  and quit. These are liveness obligations for any claim that promises bounded
+  progress. The dedicated demo and successor producer fixtures have their
+  own coverage.
 - #35, #123 and the named device owners retain physical display/input and
   machine-specific support. No physical display, scanout timing or hardware
   input acceptance follows from the QEMU evidence.

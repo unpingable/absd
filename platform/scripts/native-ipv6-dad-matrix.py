@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One bounded DAD case against an owned Linux namespace and prebuilt ABSD ELFs.
+"""Historical fixed-owner replay at 881fad784. One bounded DAD case against an owned Linux namespace and prebuilt ABSD ELFs.
 
 ND is produced by the Linux kernel. DNS answers are the unchanged application
 fixture. This runner builds an ISO only; no compiler, key or provider action.

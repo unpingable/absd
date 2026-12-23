@@ -1,0 +1,19 @@
+component	version	origin	use	license	elected	texts	units	source
+absd-abi	0.1.0	sibling-checkout	linked		n/a		linux-personality	
+absd-broker	0.1.0	first-party	linked		n/a		linux-personality	broker
+absd-fs	0.1.0	first-party	linked		n/a		linux-personality	fs
+absd-fsd	0.1.0	first-party	linked		n/a		linux-personality	fsd
+absd-release	0.1.0	first-party	linked		n/a		linux-personality	release
+absd-runtime	0.1.0	first-party	linked		n/a		linux-personality	runtime
+absd-user	0.1.0	sibling-checkout	linked		n/a		linux-personality	
+block-buffer	0.10.4	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	linux-personality	3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71
+cfg-if	1.0.5	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	linux-personality	4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600
+cpufeatures	0.2.17	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	linux-personality	59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280
+crypto-common	0.1.7	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	linux-personality	78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a
+digest	0.10.7	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	linux-personality	9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292
+generic-array	0.14.7	registry	linked	MIT	MIT	LICENSE	linux-personality	85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a
+libc	0.2.190	registry	not-built		n/a			ce5d3ddc6d3fa000eb1536d85e147bfe31aacaba692ed6a876f95cb7c855be78
+linux-personality	0.1.0	first-party	linked		n/a		linux-personality	examples/linux-personality
+sha2	0.10.9	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	linux-personality	a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283
+typenum	1.20.1	registry	linked	MIT OR Apache-2.0	MIT	LICENSE,LICENSE-APACHE,LICENSE-MIT	linux-personality	b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20
+version_check	0.9.5	registry	build-only		n/a		linux-personality	0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a

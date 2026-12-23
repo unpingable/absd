@@ -11,7 +11,7 @@ named test that guards that property.
       A mutant is KILLED only when cargo exits 101, at least one
       `test ... FAILED` line appears, and the expected test is among them.
       A build error, a timeout or any other exit is INVALID; a passing
-      suite is SURVIVED. Every source file is restored after each mutant.
+      suite is SURVIVED. Edits use only a temporary copy of the engine.
       Exit 0 only when every mutant is KILLED.
   netstack-tcp-mutants.py --self-test
       No build: every mutant's original text occurs exactly once in its
@@ -22,7 +22,7 @@ MemoryMax); CARGO_BUILD_JOBS is passed through.
 """
 
 import argparse
-import os
+import runpy
 from pathlib import Path
 import re
 import subprocess
@@ -112,7 +112,7 @@ MUTANTS = [
      "        if false {",
      T + "fragmentation_needed_lowers_mss_and_resends"),
     ("no-retransmit-give-up", TCP,
-     "                if now_ms.saturating_sub(stalled) >= bound {",
+     "                if bound.is_some_and(|bound| now_ms.saturating_sub(stalled) >= bound) {",
      "                if false {",
      T + "retransmission_backs_off_then_times_out_with_reset"),
     ("send-rewinds-data", TCP,
@@ -121,12 +121,12 @@ MUTANTS = [
      "tests::tcp_diff::engines_agree_on_required_outcomes"),
     # Review (Kimi) findings, one mutant each.
     ("current-fin-unbounded", TCP,
-     "                tcb.fin_at = Some(fin_seq);\n                tcb.rx.clip(tcb.rcv_nxt, fin_seq.wrapping_sub(tcb.rcv_nxt) as usize);\n            }\n            tcb.ack_now = true;\n        }\n        let mut delivered = false;",
+     "                tcb.fin_at = Some(fin_seq);\n                tcb.rx\n                    .clip(tcb.rcv_nxt, fin_seq.wrapping_sub(tcb.rcv_nxt) as usize);\n            }\n            tcb.ack_now = true;\n        }\n        let mut delivered = false;",
      "                tcb.fin_at = Some(fin_seq);\n            }\n            tcb.ack_now = true;\n        }\n        let mut delivered = false;",
      T + "current_fin_bounds_reassembly_of_held_data"),
     ("syn-sent-bound-by-snd-nxt", TCP,
-     "                && le(segment.ack, tcb.snd_max);",
-     "                && le(segment.ack, tcb.snd_nxt);",
+     "let acceptable = has_ack && lt(tcb.iss, segment.ack) && le(segment.ack, tcb.snd_max);",
+     "let acceptable = has_ack && lt(tcb.iss, segment.ack) && le(segment.ack, tcb.snd_nxt);",
      T + "syn_ack_after_an_rto_rewind_is_accepted"),
     ("syn-received-bound-by-snd-nxt", TCP,
      "            if lt(tcb.snd_una, ack) && le(ack, tcb.snd_max) {",
@@ -189,12 +189,12 @@ MUTANTS = [
      "\n",
      "tests::stream_contract::strict_channel_authority_matches_across_boundaries"),
     ("authority-ignores-clock", ADAPTER,
-     "                && now >= e.last_ms\n                && now < e.expires\n                && (e.accepted",
-     "                && now < e.expires\n                && (e.accepted",
+     "                    && now >= e.last_ms\n                    && now < e.expires\n                    && (e.accepted",
+     "                    && now < e.expires\n                    && (e.accepted",
      "tests::stream_contract::strict_channel_authority_matches_across_boundaries"),
     ("authority-ignores-lifetime", ADAPTER,
-     "                && now >= e.last_ms\n                && now < e.expires\n                && (e.accepted",
-     "                && now >= e.last_ms\n                && (e.accepted",
+     "                    && now >= e.last_ms\n                    && now < e.expires\n                    && (e.accepted",
+     "                    && now >= e.last_ms\n                    && (e.accepted",
      "tests::stream_contract::strict_channel_authority_matches_across_boundaries"),
     ("stream-write-before-connect", ADAPTER,
      "        if !e.connected || (e.inbound && !e.accepted) {\n            return Err(StreamError::Again);\n        }\n        let handle = e.handle.ok_or(StreamError::Closed)?;\n        let state",
@@ -487,12 +487,10 @@ def self_test():
     print(f"NETSTACK TCP MUTANTS SELF-TEST PASS mutants={len(MUTANTS)}")
 
 
-def run_suite(target_dir, timeout):
-    command = ["cargo", "+1.95.0", "test", "--offline", "--release", "--target", "x86_64-unknown-linux-gnu",
-               "--target-dir", str(target_dir), "-p", "absd-netstack"]
-    env = {k: v for k, v in os.environ.items() if k != "RUSTFLAGS"}
+def run_suite(suite, timeout):
+    work, command, env = suite
     try:
-        result = subprocess.run(command, cwd=ROOT / "netstack", capture_output=True, text=True,
+        result = subprocess.run(command, cwd=work, capture_output=True, text=True,
                                 timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         return 124, "", []
@@ -513,19 +511,28 @@ def main():
         return
     if set(args.only or []) - {m[0] for m in MUTANTS}:
         sys.exit(f"NETSTACK TCP MUTANTS INVALID: unknown mutant names {sorted(set(args.only) - {m[0] for m in MUTANTS})}")
-    rc, out, failed = run_suite(args.target_dir, args.timeout)
+    reference = runpy.run_path(str(ROOT / "scripts/check-netstack-reference.py"))
+    with reference["reference_suite"](Path(args.target_dir).resolve()) as suite:
+        run_cases(args, suite)
+
+
+def run_cases(args, suite):
+    selected = [m for m in MUTANTS if not args.only or m[0] in args.only]
+    rc, out, failed = run_suite(suite, args.timeout)
     if rc != 0 or failed:
         print(out[-3000:])
         sys.exit(f"NETSTACK TCP MUTANTS INVALID: the unmutated baseline does not pass (rc={rc})")
-    print("BASELINE PASS")
-    selected = [m for m in MUTANTS if not args.only or m[0] in args.only]
+    for *_, expected in selected:
+        if f"test {expected} ... ok" not in out.splitlines():
+            sys.exit(f"NETSTACK TCP MUTANTS INVALID: baseline omitted {expected}")
+    print("BASELINE PASS", flush=True)
     outcomes = {}
     for name, file, old, new, expected in selected:
-        path = ROOT / file
+        path = suite[0] / file
         original = path.read_text()
         try:
             path.write_text(original.replace(old, new, 1))
-            rc, out, failed = run_suite(args.target_dir, args.timeout)
+            rc, out, failed = run_suite(suite, args.timeout)
         finally:
             path.write_text(original)
         if rc == 101 and failed and expected in failed:

@@ -67,11 +67,32 @@ pub const MAX_SOURCES: usize = 16;
 /// typed labels share the remaining slots; they cannot displace these names.
 /// `service.svcmgr` is the service manager's kernel source (diag-231 G8b):
 /// its records are custody evidence and never compete for the shared slots.
+///
+/// The worker's names are one selection for the whole image (`no-ssh`): the
+/// kernel stamps the same source, and the collector, the file server and
+/// the shell's `svc` read these constants. An SSH build keeps `sshd`.
+#[cfg(not(feature = "no-ssh"))]
+pub const WORKER_NAME: &str = "sshd";
+#[cfg(feature = "no-ssh")]
+pub const WORKER_NAME: &str = "served";
+#[cfg(not(feature = "no-ssh"))]
+pub const WORKER_SOURCE: &str = "service.sshd";
+#[cfg(feature = "no-ssh")]
+pub const WORKER_SOURCE: &str = "service.served";
+/// The worker's projected plain log and its rotation.
+#[cfg(not(feature = "no-ssh"))]
+pub const WORKER_LOG: &[u8] = b"/var/log/sshd";
+#[cfg(feature = "no-ssh")]
+pub const WORKER_LOG: &[u8] = b"/var/log/served";
+#[cfg(not(feature = "no-ssh"))]
+pub const WORKER_LOG_ROTATED: &[u8] = b"/var/log/sshd.0";
+#[cfg(feature = "no-ssh")]
+pub const WORKER_LOG_ROTATED: &[u8] = b"/var/log/served.0";
 pub const RESERVED_SOURCES: [&str; 7] = [
     "kernel",
     "unknown",
     "collector",
-    "service.sshd",
+    WORKER_SOURCE,
     "service.fsd",
     "service.logd",
     "service.svcmgr",

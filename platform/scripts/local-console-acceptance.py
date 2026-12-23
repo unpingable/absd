@@ -48,7 +48,7 @@ def exercise(console, token, *, with_sshtest=False):
     console.expect(b'Authentication failed; retry in 2s.')
     time.sleep(2.1)
     console.send(token + b'\r')
-    console.expect(b'Authenticated operator.')
+    console.expect(b'Signed in.')
     console.expect(b'absd$ ')
     console.command(b'echo local-one', b'local-one\r\n')
     console.command(b'echo "$HOME"', b'/home/operator\r\n')
@@ -60,7 +60,7 @@ def exercise(console, token, *, with_sshtest=False):
     console.send(b'\x1d2')
     console.expect(b'operator token: ')
     console.send(token + b'\r')
-    console.expect(b'Authenticated operator.')
+    console.expect(b'Signed in.')
     console.expect(b'absd$ ')
     console.command(b'pwd', b'/home/operator\r\n')
     console.command(b'echo "$HOME"', b'/home/operator\r\n')
@@ -68,7 +68,7 @@ def exercise(console, token, *, with_sshtest=False):
     if with_sshtest:
         console.command(b'sshtest tmpdir', b'TMPDIR OK\r\n')
     console.send(b'\x1d1')
-    console.expect(b'ABSD local console 1')
+    console.expect(b'Console 1.')
     console.expect(b'absd$ ')
     # Force a fresh result beyond all retained transcript bytes.
     console.pending = b''
@@ -83,7 +83,7 @@ def exercise(console, token, *, with_sshtest=False):
     console.expect(b'ABSD kernel maintenance')
     console.send(b'maintenance-input-must-not-reach-shell\r')
     console.send(b'\x1dr')
-    console.expect(b'ABSD local console 1')
+    console.expect(b'Console 1.')
     console.expect(b'absd$ ')
     console.pending = b''
     console.command(b'echo resumed-local-fresh', b'resumed-local-fresh\r\n')
@@ -93,7 +93,7 @@ def exercise(console, token, *, with_sshtest=False):
     console.expect(b'Session ended.')
     time.sleep(1.1)
     console.send(token + b'\r')
-    console.expect(b'Authenticated operator.')
+    console.expect(b'Signed in.')
     console.expect(b'absd$ ')
     console.send(b'\x04')
     console.expect(b'Session ended.')

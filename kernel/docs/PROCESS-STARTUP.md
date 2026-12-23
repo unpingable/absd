@@ -473,6 +473,14 @@ through the worker's own exit, which is a request to init:
 | any other exit, a fault, a kill after the generation is ready | fault during service: init attempts bounded service stop and child reap, reports pre-reset residue, then requests a whole-machine recovery reset while the generation's recovery streak is under the budget (below), and stops the machine with code 20 at the budget |
 | the worker's or the file server's liveness cell unchanged for `SERVED_LIVENESS_TICKS` (60 000) after the generation is ready | the same fault path, named `served worker unresponsive` or `file server unresponsive` after one `SERVED LIVENESS STALE component=<sshd|fsd> idle_ticks= bound= sshd_idle_ticks= fsd_idle_ticks=` line; the file server is named when both are stale (docs/service-lifecycle-20261008/LIVENESS.md) |
 
+If an external worker abort cannot deliver an exact reap, init holds its
+input writer and output captures through escalation. The retry budget is
+1,000 ticks, with an x86 TSC backstop of 2³⁴ cycles. The
+`EXTERNAL ABORT UNREAPED` record identifies the child and deadline clock.
+A ready served generation with an advancing tick clock enters served
+recovery. A non-served boot, an unready generation, a TSC expiry, or a
+refused recovery uses machine stop code 22.
+
 In a served boot init also creates one kernel cell per essential service
 before starting either, and hands each service a copy with read and write
 rights through startup-record role 18 (`ROLE_LIVENESS`, docs/BROKER.md).
@@ -557,16 +565,16 @@ refuse. The local qualification runs two post-ready sshd faults and two FSD
 exits, each followed by a distinct ready boot and authenticated command;
 they do not qualify a silent service stall or a kernel/device hang.
 
-**Recovery budget.** The fault path resets the machine at most
-`SERVED_RECOVERY_BUDGET` (3) times in a row. The count is kept on disk by
+**Recovery budget.** The fault path permits up to
+`SERVED_RECOVERY_BUDGET` (3) resets before a clear. The count is kept on disk by
 the file server, which charges it at startup, before `FSD READY`, in the
 same place it checks the release record (`FSD RECOVERY seq=N streak=K
 previous=none|ended|failed|not_ready`): the ledger entry already counts
 the new generation as not ended, so no failing service has to record
 its own failure. sshd repeats the streak before its listener record
 (`SSH RECOVERY streak=K`, taken by the same probe as readiness) and
-leaves a readiness fact before `SSH LISTENING`; the streak is cleared
-only when the previous generation left sshd's requested-end fact (the
+leaves a readiness fact before `SSH LISTENING`. An orderly-end clear
+requires the previous generation to leave sshd's requested-end fact (the
 last act of an orderly `shutdown` or `reboot`), the file server's own
 stopped fact, and init's completed fact, which the file server writes
 in its finalize mode (`--finalize`, started by init with the block
@@ -579,19 +587,37 @@ under `/var/state` overwritten in place, so a charge allocates nothing
 and a full disk still serves; sshd reaches the ledger read-only and
 writes only `/var/state/facts`, and the file server refuses either path
 in any session mount list.
+
+After a ready boot reaches 600,000 delivered PIT ticks of uptime (about
+600 seconds), FSD can clear the carried streak in service. It checks this
+boot's readiness fact, syncs the ledger update and reports
+`FSD RECOVERY BUDGET AGED` to init. A fault after that update can trigger an
+automatic reset on every boot indefinitely, about once per 600 seconds, if
+each subsequent boot passes writable admission and commits its own age
+update before failing. Short ready boots still accumulate failures.
+
 On a post-ready fault init prints `SERVED RECOVERY BEGIN reason=R
 file_server_status=S` (`R` names the component: `served worker fault`,
 or `file server ended while the worker ran` with the file server's
 status), then with `streak < 3` the reset line `SERVED RECOVERY RESET
 reaped=N children_drained=D streak=K budget=3
-durability=completed_sync_only` and `machine_recover`; with `streak >= 3`
+durability=completed_sync_only`. After cleanup and that line, init sleeps
+for 1,000, 2,000 or 4,000 delivered ticks at streak 0, 1 or 2 to pace
+automatic resets. Before stopping logd, init records `recovery reason=R`
+through the service logger so its final pass can persist the cause. On this
+reset path only, init releases the managed presentation and writes
+`Restarting after a service failure: R` as ordinary console output, once
+before the backoff and again afterward; a healthy console shows both lines.
+The stop paths do not print this reset message. Init suspends supervision
+until the sleep returns, then calls `machine_recover`. The requested delay is at most 4,000 ticks (about
+4 seconds at the normal timer rate). With `streak >= 3` init prints
 `SERVED RECOVERY ESCALATED reason=recovery_budget_exhausted streak=K
 budget=3 reaped=N children_drained=D outcome=stop code=20` and
 `machine_stop` 20 (QEMU status 83); with no streak advertised before
 readiness `SERVED RECOVERY ESCALATED reason=recovery_budget_unknown
 streak=unknown budget=3 reaped=N children_drained=D outcome=stop code=21`
-(QEMU status 87). Three
-resets are permitted; the fourth qualifying failure stops. The last
+(QEMU status 87). When the streak carries through a burst, the fourth
+qualifying failure stops the machine. The last
 permitted generation serves normally until it fails; after the stop an
 operator needs the console. Missing or corrupt ledger state on a disk
 where it was once established is a pre-ready refusal (`RECOVERY STATE
@@ -625,8 +651,12 @@ Order of the orderly end (the platform README, "SSH", has sshd's side):
    orphans_reaped=N drained=true`; then, the end having completed, runs
    the file server once more in finalize mode to record that verdict for
    the recovery ledger (`FSD FINALIZED boot=`, `SERVED SHUTDOWN
-   FINALIZED status=0`; a failure there is reported and changes nothing
-   else). An orphan still running then cannot be
+   FINALIZED status=0`). A finalization failure with settled process
+   custody can leave the recovery entry uncleared. If init cannot reap
+   the exact finalizer after its bounded stop attempt, it reports
+   `SERVED SHUTDOWN FINALIZER UNREAPED` with the retained block writer's
+   child handle and escalates with `reason=finalizer_unreaped` and the
+   file-server stop code. An orphan still running then cannot be
    ended by init (adoption grants no handle), so the end escalates (the
    table above), after the file server has committed: a requested halt
    stops the machine with `machine_stop` code 17 (QEMU status 71); a
@@ -645,35 +675,30 @@ each request whole or not at all, and if it performed it, it is
 committed; the writer never saw the answer. A process left running past
 its session's release is refused by the file server from then on.
 
-**Halt and restart under QEMU and on hardware.** A halt is the ordinary
-end of a boot: QEMU's `isa-debug-exit` device with the success code
-(status 3), or, with `halt-on-exit` or on a machine without that device,
-`cli; hlt` with `ABSD HALT code=0` on the screen. The kernel parses ACPI
-tables on selected boot paths; the opt-in `acpi-poweroff` option can arm an
-S5 power-off attempt on successful exit. If S5 is not armed or the attempt
-returns, the ordinary debug-exit/halt path follows; a halted physical machine
-stays powered. A restart writes the PIIX/ICH reset control register
-(port 0xcf9, value 6), then pulses the 8042 keyboard controller's reset
-line (0xfe to port 0x64), then triple-faults (an empty IDT and `int3`).
-QEMU's i440fx machine resets on the first. Under the harness's default
-`-no-reboot -no-shutdown` QEMU turns the reset into a shutdown request and
-then pauses instead of exiting (the host timeout ends it);
-`scripts/durable-boot.sh` with `ABSD_QEMU_REBOOT=exit` drops
-`-no-shutdown`, so a restart ends QEMU with status 0, and with
-`ABSD_QEMU_REBOOT=allow` also `-no-reboot`, so the machine really resets
-and boots the same image again. On
-physical hardware none of the three is tested.
+**Halt and restart under QEMU and on hardware.** `ABSD BOOT OK` records
+process accounting. An armed `MACHINE RESTART` records intent. Both ordinary
+halt and restart wait for the final USB event drain, AP departure, containment
+poll and device retirement. Bare SATA stops the serving port without a
+controller reset. The command and FIS engines must stop and the bus master
+bit must read clear. A bare device report leaves the DMA buffers reserved.
+Only a matching enforced receipt can permit reuse. A shared bridge cannot
+supply a private restart for a failed peripheral.
 
-An explicit `acpi-reset-qemu` feature plus boot option adds one FADT-first
-attempt to this existing authorized reset path after AP retirement. The
-validated plan accepts only QEMU Q35's byte System I/O descriptor
-(`0xcf9 <- 0x0f`, width 8, offset 0, access 0 or 1, support flag set).
-Disabled, absent or unsupported plans retain the legacy path; an attempt
-that returns after a finite wait records `ACPI RESET RETURNED
-fallback=legacy` before that path. Reset eligibility is independent of S5.
-This adds no reset caller or right and establishes no physical behavior.
-See [the opt-in and limits](USERSPACE.md#opt-in-qemu-q35-fadt-reset) and
-[the focused consumer recipe](x86-acpi-20261015/RESET-TEST.md).
+A submitted SATA write or flush with unknown completion can leave a partial
+write. ABSD retires the port without replay. A later stop cannot settle
+that write or replace a missing flush. `SHUTDOWN INCOMPLETE` withholds both
+automatic power-off and ordinary reset. Preserve the disk for inspection.
+Forced recovery reports abandonment separately and provides no such drain.
+
+An orderly served shutdown attempts S5 by default with checked PM1 I/O
+and strict sleep types. See [power policy](POWER-BUTTON.md) for the
+`acpi-poweroff` extension and `no-poweroff` override. If power remains
+on, wait for `It is now safe to switch off the computer.` on serial or the
+display. On fallback, QEMU debug exit normally returns 3. With
+`halt-on-exit` or without that device the CPU halts. A returned or unavailable restart reports
+`Restart unconfirmed` and halts with a failure code. Only a new boot
+demonstrates a restart. See [reset eligibility](USERSPACE.md#opt-in-qemu-q35-fadt-reset).
+The QEMU harness needs `ABSD_QEMU_REBOOT=allow` for the second boot.
 
 
 ### Machine authority
@@ -886,8 +911,25 @@ Frames: `user/src/service_control.rs`, golden
 
 **What may be asked.** `status` and `history` are answered without records,
 so polling cannot evict ring evidence. `stop`, `kill` and `start` act on
-logd only; fsd and sshd are refused (`essential_service`) and end only with
-the machine. Every request names the incarnation it means: logd's
+logd and the optional SSH transport. FSD remains essential. The stable
+constructor never receives an SSH lifecycle action. Only the enrolled
+local console has stamped session zero. A remote session can inspect SSH
+status and history. SSH mutations require zero and a current generation.
+Refusal codes 13 and 14 mean `local_only` and `restart_window_full`.
+Stop disables and cancels retries. Kill forces transport loss with retry
+enabled. Start requires Offline, a free charge and revalidated policy.
+The relay verifies the active policy before requesting a local start.
+A successful stop carries `transition=stopped reaped=yes settlement=complete`.
+Start requires a later generation with `transition=started replaces=G listener=yes`.
+Eight recent transport transitions and matching SSH entries among the last
+six control records fit the bounded history reply. The boot id scopes the
+history. Counts exclude unauthenticated and already ended connections.
+The existing served recovery decision treats `ssh_reap_unconfirmed` as a
+fatal machine-recovery condition. A missing settlement instead enters
+`state=held` with `reason=settlement_held`; the worker and local services
+continue until the original cut settles or reports successor non-admission.
+
+Each logger request names logd's
 boot-local generation (`LOGD_GENERATION`, one per created logger process),
 optionally its pid. A request naming another generation is refused
 (`stale_incarnation`), so a late request cannot stop a replacement. A
@@ -977,6 +1019,11 @@ The platform's `docs/LOCAL-CONSOLE.md` and installed `local-console(7)` own the
 operator enrollment, keys, rights and terminal behavior. There is no default
 secret and no physical-presence shell grant.
 
+The managed framebuffer console stages glyph scanlines in RAM before
+writing them to video memory. It redraws scrolled cells from its text cache
+and gives pending interrupts a chance to run during each long draw, even
+when a single output byte triggers a scroll.
+
 Ctrl-] k selects init's read-only retained kernel diagnostics, independent of
 FSD, SSH, network and logging. Ctrl-] r returns to a live worker view. Captured
 service streams remain separate from the display stream. A local-enabled
@@ -996,7 +1043,7 @@ Producer and platform consumer pin identical [golden startup bytes](../user/test
 Init's authority remains bound to its existing physical Console capability;
 local shells receive private terminal/process-control and filesystem channels.
 Host tests establish bounded byte routing and cleanup dispatch, not physical
-Igner input/display, safe hardware transfer or post-effect rollback.
+the test machine input/display, safe hardware transfer or post-effect rollback.
 
 The physical Console FIFO and init's private input relay each retain at most
 8192 bytes, enough for two 4095-byte canonical lines and their terminators

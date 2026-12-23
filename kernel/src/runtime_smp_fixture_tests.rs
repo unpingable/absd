@@ -1,3 +1,4 @@
+use crate::init_entry::RootGrants;
 pub(crate) use crate::runtime_memory_protocol as protocol;
 
 #[test]
@@ -52,7 +53,8 @@ pub(crate) fn spawn_installed<const N: usize>(
     let child = table
         .claim(parent_pid, crate::program::EXTERNAL_WORKLOAD as usize)
         .unwrap();
-    let inherited = crate::spawn_startup::default_console_rights(table, parent_pid);
+    let inherited =
+        crate::spawn_startup::default_console_rights(table, parent_pid, RootGrants::Withheld);
     if inherited != 0 {
         let default = table.entries[child]
             .handles
@@ -105,8 +107,11 @@ fn manager_and_reader_spawns_use_only_capture_consoles() {
             crate::program::EXTERNAL_WORKLOAD as usize,
         )
         .unwrap();
-    let inherited =
-        crate::spawn_startup::default_console_rights(&table, table.entries[manager].parent);
+    let inherited = crate::spawn_startup::default_console_rights(
+        &table,
+        table.entries[manager].parent,
+        RootGrants::Withheld,
+    );
     let default = table.entries[manager]
         .handles
         .insert(Object::Console, inherited)
@@ -175,7 +180,8 @@ fn manager_and_reader_spawns_use_only_capture_consoles() {
             state: ProcessState::Created,
             ..Process::EMPTY
         };
-        let inherited = crate::spawn_startup::default_console_rights(&table, manager_pid);
+        let inherited =
+            crate::spawn_startup::default_console_rights(&table, manager_pid, RootGrants::Withheld);
         if inherited != 0 {
             let default = reader.handles.insert(Object::Console, inherited).unwrap();
             reader.task.context.set_argument(0, default);

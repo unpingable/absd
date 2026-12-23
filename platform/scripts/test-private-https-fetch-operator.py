@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,9 @@ class PrivateHttpsFetchTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix="absd-https-operator-")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        notice = Path("cports/awk/awk.LICENSE")
+        (self.root / notice.parent).mkdir(parents=True)
+        shutil.copyfile(Path(__file__).resolve().parent.parent / notice, self.root / notice)
         (self.root / "tls").mkdir()
         (self.root / "targets").mkdir()
         (self.root / "tls/Cargo.lock").write_bytes(b"lock")

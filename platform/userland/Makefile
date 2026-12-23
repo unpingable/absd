@@ -121,14 +121,9 @@ else
 $(B)/make: $(PDPMAKE_OBJS) | $(B)
 	gcc -o $@ $(PDPMAKE_OBJS)
 endif
-# xargs and env (2026-11-17) run commands through the shared spawn unit: their
-# patches call absd_spawn_search, absd_spawn_check, absd_spawn_fits,
-# absd_spawn_run and absd_spawn_reason. The
-# unit's two files are compiled once into $(O)/spawn and linked after the
-# port's own object, before sbase's archives. The Linux REFERENCE compiles
-# the unit's posix_spawn variant, so the host cases run real children; make's
-# REFERENCE keeps the stub above.
-SPAWN_UTILS := xargs env
+# The accounted spawn unit and its argv resolver are linked into these ports.
+# The Linux reference uses posix_spawn and runs real children.
+SPAWN_UTILS := xargs env find ed
 SPAWN_OBJS := $(O)/spawn/absd_spawn.o $(O)/spawn/absd_spawn_path.o
 ifeq ($(SIDE),absd)
 SPAWN_FLAGS := -std=c99 -O2 -Wall -Wextra -Werror

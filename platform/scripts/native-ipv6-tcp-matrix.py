@@ -104,7 +104,7 @@ def build_iso(kernel, elf, work):
     (tree / "boot" / "absd-kernel").write_bytes(kernel_bytes)
     (grub / "grub.cfg").write_text('insmod all_video\nset timeout=0\n'
         'menuentry "ABSD native IPv6" {\n'
-        '  multiboot2 /boot/absd-kernel durable=1 net nvme-write=absd\n  boot\n}\n')
+        '  multiboot2 /boot/absd-kernel durable=1 net dev-vm\n  boot\n}\n')
     iso = work / "native-ipv6.iso"
     with (work / "iso-build.log").open("wb") as log:
         subprocess.run(["grub-mkrescue", "-o", str(iso), str(tree)],
@@ -244,6 +244,13 @@ def guest(args, work):
         checked(["ip", "-n", namespace, "tuntap", "add", "dev", tap, "mode", "tap"])
         checked(["ip", "-n", namespace, "link", "set", tap, "address", HOST_MAC])
         checked(["ip", "-n", namespace, "link", "set", tap, "mtu", "1500"])
+        # Keep Linux MLDv2 reports off this point-to-point fixture. The NIC
+        # correctly filters their multicast group. Keep the zero-refusal bar
+        # for the test traffic, including solicited-node multicast and DAD.
+        checked(["ip", "netns", "exec", namespace, "tc", "qdisc", "add", "dev", tap, "clsact"])
+        checked(["ip", "netns", "exec", namespace, "tc", "filter", "add", "dev", tap,
+                 "egress", "protocol", "ipv6", "flower", "dst_ip", "ff02::16/128",
+                 "action", "drop"])
         checked(["ip", "-n", namespace, "link", "set", tap, "up"])
         link = json.loads(checked(["ip", "-n", namespace, "-j", "link", "show", "dev", tap]).stdout)[0]
         _oracle_require((link["mtu"] == 1500), lambda: (link))
@@ -279,7 +286,7 @@ def guest(args, work):
             "kernel": identity(args.kernel_elf), "probe": identity(args.elf), "iso": identity(iso),
             "runner": identity(Path(__file__)), "peer": identity(Path(peer.__file__)),
             "boot_helper": identity(Path(n.__file__)), "timeout_seconds": args.timeout,
-            "bootline": "durable=1 net nvme-write=absd", "execution": "QEMU TCG single CPU with RDRAND",
+            "bootline": "durable=1 net dev-vm", "execution": "QEMU TCG single CPU with RDRAND",
             "retirement": "terminate exact peer/QEMU and delete exact owned namespace at terminal outcome"})
         deadline = time.monotonic() + args.timeout
         while qemu.poll() is None:

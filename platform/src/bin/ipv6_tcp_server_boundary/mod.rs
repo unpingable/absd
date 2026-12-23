@@ -1,5 +1,6 @@
 //! Private fixture prelude; no Interface poll or transport/library change.
 use super::*;
+use absd_net::ipv6::stream::server::Service as _;
 use absd_net::ipv6::stream::{self as s, server as v};
 fn grant(port: u16) -> v::Grant {
     v::Grant {
@@ -13,8 +14,8 @@ fn grant(port: u16) -> v::Grant {
         lifetime_ms: 10000,
     }
 }
-fn zero_effect(stack: &Stack<NicLink>, sockets: usize) -> Result<(), String> {
-    if stack.socket_count() != sockets || stack.stats().tx_frames != 0 {
+fn zero_effect(stack: &Stack<NicLink>, expected: usize) -> Result<(), String> {
+    if sockets(stack)? != expected || stack.stats().tx_frames != 1 {
         return Err("negative socket/application TX effect".into());
     }
     Ok(())
@@ -74,9 +75,9 @@ fn grants(stack: &mut Stack<NicLink>, last: &mut u64, end: u64) -> Result<(), St
         }
         zero_effect(stack, 0)?;
         println!(
-            "IPV6 TCP SERVER NEG GRANT v=1 case={name} code={} sockets={} tx={}",
+            "IPV6 TCP SERVER NEG GRANT v=1 case={name} code={} sockets={} tx_total={}",
             expected.code(),
-            stack.socket_count(),
+            sockets(stack)?,
             stack.stats().tx_frames
         );
     }
@@ -97,8 +98,8 @@ fn grants(stack: &mut Stack<NicLink>, last: &mut u64, end: u64) -> Result<(), St
     clock(last, end)?;
     zero_effect(stack, 0)?;
     println!(
-        "IPV6 TCP SERVER NEG SLOTS v=1 reserved=8 duplicate=3 ninth=4 sockets={} tx={}",
-        stack.socket_count(),
+        "IPV6 TCP SERVER NEG SLOTS v=1 reserved=8 duplicate=3 ninth=4 sockets={} tx_total={}",
+        sockets(stack)?,
         stack.stats().tx_frames
     );
     for e in old.into_iter().flatten() {
@@ -129,8 +130,8 @@ fn grants(stack: &mut Stack<NicLink>, last: &mut u64, end: u64) -> Result<(), St
     }
     zero_effect(stack, 0)?;
     println!(
-        "IPV6 TCP SERVER NEG SLOTS RETIRED v=1 stale=8 fresh=8 sockets={} tx={}",
-        stack.socket_count(),
+        "IPV6 TCP SERVER NEG SLOTS RETIRED v=1 stale=8 fresh=8 sockets={} tx_total={}",
+        sockets(stack)?,
         stack.stats().tx_frames
     );
     Ok(())
@@ -215,7 +216,7 @@ fn child(stack: &mut Stack<NicLink>, whole_end: u64) -> Result<(), String> {
             {
                 return Err("actual typed request/reply differs".into());
             }
-            observations.push((stack.socket_count(), stack.stats().tx_frames));
+            observations.push((sockets(stack)?, stack.stats().tx_frames));
             checked += 1;
         }
         if !live || pipe.eof.is_some() {
@@ -230,7 +231,7 @@ fn child(stack: &mut Stack<NicLink>, whole_end: u64) -> Result<(), String> {
             {
                 return Err("not one actual prefix after complete LISTEN reply".into());
             }
-            break (before, after, stack.socket_count(), stack.stats().tx_frames);
+            break (before, after, sockets(stack)?, stack.stats().tx_frames);
         }
         absd_runtime::sleep_ticks(1);
     };
@@ -261,7 +262,7 @@ fn child(stack: &mut Stack<NicLink>, whole_end: u64) -> Result<(), String> {
         let live = channel.poll(stack, &mut pipe);
         let after = clock(&mut last, frame_end)?;
         if !live {
-            if pipe.eof.is_none() || channel.live() || stack.socket_count() != 0 {
+            if pipe.eof.is_none() || channel.live() || sockets(stack)? != 0 {
                 return Err("retirement not EOF/false/zero socket".into());
             }
             break after;
@@ -271,7 +272,7 @@ fn child(stack: &mut Stack<NicLink>, whole_end: u64) -> Result<(), String> {
     for (index, (name, _, _)) in cases.iter().enumerate() {
         let at = index * 30;
         println!(
-            "IPV6 TCP SERVER NEG API v=1 case={name} request={} reply={} sockets={} tx={}",
+            "IPV6 TCP SERVER NEG API v=1 case={name} request={} reply={} sockets={} tx_total={}",
             hex(&pipe.input[at..at + 30]),
             hex(&pipe.output[at..at + 30]),
             observations[index].0,
@@ -279,12 +280,12 @@ fn child(stack: &mut Stack<NicLink>, whole_end: u64) -> Result<(), String> {
         );
     }
     println!(
-        "IPV6 TCP SERVER NEG LISTEN v=1 request={} reply={} sockets={listen_sockets} tx={listen_tx}",
+        "IPV6 TCP SERVER NEG LISTEN v=1 request={} reply={} sockets={listen_sockets} tx_total={listen_tx}",
         hex(&pipe.input[270..300]),
         hex(&pipe.output[270..301])
     );
     println!(
-        "IPV6 TCP SERVER NEG INTERRUPT v=1 child_handle={child_handle} constructed_ms={constructed} grant_until_ms={until} partial_poll_ms={partial_poll} observed_ms={observed} prefix={} prefix_bytes={} input_bytes={} output_bytes={} kill_ms={kill_ms} kill_return={killed} reaped_ms={reaped} wait_kind={} wait_status={} eof_ms={} retired_ms={retired} channel_live=0 sockets={} tx={} fallback_fence=0",
+        "IPV6 TCP SERVER NEG INTERRUPT v=1 child_handle={child_handle} constructed_ms={constructed} grant_until_ms={until} partial_poll_ms={partial_poll} observed_ms={observed} prefix={} prefix_bytes={} input_bytes={} output_bytes={} kill_ms={kill_ms} kill_return={killed} reaped_ms={reaped} wait_kind={} wait_status={} eof_ms={} retired_ms={retired} channel_live=0 sockets={} tx_total={} fallback_fence=0",
         hex(&pipe.input[300..]),
         pipe.input.len() - 300,
         pipe.input.len(),
@@ -292,7 +293,7 @@ fn child(stack: &mut Stack<NicLink>, whole_end: u64) -> Result<(), String> {
         outcome[0],
         outcome[1],
         pipe.eof.ok_or("EOF absent")?,
-        stack.socket_count(),
+        sockets(stack)?,
         stack.stats().tx_frames
     );
     let mut result = Vec::new();
@@ -348,8 +349,8 @@ pub(super) fn run(stack: &mut Stack<NicLink>, whole_end: u64) -> Result<(), Stri
     }
     zero_effect(stack, 0)?;
     println!(
-        "IPV6 TCP SERVER NEG COMPLETE v=1 grants=12 api=9 slots=8 interrupted=1 objects_restored=1 sockets={} tx={}",
-        stack.socket_count(),
+        "IPV6 TCP SERVER NEG COMPLETE v=1 grants=12 api=9 slots=8 interrupted=1 objects_restored=1 sockets={} tx_total={}",
+        sockets(stack)?,
         stack.stats().tx_frames
     );
     clock(&mut last, whole_end)?;

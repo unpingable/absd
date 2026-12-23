@@ -14,7 +14,7 @@
     subq ${cpu_gdt}, %rax
     leaq AP_USER_CPU_LOCAL(%rip), %rcx
     subq %rcx, %rax
-    cmpq $({cpu_local_bytes} * 5), %rax
+    cmpq $({cpu_local_bytes} * {ap_slots}), %rax
     jae 78f
     xorl %edx, %edx
     movq ${cpu_local_bytes}, %rbx

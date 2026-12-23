@@ -5,6 +5,7 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 import signal
 import subprocess
 import time
@@ -13,6 +14,7 @@ import sys
 import tempfile
 import unittest
 import uuid
+import zlib
 from types import SimpleNamespace
 from unittest import mock
 
@@ -20,6 +22,167 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import install_disk as layout
 
 class PayloadTests(unittest.TestCase):
+    def test_guided_profiles_require_both_entries_and_neutral_partition(self):
+        mod = self.module()
+        plan = dict(mod.guided_boot_plan(), payload_crc32='badc0ffe')
+        menu = mod.installed_menu(layout.load_profile())
+        legacy = dict(plan)
+        del legacy['installed_line_template']
+        with self.assertRaises(mod.ob.BindingError):
+            mod.ob.validate_operator_grub(menu.encode(), profile='installed-system', plan=legacy)
+        mod.ob.validate_operator_grub(menu.replace(' root-probe=--:--.-', '').encode(),
+                                      profile='installed-system', plan=legacy)
+        for profile, text, word in (
+                ('native-installer', mod.guided_config('badc0ffe'), ' strict-isolation'),
+                ('installed-system', mod.installed_menu(layout.load_profile()), ' acpi-poweroff')):
+            mod.ob.validate_operator_grub(text.encode(), profile=profile, plan=plan)
+            with self.assertRaises(mod.ob.BindingError):
+                mod.ob.validate_operator_grub(text.replace(word, '').encode(), profile=profile, plan=plan)
+
+    def test_guided_installed_cpus_follow_current_topology(self):
+        mod = self.module()
+        plan = dict(schema='absd-native-install-plan/2', boot_line='physical', policy='attended-only')
+        config = mod.installed_menu(layout.load_profile())
+        self.assertEqual(config.split().count('smp-operator=auto'), 3)
+        self.assertNotIn('smp-operator', mod.guided_config('badc0ffe'))
+        for replacement in ('', ' smp-operator=4', ' smp-operator=auto smp-operator=auto'):
+            bad = config.replace(' smp-operator=auto', replacement)
+            with self.assertRaises(mod.ob.BindingError):
+                mod.ob.validate_operator_grub(bad.encode(), profile='installed-system', plan=plan)
+
+    def test_installed_menu_offers_one_processor_from_one_boot_line(self):
+        # The installer fills one placeholder, so all entries share its line.
+        mod = self.module()
+        config = mod.installed_menu(layout.load_profile())
+        self.assertEqual(config.count('multiboot2 '), 1)
+        self.assertEqual(config.encode().count(mod.ROOT_TEMPLATE.encode()+b'\n'), 1)
+        self.assertLess(len(config), 4096)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp)/'grub.cfg'
+            path.write_text(config)
+            subprocess.run(['grub-script-check', path], check=True)
+        entries = dict(re.findall(r"^menuentry '([^']+)' --id \S+ \{\n    start_absd(.*)\n\}", config, re.M))
+        line = re.search(r'^    (multiboot2 .*)$', config, re.M)[1]
+        boots = {name: line.replace(' $@', words) for name, words in entries.items()}
+        self.assertEqual(boots, {
+            'ABSD': mod.PORTABLE_ROOT,
+            'Safe mode (local login, network off)': mod.PORTABLE_ROOT.replace('smp-operator=auto', 'smp-operator=auto safe-mode'),
+            'Repair login profile (recovery password)': mod.PORTABLE_ROOT.replace('smp-operator=auto', 'smp-operator=auto safe-mode rescue-media'),
+            'ABSD with one processor': mod.PORTABLE_ROOT.replace(' smp-operator=auto', '')})
+        self.assertIn('set default=0\n', config)
+        self.assertEqual(list(entries)[0], 'ABSD')
+        plan = dict(schema='absd-native-install-plan/2', boot_line='physical', policy='attended-only')
+        for old, new in ((' $@', ''), (' $@', ' $@ $@'), ('start_absd\n', 'start_absd smp-operator=auto\n'),
+                         ("'ABSD with one processor'", "'ABSD'")):
+            self.assertIn(old, config)
+            with self.subTest(new=new), self.assertRaises(mod.ob.BindingError):
+                mod.ob.validate_operator_grub(config.replace(old, new, 1).encode(), profile='installed-system', plan=plan)
+
+    def test_blank_serial_connection_guidance_for_both_install_paths(self):
+        guide = pathlib.Path(__file__).resolve().parents[1] / 'docs/NATIVE-INSTALLER.md'
+        general, local = guide.read_text().split('## Local setup media')
+        self.assertIn('reported controller and port or namespace if the serial is blank',
+                      ' '.join(general.split()))
+        self.assertIn('If the serial is missing, check the connection too.',
+                      ' '.join(local.split()))
+
+    def test_identity_declarations_and_neutral_setup(self):
+        mod = self.module()
+        self.assertEqual(mod.BIOS_TARGET, dict(outcome='install'))
+        self.assertIn('if [ "$grub_platform" = pc ]', mod.guided_config('12345678'))
+        self.assertIn('set firmware_arg=install-bios', mod.guided_config('12345678'))
+        self.assertEqual(set(mod.DISK_IDENTITY), {'blank', 'duplicate'})
+        self.assertEqual(mod.DISK_IDENTITY['blank']['diagnostic'],
+                         'Skipped a disk with no model or serial number.')
+        self.assertEqual(mod.DISK_IDENTITY['duplicate']['diagnostic'],
+                         'Skipped disks with matching serial numbers.')
+        for entry in mod.DISK_IDENTITY.values():
+            self.assertEqual(entry['outcome'], 'refuse')
+            self.assertTrue(entry['diagnostic'].isascii())
+        with self.assertRaises(layout.Refused):
+            mod.check_setup_files(dict(mod.SETUP_FILES, **{'/etc/network.conf': b'address 10.0.2.15'}))
+        with self.assertRaises(mod.layout.Refused):
+            mod.check_setup_files(dict(mod.SETUP_FILES, **{'/etc/hostname': b'local\n'}))
+        mod.check_setup_files(mod.SETUP_FILES)
+
+    def test_pc_pin_is_explicit_and_only_required_for_bios(self):
+        import tomllib
+        packages = tomllib.loads(layout.PROFILE.read_text())['pins']['packages']
+        self.assertIn('grub-pc-bin', packages)
+        self.assertEqual(layout.load_profile(bios=True)['pins']['packages'], packages)
+        self.assertNotIn('grub-pc-bin', layout.load_profile()['pins']['packages'])
+
+    def test_unexpected_pc_boot_code_or_extra_block_is_refused(self):
+        mod = self.module()
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = pathlib.Path(tmp)
+            env = mod.media.clean_env(mod.EPOCH)
+            boot = pathlib.Path('/usr/lib/grub/i386-pc/boot.img')
+            original = pathlib.Path.read_bytes
+            for name, offset in ((boot, 0x66), (stage/'core.img', 496)):
+                def changed(path):
+                    data = bytearray(original(path))
+                    if path == name:
+                        data[offset] ^= 1
+                    return bytes(data)
+                with self.subTest(name=name), mock.patch.object(pathlib.Path, 'read_bytes', changed):
+                    with self.assertRaises(layout.Refused):
+                        mod.bios_loader(stage, env)
+
+    def test_portable(self):
+        mod = self.module()
+        with tempfile.TemporaryDirectory() as tmp:
+            esp, state = pathlib.Path(tmp)/'esp', pathlib.Path(tmp)/'state'
+            boot = bytearray(512)
+            boot[50:52] = b'\x06\x00'
+            boot[66] = 0x29
+            boot[510:] = b'\x55\xaa'
+            root = b'block-partition=' + str(uuid.UUID(int=0)).encode() + (
+                ' root-bind=v1.' + str(uuid.UUID(int=0)) + '.' + '0'*64 + ' root-probe=--:--.-\n').encode()
+            early = b'search --no-floppy --fs-uuid --set=root 0000-0000'
+            template = boot + bytes(5*512) + boot + (root + early).ljust(512)
+            esp.write_bytes(template)
+            state.write_bytes(b'S'*512)
+            p = mod.portable_payload(esp, state)
+            self.assertEqual(p[:8], b'ABSDINS2')
+            self.assertEqual(p[28:128], bytes(100))
+            self.assertEqual(struct.unpack_from('<Q',p,8)[0], 2055*512+16)
+            self.assertEqual(struct.unpack_from('<Q',p,20)[0], 2055*512+template[-512:].index(b'0000-0000', len(root)))
+            self.assertEqual(list(mod.records(p)), [(2048,template), (layout.ABSD_FIRST,state.read_bytes())])
+            bios = mod.bios_loader(pathlib.Path(tmp), mod.media.clean_env(mod.EPOCH))
+            runs = list(mod.records(mod.portable_payload(esp, state, bios)))
+            self.assertEqual(runs[-2:], list(mod.records(p)))
+            cursor = 34
+            for lba, body in runs[:-2]:
+                self.assertEqual(lba, cursor)
+                cursor += len(body)//512
+            self.assertLessEqual(cursor, layout.ESP_FIRST)
+            self.assertEqual(b''.join(data for _, data in runs[:-2]), bios)
+            self.assertEqual(struct.unpack_from('<Q', bios, 92), (35,))
+            self.assertEqual(bios[0x66:0x68], bytes([0x90, 0x90]))
+            self.assertEqual(bios[1000:1012], bytes(12))
+            self.assertEqual(bios[510:512], b'\x55\xaa')
+            self.assertEqual(struct.unpack_from('<QHH', bios, 1012), (36, cursor-36, 0x820))
+            for bad in (template*2, template.replace(root, root[:-1]+b'X'),
+                        template + root[52:].ljust(512), template.replace(early,b'X'*len(early)), template+early.ljust(512),
+                        template.replace(b'\x29',b'\x00')):
+                esp.write_bytes(bad)
+                with self.assertRaises(layout.Refused):
+                    mod.portable_payload(esp, state)
+        cfg = mod.guided_config('12345678')
+        normal, strict = cfg.split("menuentry 'Require device memory protection' --id strict")
+        self.assertIn("menuentry 'Install ABSD' --id install", normal)
+        self.assertIn('set default=install\nset timeout_style=menu\nset timeout=60', normal)
+        self.assertNotIn('strict-isolation', normal)
+        self.assertIn(' strict-isolation ', strict)
+        self.assertEqual(normal.split('{', 1)[1].strip(),
+                         strict.split('{', 1)[1].replace(' strict-isolation ', ' ').strip())
+        self.assertIn('install-overwrite=GUIDED', cfg)
+        self.assertIn('probe --part-uuid --set=source_id ($root)', cfg)
+        self.assertIn('install-source=$source_id', cfg)
+        for marker in ('ahci-write=', '@', 'install-consent=', 'TYPETOKEN'):
+            self.assertNotIn(marker, cfg+mod.PORTABLE_ROOT)
+
     def module(self):
         path = pathlib.Path(__file__).with_name('native_installer.py')
         self.assertTrue(path.exists(), 'native installer builder is missing')
@@ -92,10 +255,224 @@ class PayloadTests(unittest.TestCase):
             (repo/'untracked').write_text('new')
             with self.assertRaises(layout.Refused): mod.require_clean(repo)
 
+def fixture_iso(files):
+    """A minimal ISO9660 image holding `files` ({'boot/grub/grub.cfg': bytes,
+    'boot/installer.elf': bytes, ...}, two levels under boot/ at most)."""
+    def entry(name, block, size, directory=False, *, rock_ridge=None):
+        ext = b'NM' + bytes((5 + len(rock_ridge), 1, 0)) + rock_ridge if rock_ridge else b''
+        end = 33 + len(name) + (len(name) % 2 == 0)
+        n = end + len(ext); record = bytearray(n); record[0] = n
+        record[end:] = ext
+        struct.pack_into('<II', record, 2, block, 0); struct.pack_into('>I', record, 6, block)
+        struct.pack_into('<I', record, 10, size); struct.pack_into('>I', record, 14, size)
+        record[25] = 2 if directory else 0; record[32] = len(name); record[33:33 + len(name)] = name
+        return record
+    blobs = {path: data for path, data in files.items()}
+    size = sum((len(d) + 2047) // 2048 for d in blobs.values())
+    data = bytearray((30 + size + 1) * 2048)
+    data[16 * 2048:16 * 2048 + 7] = b'\x01CD001\x01'
+    struct.pack_into('<H', data, 16 * 2048 + 128, 2048); struct.pack_into('>H', data, 16 * 2048 + 130, 2048)
+    root = entry(b'\0', 20, 2048, True); data[16 * 2048 + 156:16 * 2048 + 156 + len(root)] = root
+    root_dir = bytearray(entry(b'BOOT', 21, 2048, True))
+    grub_dir, boot_dir, at = bytearray(), bytearray(entry(b'GRUB', 22, 2048, True)), 30
+    for path, blob in blobs.items():
+        name = path.rsplit('/', 1)[-1].encode()
+        record = entry(name.upper() + b';1', at, len(blob), rock_ridge=name)
+        directory = grub_dir if path.startswith('boot/grub/') else boot_dir if '/' in path else root_dir
+        directory.extend(record)
+        data[at * 2048:at * 2048 + len(blob)] = blob; at += (len(blob) + 2047) // 2048
+    data[20 * 2048:20 * 2048 + len(root_dir)] = root_dir
+    data[21 * 2048:21 * 2048 + len(boot_dir)] = boot_dir
+    data[22 * 2048:22 * 2048 + len(grub_dir)] = grub_dir
+    return bytes(data)
+
+
+class InstallerIsoTests(unittest.TestCase):
+    """The shipped installer.iso: validated on its own bytes, built fresh,
+    and bound by digest (Codex r5)."""
+    def module(self):
+        return PayloadTests.module(self)
+
+    def build(self, root, cfg_written, cfg_rendered=lambda cfg: cfg):
+        builder = self.module()
+        kernel, payload = root / 'installer.elf', root / 'payload.bin'
+        kernel.write_bytes(b'\x7fELF installer'); payload.write_bytes(b'payload bytes')
+        plan = {'schema': 'absd-native-install-plan/1', 'kernel_source': 'a'*40,
+                'platform_source': 'b'*40, 'serial': 'Disk-9', 'policy': 'whole-disk-blank-only',
+                'payload_sha256': builder.ob.digest(payload.read_bytes())['sha256'],
+                'payload_crc32': f'{zlib.crc32(payload.read_bytes()):08x}',
+                'installer_kernel': builder.ob.digest(kernel.read_bytes())}
+        text = builder.config(plan['serial'], int(plan['payload_crc32'], 16), plan=plan)
+
+        def fake_build_iso(tree, output, *args):
+            pathlib.Path(output).write_bytes(fixture_iso({
+                'boot/grub/grub.cfg': cfg_written((tree / 'boot/grub/grub.cfg').read_bytes()),
+                'boot/installer.elf': (tree / 'boot/installer.elf').read_bytes(),
+                'boot/payload.bin': (tree / 'boot/payload.bin').read_bytes(),
+                'PLAN.json': (tree / 'PLAN.json').read_bytes()}))
+        with mock.patch.object(builder.media_operator, 'build_iso', side_effect=fake_build_iso), \
+             mock.patch.object(builder.media, 'git', return_value=b'a' * 40):
+            digest = builder.iso(kernel, root / 'installer.iso', cfg_rendered(text), root / 'work', plan, payload)
+            plan['artifacts'] = {'installer.iso': digest}
+            (root / 'PLAN.json').write_text(json.dumps(plan, indent=2, sort_keys=True)+'\n')
+            return builder, digest
+
+    def test_validated_digest_is_the_shipped_bytes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            _, digest = self.build(root, lambda cfg: cfg)
+            self.assertEqual(digest, hashlib.sha256((root / 'installer.iso').read_bytes()).hexdigest())
+
+    def test_extra_grub_command_in_the_final_bytes_is_refused(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            with self.assertRaisesRegex(layout.Refused, 'GRUB config differs from native-installer'):
+                self.build(root, lambda cfg: cfg + b'set debug=all\n')
+
+    def test_builder_rejects_a_matching_but_wrong_rendered_menu(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            with self.assertRaisesRegex(layout.Refused, 'GRUB config differs from native-installer'):
+                self.build(root, lambda cfg: cfg, lambda cfg: cfg.replace('ahci-disk=Disk-9', 'ahci-write=Disk-9'))
+            self.assertFalse((root / 'installer.iso').exists())
+
+    def test_offline_checks_require_pinned_plan_and_member_identity(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            builder, _ = self.build(root, lambda cfg: cfg)
+            plan_path = root / 'PLAN.json'
+            iso = root / 'installer.iso'
+            cli = pathlib.Path(__file__).resolve().parent
+            for entry, target in (('check-operator-boot-line.py', ['--iso', str(iso)]),
+                                  ('release.py', ['check-boot', str(iso)])):
+                def check(pinned):
+                    done = subprocess.run(
+                        [sys.executable, '-B', '-I', str(cli/entry), *target, '--profile', 'native-installer',
+                         '--plan', str(plan_path), '--plan-sha256', pinned], capture_output=True, text=True)
+                    return done.returncode, done.stdout + done.stderr
+
+                with self.subTest(entry=entry):
+                    self.assertIn('NATIVE GRUB OK', check(builder.media.sha(plan_path))[1])
+                    rc, output = check('0'*64)
+                    self.assertNotEqual(rc, 0)
+                    self.assertIn('installer plan digest mismatch', output)
+            plan = json.loads(plan_path.read_text())
+            damaged = iso.read_bytes().replace(b'payload bytes', b'changed bytes')
+            plan['artifacts']['installer.iso'] = builder.ob.digest(damaged)['sha256']
+            with self.assertRaisesRegex(builder.ob.BindingError, 'payload differs'):
+                builder.ob.validate_native_installer_iso(damaged, plan)
+
+    def test_a_stale_iso_at_the_output_path_is_refused(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            (root / 'installer.iso').write_bytes(b'stale')
+            with self.assertRaisesRegex(layout.Refused, 'built fresh'):
+                self.build(root, lambda cfg: cfg)
+
+    def test_swapped_bytes_are_not_the_validated_digest(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            builder, digest = self.build(root, lambda cfg: cfg)
+            (root / 'installed.elf').write_bytes(b'installed')
+            self.assertEqual(builder.bind_artifacts(root, digest)['installer.iso'], digest)
+            (root / 'installer.iso').write_bytes(b'swapped after validation')
+            with self.assertRaisesRegex(layout.Refused, 'not the validated ISO'):
+                builder.bind_artifacts(root, digest)
+
+
+    def test_a_swap_after_plan_is_not_bound_by_the_checksums(self):
+        # R6 replay: installer.iso replaced after PLAN.json was written got a
+        # green SHA256SUMS. Both records now take the validated digest, and
+        # the readback refuses before INSTALLER ARTIFACT.
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            builder, digest = self.build(root, lambda cfg: cfg)
+            (root / 'installed.elf').write_bytes(b'installed')
+            plan = {'artifacts': builder.bind_artifacts(root, digest)}
+            real_write = pathlib.Path.write_bytes
+            def swap_after_plan(path, data):
+                result = real_write(path, data)
+                if path.name == 'PLAN.json':
+                    real_write(root / 'installer.iso', b'swapped after PLAN')
+                return result
+            with mock.patch.object(pathlib.Path, 'write_bytes', swap_after_plan), \
+                 self.assertRaisesRegex(layout.Refused, 'installer.iso is not the recorded'):
+                builder.publish_records(root, plan)
+            sums = dict(line.split('  ')[::-1] for line in (root / 'SHA256SUMS').read_text().splitlines())
+            self.assertEqual(sums['installer.iso'], digest)
+            self.assertEqual(json.loads((root / 'PLAN.json').read_text())['artifacts']['installer.iso'], digest)
+
+
 class ServedBuilderTests(unittest.TestCase):
     """Igner install plan S2-S4: token mirror, boot lines, installer menu."""
     def module(self):
         return PayloadTests.module(self)
+
+    def test_served_state_requires_matching_login_shell_in_selected_release(self):
+        import test_storage_fence_resume as fixture
+        mod = self.module()
+        with tempfile.TemporaryDirectory() as work, \
+                mock.patch.object(mod.media, 'ROOT', pathlib.Path(work)), \
+                mock.patch.object(layout, 'ABSD_SECTORS', fixture.DEVICE_SECTORS):
+            root = pathlib.Path(work)
+            (root/'commands').mkdir()
+            shell = b'current shell'
+            (root/'commands/absd-sh').write_bytes(shell)
+            files = {'/absd/selected': b'active\n',
+                     '/releases/other/bin/absd-sh': shell,
+                     '/releases/other/bin/sh': shell,
+                     '/releases/active/bin/absd-sh': shell,
+                     '/releases/active/bin/sh': shell}
+
+            def stage(entries):
+                image = fixture.build_image(root/'state', entries)
+                with (root/'disk').open('w+b') as disk:
+                    disk.truncate(layout.ABSD_FIRST*512 + image.stat().st_size)
+                    mod.copy_state(image, SimpleNamespace(fd=disk.fileno()))
+
+            stage(files)
+            for name in ('absd-sh', 'sh'):
+                path = '/releases/active/bin/' + name
+                with self.subTest(name=name), self.assertRaisesRegex(layout.Refused, 'shell'):
+                    stage({**files, path: b'old shell'})
+                with self.subTest(missing=name), self.assertRaisesRegex(layout.Refused, 'shell'):
+                    stage({p: b for p, b in files.items() if p != path})
+
+    def test_guided_operator_image_requires_matching_login_shell(self):
+        import test_storage_fence_resume as fixture
+        mod = self.module()
+        with tempfile.TemporaryDirectory() as work:
+            root = pathlib.Path(work)
+            shell = root/'absd-sh'
+            shell.write_bytes(b'current shell')
+            image = fixture.build_image(root/'state', {
+                '/absd/selected': b'active\n',
+                '/releases/active/bin/absd-sh': b'old shell',
+                '/releases/active/bin/sh': b'current shell',
+            })
+            with self.assertRaisesRegex(layout.Refused, 'shell'):
+                mod.check_operator_login_shell(image, shell)
+
+    def test_served_word_set_waits_for_protected_storage_verdict(self):
+        import native_installer_e2e_overwrite as served
+        detail = b'INSTALL REFUSED storage driver=ahci pci=00:07.0 reason=not-contained\n'
+        verdict = b'INSTALL REFUSED no-block-device: storage-binding-refused'
+        self.assertIsNone(served.FINAL.search(detail))
+        self.assertEqual(served.FINAL.search(detail + verdict + b'\r\n').group(1), verdict)
+
+    def test_served_word_set_distinguishes_target_kind_from_address(self):
+        import native_installer_e2e_overwrite as served
+        cases = {name: (line, verdict) for name, line, verdict in served.words_cases('SN', '12345678')}
+        blocked = 'INSTALL REFUSED no-block-device: storage-binding-refused'
+        line, verdict = cases['words-target']
+        self.assertIn(f'dma-contain=ahci@00:{served.test_slot("SN"):02x}.0', line.split())
+        self.assertEqual(verdict, blocked)
+        line, verdict = cases['words-target-kind']
+        self.assertIn('dma-contain=none', line.split())
+        self.assertEqual(verdict, 'DMA CONTAIN WORD REFUSED reason=install-target')
+        self.assertIn(f'dma-contain=ahci@00:{served.test_slot("SN"):02x}.0', cases['words-physical'][0].split())
+        self.assertEqual(cases['words-physical'][1], blocked)
+        self.assertFalse(any(w.startswith('net-') for w in self.module().installed_words('physical')))
 
     def test_shared_token_golden_values_match_the_kernel(self):
         mod = self.module()
@@ -128,17 +505,26 @@ class ServedBuilderTests(unittest.TestCase):
             self.assertNotEqual(mod.image_token(image, 'other', 'M', payload), base)
             self.assertNotEqual(mod.image_token(image, 'test', 'M', payload + b'x'), base)
 
-    def test_boot_line_variants_differ_only_in_device_words(self):
+    def test_boot_line_variants_and_installed_poweroff(self):
         mod = self.module()
         physical, rehearsal = mod.installed_words('physical'), mod.installed_words('rehearsal')
-        self.assertEqual([w for w in physical if w not in ('dma-contain=ahci@05:00.1,rtl8125@01:00.0', 'net-rtl8125')], rehearsal)
-        self.assertIn('dma-contain=ahci@05:00.1,rtl8125@02:00.0', mod.installed_words('physical', '02:00.0'))
+        self.assertEqual([w for w in physical if w not in ('dma-contain=storage', 'acpi-poweroff', 'smp-operator=auto')],
+                         rehearsal)
+        self.assertEqual(
+            mod.PORTABLE_ROOT,
+            'multiboot2 /BOOT/KERNEL.ELF durable=0 net fsd served dma-contain=storage '
+            'halt-on-exit acpi-poweroff smp-operator=auto block-partition=00000000-0000-0000-0000-000000000000'
+            ' root-bind=v1.00000000-0000-0000-0000-000000000000.' + '0'*64 + ' root-probe=--:--.-')
+        wire = (b'ABSD-root-v1\0' + bytes(range(32)) + struct.pack('<QQB', layout.ABSD_FIRST,
+                layout.ABSD_SECTORS, 1) + b'\x03A B\x04Disk' + struct.pack('<QII', 8000000, 512, 7))
+        self.assertEqual(hashlib.sha256(wire).hexdigest(),
+                         'f9173aa888921022f0cd0e39821d81b9a1fffb0434a39958892f54910defd56c')
         for words in (physical, rehearsal):
             self.assertEqual(words[:4], ['durable=0', 'net', 'fsd', 'served'])
             self.assertFalse([w for w in words if w.startswith(layout.OWNED_OPTIONS)])
         with self.assertRaises(layout.Refused): mod.installed_words('other')
-        self.assertEqual(mod.installer_words('physical', 'S'),
-                         ['native-install', 'dma-contain=ahci@05:00.1', 'ahci-write=S', 'halt-on-exit'])
+        self.assertEqual(mod.installer_words('physical'),
+                         ['native-install', 'dma-contain=storage', 'halt-on-exit'])
         self.assertEqual(mod.installer_words('rehearsal', 'S'), ['native-install', 'ahci-write=S', 'halt-on-exit'])
         with self.assertRaises(layout.Refused): mod.installer_words('other', 'S')
 
@@ -146,24 +532,20 @@ class ServedBuilderTests(unittest.TestCase):
         mod = self.module()
         plan = {'kernel_source':'a'*40, 'platform_source':'b'*40, 'payload_sha256':'c'*64,
                 'model':'GOFATOO 256GB SSD', 'sectors':500118192, 'payload_crc32':'0badcafe'}
-        text = mod.served_config('physical', 'CCCC0000001462', plan)
-        self.assertIn('terminal_output gfxterm', text)
-        self.assertNotIn('serial', text.split('echo serial=')[0])
-        self.assertIn('set default=0', text)
-        entries = text.split('menuentry ')[1:]
-        self.assertEqual(len(entries), 2)
-        self.assertIn('INSPECT ONLY', entries[0])
-        self.assertNotIn('install-overwrite=', entries[0])
-        self.assertIn('install-overwrite=TYPETOKEN', entries[1])
+        text = mod.served_config('physical', None, plan)
+        self.assertEqual(text.count('menuentry '), 2)
+        self.assertIn("set default=install", text)
+        self.assertIn('native-install dma-contain=storage halt-on-exit install-payload=0badcafe install-overwrite=GUIDED', text)
+        self.assertIn('module2 /boot/payload.bin absd-install-payload', text)
         self.assertNotIn('install-consent=', text)
-        for entry in entries:
-            self.assertIn('native-install dma-contain=ahci@05:00.1 ahci-write=CCCC0000001462 halt-on-exit install-payload=0badcafe', entry)
-            self.assertIn('module2 /boot/payload.bin absd-install-payload', entry)
+        self.assertNotIn('ahci-write=', text)
+        with self.assertRaises(layout.Refused): mod.served_config('physical', 'S', plan)
+        with self.assertRaises(layout.Refused): mod.commit_config('physical', 'S', 123, '0badcafe')
         commit = mod.commit_config('rehearsal', 'S', 0xab, '0badcafe')
         self.assertIn('native-install ahci-write=S halt-on-exit install-payload=0badcafe install-overwrite=000000ab', commit)
         rehearsal = mod.served_config('rehearsal', 'S', plan, default=1)
         self.assertIn('set default=1\nset timeout=0', rehearsal)
-        self.assertIn('set default=0\nset timeout=30', text)
+        self.assertIn('set default=0\nset timeout=30', mod.served_config('rehearsal', 'S', plan))
 
     def test_physical_builds_refuse_rehearsal_credentials_and_private_files(self):
         mod = self.module()
@@ -599,7 +981,8 @@ class DiskInspectionTests(unittest.TestCase):
         profile = layout.load_profile()
         line = layout.kernel_line(['durable=0'], cls.guids['absd'], 'test')
         esp, files, _ = layout.build_esp(cls.root, profile, kernel, layout.grub_config(profile, line),
-            '1430-0001', '14300001', '{}\n', cls.mod.builder.EPOCH, env)
+            '1430-0001', '14300001', '{}\n', cls.mod.builder.EPOCH, env,
+            boot_expectation={'partition': cls.guids['absd'], 'serial': 'test', 'options': ['durable=0']})
         cls.plan = {'guids':cls.guids, 'esp_files':files}
         target = layout.Target(cls.golden, writable=True)
         try:

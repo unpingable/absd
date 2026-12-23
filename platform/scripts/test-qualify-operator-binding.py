@@ -121,7 +121,7 @@ class AdmissionTests(unittest.TestCase):
             (self.root / name).write_bytes(cf.elf(slot.encode()))
         config = self.kernel / 'build/durable/iso-0/boot/grub/grub.cfg'
         config.parent.mkdir(parents=True)
-        config.write_bytes(b'insmod all_video\nset timeout=0\nmenuentry "ABSD durable step" {\n  multiboot2 /boot/absd-kernel durable=0 net fsd served nvme-write=absd\n  boot\n}\n')
+        config.write_bytes(q.ob.durable_grub(q.ob.durable_boot_line(0, q.ob.operator_options(legacy=True))))
         (self.out / q.op.ISO).write_bytes(b'fixture ISO handled by independent verifier')
         (self.out / q.op.IMAGE).write_bytes(b'fixture disk handled by canonical reader')
         self.files = {'/absd/selected': q.release_record.selected_bytes('fixture')}

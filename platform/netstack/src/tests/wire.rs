@@ -26,6 +26,7 @@ fn checksum_survives_largest_ip_payload() {
     let _ = checksum(&bytes);
 }
 
+#[cfg(absd_reference_tests)]
 #[test]
 fn independent_frames_parse() {
     let frame = from_peer(5353, 7002, b"hello");
@@ -42,6 +43,7 @@ fn independent_frames_parse() {
     assert!(udp.checksummed);
 }
 
+#[cfg(absd_reference_tests)]
 #[test]
 fn our_emitters_parse_with_smoltcp() {
     let mut frame = std::vec![0u8; 14 + 20 + 8 + 3];
@@ -70,6 +72,8 @@ fn udp_checksum_zero_is_sent_as_ffff() {
         if frame[40..42] == [0xff, 0xff] {
             write_ipv4(&mut frame[14..], 10, 1, PROTOCOL_UDP, OUR_IP, PEER_IP);
             write_ethernet(&mut frame, PEER_MAC, OUR_MAC, ETHERTYPE_IPV4);
+            assert!(parse_udp(&ip_of(&frame).unwrap()).unwrap().checksummed);
+            #[cfg(absd_reference_tests)]
             assert!(smoltcp_udp(&frame).is_some());
             return;
         }
@@ -288,10 +292,13 @@ fn arp_shapes() {
             "byte {at}"
         );
     }
-    // Our emitter round-trips through smoltcp's parser.
     let ours = arp_frame_bytes();
-    let packet = smoltcp::wire::ArpPacket::new_checked(&ours[14..]).unwrap();
-    assert!(smoltcp::wire::ArpRepr::parse(&packet).is_ok());
+    assert_eq!(parse_arp(&ours[14..]).unwrap().target_ip, PEER_IP);
+    #[cfg(absd_reference_tests)]
+    {
+        let packet = smoltcp::wire::ArpPacket::new_checked(&ours[14..]).unwrap();
+        assert!(smoltcp::wire::ArpRepr::parse(&packet).is_ok());
+    }
 }
 
 fn arp_frame_bytes() -> [u8; 42] {
@@ -307,6 +314,7 @@ fn arp_frame_bytes() -> [u8; 42] {
     )
 }
 
+#[cfg(absd_reference_tests)]
 #[test]
 fn icmp_shapes() {
     let frame = echo_request(OUR_IP, 7, 9, b"ping");

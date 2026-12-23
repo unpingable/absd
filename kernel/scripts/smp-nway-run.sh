@@ -29,7 +29,7 @@ cp "$kernel" "$out/iso/boot/absd-kernel"
 sha256sum "$kernel" > "$out/kernel.sha256"
 options="smp-user-test smp-user-preempt smp-scheduler-test smp-nway-test $option"
 if [ "$cpus" != 2 ]; then options="$options smp-cpus=$cpus"; fi
-printf '%s\n' 'set timeout=0' 'menuentry "ABSD N-way qualification" {' " multiboot2 /boot/absd-kernel $options" ' boot' '}' > "$out/iso/boot/grub/grub.cfg"
+printf '%s\n' 'set timeout=0' 'menuentry "ABSD N-way qualification" {' " multiboot2 /boot/absd-kernel $options dev-vm" ' boot' '}' > "$out/iso/boot/grub/grub.cfg"
 python3 -I "$boot_iso_tool" -o "$out/boot.iso" "$out/iso" > "$out/iso.log" 2>&1
 qstatus=0
 SMP_BENCH_VCPUS=$cpus python3 -I scripts/smp-user-qemu.py "$out" > "$out/runner.log" 2>&1 || qstatus=$?

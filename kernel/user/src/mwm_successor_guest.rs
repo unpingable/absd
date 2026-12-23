@@ -1,4 +1,7 @@
 //! Init is the single-threaded compositor and sole holder of display authority.
+#[path = "mwm_pending_stop.rs"]
+mod pending_stop;
+pub(crate) use pending_stop::UNREAPED;
 #[allow(
     dead_code,
     reason = "Producer and consumer use complementary parts of this private wire protocol."
@@ -30,7 +33,7 @@ fn line(console: Console, args: core::fmt::Arguments<'_>) -> Result<(), &'static
 struct Peer {
     reader: Pipe,
     input: Option<Pipe>,
-    child: Child,
+    child: Option<Child>,
     bytes: [u8; 256],
     used: usize,
     length: usize,
@@ -58,13 +61,14 @@ fn channel() -> Result<(Pipe, Pipe), &'static str> {
 }
 impl Peer {
     fn spawn(
+        slot: &mut Option<Self>,
         console: Console,
         session: u64,
         generation: u64,
         count: u64,
         delay: u64,
         crash: bool,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<(), &'static str> {
         let (reader, writer) = channel()?;
         let (config, control) = match channel() {
             Ok(pair) => pair,
@@ -104,50 +108,64 @@ impl Peer {
                 return Err("producer spawn");
             }
         };
-        let peer = Self {
+        *slot = Some(Self {
             reader,
             input: Some(input_writer),
-            child,
+            child: Some(child),
             bytes: [0; 256],
             used: 0,
             length: 0,
             last_progress: time(),
             read_size: if delay == 0 { 256 } else { 63 },
-        };
+        });
         let configured = [session, generation, count, delay, u64::from(crash)]
             .iter()
             .try_for_each(|word| control.write_all(&word.to_le_bytes()));
         let config_closed = close(control.raw());
         if closed.is_err() || configured.is_err() || config_closed.is_err() {
-            let _ = peer.retire(console, session);
             return Err("producer configuration");
         }
-        Ok(peer)
+        Ok(())
     }
-    fn retire(self, console: Console, session: u64) -> Result<Outcome, &'static str> {
-        let closed = close(self.reader.raw());
-        let input_closed = self.input.map(|p| close(p.raw())).unwrap_or(Ok(()));
+    fn retire(
+        &mut self,
+        console: Console,
+        session: u64,
+        deadline: u64,
+    ) -> Result<Outcome, &'static str> {
+        let child = self.child.ok_or("producer already reaped")?;
+        let closed = self.reader.raw() == 0 || close(self.reader.raw()).is_ok();
+        if closed {
+            self.reader = Pipe::from_raw(0);
+        }
+        let input_closed = self.input.is_none_or(|pipe| close(pipe.raw()).is_ok());
+        if input_closed {
+            self.input = None;
+        }
         let mut killed = false;
-        let outcome = match wait_timeout(Some(self.child), WAIT) {
+        let outcome = match absd_user::timeout_before(deadline)
+            .and_then(|ticks| wait_timeout(Some(child), ticks.min(WAIT)))
+        {
             Ok(outcome) => Ok(outcome),
             Err(Error::Timeout) => {
                 killed = true;
-                kill(self.child).map_err(|_| "producer kill")?;
-                wait_timeout(Some(self.child), WAIT)
+                let _ = kill(child);
+                wait_timeout(Some(child), WAIT)
             }
             Err(error) => Err(error),
         };
+        // An exact reap consumes the handle even if later reporting fails.
+        if outcome.is_ok() {
+            self.child = None;
+        }
         line(
             console,
             format_args!(
                 "MWM SLICE3 RETIRE session={} closed={} killed={} outcome={:?}\n",
-                session,
-                closed.is_ok(),
-                killed,
-                outcome
+                session, closed, killed, outcome
             ),
         )?;
-        if closed.is_ok() && input_closed.is_ok() && !killed {
+        if closed && input_closed && !killed {
             outcome.map_err(|_| "producer wait")
         } else {
             Err("producer retirement")
@@ -188,6 +206,29 @@ impl Stream for Peer {
     }
 }
 struct Source(Option<Peer>);
+impl Source {
+    fn settle_pending(&mut self, console: Console) -> Result<(), &'static str> {
+        if let Some(child) = self.0.as_ref().and_then(|peer| peer.child) {
+            pending_stop::reap(console, child, WAIT)?;
+            self.0 = None;
+        }
+        Ok(())
+    }
+
+    fn retire(
+        &mut self,
+        console: Console,
+        session: u64,
+        deadline: u64,
+    ) -> Result<Outcome, &'static str> {
+        let peer = self.0.as_mut().ok_or("missing peer")?;
+        let outcome = peer.retire(console, session, deadline);
+        if peer.child.is_none() {
+            self.0 = None;
+        }
+        outcome
+    }
+}
 impl Stream for Source {
     fn poll(&mut self, c: &mut Consumer) -> Result<(), End> {
         self.0.as_mut().ok_or(End::Io)?.poll(c)
@@ -263,12 +304,18 @@ fn ledger(console: Console, client: usize, c: &Consumer) -> Result<(), &'static 
     }
     Ok(())
 }
-fn checkpoint(console: Console, name: &str, clients: &[Consumer; 2]) -> Result<(), &'static str> {
+fn checkpoint(
+    console: Console,
+    name: &str,
+    clients: &[Consumer; 2],
+    deadline: u64,
+) -> Result<(), &'static str> {
     for (i, c) in clients.iter().enumerate() {
+        absd_user::timeout_before(deadline).map_err(|_| "scenario deadline")?;
         ledger(console, i, c)?;
     }
     line(console, format_args!("MWM SLICE3 PIXELS READY {}\n", name))?;
-    absd_user::mwm_protocol::wait_ack(console, WAIT)
+    absd_user::mwm_protocol::wait_ack_until(console, deadline)
 }
 pub fn run(console: Console) -> Result<(), &'static str> {
     let digest = env!("ABSD_MWM_SUCCESSOR_SHA");
@@ -339,15 +386,7 @@ pub fn run(console: Console) -> Result<(), &'static str> {
             for i in 0..2 {
                 clients[i].grant(sessions[i], 1).map_err(|_| "grant")?;
             }
-            let a = Peer::spawn(console, sessions[0], 1, 24, 0, phase == 0)?;
-            let b = match Peer::spawn(console, sessions[1], 1, 8, 150, false) {
-                Ok(b) => b,
-                Err(error) => {
-                    let _ = a.retire(console, sessions[0]);
-                    return Err(error);
-                }
-            };
-            let mut peers = [Source(Some(a)), Source(Some(b))];
+            let mut peers = [Source(None), Source(None)];
             let mut pump = Pump::new();
             if phase != 0 {
                 input
@@ -355,6 +394,8 @@ pub fn run(console: Console) -> Result<(), &'static str> {
                     .map_err(|_| "fresh input peers")?;
             }
             let scenario = (|| {
+                Peer::spawn(&mut peers[0].0, console, sessions[0], 1, 24, 0, phase == 0)?;
+                Peer::spawn(&mut peers[1].0, console, sessions[1], 1, 8, 150, false)?;
                 // These are observation boundaries only; neither producer receives
                 // frame requests or acknowledgements. Pipe backpressure bounds them.
                 let mut live = false;
@@ -409,6 +450,7 @@ pub fn run(console: Console) -> Result<(), &'static str> {
                                 "revoke-live"
                             },
                             clients,
+                            deadline,
                         )?;
                         if phase == 1 {
                             pump.revoke(0, clients, &mut display)
@@ -427,11 +469,7 @@ pub fn run(console: Console) -> Result<(), &'static str> {
                                 phase, pump.visits[0], pump.visits[1], clients[1].ledger.presented
                             ),
                         )?;
-                        let outcome = peers[0]
-                            .0
-                            .take()
-                            .ok_or("missing A")?
-                            .retire(console, sessions[0])?;
+                        let outcome = peers[0].retire(console, sessions[0], deadline)?;
                         let expected = if phase == 0 {
                             matches!(outcome, Outcome::Faulted { vector: 6, .. })
                         } else {
@@ -448,6 +486,7 @@ pub fn run(console: Console) -> Result<(), &'static str> {
                                 "revoke-masked"
                             },
                             clients,
+                            deadline,
                         )?;
                     }
                     if clients[1].end_reason() == Some(End::Orderly) && clients[1].queued() == 0 {
@@ -455,11 +494,7 @@ pub fn run(console: Console) -> Result<(), &'static str> {
                             return Err("B continuation");
                         }
                         input.retire(1);
-                        let outcome = peers[1]
-                            .0
-                            .take()
-                            .ok_or("missing B")?
-                            .retire(console, sessions[1])?;
+                        let outcome = peers[1].retire(console, sessions[1], deadline)?;
                         if outcome != Outcome::Exited(0) {
                             return Err("B retirement");
                         }
@@ -474,6 +509,7 @@ pub fn run(console: Console) -> Result<(), &'static str> {
                                 "revoke-done"
                             },
                             clients,
+                            deadline,
                         )?;
                         break;
                     }
@@ -483,15 +519,23 @@ pub fn run(console: Console) -> Result<(), &'static str> {
             })();
             // Always close/reap both actual peers; keep the first scenario failure.
             let mut cleanup = Ok(());
-            for (i, peer) in peers.into_iter().enumerate() {
-                if let Some(peer) = peer.0 {
+            for (i, peer) in peers.iter_mut().enumerate() {
+                if peer.0.is_some() {
                     clients[i].end(End::Io);
-                    if peer.retire(console, sessions[i]).is_err() {
+                    if peer
+                        .retire(console, sessions[i], time().saturating_add(WAIT + 1))
+                        .is_err()
+                    {
                         cleanup = Err("cleanup");
                     }
                 }
-                ledger(console, i, &clients[i])?;
+                cleanup = cleanup.and(ledger(console, i, &clients[i]));
             }
+            let mut pending = Ok(());
+            for peer in &mut peers {
+                pending = pending.and(peer.settle_pending(console));
+            }
+            pending?;
             scenario?;
             cleanup?;
             if clients
@@ -508,6 +552,9 @@ pub fn run(console: Console) -> Result<(), &'static str> {
             .write_str("MWM SLICE3 OK\n")
             .map_err(|_| "success marker")
     })();
+    if result == Err(UNREAPED) {
+        return result;
+    }
     if let Some(session) = keyboard.as_mut() {
         session.retire();
     }

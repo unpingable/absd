@@ -1,3 +1,8 @@
+#[path = "mwm_pending_stop.rs"]
+mod pending_stop;
+#[cfg(not(test))]
+pub(crate) use pending_stop::UNREAPED;
+
 use absd_user::mwm_protocol as protocol;
 use absd_user::{
     Child, Console, Error, Outcome, Pipe, RIGHT_READ, RIGHT_WRITE, SPAWN_NO_SPAWN, SpawnHandleCopy,
@@ -12,6 +17,8 @@ const WAIT_TICKS: u64 = 30_000;
 pub fn run(console: Console) -> Result<(), &'static str> {
     let display = open()?;
     let (child, ready) = spawn(display, console)?;
+    let mut first_child = Some(child);
+    let mut first_ready = Some(ready);
     let first = (|| {
         readiness(ready)?;
         let second = unsafe { syscall3(DISPLAY_OPEN, 0, 0, 0) };
@@ -25,8 +32,10 @@ pub fn run(console: Console) -> Result<(), &'static str> {
             .write_str("MWM SECOND OPEN REFUSED error=-11\n")
             .map_err(|_| "second-open marker")?;
         kill(child).map_err(|_| "first MWM kill")?;
-        wait_timeout(Some(child), WAIT_TICKS).map_err(|_| "first MWM reap")?;
+        wait_timeout(first_child, WAIT_TICKS).map_err(|_| "first MWM reap")?;
+        first_child = None;
         close(ready.raw()).map_err(|_| "first readiness close")?;
+        first_ready = None;
         census(1)?;
         console
             .write_str("MWM LAST CLOSE MASK\n")
@@ -34,7 +43,7 @@ pub fn run(console: Console) -> Result<(), &'static str> {
         protocol::wait_ack(console, WAIT_TICKS)
     })();
     if let Err(step) = first {
-        abort(child, ready);
+        abort(console, first_child, first_ready)?;
         return Err(step);
     }
 
@@ -64,9 +73,13 @@ pub fn run(console: Console) -> Result<(), &'static str> {
         return Err("successor open marker");
     }
     let (child, ready) = spawn(successor, console)?;
+    let mut second_child = Some(child);
+    let mut second_ready = Some(ready);
     let second = (|| {
-        let outcome = wait_timeout(Some(child), WAIT_TICKS * 2).map_err(|_| "successor wait")?;
+        let outcome = wait_timeout(second_child, WAIT_TICKS * 2).map_err(|_| "successor wait")?;
+        second_child = None;
         close(ready.raw()).map_err(|_| "successor readiness close")?;
+        second_ready = None;
         if outcome != Outcome::Exited(0) {
             return Err("successor outcome");
         }
@@ -76,7 +89,7 @@ pub fn run(console: Console) -> Result<(), &'static str> {
             .map_err(|_| "success marker")
     })();
     if second.is_err() {
-        abort(child, ready);
+        abort(console, second_child, second_ready)?;
     }
     second
 }
@@ -137,9 +150,7 @@ fn spawn(display: u64, console: Console) -> Result<(Child, Pipe), &'static str> 
         }
     };
     if display_closed.is_err() || writer_closed.is_err() {
-        let _ = kill(child);
-        let _ = wait_timeout(Some(child), WAIT_TICKS);
-        let _ = close(reader);
+        abort(console, Some(child), Some(Pipe::from_raw(reader)))?;
         let _ = close(display);
         let _ = close(writer);
         return Err("init display or readiness close");
@@ -171,10 +182,17 @@ fn readiness(pipe: Pipe) -> Result<(), &'static str> {
     }
 }
 
-fn abort(child: Child, ready: Pipe) {
-    let _ = kill(child);
-    let _ = wait_timeout(Some(child), WAIT_TICKS);
-    let _ = close(ready.raw());
+fn abort(console: Console, child: Option<Child>, ready: Option<Pipe>) -> Result<(), &'static str> {
+    if let Some(child) = child {
+        let _ = kill(child);
+        if wait_timeout(Some(child), WAIT_TICKS).is_err() {
+            pending_stop::reap(console, child, WAIT_TICKS)?;
+        }
+    }
+    if let Some(ready) = ready {
+        let _ = close(ready.raw());
+    }
+    Ok(())
 }
 
 fn census(expected: u64) -> Result<(), &'static str> {

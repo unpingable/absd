@@ -46,9 +46,8 @@ inventory and notice obligations separate from this host-tool declaration.
     python3 scripts/test_provenance.py   # the tool's own tests
 
 `scripts/check-all.sh` runs `check` first. `scripts/spdx-check.py` can be run
-on its own (`--mode release` is what a source release must pass; it fails
-today because the first-party licence is pending, which is the recorded
-state, not a defect). `check` compares the working tree
+on its own. A source release must pass `--mode release`. In the component
+repository, `check` compares the working tree
 with the merge base on `main` (`--base REF` to choose another) and takes
 about a second.
 
@@ -334,7 +333,7 @@ separately.**
 
 - `provenance.toml` (repository root): what every tracked file is
   (first-party, adapted, imported, generated) and its terms. First-party
-  files are `license = "pending"`: no licence has been chosen. In-tree
+  files use Apache-2.0. In-tree
   third-party entries also carry what the notice bundle needs
   (`in-artifacts`, `binary-actions`, `notice-files`).
 - `provenance/config.toml`: the reviewed baseline (commit, coverage, limits),
@@ -497,8 +496,7 @@ Picolibc component takes its licence from `c/picolibc/PROVENANCE.tsv`
   following it is adaptation and gets a declaration.
 - If you cannot say where something came from, classify it `unresolved`
   with the reason. Unknown provenance is reviewed, not hidden.
-- Do not add licence identifiers or copyright lines to first-party files
-  while the licence is pending.
+- Preserve third-party notices and record the terms of first-party changes.
 - "Clean-room" may be claimed only for work done under a documented
   separation procedure. None has been used so far.
 - A new dependency: add it, run `update`, commit the inventory change. If its
@@ -518,11 +516,9 @@ changed since, which no review has covered.
 ## Before a release
 
 `report --require source` and `report --require binary` list what blocks each
-and fail until the list is empty. Today both are `NOT_READY`: no licence is
-chosen for ABSD's own code, images carry no third-party notices, the ISO
-carries GRUB and a font with their own terms, and the build depends on paths
-and private checkouts on the development machine. Choosing a licence and the
-questions marked for counsel are the owner's; the tool only tracks them.
+and fail until the list is empty. The component report covers its own
+checkout. Review the assembled source, the actual notices and the
+corresponding sources for each binary separately.
 
 The notice bundle is a candidate. It collects the licence texts the shipped
 components carry and lists, separately, what collecting texts does not

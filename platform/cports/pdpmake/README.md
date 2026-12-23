@@ -51,7 +51,8 @@ The target adapter shapes the shell's argv and runs it through the shared
 spawn unit, cports/spawn/absd_spawn.c, which holds custody of the one child.
 The unit requires the existing accounted mode (including the kernel's
 bound-account association; without it make says `cannot run recipes on this
-kernel: process accounting is not enabled (accounted FSD profile required)`),
+kernel: process accounting is not enabled (accounted FSD profile required);
+run the command directly from the session shell`),
 then uses the canonical construction, image-spawn, failed-start and outcome
 APIs. It inherits current logical cwd, copies complete current exported
 `environ` (within the runtime's bounds: 32 entries of at most 1 KiB, each with

@@ -37,7 +37,7 @@ FAMILIES = [profile.FPU_VERDICT, profile.RT_FIXTURE, profile.HOSTILE_VERDICT, pr
             profile.SMP_CREATED_STOP_FIXTURE, profile.SMP_LIFECYCLE_DRAIN_FIXTURE,
             profile.SMP_LIFECYCLE_ASSEMBLY_FIXTURE, profile.SMP_AP_BACKEND_FIXTURE,
             profile.SMP_PRIVATE_VERDICT]
-GOOD_TAGS = TEST_IDENTITIES + [tag.decode() for family in FAMILIES for tag in family] + [BANNER]
+GOOD_TAGS = TEST_IDENTITIES + ['ABSD_TEST_SCENARIOS_V7'] + [tag.decode() for family in FAMILIES for tag in family] + [BANNER]
 MENU = ['set timeout=10',
         'menuentry "survey" {', '  multiboot2 /boot/absd-kernel survey halt-on-exit', '}',
         'menuentry "suite" {', '  multiboot2 /boot/absd-suite-kernel suite halt-on-exit', '}',
@@ -56,6 +56,9 @@ class Fixtures(unittest.TestCase):
         source = self.root / (name + '.s')
         extra = (catalog_fixture.catalog_asm(profile) if 'ABSD_INIT_SCENARIO_TEST_V7' in tags
                  else catalog_fixture.production_asm(profile) if 'ABSD_INIT_PRODUCTION_V1' in tags else '')
+        if 'ABSD_TEST_SCENARIOS_V7' in tags:
+            tags = [tag for tag in tags if tag != 'ABSD_TEST_SCENARIOS_V7']
+            extra = '.section .absd_test_scenarios,"a"\n.asciz "ABSD_TEST_SCENARIOS_V7"\n' + extra
         source.write_text(boot_fixture.ASSEMBLY + '.section .rodata,"a"\n' +
                           ''.join(f'.asciz "{tag}"\n' for tag in tags) + extra)
         (self.root / 'fixture.ld').write_text(LINKER)

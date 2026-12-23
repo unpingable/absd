@@ -1,0 +1,44 @@
+--- a/src/gui/sdlmain.cpp
++++ b/src/gui/sdlmain.cpp
+@@ -38,6 +38,9 @@
+ 
+ #include "dosbox.h"
+ #include "video.h"
++#ifdef ABSD_DOS0_FIXTURE
++#include "dos0_observe.h"
++#endif
+ #include "mouse.h"
+ #include "pic.h"
+ #include "timer.h"
+@@ -1843,6 +1846,9 @@
+ 
+ //extern void UI_Init(void);
+ int main(int argc, char* argv[]) {
++#ifdef ABSD_DOS0_FIXTURE
++	ABSD_DOS0_InstallFailureHooks();
++#endif
+ 	try {
+ 		CommandLine com_line(argc,argv);
+ 		Config myconf(&com_line);
+@@ -2045,6 +2051,9 @@
+ 		/* Init the keyMapper */
+ 		MAPPER_Init();
+ 		if (control->cmdline->FindExist("-startmapper")) MAPPER_RunInternal();
++#ifdef ABSD_DOS0_FIXTURE
++	ABSD_SDL_InputReady();
++#endif
+ 		/* Start up main machine */
+ 		control->StartUp();
+ 		/* Shutdown everything */
+@@ -2077,7 +2086,11 @@
+ 	SDL_ShowCursor(SDL_ENABLE);
+ 
+ 	SDL_Quit();//Let's hope sdl will quit as well when it catches an exception
++#ifdef ABSD_DOS0_FIXTURE
++	return ABSD_DOS0_ExitStatus();
++#else
+ 	return 0;
++#endif
+ }
+ 
+ void GFX_GetSize(int &width, int &height, bool &fullscreen) {

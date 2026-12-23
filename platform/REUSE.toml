@@ -56,6 +56,12 @@ path = "provenance/kernel-notices/i219-intel-BSD-3-Clause.NOTICE"
 SPDX-FileCopyrightText = "2001-2020 Intel Corporation"
 SPDX-License-Identifier = "BSD-3-Clause"
 
+# Kevin Lo's notice from the kernel's src/rtl8125.rs header, carried verbatim.
+[[annotations]]
+path = "provenance/kernel-notices/rtl8125-openbsd-ISC.NOTICE"
+SPDX-FileCopyrightText = "2019, 2020, 2023-2026 Kevin Lo <kevlo@openbsd.org>; 2019, 2020, 2025, 2026 Kevin Lo <kevlo@openbsd.org>"
+SPDX-License-Identifier = "ISC"
+
 # sbase's LICENSE, carried verbatim beside userland/PIN.
 [[annotations]]
 path = "userland/sbase.LICENSE"
@@ -76,6 +82,11 @@ SPDX-License-Identifier = "Apache-2.0 WITH LLVM-exception"
 path = "cxx/patches/llvm/*.patch"
 SPDX-FileCopyrightText = "The LLVM project contributors (LLVM Project, llvmorg-18.1.8)"
 SPDX-License-Identifier = "Apache-2.0 WITH LLVM-exception"
+
+# Picolibc 1.8.12 header context, with ABSD additions recorded in provenance.toml.
+[[annotations]]
+path = "c/picolibc/cxx-linkage.patch"
+SPDX-License-Identifier = "BSD-2-Clause AND BSD-3-Clause"
 
 # Toybox hexdump source adaptation, kept under its upstream 0BSD terms.
 [[annotations]]
@@ -122,6 +133,11 @@ path = ["cports/sbase/basename-empty-suffix.patch", "cports/sbase/yes-stop-on-wr
 SPDX-FileCopyrightText = "sbase contributors named in userland/sbase.LICENSE"
 SPDX-License-Identifier = "MIT"
 
+[[annotations]]
+path = ["cports/sbase/dd-output-offset-overflow.patch", "cports/sbase/sha1sum-check-listing.patch"]
+SPDX-FileCopyrightText = "sbase contributors named in userland/sbase.LICENSE"
+SPDX-License-Identifier = "MIT"
+
 # Carried patches and adaptations, under their upstreams' terms (provenance.toml;
 # ABSD's own lines are each rule's first-party-portion).
 [[annotations]]
@@ -134,10 +150,6 @@ path = ["patches/sunset-server-channel.patch", "patches/sunset-terminal-metadata
 SPDX-FileCopyrightText = "2022-2024 Matt Johnston and contributors"
 SPDX-License-Identifier = "0BSD"
 
-[[annotations]]
-path = "patches/smoltcp-0.14-absd-isn.patch"
-SPDX-FileCopyrightText = "smoltcp contributors"
-SPDX-License-Identifier = "0BSD"
 
 [[annotations]]
 path = "patches/grep-cli-0.1.12-absd-stdin.patch"
@@ -195,3 +207,41 @@ SPDX-License-Identifier = "LicenseRef-pdpmake-public-domain-dedication"
 path = ["cports/neatvi/managed.patch", "cports/neatvi/neatvi.LICENSE"]
 SPDX-FileCopyrightText = "2015-2025 Ali Gholami Rudi"
 SPDX-License-Identifier = "ISC"
+
+
+[[annotations]]
+path = ["cports/awk/awk.LICENSE", "cports/awk/FIXES", "LICENSES/LicenseRef-Lucent-Awk.txt", "man/awk.1"]
+SPDX-FileCopyrightText = "1997 Lucent Technologies"
+SPDX-License-Identifier = "LicenseRef-Lucent-Awk"
+
+# Original DOSBox source adaptations and its verbatim GPL notice. Other
+# compat/dosbox host glue and fixtures retain the first-party annotation.
+[[annotations]]
+path = ["compat/dosbox/patches/*.patch", "compat/dosbox/host/config.h", "compat/dosbox/COPYING"]
+SPDX-FileCopyrightText = "2002-2010 The DOSBox Team"
+SPDX-License-Identifier = "GPL-2.0-or-later"
+
+[[annotations]]
+path = "compat/dosbox/SDL-COPYING"
+SPDX-FileCopyrightText = "1991, 1999 Free Software Foundation, Inc."
+SPDX-License-Identifier = "LGPL-2.1-or-later"
+[[annotations]]
+path = ["cports/absd-games/upstream/**", "cports/absd-games/patches/*.patch"]
+SPDX-License-Identifier = "BSD-3-Clause"
+
+[[annotations]]
+path = [
+    "cports/absd-games/upstream/randomize_fd.*",
+    "cports/absd-games/upstream/spsp.c",
+    "cports/absd-games/patches/randomize_fd.c.patch",
+    "cports/absd-games/patches/randomize_fd.h.patch",
+]
+SPDX-License-Identifier = "BSD-2-Clause"
+
+[[annotations]]
+path = "cports/absd-games/data/fortunes"
+SPDX-License-Identifier = "LicenseRef-Public-Domain"
+
+[[annotations]]
+path = ["cports/absd-games/data/unix-disc-horse", "share/absd-games/fortune/unix-disc-horse.dat"]
+SPDX-License-Identifier = "Apache-2.0"

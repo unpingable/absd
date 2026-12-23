@@ -50,7 +50,7 @@ fn physical(router: &mut router::Router, relay: &mut Relay, bytes: &[u8]) {
             Action::Forward(bytes, n) => relay.enqueue(&bytes[..n]),
             Action::Kernel => relay.enter_maintenance(),
             Action::Resume => relay.enqueue(b"\x1dr"),
-            Action::None => {},
+            Action::Help | Action::None => {},
         }
     }
 }
@@ -135,8 +135,8 @@ def main():
     sources = [Path(__file__).resolve(), relay, kernel/'user/src/console_router.rs',
                kernel/'user/src/local_console.rs', kernel/'user/src/lib.rs',
                kernel/'src/syscalls.rs', kernel/'src/object.rs',
-               ROOT/'ssh/src/local_console.rs', ROOT/'ssh/src/local_console_tests.rs',
-               ROOT/'ssh/src/foreground.rs', ROOT/'ssh/terminal/src/keyboard.rs']
+               ROOT/'served-core/src/local_console.rs', ROOT/'served-core/src/local_console_tests.rs',
+               ROOT/'served-core/src/foreground.rs', ROOT/'ssh/terminal/src/keyboard.rs']
     identities = {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in sources}
     max_write = next(line for line in (kernel/'user/src/lib.rs').read_text().splitlines()
                      if line.startswith('pub const MAX_WRITE:'))

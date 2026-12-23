@@ -1,4 +1,49 @@
-# C++0: the bounded C++ runtime for ABSD
+# C++ runtimes for ABSD
+
+## Exception-enabled C kit
+
+Build an opt-in kit from a clean checkout with pinned Picolibc installed
+and the LLVM release archive named in [PIN](PIN):
+
+```sh
+ABSD_CKIT_CXX=1 ABSD_CKIT_BUILD=/path/to/build \
+  ABSD_LLVM_ARCHIVE=/path/to/llvm-project-18.1.8.src.tar.xz \
+  scripts/build-c-kit.sh
+/path/to/build/kit/bin/absd-c++ -std=c++17 -o /path/to/build/probe \
+  cxx/tests/exceptions.cpp
+python3 -I scripts/check-c-elf.py /path/to/build/probe --map /path/to/build/probe.map
+```
+
+Set `ABSD_PICOLIBC_PREFIX` if the Picolibc install is outside its default
+location. The installed driver defaults to its own kit. The build links
+[`kit-headers.cpp`](tests/kit-headers.cpp) against the kit before publishing
+the driver. It leaves `kit/CXX-BUILT-FROM`, notices under `kit/licenses/`,
+and logs in the `cxx.*` build directory. The driver emits a link map and
+toolchain receipt beside the executable. The [design](DESIGN.md) describes
+the single-task profile, how DOSBox can select it, and the native oracle.
+The staged host SDK's documented C++0 option is a separate profile.
+
+The profile supports synchronous exception propagation through C++ frames.
+The kit keeps the C build flags and pinned Picolibc archives. C code built
+with `absd-cc` uses `-fno-asynchronous-unwind-tables`, and the profile makes
+no guarantee of unwind tables for kit C frames or startup code. Catch
+exceptions inside a C++ callback before returning to C. In
+[`exception-boundary.cpp`](tests/exception-boundary.cpp), an exception
+escaping a Picolibc `qsort` comparator and an uncaught exception escaping
+`main` are both expected to invoke `std::terminate` before running the
+automatic cleanup. The probe's terminate handler checks for cleanup and
+then calls `abort`, which exits 134 on ABSD.
+
+[`iostream-locale.cpp`](tests/iostream-locale.cpp) exercises narrow streams,
+the classic C locale's decimal facet, and formatted input and output.
+The profile disables wide characters.
+
+The notice receipt names the verbatim libc++, libc++abi and libunwind
+licences and the Ryu attribution and Boost licence under
+`kit/licenses/ryu/`. The pinned LLVM 18.1.8 libc++ contains Ryu for
+floating-point `to_chars`. It has no bundled fast_float code.
+
+## C++0
 
 For optional C++0 in the staged host SDK, see [the SDK guide](../docs/HOST-SDK.md).
 
@@ -131,6 +176,45 @@ with `crt0.o`, the objects, `libc++.a`, `libc++abi.a`, then the kit's group
 writes `OUT.toolchain`. It refuses a kit whose `libc.a` is not the one the
 runtime was built against (`BUILT-FROM`). `ABSD_CC_VERBOSE=1` prints the
 commands.
+
+## Emulator profile
+
+`ABSD_CXX_PROFILE=emulator` builds a separate runtime for the admitted DOS
+emulator application. It does not change C++0 or the LLVM profile. The default
+output is `cxx-emulator-build` beside the repository; `ABSD_CXX_BUILD` selects
+another destination, and `ABSD_CKIT` and `ABSD_LLVM_UPSTREAM` have their usual
+meanings. The build copies the pinned LLVM source into its output and applies
+only `cxx/patches/llvm/0002-libcxx-regex-newlib-mask.patch`, required by
+Picolibc's signed character-class masks. `_GNU_SOURCE` supplies locale
+declarations to the runtime and applications.
+
+The profile enables exceptions, program RTTI and localization (including
+`std::ostringstream`). It builds static `libunwind.a` and links it after
+`libc++abi.a`. The emulator-only `absd-emulator.ld` retains `.eh_frame`,
+`.eh_frame_hdr` and `.gcc_except_table`, and defines the four symbols LLVM's
+bare-metal unwinder reads instead of asking a dynamic loader. It uses the same
+image window and two load segments as the C kit.
+
+Threads, TLS, `std::filesystem`, `std::random_device`, `std::chrono::steady_clock`,
+wide characters and the time-zone database remain unavailable. This is not a
+second C++ ABI, a stable general-purpose C++ environment, or permission to use
+exceptions or RTTI in C++0 programs.
+
+`cxx/tests/emulator.cpp` checks a valid downcast, typed-null and non-null
+wrong-type casts, nested destructor unwinding and stringstream formatting. Its
+host gate requires two identical links, the ordinary C ELF checker, and exact
+Linux g++/clang++ output. The guest run, separately admitted, is the actual
+unwinding oracle; host text inspection is not.
+
+The first admitted runtime guest at platform commit `b7c6b13267cad567396bf490ff69bf93cd705203`
+passed on the pinned external-input kernel. Probe SHA-256:
+`dcf584dfa732b8141cd7626f3526d03e947626a192bf3efcf6bb3782316b3313`.
+The existing external-output decoder accepted all eight expected lines, and the
+serial log ended `EXTERNAL status=0 frames=0 processes=0 cells=0 pipes=0`.
+Serial SHA-256: `7ad8ffc30b7d4e51ebc50ede1e5c95a614bbeb5e1f265b68ebd0c8207db8a610`.
+This establishes nested exception unwinding, RTTI and stringstreams in the
+bounded emulator profile only; it is not DOS-0 or a general C++ compatibility
+qualification.
 
 ## The C++0 probe
 

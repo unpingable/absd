@@ -14,6 +14,9 @@
 //! flight, so a producer ring can never overrun the controller's dequeue
 //! pointer: that bound is the driver's calling discipline, not a check here.
 
+/// Number of independent xHCI sessions the protected installer can start.
+pub const INSTALLER_CONTROLLERS: usize = 4;
+
 pub const TRB_BYTES: u64 = 16;
 /// TRBs in each producer ring, the last of which is the Link TRB.
 pub const COMMAND_RING_TRBS: usize = 16;
@@ -33,6 +36,9 @@ pub const TRB_DISABLE_SLOT: u32 = 10;
 pub const TRB_ADDRESS_DEVICE: u32 = 11;
 pub const TRB_CONFIGURE_ENDPOINT: u32 = 12;
 pub const TRB_EVALUATE_CONTEXT: u32 = 13;
+pub const TRB_RESET_ENDPOINT: u32 = 14;
+pub const TRB_STOP_ENDPOINT: u32 = 15;
+pub const TRB_SET_TR_DEQUEUE: u32 = 16;
 pub const TRB_NOOP_COMMAND: u32 = 23;
 pub const EVENT_TRANSFER: u32 = 32;
 pub const EVENT_COMMAND_COMPLETION: u32 = 33;
@@ -54,7 +60,9 @@ pub const SETUP_IN_DATA: u32 = 3 << 16;
 pub const DIRECTION_IN: u32 = 1 << 16;
 
 pub const COMPLETION_SUCCESS: u8 = 1;
+pub const COMPLETION_SLOT_NOT_ENABLED: u8 = 11;
 pub const COMPLETION_SHORT_PACKET: u8 = 13;
+pub const COMPLETION_CONTEXT_STATE_ERROR: u8 = 19;
 
 pub const fn trb_type(control: u32) -> u32 {
     (control >> 10) & 0x3f
@@ -356,6 +364,37 @@ pub fn judge(event: Event, wait: Wait, ring: (u64, u64)) -> Verdict {
     }
 }
 
+/// Whether a completion names the slot its command addressed. `judge` has
+/// already matched the exact command TRB. Enable Slot and No Op address no
+/// slot. Slot Not Enabled says the addressed slot does not exist, so the
+/// controller may name none: QEMU reports slot 0. Any other mismatch leaves
+/// the completion unattributed.
+pub fn completion_names_slot(kind: u32, expected: u8, code: u8, slot: u8) -> bool {
+    matches!(kind, TRB_ENABLE_SLOT | TRB_NOOP_COMMAND)
+        || slot == expected
+        || (code == COMPLETION_SLOT_NOT_ENABLED && slot == 0)
+}
+
+/// Disable Slot releases the controller's resources but the USB device
+/// keeps its address. Forget it only on a connection change or HC reset.
+#[derive(Default)]
+pub struct AddressedPorts([u64; 4]);
+
+impl AddressedPorts {
+    pub fn probe(&mut self, port: u8, changed: bool) -> bool {
+        let word = &mut self.0[usize::from(port / 64)];
+        let bit = 1 << (port % 64);
+        if changed {
+            *word &= !bit;
+        }
+        *word & bit == 0
+    }
+
+    pub fn record(&mut self, port: u8) {
+        self.0[usize::from(port / 64)] |= 1 << (port % 64);
+    }
+}
+
 pub const PORTSC_CCS: u32 = 1;
 pub const PORTSC_PED: u32 = 1 << 1;
 pub const PORTSC_OCA: u32 = 1 << 3;
@@ -368,6 +407,29 @@ pub const PORTSC_PRC: u32 = 1 << 21;
 /// CSC, PEC, WRC, OCC, PRC, PLC, CEC: write-one-to-clear change bits.
 pub const PORTSC_CHANGES: u32 = 0x7f << 17;
 pub const PORTSC_WPR: u32 = 1 << 31;
+
+/// USB2 speed may be undefined until reset completes. On SuperSpeed
+/// recover a disabled or inactive/compliance link with a warm reset.
+pub fn reset_bits(value: u32, super_speed: bool) -> Option<(u32, u32)> {
+    if super_speed && (value & PORTSC_PED == 0 || matches!((value >> 5) & 15, 6 | 10)) {
+        Some((PORTSC_WPR, 1 << 19))
+    } else if value & PORTSC_PED == 0 {
+        Some((PORTSC_PR, PORTSC_PRC))
+    } else {
+        None
+    }
+}
+
+pub fn scan_interval(elapsed: u64) -> u64 {
+    if elapsed < 30_000 { 500 } else { 5_000 }
+}
+
+/// A polled console may need an entire PCI alias census. Leave time
+/// after completion for other BSP work even when that crosses a tick.
+pub fn poll_due(last: Option<u64>, now: u64, polled: bool) -> bool {
+    let interval = if polled { 8 } else { 1 };
+    last.is_none_or(|tick| now.wrapping_sub(tick) >= interval)
+}
 
 /// The PORTSC value that changes nothing when written back: PED (write one
 /// disables the port), the change bits (write one clears) and the
@@ -439,7 +501,7 @@ impl PortPowerRetry {
     const FAULTED: u8 = 0x80;
     const COUNT: u8 = 0x7f;
 
-    pub fn new(now: u64) -> Self {
+    pub const fn new(now: u64) -> Self {
         Self {
             last: [now as u32; 256],
             window: [now; 256],
@@ -449,6 +511,17 @@ impl PortPowerRetry {
             attempting: None,
             initial_power: None,
         }
+    }
+
+    /// Reset an existing table in place, without a port-sized temporary.
+    pub fn reset(&mut self, now: u64) {
+        self.last.fill(now as u32);
+        self.window.fill(now);
+        self.state.fill(0);
+        self.now = now;
+        self.requested = None;
+        self.attempting = None;
+        self.initial_power = None;
     }
 
     pub fn blocked(&self, port: u8) -> bool {
@@ -843,15 +916,22 @@ pub fn completion_name(code: u8) -> &'static str {
         8 => "BandwidthError",
         9 => "NoSlotsAvailable",
         10 => "InvalidStreamType",
-        11 => "SlotNotEnabled",
+        COMPLETION_SLOT_NOT_ENABLED => "SlotNotEnabled",
         12 => "EndpointNotEnabled",
         13 => "ShortPacket",
+        14 => "RingUnderrun",
+        15 => "RingOverrun",
+        16 => "VfEventRingFull",
         17 => "ParameterError",
-        19 => "ContextStateError",
+        18 => "BandwidthOverrun",
+        COMPLETION_CONTEXT_STATE_ERROR => "ContextStateError",
+        20 => "NoPingResponse",
         21 => "EventRingFull",
         24 => "CommandRingStopped",
         25 => "CommandAborted",
         26 => "Stopped",
+        27 => "StoppedLengthInvalid",
+        28 => "StoppedShortPacket",
         _ => "Other",
     }
 }
@@ -859,6 +939,77 @@ pub fn completion_name(code: u8) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_never_enabled_slot_may_go_unnamed() {
+        let kind = TRB_ADDRESS_DEVICE;
+        // QEMU 8.2.2 reports slot 0 with Slot Not Enabled.
+        assert!(completion_names_slot(
+            kind,
+            5,
+            COMPLETION_SLOT_NOT_ENABLED,
+            0
+        ));
+        assert!(completion_names_slot(
+            kind,
+            5,
+            COMPLETION_SLOT_NOT_ENABLED,
+            5
+        ));
+        // Naming another slot is never an answer to this command.
+        assert!(!completion_names_slot(
+            kind,
+            5,
+            COMPLETION_SLOT_NOT_ENABLED,
+            4
+        ));
+        // Every other code, Success included, has to name the slot.
+        for code in (0..=u8::MAX).filter(|&c| c != COMPLETION_SLOT_NOT_ENABLED) {
+            assert!(!completion_names_slot(kind, 5, code, 0), "{code}");
+            assert!(completion_names_slot(kind, 5, code, 5), "{code}");
+        }
+        for kind in [TRB_ENABLE_SLOT, TRB_NOOP_COMMAND] {
+            assert!(completion_names_slot(kind, 0, COMPLETION_SUCCESS, 1));
+        }
+    }
+
+    #[test]
+    fn completion_codes_match_xhci_1_2_table_6_90() {
+        // Literal wire codes, not the crate constants.
+        for (code, name) in [
+            (1, "Success"),
+            (5, "TrbError"),
+            (6, "StallError"),
+            (11, "SlotNotEnabled"),
+            (13, "ShortPacket"),
+            (17, "ParameterError"),
+            (19, "ContextStateError"),
+            (24, "CommandRingStopped"),
+            (25, "CommandAborted"),
+            (26, "Stopped"),
+            (27, "StoppedLengthInvalid"),
+            (28, "StoppedShortPacket"),
+        ] {
+            assert_eq!(completion_name(code), name);
+        }
+        assert_eq!(COMPLETION_SUCCESS, 1);
+        assert_eq!(COMPLETION_SLOT_NOT_ENABLED, 11);
+        assert_eq!(COMPLETION_SHORT_PACKET, 13);
+        assert_eq!(COMPLETION_CONTEXT_STATE_ERROR, 19);
+    }
+    #[test]
+    fn installer_rescan_skips_an_addressed_device_until_connect_change() {
+        let mut seen = AddressedPorts::default();
+        for port in [1, 63, 64, 255] {
+            assert!(seen.probe(port, false));
+            seen.record(port);
+        }
+        for port in [1, 63, 64, 255] {
+            assert!(!seen.probe(port, false));
+            assert!(seen.probe(port, true));
+            assert!(seen.probe(port, false)); // address failed, retry
+        }
+    }
 
     #[test]
     fn producer_hands_over_the_link_and_toggles_cycle() {
@@ -1828,5 +1979,38 @@ mod tests {
         assert_eq!(initial_max_packet(SPEED_HIGH), Some(64));
         assert_eq!(initial_max_packet(SPEED_SUPER), Some(512));
         assert_eq!(initial_max_packet(5), None);
+    }
+}
+
+#[cfg(test)]
+mod installer_tests {
+    use super::*;
+    #[test]
+    fn reset_before_speed_and_warm_recovery() {
+        assert_eq!(reset_bits(PORTSC_CCS, false), Some((PORTSC_PR, PORTSC_PRC)));
+        assert_eq!(
+            reset_bits(PORTSC_CCS | (6 << 5), true),
+            Some((PORTSC_WPR, 1 << 19))
+        );
+        assert_eq!(reset_bits(PORTSC_CCS | PORTSC_PED, true), None);
+        assert_eq!(
+            reset_bits(PORTSC_CCS | PORTSC_PED | (10 << 5), true),
+            Some((PORTSC_WPR, 1 << 19))
+        );
+    }
+    #[test]
+    fn retry_slows_but_does_not_expire() {
+        assert_eq!(scan_interval(0), 500);
+        assert_eq!(scan_interval(30_000), 5_000);
+        assert_eq!(scan_interval(u64::MAX), 5_000);
+    }
+    #[test]
+    fn console_polls_leave_time_for_runnable_work() {
+        assert!(poll_due(None, 0, true));
+        assert!(!poll_due(Some(10), 11, true));
+        assert!(poll_due(Some(10), 18, true));
+        assert!(poll_due(Some(u64::MAX - 4), 3, true));
+        assert!(poll_due(Some(10), 11, false));
+        assert!(!poll_due(Some(10), 10, false));
     }
 }

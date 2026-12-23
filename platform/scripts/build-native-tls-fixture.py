@@ -128,7 +128,7 @@ def main():
         "CRATE_CC_NO_DEFAULTS", "ABSD_TLS_IPV6_PROFILE",
         "ABSD_RESTRICTED_STD_ALL", "ABSD_RUST_REMAP", "CARGO_BUILD_RUSTFLAGS", "CARGO_BUILD_TARGET",
         "CARGO_BUILD_RUSTC", "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
-    } or key.startswith(("CARGO_PROFILE_", "CARGO_TARGET_", "RUSTC_BOOTSTRAP", "CC_", "AR_", "ARFLAGS_", "CFLAGS_", "CPPFLAGS_", "CXX_", "CXXFLAGS_")))
+    } or key.startswith(("ABSD_LINK_", "CARGO_PROFILE_", "CARGO_TARGET_", "RUSTC_BOOTSTRAP", "CC_", "AR_", "ARFLAGS_", "CFLAGS_", "CPPFLAGS_", "CXX_", "CXXFLAGS_")))
     env = {key: value for key, value in os.environ.items() if key not in removed}
     toolchain = Path(env.get("ABSD_RUST_TOOLCHAIN", str(Path.home() / ".rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu")))
     env.update(CARGO_HOME=str(cargo_home), CARGO_BUILD_JOBS="1", ABSD_PROFILE="core",
@@ -159,6 +159,11 @@ def main():
               "-mcmodel=large", "-fno-pic", "-O2", "-ffunction-sections", "-fdata-sections"]
     env.update(CC_x86_64_unknown_absd=cc, AR_x86_64_unknown_absd=ar,
                CRATE_CC_NO_DEFAULTS="1", CFLAGS_x86_64_unknown_absd=shlex.join(cflags))
+    if application:
+        link_driver = str(ROOT / "scripts/base_link.py")
+        env.update(ABSD_LINK_DRIVER=link_driver, ABSD_LINK_CC=cc, ABSD_LINK_RESOURCE=str(clang_include),
+                   ABSD_LINK_NATIVE=str(ROOT / "tls/target/base-native"),
+                   CC_x86_64_unknown_absd=link_driver, CARGO_TARGET_X86_64_UNKNOWN_ABSD_LINKER=link_driver)
     c_toolchain = {"compiler": {"path": cc, "sha256": sha(Path(cc)),
                                "version": subprocess.check_output([cc, "--version"], text=True)},
                    "archiver": {"path": ar, "sha256": sha(Path(ar)),
@@ -204,11 +209,15 @@ def main():
     features = ["--features", "root-store"] if args.fetch_app else []
 
     def build(name, output):
+        selected = ["--features", "native-service"] if name == service_name else features
         subprocess.run(["cargo", "+1.95.0", "--config", remap_config, "build", "--manifest-path", str(ROOT / "tls/Cargo.toml"),
                         "-Z", "build-std=core,alloc,std,panic_abort", "--release", "--locked", "--offline",
-                        "--target", "x86_64-unknown-absd", "--bin", name, *features], cwd=ROOT, env=env, check=True)
+                        "--target", "x86_64-unknown-absd", "--bin", name, *selected], cwd=ROOT, env=env, check=True)
         subprocess.run(["llvm-strip-18", "-o", str(output), str(ROOT / "tls/target/x86_64-unknown-absd/release" / name)],
                        cwd=ROOT, env=env, check=True)
+        if application:
+            subprocess.run([link_driver, "copy", str(ROOT / "tls/target/x86_64-unknown-absd/release" / name),
+                            str(output)], check=True)
         outputs[name] = {"path": str(output), "sha256": sha(output), "bytes": output.stat().st_size}
 
     if args.service_only:
@@ -252,6 +261,7 @@ def main():
                "ring_stage": json.loads((stage / "STAGE.json").read_text()), "removed_environment_names": removed,
                "explicit_environment": {key: env[key] for key in ["CARGO_HOME", "CARGO_TARGET_DIR", "RUSTC", "ABSD_REAL_RUSTC", "ABSD_STAGED_SYSROOT", "RUSTC_BOOTSTRAP", "RUST_TARGET_PATH", "ABSD_PROFILE", "ABSD_TLS_ROOT_DER", "ABSD_TLS_ROOT_SHA256", "ABSD_TLS_CLIENT_ELF", "CC_x86_64_unknown_absd", "AR_x86_64_unknown_absd", "CRATE_CC_NO_DEFAULTS", "CFLAGS_x86_64_unknown_absd"] if key in env},
                "native_c_toolchain": c_toolchain,
+               **({"link_capture": {"path": link_driver, "sha256": sha(Path(link_driver))}} if application else {}),
                "remap_config": remap_config, "outputs": outputs}
     if args.document_app:
         receipt["application"] = {"schema": "absd-https-document-build/1", "config": "/etc/https-document.conf",

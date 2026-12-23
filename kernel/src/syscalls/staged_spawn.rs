@@ -111,6 +111,11 @@ unsafe fn inner(current: usize, op: u64, arg0: u64, arg1: u64, arg2: u64) -> Res
         }
         SYS_SPAWN_LOAD => {
             let stage = unsafe { staged::take(current, arg0) }?;
+            #[cfg(all(not(absd_host_fixture), feature = "linux-l1", target_arch = "x86_64"))]
+            if stage.resource.is_declared() {
+                unsafe { load_declared(current, stage, arg1) }?;
+                return Ok(0);
+            }
             let mut raw = [0; SPAWN_LOAD_REQUEST_BYTES];
             unsafe { words(current, arg1, &mut raw) }?;
             let (offset, address, bytes) = (word(&raw, 0), word(&raw, 1), word(&raw, 2));
@@ -251,7 +256,6 @@ unsafe fn declared_inner(
     arg1: u64,
     arg2: u64,
 ) -> Result<i64, i64> {
-    use absd_abi::declared_image as wire;
     use absd_kernel::syscall::{
         SYS_SPAWN_DECLARED_ABORT, SYS_SPAWN_DECLARED_BEGIN, SYS_SPAWN_DECLARED_COMMIT,
         SYS_SPAWN_DECLARED_LOAD,
@@ -265,70 +269,12 @@ unsafe fn declared_inner(
     match op {
         SYS_SPAWN_DECLARED_BEGIN => {
             unsafe { staged::admit_declared(current) }?;
-            let mut raw = [0; wire::BEGIN_BYTES];
-            unsafe { words(current, arg0, &mut raw) }?;
-            let begin = wire::Begin::from_bytes(&raw).ok_or(ERROR_INVALID)?;
-            if !absd_kernel::declared_image::Declaration::version_known(begin.version) {
-                return Err(ERROR_INVALID);
-            }
-            let byte_count = begin.region_count as usize * wire::REGION_BYTES;
-            let space = unsafe { table() }.entries[current].address_space;
-            if arg1.checked_add(byte_count as u64).is_none()
-                || unsafe { check_user_range(&space, arg1, byte_count, false) }.is_err()
-            {
-                unsafe { stats().pointer_refusals += 1 };
-                return Err(ERROR_FAULT);
-            }
-            let mut descriptors = [wire::Region::EMPTY; wire::MAX_REGIONS];
-            for (index, descriptor) in descriptors[..begin.region_count as usize]
-                .iter_mut()
-                .enumerate()
-            {
-                let mut raw = [0; wire::REGION_BYTES];
-                unsafe {
-                    words(
-                        current,
-                        arg1 + (index * wire::REGION_BYTES) as u64,
-                        &mut raw,
-                    )
-                }?;
-                *descriptor = wire::Region::from_bytes(&raw).ok_or(ERROR_INVALID)?;
-            }
-            let declaration = absd_kernel::declared_image::Declaration::validate(
-                begin,
-                &descriptors[..begin.region_count as usize],
-            )
-            .map_err(|error| match error {
-                absd_kernel::declared_image::Error::NoMemory => ERROR_NO_MEMORY,
-                _ => ERROR_INVALID,
-            })?;
+            let declaration = unsafe { read_declaration(current, arg0, arg1) }?;
             unsafe { begin_declared_with_probe(current, declaration) }.map(|token| token as i64)
         }
         SYS_SPAWN_DECLARED_LOAD => {
             let stage = unsafe { staged::take_declared(current, arg0) }?;
-            let mut raw = [0; wire::LOAD_BYTES];
-            unsafe { words(current, arg1, &mut raw) }?;
-            let request = wire::Load::from_bytes(&raw).ok_or(ERROR_INVALID)?;
-            let space = unsafe { table() }.entries[current].address_space;
-            if unsafe {
-                check_user_range(
-                    &space,
-                    request.source_address,
-                    request.bytes as usize,
-                    false,
-                )
-            }
-            .is_err()
-            {
-                unsafe { stats().pointer_refusals += 1 };
-                return Err(ERROR_FAULT);
-            }
-            let source = UserImage {
-                space,
-                address: request.source_address,
-                length: request.bytes as usize,
-            };
-            unsafe { staged::load_declared(current, stage, request, &source) }?;
+            unsafe { load_declared(current, stage, arg1) }?;
             Ok(0)
         }
         SYS_SPAWN_DECLARED_COMMIT => {
@@ -336,7 +282,7 @@ unsafe fn declared_inner(
                 return Err(ERROR_INVALID);
             }
             let stage = unsafe { staged::take_declared(current, arg0) }?;
-            let child = unsafe { staged::complete_declared(current, stage) }?;
+            let child = unsafe { staged::complete(current, stage) }?;
             let (child, accounting) = child.publish(current);
             let result = unsafe { publish_child(current, child, true, accounting) };
             if result < 0 { Err(result) } else { Ok(result) }
@@ -350,6 +296,84 @@ unsafe fn declared_inner(
         }
         _ => Err(ERROR_INVALID),
     }
+}
+
+#[cfg(all(not(absd_host_fixture), feature = "linux-l1", target_arch = "x86_64"))]
+unsafe fn read_declaration(
+    current: usize,
+    begin_address: u64,
+    records: u64,
+) -> Result<absd_kernel::declared_image::Declaration, i64> {
+    use absd_abi::declared_image as wire;
+    let mut raw = [0; wire::BEGIN_BYTES];
+    unsafe { words(current, begin_address, &mut raw) }?;
+    let begin = wire::Begin::from_bytes(&raw).ok_or(ERROR_INVALID)?;
+    if !absd_kernel::declared_image::Declaration::version_known(begin.version) {
+        return Err(ERROR_INVALID);
+    }
+    let byte_count = begin.region_count as usize * wire::REGION_BYTES;
+    let space = unsafe { table() }.entries[current].address_space;
+    if records.checked_add(byte_count as u64).is_none()
+        || unsafe { check_user_range(&space, records, byte_count, false) }.is_err()
+    {
+        unsafe { stats().pointer_refusals += 1 };
+        return Err(ERROR_FAULT);
+    }
+    let mut descriptors = [wire::Region::EMPTY; wire::MAX_REGIONS];
+    for (index, descriptor) in descriptors[..begin.region_count as usize]
+        .iter_mut()
+        .enumerate()
+    {
+        let mut raw = [0; wire::REGION_BYTES];
+        unsafe {
+            words(
+                current,
+                records + (index * wire::REGION_BYTES) as u64,
+                &mut raw,
+            )
+        }?;
+        *descriptor = wire::Region::from_bytes(&raw).ok_or(ERROR_INVALID)?;
+    }
+    absd_kernel::declared_image::Declaration::validate(
+        begin,
+        &descriptors[..begin.region_count as usize],
+    )
+    .map_err(|error| match error {
+        absd_kernel::declared_image::Error::NoMemory => ERROR_NO_MEMORY,
+        _ => ERROR_INVALID,
+    })
+}
+
+#[cfg(all(not(absd_host_fixture), feature = "linux-l1", target_arch = "x86_64"))]
+unsafe fn load_declared(
+    current: usize,
+    stage: absd_kernel::staged_spawn::Stage<staged::Unpublished>,
+    address: u64,
+) -> Result<(), i64> {
+    use absd_abi::declared_image as wire;
+    let mut raw = [0; wire::LOAD_BYTES];
+    unsafe { words(current, address, &mut raw) }?;
+    let request = wire::Load::from_bytes(&raw).ok_or(ERROR_INVALID)?;
+    let space = unsafe { table() }.entries[current].address_space;
+    if unsafe {
+        check_user_range(
+            &space,
+            request.source_address,
+            request.bytes as usize,
+            false,
+        )
+    }
+    .is_err()
+    {
+        unsafe { stats().pointer_refusals += 1 };
+        return Err(ERROR_FAULT);
+    }
+    let source = UserImage {
+        space,
+        address: request.source_address,
+        length: request.bytes as usize,
+    };
+    unsafe { staged::load_declared(current, stage, request, &source) }
 }
 
 /// The new path deliberately does not inherit legacy discard-on-error.
@@ -377,6 +401,51 @@ unsafe fn construct_inner(
         SPAWN_ATTACH_REQUEST_BYTES, SPAWN_CONSTRUCT_REQUEST_BYTES, SPAWN_CONSTRUCT_V1,
         SPAWN_DISPLAY_LABEL_PROBE, SPAWN_DISPLAY_LABEL_V1, SYS_SPAWN_ATTACH, SYS_SPAWN_CONSTRUCT,
     };
+    use absd_kernel::syscall::{
+        SPAWN_CONSTRUCT_DECLARED, SPAWN_CONSTRUCT_DECLARED_PROBE, SPAWN_CONSTRUCT_DECLARED_V1,
+    };
+    const DECLARED_SUPPORTED: bool = cfg!(all(
+        not(absd_host_fixture),
+        feature = "low-region",
+        feature = "frame-admission-v0",
+        target_arch = "x86_64"
+    ));
+    #[cfg(all(
+        not(absd_host_fixture),
+        feature = "low-region",
+        feature = "frame-admission-v0",
+        feature = "spawn-image-rollback-test",
+        target_arch = "x86_64"
+    ))]
+    if op == SYS_SPAWN_CONSTRUCT
+        && arg1 == 0
+        && arg2 == absd_kernel::syscall::SPAWN_CONSTRUCT_DECLARED_FAIL_PROBE
+    {
+        use absd_kernel::syscall::{
+            SPAWN_CONSTRUCT_DECLARED_FAIL_BEGIN, SPAWN_CONSTRUCT_DECLARED_FAIL_COMMIT,
+        };
+        if arg0 == 0 {
+            return Ok(unsafe { crate::vm::frames() }.idle_reserved_frames() as i64);
+        }
+        if !(SPAWN_CONSTRUCT_DECLARED_FAIL_BEGIN..=SPAWN_CONSTRUCT_DECLARED_FAIL_COMMIT)
+            .contains(&arg0)
+        {
+            return Err(ERROR_INVALID);
+        }
+        if !unsafe { table() }.entries[current].may_spawn {
+            return Err(ERROR_RIGHTS);
+        }
+        unsafe { staged::arm_declared_failure(current, arg0) };
+        return Ok(SPAWN_CONSTRUCT_DECLARED_V1);
+    }
+    if op == SYS_SPAWN_CONSTRUCT && arg0 == 0 && arg1 == 0 && arg2 == SPAWN_CONSTRUCT_DECLARED_PROBE
+    {
+        return if DECLARED_SUPPORTED {
+            Ok(SPAWN_CONSTRUCT_DECLARED_V1)
+        } else {
+            Err(absd_kernel::syscall::ERROR_NOT_IMPLEMENTED)
+        };
+    }
     if op == SYS_SPAWN_CONSTRUCT && arg0 == 0 && arg1 == 0 && arg2 == 0 {
         return Ok(SPAWN_CONSTRUCT_V1);
     }
@@ -414,6 +483,35 @@ unsafe fn construct_inner(
     match op {
         SYS_SPAWN_CONSTRUCT => {
             let label = unsafe { display_label(current, arg2) }?;
+            if arg1 & SPAWN_CONSTRUCT_DECLARED != 0 {
+                if !DECLARED_SUPPORTED {
+                    return Err(absd_kernel::syscall::ERROR_NOT_IMPLEMENTED);
+                }
+                #[cfg(all(
+                    not(absd_host_fixture),
+                    feature = "low-region",
+                    feature = "frame-admission-v0",
+                    target_arch = "x86_64"
+                ))]
+                {
+                    use absd_kernel::syscall::{SPAWN_CONSTRUCT_DECLARED_BYTES, SPAWN_NO_FSD};
+                    let flags = arg1 & !SPAWN_CONSTRUCT_DECLARED;
+                    if flags != SPAWN_NO_FSD | SPAWN_NO_SPAWN {
+                        return Err(ERROR_INVALID);
+                    }
+                    if !unsafe { table() }.entries[current].handles.has_free_slot() {
+                        return Err(ERROR_TOO_MANY_HANDLES);
+                    }
+                    let mut raw = [0; SPAWN_CONSTRUCT_DECLARED_BYTES];
+                    unsafe { words(current, arg0, &mut raw) }?;
+                    let declaration =
+                        unsafe { read_declaration(current, word(&raw, 0), word(&raw, 1)) }?;
+                    return unsafe {
+                        staged::begin_construct_declared(current, declaration, flags, label)
+                    }
+                    .map(|token| token as i64);
+                }
+            }
             let (arg1, crash) = CrashRequest::split(arg1)?;
             let execute_record = arg1 & absd_kernel::syscall::SPAWN_CONSTRUCT_EXECUTE_MEMORY != 0;
             let arg1 = arg1 & !absd_kernel::syscall::SPAWN_CONSTRUCT_EXECUTE_MEMORY;

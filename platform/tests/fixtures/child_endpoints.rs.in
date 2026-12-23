@@ -1,21 +1,31 @@
 #![allow(dead_code)]
 extern crate alloc;
+extern crate self as absd_runtime;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use keyboard_wire as key_wire;
 #[path="@CHILD_ENDPOINTS@"]mod child_endpoints;
 #[path="@SESSION@"]mod session;
 #[path="@KEYBOARD_WIRE@"]mod keyboard_wire;
 #[path="@FOREGROUND@"]mod foreground;
 #[path="@NETCHAN@"]mod netchan;
 #[path="@TERMINAL@"]mod terminal;
+#[path="@SH_FOREGROUND@"]mod sh_foreground;
+mod process { pub fn account_mode()->Result<bool,i64>{Ok(true)} }
+mod graphics { pub struct Reservation; }
+mod fsd { pub fn pipe_info(handle:u64)->Result<[u64;4],i64>{super::FACTS.with(|f|{if !f.borrow().handles.contains_key(&handle){return Err(-9)}Ok([0,4096,1,1])})} }
+fn wait_readable(_: &[u64], _: u64) -> Result<u64, i64> {
+    panic!("this fixture does not exercise timed foreground reads")
+}
 fn ticks()->u64{0}
 fn read_within(_:u64,_:&mut[u8],_:u64)->Result<usize,i64>{Err(-110)}
-fn write_within(_:u64,_:&[u8],_:u64)->Result<usize,i64>{Err(-110)}
+fn write_within(handle:u64,bytes:&[u8],_:u64)->Result<usize,i64>{FACTS.with(|f|{let mut f=f.borrow_mut();if !f.handles.contains_key(&handle){return Err(-9)}f.writes.extend_from_slice(bytes);Ok(bytes.len())})}
 const RIGHT_READ:u64=4;const RIGHT_WRITE:u64=1;
-#[derive(Default)]struct Facts{next:u64,object:u64,allocations:usize,fail_at:usize,handles:BTreeMap<u64,(u64,u64)>,cells:BTreeMap<u64,(u64,u64)>,cell_allocations:usize,fail_duplicate:bool,calls:Vec<(u64,u64)>}
+#[derive(Default)]struct Facts{next:u64,object:u64,allocations:usize,fail_at:usize,handles:BTreeMap<u64,(u64,u64)>,cells:BTreeMap<u64,(u64,u64)>,cell_allocations:usize,fail_duplicate:bool,calls:Vec<(u64,u64)>,writes:Vec<u8>}
 thread_local!{static FACTS:RefCell<Facts>=RefCell::new(Facts{next:100,..Default::default()});}
 unsafe fn syscall3(op:u64,token:u64,class:u64,reserved:u64)->i64{
  FACTS.with(|f|{let mut f=f.borrow_mut();match op{
+ 16=>-12,
  59=>{assert_eq!((token,reserved),(123,0));f.calls.push((token,class));f.allocations+=1;if f.allocations==f.fail_at{return -12;}f.object+=1;f.next+=1;let(handle,object)=(f.next,f.object);f.handles.insert(handle,(object,RIGHT_READ|RIGHT_WRITE));handle as i64},
  10=>{assert_eq!((class,reserved),(0,0));f.cell_allocations+=1;f.object+=1;f.next+=1;let(handle,object)=(f.next,f.object);f.handles.insert(handle,(object,RIGHT_READ|RIGHT_WRITE));f.cells.insert(object,(0,token));handle as i64},
  11=>{let Some(&(object,_))=f.handles.get(&token)else{return -9;};let &(version,value)=f.cells.get(&object).unwrap();unsafe{*(class as *mut[u64;2])=[version,value];}0},
@@ -60,4 +70,17 @@ static SLOT:child_endpoints::Slot<2>=child_endpoints::Slot::new();
 }
 #[test]fn terminal_partial_copy_failure_closes_the_new_cell(){
  reset(usize::MAX);FACTS.with(|f|f.borrow_mut().fail_duplicate=true);let ticket=terminal::Publisher::arm_next_child(terminal::Size{columns:80,rows:24,source:terminal::SSH}).unwrap();let mut child=terminal::take_next().unwrap();assert_eq!(child.materialize(123),Err(-12));assert!(ticket.finish().is_err());drop(child);FACTS.with(|f|{assert!(f.borrow().handles.is_empty());assert!(f.borrow().cells.is_empty());});
+}
+
+#[test]fn accounted_shell_endpoint_delivers_attested_hello_after_spawn(){
+ reset(usize::MAX);
+ let provenance=keyboard_wire::Provenance{stdin:keyboard_wire::InputKind::Terminal,stdout_terminal:true,stderr_terminal:true};
+ let mut endpoint=sh_foreground::Endpoint::arm(77,provenance).unwrap();
+ let mut child=foreground::take_next().unwrap();assert!(child.is_deferred());child.materialize(123).unwrap();
+ endpoint.flush().unwrap();
+ let written=FACTS.with(|f|f.borrow().writes.clone());assert!(!written.is_empty());
+ let mut decoder=keyboard_wire::Decoder::new(keyboard_wire::Direction::OwnerToChild);let mut hello=None;
+ for byte in written{if let Some(frame)=decoder.push(byte).unwrap(){hello=Some(frame);break;}}
+ let hello=hello.unwrap();assert_eq!(hello.kind,keyboard_wire::Kind::Hello);assert_eq!(hello.child_id,77);assert_eq!(hello.payload(),provenance.encode());
+ drop(child);drop(endpoint);FACTS.with(|f|assert!(f.borrow().handles.is_empty()));
 }

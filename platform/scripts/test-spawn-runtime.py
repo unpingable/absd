@@ -180,6 +180,8 @@ def picolibc_errno(work):
 class Builder:
     def __init__(self, a, work):
         self.a, self.work = a, work
+        self.objects = {}
+        (work / "objects").mkdir()
         self.library = runtime_library(work)
         self.shim, self.strerror, self.errno = picolibc_errno(work)
         up = Path(os.environ.get("ABSD_USERLAND_UPSTREAM", ROOT.parent / "upstream"))
@@ -197,9 +199,19 @@ class Builder:
     def link(self, out, sources, includes, unit=UNIT / "absd_spawn.c", extra_sources=()):
         common = [self.a.cc, "-O1", "-w", *CPP, "-include", self.shim, f"-I{ROOT / 'c/include'}", f"-I{UNIT}",
                   *[f"-I{i}" for i in includes]]
-        sh([*common, *sources, *extra_sources, unit, UNIT / "absd_spawn_path.c", ROOT / "c/libabs/errno_map.c",
-            ROOT / "tests/fixtures/spawn_runtime_init.c", self.strerror, self.library,
-            "-lpthread", "-ldl", "-lm", "-o", out])
+        inputs = [*sources, *extra_sources, unit, UNIT / "absd_spawn_path.c", ROOT / "c/libabs/errno_map.c",
+                  ROOT / "tests/fixtures/spawn_runtime_init.c", self.strerror]
+        objects = []
+        for source in inputs:
+            # Each mutant has its own source path. The shim and include
+            # options must also match before reusing an unchanged object.
+            key = (tuple(common), source)
+            if key not in self.objects:
+                obj = self.work / "objects" / f"{len(self.objects)}.o"
+                sh([*common, "-c", source, "-o", obj])
+                self.objects[key] = obj
+            objects.append(self.objects[key])
+        sh([self.a.cc, *objects, self.library, "-lpthread", "-ldl", "-lm", "-o", out])
 
     def tool(self, name, out, unit=UNIT / "absd_spawn.c", source=None):
         if name == "make":
@@ -222,7 +234,8 @@ def scenarios(numbers):
     calls: "none" (no syscall at all), "unconstructed" (calls, but no
     construct), or a list of (name, args) startup records, in order."""
     n = numbers
-    unaccounted = "process accounting is not enabled (accounted FSD profile required)"
+    unaccounted = ("process accounting is not enabled (accounted FSD profile required); "
+                   "run the command directly from the session shell")
     recipe = (SHELL, ["-e", "-c", "echo recipe-ok", "pdpmake"])
     rows = [
         # The read timeout (-110) is not an error: make's captured evaluation
@@ -501,8 +514,8 @@ MUTANTS = (
      "q.crash_record = ABSD_SPAWN_CRASH_OFF;", "argv-xargs"),
     ("env-crash-record-off", "env.c", "q.crash_record = absd_spawn_crash_follow;",
      "q.crash_record = ABSD_SPAWN_CRASH_OFF;", "argv-env"),
-    ("xargs-argv0-as-given", "xargs.c", "\tcmd[0] = cmdpath;\n", "", "argv-xargs"),
-    ("env-argv0-as-given", "env.c", "\t\targv[0] = path;\n", "", "argv-env"),
+    ("xargs-argv0-as-given", "xargs.c", "\tcmd[0] = program.path;\n", "", "argv-xargs"),
+    ("env-argv0-as-given", "env.c", "\t\targv[0] = program.path;\n", "", "argv-env"),
 )
 
 

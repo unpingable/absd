@@ -5,7 +5,7 @@
 use crate::process::MAX_PROCESSES;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-pub const CPU_LIMIT: usize = 6;
+pub const CPU_LIMIT: usize = crate::run_queue::MAX_CPUS;
 const CPU_MASK: u64 = (1 << CPU_LIMIT) - 1;
 const _: () = assert!(MAX_PROCESSES <= 64);
 

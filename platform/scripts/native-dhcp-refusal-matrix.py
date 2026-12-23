@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Separate finite DHCP refusal proof. Accepted positive runner stays unchanged."""
+"""Historical fixed-policy refusal proof. Replay with platform e1437ce73."""
 import argparse
 import datetime
 import hashlib

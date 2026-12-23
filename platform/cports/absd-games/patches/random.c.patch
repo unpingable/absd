@@ -1,0 +1,11 @@
+--- a/random.c
++++ b/random.c
+@@ -47,7 +47,7 @@
+ 
+ #include "randomize_fd.h"
+ 
+-static void usage(void) __dead2;
++static _Noreturn void usage(void);
+ 
+ int
+ main(int argc, char *argv[])

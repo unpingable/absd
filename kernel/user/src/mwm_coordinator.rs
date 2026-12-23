@@ -10,4 +10,6 @@ mod selected;
 #[path = "mwm_session_guest.rs"]
 mod selected;
 
+#[cfg(not(test))]
+pub(crate) use selected::UNREAPED;
 pub use selected::run;

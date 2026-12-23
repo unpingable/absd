@@ -2,6 +2,9 @@
 //! an executable until there is a filesystem. `src/user_program.rs` in the
 //! kernel asserts that its catalog matches this order.
 
+#[path = "restart_budget.rs"]
+pub mod restart_budget;
+
 /// Startup mode passed in `Start.arg` to the kernel-created init process.
 pub const INIT_MODE_SUITE: u64 = 0;
 pub const INIT_MODE_SHELL: u64 = 1;
@@ -53,6 +56,10 @@ pub const INIT_MODE_FPU_TEST: u64 = 17;
 /// use mode 9.
 pub const INIT_MODE_SERVED_FSD_HANG_TEST: u64 = 18;
 /// The durable modes carry the boot's step number above the mode byte.
+/// Installed local maintenance. Same file-server fence and step as served.
+pub const INIT_MODE_SERVED_SAFE: u64 = 19;
+/// External maintenance boot requiring an exact root and local reset.
+pub const INIT_MODE_SERVED_RESCUE: u64 = 20;
 pub const INIT_MODE_MASK: u64 = 0xff;
 pub const INIT_STEP_SHIFT: u32 = 8;
 
@@ -60,13 +67,15 @@ pub const INIT_STEP_SHIFT: u32 = 8;
 /// `storage_fence::Fence`) in the top two bits, above the step: init
 /// forwards it to the file server. This is a changed internal startup
 /// contract: the step is limited to the bits below it, even though no
-/// syscall number or KERNEL_ABI value changes. The current classifier
-/// establishes no fence; legacy controller/external words are unverified
+/// syscall number or KERNEL_ABI value changes. Only the checked local
+/// path establishes a fence. Legacy controller/external words are unverified
 /// inputs and confer no writable-entry authority.
 pub const INIT_FENCE_SHIFT: u32 = 62;
 pub const INIT_FENCE_NONE: u64 = 0;
 pub const INIT_FENCE_CONTROLLER: u64 = 1;
 pub const INIT_FENCE_EXTERNAL: u64 = 2;
+/// Boot-local retirement, assigned only by the kernel, never by a boot word.
+pub const INIT_FENCE_LOCAL: u64 = 3;
 /// The largest step `init_arg` keeps whole.
 pub const INIT_STEP_MAX: u64 = (1 << (INIT_FENCE_SHIFT - INIT_STEP_SHIFT)) - 1;
 
@@ -113,9 +122,18 @@ pub const SERVED_WORKER_RESTART_STATUS: i32 = 98;
 /// file server mirrors this value.
 pub const FSD_ENTRY_UNFENCED_STATUS: i32 = 93;
 /// The exit status with which a file server refuses writable entry on any
-/// other guard-assessment refusal (`RECOVERY STATE REFUSED`: a lost,
-/// corrupt or mismatched recovery state, or a storage error reading it).
+/// other guard or storage entry failure, including mount or ledger
+/// errors. This status alone does not imply zero writes or flushes.
 pub const FSD_ENTRY_STATE_REFUSED_STATUS: i32 = 92;
+
+/// Private exit status from init's read-only file inspector. The inspector
+/// sends this only after local authentication and the shutdown command.
+/// The platform's file server mirrors this value.
+pub const FSD_INSPECTION_SHUTDOWN_STATUS: i32 = 94;
+
+/// Init's successful Durable ending after accepting the inspector's request.
+/// The kernel still checks accounting and device stop before attempting S5.
+pub const INIT_INSPECTION_SHUTDOWN_STATUS: i32 = 95;
 
 /// The `machine_stop` code with which a served boot's init ends a requested
 /// halt that left a live adopted process (QEMU status 71).
@@ -130,11 +148,10 @@ pub const SERVED_FILE_SERVER_STOP_CODE: u64 = 18;
 pub const SERVED_WORKER_STREAM_STOP_CODE: u64 = 19;
 /// A served boot's recovery budget: how many automatic recovery resets
 /// (whole-machine resets after a post-ready failure) may follow one
-/// another without an orderly end between them. A generation that starts
-/// with this many consecutive failed generations behind it is the last
-/// permitted one: its post-ready failure stops the machine
+/// another without an orderly end or proven age-out between them. A
+/// generation with this many live charges stops on a post-ready failure
 /// (docs/service-lifecycle-20261008/RECOVERY-BUDGET.md).
-pub const SERVED_RECOVERY_BUDGET: u64 = 3;
+pub const SERVED_RECOVERY_BUDGET: u64 = restart_budget::SERVED.limit;
 /// The `machine_stop` code of that terminal stop (QEMU status 83).
 pub const SERVED_RECOVERY_BUDGET_STOP_CODE: u64 = 20;
 /// The `machine_stop` code when a post-ready failure finds no recovery
@@ -158,6 +175,23 @@ pub const SERVED_LIVENESS_TICKS: u64 = 60_000;
 /// gap this large is never the scheduler's doing.
 pub const SERVED_LIVENESS_GAP_TICKS: u64 = 2_000;
 
+/// The worker's name in this build's console lines, service table and
+/// journal source. The default (SSH) build keeps every spelling existing
+/// consumers read; a `no-ssh` build has no such name anywhere.
+#[cfg(not(feature = "no-ssh"))]
+pub const WORKER_NAME: &str = "sshd";
+#[cfg(feature = "no-ssh")]
+pub const WORKER_NAME: &str = "served";
+/// The kernel journal source of the worker's captured output.
+#[cfg(not(feature = "no-ssh"))]
+pub const WORKER_JOURNAL_SOURCE: &[u8] = b"service.sshd";
+#[cfg(feature = "no-ssh")]
+pub const WORKER_JOURNAL_SOURCE: &[u8] = b"service.served";
+/// The worker's idle field on `SERVED LIVENESS STALE`.
+#[cfg(not(feature = "no-ssh"))]
+pub const WORKER_IDLE_FIELD: &str = "sshd_idle_ticks";
+#[cfg(feature = "no-ssh")]
+pub const WORKER_IDLE_FIELD: &str = "worker_idle_ticks";
 /// A served boot's two essential services, as init's liveness judgment
 /// names them.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -171,7 +205,7 @@ impl ServedComponent {
     pub const fn name(self) -> &'static str {
         match self {
             Self::FileServer => "fsd",
-            Self::Worker => "sshd",
+            Self::Worker => WORKER_NAME,
         }
     }
 
@@ -352,6 +386,10 @@ pub enum ServedEndFailure {
     FileServerTimeout,
     /// Waiting for the file server failed other than by timing out.
     FileServerWait,
+    /// The finalizer still holds an unsettled block-write grant.
+    FinalizerUnreaped,
+    /// The final collection of file server logs expired.
+    FileServerLogDeadline,
     /// After the worker's request was reaped, init's handling of its
     /// stream failed (`ServedFailureRoute::OrderlyEnd`).
     WorkerStream,
@@ -384,6 +422,8 @@ impl ServedEndFailure {
             Self::FileServerStatus => "file_server_status",
             Self::FileServerTimeout => "file_server_timeout",
             Self::FileServerWait => "file_server_wait",
+            Self::FinalizerUnreaped => "finalizer_unreaped",
+            Self::FileServerLogDeadline => "file_server_log_deadline",
             Self::WorkerStream => "worker_stream",
         }
     }
@@ -393,9 +433,11 @@ impl ServedEndFailure {
     pub const fn code(self) -> u64 {
         match self {
             Self::Unreaped | Self::DrainWait => SERVED_UNREAPED_STOP_CODE,
-            Self::FileServerStatus | Self::FileServerTimeout | Self::FileServerWait => {
-                SERVED_FILE_SERVER_STOP_CODE
-            }
+            Self::FileServerStatus
+            | Self::FileServerTimeout
+            | Self::FileServerWait
+            | Self::FinalizerUnreaped
+            | Self::FileServerLogDeadline => SERVED_FILE_SERVER_STOP_CODE,
             Self::WorkerStream => SERVED_WORKER_STREAM_STOP_CODE,
         }
     }
@@ -490,7 +532,10 @@ impl ServedReadyProbe {
     }
 
     fn streak_line(line: &[u8]) -> Option<u64> {
-        let digits = line.strip_prefix(b"SSH RECOVERY streak=")?;
+        let digits = line.strip_prefix(b"SERVED RECOVERY streak=");
+        #[cfg(not(feature = "no-ssh"))]
+        let digits = digits.or_else(|| line.strip_prefix(b"SSH RECOVERY streak="));
+        let digits = digits?;
         if digits.is_empty() || digits.len() > 19 || !digits.iter().all(u8::is_ascii_digit) {
             return None;
         }
@@ -504,9 +549,47 @@ impl ServedReadyProbe {
     /// Presentation may start with an unenrolled login prompt. This does not
     /// authorize recovery or assert that a network listener exists.
     pub fn presentation_line(line: &[u8]) -> bool {
-        Self::local_line(line).is_some() || Self::ready_line(line)
+        Self::local_line(line).is_some()
+            || Self::neutral_line(line).is_some()
+            || Self::ready_line(line)
     }
 
+    /// (enrolled, SSH listener, authorized keys), or None for a malformed line.
+    fn neutral_line(line: &[u8]) -> Option<(bool, bool, usize)> {
+        let rest = line.strip_prefix(b"SERVED READY boot=")?;
+        if rest.len() < 33
+            || !rest[..32]
+                .iter()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+        {
+            return None;
+        }
+        let rest = rest[32..].strip_prefix(b" listener=")?;
+        let (ssh, rest) = if let Some(rest) = rest.strip_prefix(b"none ") {
+            (false, rest)
+        } else {
+            (true, rest.strip_prefix(b"ssh ")?)
+        };
+        let rest = rest.strip_prefix(b"enrolled=")?;
+        let (enrolled, rest) = match rest {
+            [b'0', rest @ ..] => (false, rest),
+            [b'1', rest @ ..] => (true, rest),
+            _ => return None,
+        };
+        let digits = rest.strip_prefix(b" authorized_keys=")?;
+        if digits.is_empty() || digits.len() > 19 || !digits.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let keys = digits
+            .iter()
+            .fold(0usize, |acc, &d| acc * 10 + usize::from(d - b'0'));
+        if !ssh && keys != 0 {
+            return None;
+        }
+        Some((enrolled, ssh, keys))
+    }
+
+    #[cfg(not(feature = "no-ssh"))]
     fn local_line(line: &[u8]) -> Option<bool> {
         let rest = line.strip_prefix(b"LOCAL READY boot=")?;
         if rest.len() != 43
@@ -524,7 +607,20 @@ impl ServedReadyProbe {
         }
     }
 
+    #[cfg(feature = "no-ssh")]
+    fn local_line(_line: &[u8]) -> Option<bool> {
+        None
+    }
+
     fn ready_line(line: &[u8]) -> bool {
+        if let Some((enrolled, ssh, keys)) = Self::neutral_line(line) {
+            return if ssh { keys != 0 } else { enrolled };
+        }
+        Self::legacy_ready_line(line)
+    }
+
+    #[cfg(not(feature = "no-ssh"))]
+    fn legacy_ready_line(line: &[u8]) -> bool {
         if line.starts_with(b"LOCAL READY boot=") {
             return Self::local_line(line) == Some(true);
         }
@@ -557,9 +653,88 @@ impl ServedReadyProbe {
             && !source.is_empty()
             && source.iter().all(u8::is_ascii_digit)
     }
+
+    #[cfg(feature = "no-ssh")]
+    fn legacy_ready_line(_line: &[u8]) -> bool {
+        false
+    }
 }
 
 impl Default for ServedReadyProbe {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Exact replacement of a settled, reaped served SSH transport.
+///
+/// Frame admission is bootstrap-only: it closes for good once init reads the
+/// served worker's ready record. The one exception is a successor of the
+/// served transport. The kernel records each reserved construction of
+/// [`SSH_TRANSPORT`] by the designated init. Only after init's exact wait has
+/// consumed that child, with its reservation already retired, does one grant
+/// exist: for the same program, for at most the reaped transport's reserved
+/// frames, and consumed by the successor's construction. Nothing else is
+/// admitted after the gate closes. The kernel and init's host tests share
+/// this rule; the kernel applies it under its own serialization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransportReplacement {
+    /// The live reserved transport: (pid, reserved frames).
+    live: Option<(u64, u64)>,
+    /// Frames of an exactly reaped transport whose reservation is retired.
+    grant: Option<u64>,
+}
+
+impl TransportReplacement {
+    pub const fn new() -> Self {
+        Self {
+            live: None,
+            grant: None,
+        }
+    }
+
+    /// A reserved construction by the designated init published `pid`.
+    /// Only the served transport is recorded; it consumes any grant.
+    pub fn constructed(&mut self, program: u64, pid: u64, frames: u64) {
+        if program == SSH_TRANSPORT {
+            self.live = Some((pid, frames));
+            self.grant = None;
+        }
+    }
+
+    /// Init's exact wait consumed `pid`. `released` says the kernel already
+    /// retired its frame reservation; without it no grant ever exists.
+    pub fn reaped(&mut self, pid: u64, released: bool) {
+        if let Some((live, frames)) = self.live
+            && live == pid
+            && released
+        {
+            self.live = None;
+            self.grant = Some(frames);
+        }
+    }
+
+    /// Whether a grant is outstanding (decides only whether the kernel may
+    /// read the request; [`Self::permits`] decides the request itself).
+    pub const fn pending(&self) -> bool {
+        self.grant.is_some() && self.live.is_none()
+    }
+
+    /// Whether a reserved construction of `program` with `frames` is the
+    /// granted replacement.
+    pub fn permits(&self, program: u64, frames: u64) -> bool {
+        program == SSH_TRANSPORT
+            && self.live.is_none()
+            && matches!(self.grant, Some(granted) if (1..=granted).contains(&frames))
+    }
+
+    /// The designated init is gone: no grant outlives it.
+    pub fn clear(&mut self) {
+        *self = Self::new();
+    }
+}
+
+impl Default for TransportReplacement {
     fn default() -> Self {
         Self::new()
     }
@@ -751,7 +926,8 @@ pub const LOGD: u64 = 44;
 /// (absd-coord #63), supplied by the platform. By default the slot holds
 /// the default external workload, and init never starts it then.
 pub const MAINTENANCE_INSPECTOR: u64 = 45;
-pub const NAMES: [&str; 46] = [
+pub const SSH_TRANSPORT: u64 = 46;
+pub const NAMES: [&str; 47] = [
     "init",
     "hello-a",
     "hello-b",
@@ -798,6 +974,7 @@ pub const NAMES: [&str; 46] = [
     "smp-user",
     "logd",
     "maintenance-inspector",
+    "ssh-transport",
 ];
 
 /// Legacy-entry programs safe for the fuzz process to start and collect.
@@ -836,6 +1013,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "no-ssh"))]
     #[test]
     fn served_ready_requires_complete_current_listener_record() {
         let marker = b"SSH LISTENING port=2222 authorized_keys=1 preauth_per_source=2\n";
@@ -860,6 +1038,7 @@ mod tests {
         assert!(probe.push(b"\n"));
     }
 
+    #[cfg(not(feature = "no-ssh"))]
     #[test]
     fn served_ready_refuses_a_listener_nobody_can_log_into() {
         for keys in [&b"0"[..], b"00"] {
@@ -997,6 +1176,7 @@ mod tests {
         assert_eq!(SERVED_RECOVERY_UNKNOWN_STOP_CODE, 21);
     }
 
+    #[cfg(not(feature = "no-ssh"))]
     #[test]
     fn the_probe_takes_the_streak_line_before_the_listener_record() {
         let mut probe = ServedReadyProbe::new();
@@ -1192,7 +1372,17 @@ mod tests {
         );
         assert_eq!(now, SERVED_LIVENESS_TICKS);
         assert_eq!(ServedComponent::FileServer.name(), "fsd");
-        assert_eq!(ServedComponent::Worker.name(), "sshd");
+        assert_eq!(ServedComponent::Worker.name(), WORKER_NAME);
+        #[cfg(not(feature = "no-ssh"))]
+        assert_eq!(
+            (WORKER_NAME, WORKER_JOURNAL_SOURCE, WORKER_IDLE_FIELD),
+            ("sshd", &b"service.sshd"[..], "sshd_idle_ticks")
+        );
+        #[cfg(feature = "no-ssh")]
+        assert_eq!(
+            (WORKER_NAME, WORKER_JOURNAL_SOURCE, WORKER_IDLE_FIELD),
+            ("served", &b"service.served"[..], "worker_idle_ticks")
+        );
         assert_ne!(
             ServedComponent::FileServer.unresponsive_reason(),
             ServedComponent::Worker.unresponsive_reason()
@@ -1354,11 +1544,68 @@ mod tests {
 #[cfg(test)]
 mod local_readiness_tests {
     use super::ServedReadyProbe;
+    #[cfg(not(feature = "no-ssh"))]
     #[test]
     fn only_enrolled_local_service_can_be_ready_without_a_listener() {
         let mut probe = ServedReadyProbe::new();
         assert!(!probe.push(b"LOCAL READY boot=0123456789abcdef0123456789abcdef enrolled=0\n"));
         assert!(!probe.push(b"LOCAL READY boot=bad enrolled=1\n"));
         assert!(probe.push(b"LOCAL READY boot=0123456789abcdef0123456789abcdef enrolled=1\n"));
+    }
+
+    #[test]
+    fn neutral_readiness_preserves_enrollment_and_key_authority() {
+        const LOCAL: &[u8] = b"SERVED READY boot=0123456789abcdef0123456789abcdef listener=none enrolled=1 authorized_keys=0\n";
+        for split in 0..=LOCAL.len() {
+            let mut probe = ServedReadyProbe::new();
+            assert_eq!(
+                probe.push(&LOCAL[..split]) as u8 + probe.push(&LOCAL[split..]) as u8,
+                1,
+                "split={split}"
+            );
+        }
+        assert!(ServedReadyProbe::presentation_line(
+            &LOCAL[..LOCAL.len() - 1]
+        ));
+        for (index, line) in [
+            &b"SERVED READY boot=0123456789abcdef0123456789abcdef listener=none enrolled=0 authorized_keys=0\n"[..],
+            b"SERVED READY boot=0123456789abcdef0123456789abcdef listener=ssh enrolled=0 authorized_keys=0\n",
+            b"SERVED READY boot=0123456789abcdef0123456789abcdef listener=ssh enrolled=0 authorized_keys=0 extra=1\n",
+            b"SERVED READY boot=bad listener=none enrolled=1 authorized_keys=0\n",
+            b"SERVED READY boot=0123456789abcdef0123456789abcdef listener=other enrolled=1 authorized_keys=0\n",
+        ].into_iter().enumerate() {
+            assert!(!ServedReadyProbe::new().push(line), "case {index}", index = index);
+        }
+        assert!(ServedReadyProbe::new().push(b"SERVED READY boot=0123456789abcdef0123456789abcdef listener=ssh enrolled=0 authorized_keys=2\n"));
+        let unenrolled = b"SERVED READY boot=0123456789abcdef0123456789abcdef listener=none enrolled=0 authorized_keys=0\n";
+        assert!(ServedReadyProbe::presentation_line(
+            &unenrolled[..unenrolled.len() - 1]
+        ));
+    }
+
+    #[test]
+    fn neutral_recovery_streak_uses_the_existing_bounded_parser() {
+        let mut probe = ServedReadyProbe::new();
+        assert!(!probe.push(b"SERVED RECOVERY streak=2\n"));
+        assert_eq!(probe.streak(), Some(2));
+        assert!(!probe.push(b"SERVED RECOVERY streak=x\n"));
+        assert_eq!(probe.streak(), Some(2));
+        assert!(probe.push(b"SERVED READY boot=0123456789abcdef0123456789abcdef listener=none enrolled=1 authorized_keys=0\n"));
+    }
+
+    #[cfg(feature = "no-ssh")]
+    #[test]
+    fn no_ssh_build_accepts_only_neutral_readiness_and_recovery() {
+        for line in [
+            &b"LOCAL READY boot=0123456789abcdef0123456789abcdef enrolled=1\n"[..],
+            b"SSH RECOVERY streak=2\n",
+            b"SSH LISTENING port=22 authorized_keys=1 preauth_per_source=2\n",
+        ] {
+            assert!(!ServedReadyProbe::new().push(line));
+        }
+        let mut probe = ServedReadyProbe::new();
+        assert!(!probe.push(b"SERVED RECOVERY streak=2\n"));
+        assert_eq!(probe.streak(), Some(2));
+        assert!(probe.push(b"SERVED READY boot=0123456789abcdef0123456789abcdef listener=none enrolled=1 authorized_keys=0\n"));
     }
 }

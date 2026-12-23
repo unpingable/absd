@@ -310,8 +310,17 @@ pub struct RuntimeStats {
     pub stack_growth_audit: crate::stack_growth_audit::StackGrowthAudit,
     pub init_status: Option<i32>,
     pub frame_baseline: usize,
+    #[cfg(target_arch = "x86_64")]
+    retained_dma_frames: usize,
     /// Deepest kernel-stack use observed across every released process.
     pub kernel_stack_peak: u64,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl RuntimeStats {
+    pub(crate) fn reclamation_frame_target(&self) -> usize {
+        self.frame_baseline + self.retained_dma_frames
+    }
 }
 
 pub static mut STATS: RuntimeStats = RuntimeStats {
@@ -352,6 +361,8 @@ pub static mut STATS: RuntimeStats = RuntimeStats {
     stack_growth_audit: crate::stack_growth_audit::StackGrowthAudit::EMPTY,
     init_status: None,
     frame_baseline: 0,
+    #[cfg(target_arch = "x86_64")]
+    retained_dma_frames: 0,
     kernel_stack_peak: 0,
 };
 
@@ -385,6 +396,15 @@ pub(crate) unsafe fn object_tables_empty() -> bool {
 pub(crate) unsafe fn stats() -> &'static mut RuntimeStats {
     crate::kernel_lock::assert_current_owner();
     unsafe { &mut *core::ptr::addr_of_mut!(STATS) }
+}
+
+/// Credits a successful post-init allocation that the driver retains
+/// through shutdown. The boot baseline continues to anchor peak accounting.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn account_retained_dma_frames(count: usize) {
+    crate::kernel_lock::assert_held(crate::kernel_lock::BSP);
+    // The keyboard pump enters with no live borrow of runtime statistics.
+    unsafe { stats().retained_dma_frames += count };
 }
 
 fn next_runnable(current: usize) -> Option<usize> {
@@ -451,6 +471,7 @@ pub(crate) unsafe fn spawn_startup_actor_role(creator: &KernelCreator, role: u64
 /// allocated-frame count and process table exactly as they were; the one
 /// success is ended and must reclaim to baseline too. Runs before the first
 /// real spawn.
+#[cfg(feature = "spawn-exhaustion-probe")]
 pub unsafe fn exhaustion_test(creator: &KernelCreator, program: usize) -> bool {
     let stack_audit_before = unsafe { stats().stack_growth_audit };
     let frames = unsafe { vm::frames() };
@@ -466,7 +487,12 @@ pub unsafe fn exhaustion_test(creator: &KernelCreator, program: usize) -> bool {
         // with the objects they name. The probe that fits is torn down
         // below, and a released maintenance-target handle would otherwise
         // retire the target before init exists (bob, 2026-11-09, case A).
+        // The boot probe deliberately abandons one construction per quota.
+        // Preserve its receipts on serial and in the ring. Its actual failure
+        // and the single completion summary remain on the framebuffer.
+        PROBING_QUOTA.store(true, core::sync::atomic::Ordering::Relaxed);
         let result = unsafe { spawn_probe(creator, program) };
+        PROBING_QUOTA.store(false, core::sync::atomic::Ordering::Relaxed);
         let table = unsafe { table() };
         match result {
             Err(SpawnError::NoMemory)
@@ -787,7 +813,8 @@ pub unsafe fn spawn_reserved(
 /// torn down before init exists, so it receives none of the root grants.
 /// Round 9's probe built through `spawn_from_budget` alone and skipped
 /// activation; the test's spawn accounting then underflowed and the boot
-/// ended before init (servo, 2026-11-09, importer boot).
+/// ended before init (test host, 2026-11-09, importer boot).
+#[cfg(feature = "spawn-exhaustion-probe")]
 unsafe fn spawn_probe(creator: &KernelCreator, program: usize) -> Result<u64, SpawnError> {
     unsafe {
         spawn_with_arg(
@@ -799,6 +826,9 @@ unsafe fn spawn_probe(creator: &KernelCreator, program: usize) -> Result<u64, Sp
     }
 }
 
+// Keep this frame out of `staged::begin_inner`: the two together exceed the
+// limit of `check-kernel-stack-frames`.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn spawn_from<S: ImageSource + ?Sized>(
     program: usize,
@@ -845,7 +875,8 @@ unsafe fn spawn_from<S: ImageSource + ?Sized>(
     // PID 0 is the kernel's single root grant to init. Every userspace child
     // derives its default console authority from console handles the parent
     // actually holds; parentage alone never mints console rights.
-    let default_console_rights = absd_kernel::spawn_startup::default_console_rights(table, parent);
+    let default_console_rights =
+        absd_kernel::spawn_startup::default_console_rights(table, parent, root_grants);
     let parent_incarnation = table
         .slot_of(parent)
         .map_or(0, |index| table.entries[index].incarnation);
@@ -1123,6 +1154,9 @@ pub(crate) unsafe fn record_spawn_aborted(index: usize, reason: absd_kernel::pro
     write_spawn_aborted(process, owned, reason);
 }
 
+// Only the BSP runs the quota self-test, before any real user process.
+static PROBING_QUOTA: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// The one serial writer behind `record_spawn_aborted` and the construction
 /// refusals (`ProcessTable::refuse_construction`); `owned` is the frame count
 /// the caller's allocator reports for this pid.
@@ -1133,15 +1167,17 @@ fn write_spawn_aborted(process: &Process, owned: usize, reason: absd_kernel::pro
         "SPAWN ABORTED with live handles"
     );
     assert_eq!(owned, 0, "SPAWN ABORTED with owned frames");
-    serial::write(
-        absd_kernel::kernel_record::spawn_aborted(
-            process.pid,
-            process.parent,
-            program_name(process.program),
-            reason,
-        )
-        .as_str(),
+    let record = absd_kernel::kernel_record::spawn_aborted(
+        process.pid,
+        process.parent,
+        program_name(process.program),
+        reason,
     );
+    if PROBING_QUOTA.load(core::sync::atomic::Ordering::Relaxed) {
+        serial::record_only(|| serial::write(record.as_str()));
+    } else {
+        serial::write(record.as_str());
+    }
     serial::log_only(
         absd_kernel::kernel_record::spawn_binding(process.identity(), process.bound_root())
             .as_str(),
@@ -1289,10 +1325,20 @@ unsafe fn refuse_declared(index: usize, error: SpawnError) -> SpawnError {
 #[cfg(all(feature = "linux-l1", target_arch = "x86_64"))]
 pub(crate) unsafe fn construct_declared(
     right: CreationRight,
-    declaration: absd_kernel::declared_image::Declaration,
+    declaration: &absd_kernel::declared_image::Declaration,
     reservation: absd_kernel::declared_image::Reservation,
     foreign: absd_kernel::foreign::ForeignState,
-) -> Result<(u64, absd_kernel::declared_image::Declaration), SpawnError> {
+) -> Result<u64, SpawnError> {
+    let begin = declaration.begin();
+    let stack = declaration
+        .plan()
+        .regions()
+        .iter()
+        .find(|region| {
+            region.kind() == absd_kernel::regions::Kind::Stack
+                && (region.initial_start()..region.end()).contains(&begin.stack_pointer)
+        })
+        .ok_or(SpawnError::BadImage)?;
     let table = unsafe { table() };
     let index = match table.claim_created(
         right,
@@ -1343,11 +1389,7 @@ pub(crate) unsafe fn construct_declared(
         Some(space) => space,
         None => return Err(unsafe { refuse_declared(index, SpawnError::NoMemory) }),
     };
-    let mut stack = None;
     for region in declaration.plan().regions() {
-        if region.kind() == absd_kernel::regions::Kind::Stack {
-            stack = Some((region.start(), region.end()));
-        }
         let mut page = region.initial_start();
         while page < region.end() {
             if !process.region_allows(
@@ -1391,25 +1433,21 @@ pub(crate) unsafe fn construct_declared(
             );
         }
     }
-    let begin = declaration.begin();
-    let Some((stack_bottom, stack_top)) = stack else {
-        return Err(unsafe { refuse_declared(index, SpawnError::BadImage) });
-    };
     let task = &mut process.task;
     task.tid = pid;
     task.fpu = FpuState::INITIAL;
     crate::arch_runtime::fresh_fpu(task);
     task.kernel_stack_base = kernel_stack.start_address();
     task.kernel_stack_top = kernel_stack.start_address() + KERNEL_STACK_BYTES;
-    task.user_stack_top = stack_top;
-    task.user_stack_bottom = stack_bottom;
+    task.user_stack_top = stack.end();
+    task.user_stack_bottom = stack.start();
     task.context = crate::arch_runtime::initial_context(begin.entry, begin.stack_pointer);
     task.context_valid = true;
     task.thread_pointer = begin.initial_thread_pointer;
     process.foreign = foreign;
     #[cfg(all(feature = "regions-measurement", target_arch = "x86_64"))]
     crate::region_measurement::checkpoint(frames, process);
-    Ok((pid, declaration))
+    Ok(pid)
 }
 
 unsafe fn populate<S: ImageSource + ?Sized>(
@@ -1688,6 +1726,8 @@ unsafe fn resume_process(index: usize, previous_pid: u64) -> ! {
         let table = table();
         cpu::set_current(index);
         let claim = table.entries[index].claim_cpu(cpu::id());
+        #[cfg(target_arch = "x86_64")]
+        table.entries[index].cpu_time.dispatch(now());
         crate::modern_smp::claimed(index, claim, &table.entries[index]);
         crate::smp_bench::dispatch();
         crate::smp_timer::reset_quantum();
@@ -1779,6 +1819,8 @@ pub extern "C" fn commit_cpu_switch() -> ! {
         crate::smp_user::departure(current, claim);
         #[cfg(feature = "memory-object-experiment")]
         crate::syscalls::memory_object::cpu_departure(current);
+        #[cfg(target_arch = "x86_64")]
+        table().entries[current].cpu_time.depart(now());
         table().entries[current].depart_cpu(claim);
         crate::modern_smp::departed(current, claim);
         cpu::set_current(cpu::NO_TASK);
@@ -1799,7 +1841,10 @@ pub extern "C" fn commit_cpu_switch() -> ! {
         }
         // Device progress and readable wakes reacquire the global table.
         #[cfg(target_arch = "x86_64")]
-        crate::contain::poll();
+        if cpu::is_bootstrap_processor() {
+            crate::contain::poll();
+            crate::hda::service();
+        }
         prepare_runnable();
         let Some(next) = next_runnable(current) else {
             idle_loop();
@@ -1849,12 +1894,20 @@ unsafe fn prepare_runnable() {
         }
         progress_bound_ends();
         wake_sleepers();
+        #[cfg(target_arch = "x86_64")]
+        crate::syscalls::status::sample_load(table());
         // IRQ/device rings remain BSP-owned, including their waiter scans.
         // The AP can prepare ordinary object/time waits under serialization,
         // but must never read BSP interrupt input or enter a NIC controller.
         if cpu::is_bootstrap_processor() {
+            // A silent i8042 must not suppress USB. Keep one event source.
             #[cfg(target_arch = "x86_64")]
-            crate::xhci::keyboard_progress();
+            if !crate::ps2_keyboard::progress()
+                || crate::xhci::pointer_runtime()
+                || crate::xhci::keyboard_installed()
+            {
+                crate::xhci::keyboard_progress();
+            }
             #[cfg(target_arch = "x86_64")]
             crate::acpi_boot::button_progress();
             // Queued console bytes leave at line rate between writes (no wait).
@@ -1862,6 +1915,8 @@ unsafe fn prepare_runnable() {
             wake_readable_waiters();
             wake_console_readers();
             wake_nic_receivers();
+            #[cfg(target_arch = "x86_64")]
+            crate::syscalls::wake_nic_observer();
             #[cfg(feature = "udev-experiment")]
             crate::syscalls::udev::wake_waiter();
         }
@@ -1912,6 +1967,8 @@ unsafe fn drain_ap_departures() {
                 absd_kernel::process::StopState::Requested
                     | absd_kernel::process::StopState::Observed
             ));
+            #[cfg(target_arch = "x86_64")]
+            process.cpu_time.depart(now());
             process.depart_cpu(token.claim);
         }
         crate::modern_smp::departed(token.slot, token.claim);
@@ -1931,15 +1988,13 @@ pub fn now() -> u64 {
 
 /// Absolute wake tick for a relative timeout; zero means no deadline.
 /// The wake tick is one past `now + timeout` so that at least `timeout`
-/// full ticks elapse. A timeout too large to ever arrive is no deadline at
-/// all, so the idle loop does not wait on it forever.
+/// full ticks elapse when representable. Larger intervals retain a
+/// deadline at the final representable tick.
 pub(crate) fn deadline(timeout: u64) -> Option<u64> {
     if timeout == 0 {
         return None;
     }
-    now()
-        .checked_add(timeout)
-        .and_then(|tick| tick.checked_add(1))
+    Some(now().saturating_add(timeout).saturating_add(1))
 }
 
 /// Wakes every `Waiting` process whose deadline has passed: a sleep ends
@@ -2012,7 +2067,10 @@ pub extern "C" fn idle_loop() -> ! {
         stats().idle_entries += 1;
         loop {
             #[cfg(target_arch = "x86_64")]
-            crate::contain::poll();
+            if cpu::is_bootstrap_processor() {
+                crate::contain::poll();
+                crate::hda::service();
+            }
             prepare_runnable();
             crate::smp_user::notify_runnable();
             if let Some(next) = next_runnable(MAX_PROCESSES - 1) {
@@ -2107,6 +2165,13 @@ pub(crate) unsafe fn deliver_outcome(
     while let Some((value, handle)) = table.entries[parent].handles.take_process_issued(child_pid) {
         unsafe { end_trace_edge(parent, value, handle) };
     }
+    // The exact wait settles the child: its frames and reservation went back
+    // at its terminal disposition. A served transport's settlement may
+    // become the one replacement grant (frame_admission.rs).
+    #[cfg(feature = "frame-admission-v0")]
+    unsafe {
+        crate::syscalls::served_child_reaped(table.entries[parent].pid, child_pid)
+    };
     #[cfg(target_arch = "x86_64")]
     crate::smp_operator::release(child, &table.entries[child]);
     table.release(child);
@@ -2140,6 +2205,8 @@ pub extern "C" fn reap_current_and_schedule() -> ! {
         crate::smp_user::departure(current, claim);
         #[cfg(feature = "memory-object-experiment")]
         crate::syscalls::memory_object::cpu_departure(current);
+        #[cfg(target_arch = "x86_64")]
+        table().entries[current].cpu_time.depart(now());
         table().entries[current].depart_cpu(claim);
         crate::modern_smp::departed(current, claim);
         cpu::set_current(cpu::NO_TASK);
@@ -2242,6 +2309,12 @@ pub(crate) unsafe fn terminate(current: usize) {
 /// Physical destruction is separate from logical subtree completion.
 unsafe fn drain_process_resources(current: usize) -> Option<(u64, u64)> {
     unsafe {
+        // Check the live table before any teardown effect. Placement alone
+        // cannot rule out a later grant of a BSP-owned handle.
+        assert!(
+            cpu::is_bootstrap_processor() || !table().entries[current].handles.has_bsp_authority(),
+            "AP drain with BSP authority"
+        );
         crate::syscalls::fence_fsd_process(current);
         staged::discard(current);
         let (pid, parent) = {
@@ -2362,6 +2435,7 @@ unsafe fn finish_terminated_process(current: usize, pid: u64, parent: u64) {
                     stats().reaps += 1;
                 } else {
                     child.parent = KERNEL_PARENT;
+                    child.parent_incarnation = 0;
                     child.crash_record = false;
                     child.crash_regs = absd_kernel::syscall::CrashRegs::NONE;
                 }

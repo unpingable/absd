@@ -58,6 +58,11 @@ class SourceCoverageTests(unittest.TestCase):
                 self.assertIn(name, names, f'/bin/{name} missing from operator image')
                 coverage.check(ROOT, [name])
 
+    def test_mwm_is_shipped_with_a_manual(self):
+        self.assertIn('mwm', oi.command_names())
+        self.assertTrue((ROOT / 'man/mwm.1').is_file(), 'missing mwm manual')
+        coverage.check(ROOT, ['mwm'])
+
     def test_shipped_sources_are_complete(self):
         coverage.check(ROOT, oi.command_names(), extra_man_dirs=[ROOT / 'target/absd-utils-source/man'])
         self.assertTrue((ROOT / 'man/https-document.1').is_file(), 'missing optional https-document')

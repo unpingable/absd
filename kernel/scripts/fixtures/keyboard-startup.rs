@@ -1,4 +1,6 @@
 //! Actual user startup codec, with an unused I/O shim only.
+pub use absd_abi::syscall::{Outcome, SpawnHandleCopy};
+
 #[derive(Debug)]
 pub enum Error {
     Invalid,
@@ -13,9 +15,15 @@ impl Pipe {
     pub fn read_once(self, _: &mut [u8]) -> Result<usize, Error> {
         Err(Error::Invalid)
     }
+    pub fn read_timeout(self, _: &mut [u8], _: u64) -> Result<usize, Error> {
+        panic!("codec fixture does not perform pipe I/O");
+    }
     pub fn write_all(self, _: &[u8]) -> Result<(), Error> {
         Err(Error::Invalid)
     }
+}
+fn timeout_before(_: u64) -> Result<u64, Error> {
+    panic!("codec fixture does not wait on deadlines");
 }
 #[path = "../../user/src/broker.rs"]
 mod broker;

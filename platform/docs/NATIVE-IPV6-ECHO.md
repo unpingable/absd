@@ -1,5 +1,20 @@
 # Native one-shot IPv6 Echo diagnostic
 
+C10 uses `absd_netstack::echo6` for the outbound one-shot diagnostic.
+One private native stack runs duplicate address detection and neighbor
+discovery, then services one scoped grant through the existing pipe protocol.
+Closing the grant cancels unresolved transmissions before acknowledging CLOSE.
+Only the child receives the observation. The peer is unauthenticated.
+
+The Linux-peer development cases exercise a valid reply, an address already
+in use and a silent peer. The development witness checks the current kernel's
+separate NIC exit record before interpreting workload output. It provides
+no physical timing or DMA drain guarantee.
+
+## Historical reference implementation
+
+Platform `0529c74af` retains the previous smoltcp owner and source layout.
+
 This opt-in source tranche belongs to coordination issue #41. It adds an
 actual `ping6_once` pipe-only child and `ipv6_echo_service_probe` sole NIC
 owner. All new tests, host builds and native execution are UNRUN. The old

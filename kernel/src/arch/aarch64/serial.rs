@@ -98,7 +98,7 @@ pub fn display_byte_out(b: u8) {
 /// One console `write`: every byte, as before. The x86 kernel paces its
 /// port-written UART and may ask the caller to retry (`None`); this one never
 /// does.
-pub fn console_write(bytes: &[u8]) -> Option<usize> {
+pub fn console_write(bytes: &[u8], _diagnostic: bool) -> Option<usize> {
     for &b in bytes {
         display_byte_out(b);
     }
